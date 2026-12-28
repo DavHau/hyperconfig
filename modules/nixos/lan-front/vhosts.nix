@@ -129,7 +129,8 @@ in
             "/oauth2/" = {
               proxyPass = "http://${public.authAddress}";
               recommendedProxySettings = false;
-              extraConfig = oauth2Headers;
+              # the sign-in's code is in the query (../nginx-log-no-query.nix)
+              extraConfig = oauth2Headers + "error_log stderr emerg;\n";
             };
             "= /.lan-front-auth" = {
               proxyPass = "http://${public.authAddress}/oauth2/auth";

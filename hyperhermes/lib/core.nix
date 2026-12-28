@@ -105,6 +105,10 @@ rec {
   camofoxBackendBase = 24000;
   camofoxDir = user: "${stateDir user}/camofox";
 
+  # Where a sign-in's code comes back to hermes: its own login, an MCP
+  # server's and a gateway connection's OAuth (hermes_cli v1.1.0:
+  # dashboard_auth/routes.py, web_routers/mcp.py, gateway_connections_oauth.py).
+  signInCallbackLocation = "~ ^/(auth/callback$|api/mcp/oauth/callback/|webapp/gateway-connections/oauth/callback$)";
   # The dashboard REST reads that are big and re-read on every reconnect
   # or session change: a session's history pages, the session lists and the
   # sidebar slices (100-450 KB of JSON each on a long-lived agent, 4-7x

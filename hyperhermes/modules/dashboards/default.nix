@@ -548,6 +548,10 @@ in
                     extraConfig = location.extraConfig + hlib.compressedJsonConfig;
                   };
                   locations."= /auth/login" = signIn;
+                  # nginx's error log quotes the query, here the sign-in's code
+                  locations.${hlib.signInCallbackLocation} = location // {
+                    extraConfig = location.extraConfig + "error_log stderr emerg;\n";
+                  };
                   # The app's sign-in always asks again (the header).
                   locations."= /auth/native/authorize" = signIn // {
                     extraConfig = signIn.extraConfig + ''

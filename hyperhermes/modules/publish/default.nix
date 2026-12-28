@@ -230,6 +230,9 @@ let
       proxy-prefix = loginPrefix;
       # The socket systemd holds (the header).
       http-address = "fd:3";
+      # its request log has the full address, the sign-in's code included;
+      # nginx's access log has the same requests
+      request-logging = "false";
       upstream = "static://202";
       email-domain = "*";
       set-xauthrequest = "true";
@@ -661,7 +664,8 @@ in
                       locations."${loginPrefix}/" = {
                         proxyPass = "http://${login}";
                         recommendedProxySettings = false;
-                        extraConfig = loginHeaders;
+                        # nginx's error log quotes the query, here the sign-in's code
+                        extraConfig = loginHeaders + "error_log stderr emerg;\n";
                       };
                       # The 403 page's button (the header, "Wrong account").
                       locations.${switchLocation} = reloginLocations.${switchLocation};

@@ -65,6 +65,9 @@ let
     cookie-samesite = "lax";
     cookie-expire = sessionLifetime;
     cookie-refresh = "0";
+    # its request log has the full address, the sign-in's code included;
+    # nginx's access log has the same requests
+    request-logging = "false";
     # The socket systemd holds (the header).
     http-address = "fd:3";
     redirect-url = "https://${host}/oauth2/callback";
@@ -166,6 +169,8 @@ in
           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
           proxy_set_header X-Forwarded-Proto $scheme;
           proxy_set_header X-Forwarded-Host $host;
+          # nginx's error log quotes the query, here the sign-in's code
+          error_log stderr emerg;
         '';
       };
       locations."= /.mailgate-auth".extraConfig = ''

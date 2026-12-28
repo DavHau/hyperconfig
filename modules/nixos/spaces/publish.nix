@@ -128,7 +128,8 @@ in
           locations."${loginPrefix}/" = {
             proxyPass = "http://${login}";
             recommendedProxySettings = false;
-            extraConfig = loginHeaders;
+            # the sign-in's code is in the query (../nginx-log-no-query.nix)
+            extraConfig = loginHeaders + "error_log stderr emerg;\n";
           };
           locations."= ${loginPrefix}/switch" = relogin."= ${loginPrefix}/switch";
           locations."= ${loginPrefix}/reselect" = relogin."= ${loginPrefix}/reselect";

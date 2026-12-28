@@ -50,6 +50,9 @@ in
     reverseProxy = true;
     trustedProxyIP = [ "127.0.0.1/32" ];
     httpAddress = "http://127.0.0.1:4180";
+    # its request log has the full address, the sign-in's code included;
+    # nginx logs the same requests without their query
+    requestLogging = false;
     extraConfig = {
       oidc-email-claim = "preferred_username";
       insecure-oidc-allow-unverified-email = true;

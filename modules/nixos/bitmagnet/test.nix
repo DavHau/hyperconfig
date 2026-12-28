@@ -10,6 +10,7 @@
 # get 444 (connection closed); /debug, /metrics, /import are 404 at the
 # front; /graphql passes GET and POST application/json (with charset),
 # refuses multipart/form-data, text/plain, urlencoded and no type with 415.
+# With the login down its callback's query stays out of nginx's error log.
 # The Fetch Metadata gate on both vhosts (cross-site 403, curl and
 # same-origin pass). Also the rendered settings (handler list, CORS origin) and unit
 # hardening keys, and som's patched package (./package.nix: its Go test of
@@ -203,6 +204,17 @@ pkgs.testers.runNixOSTest {
                 assert c == "403", ("same-site", base, mode, dest, extra, c)
 
     lan = "http://127.0.0.1:${toString port}"
+    with subtest("public: the login down, its callback's query is not in the error log"):
+        som.succeed("systemctl stop stub-oauth2.service")
+        assert code(f"{ph} '{pub}/oauth2/callback?code=marker-code&state=marker-state'") == "502"
+        # an app page does log the login's failure
+        assert code(f"{ph} '{pub}/webui/?page=marker-page'") == "500"
+        som.wait_until_succeeds("journalctl _SYSTEMD_UNIT=nginx.service -o cat --no-pager | grep -F marker-page", timeout=30)
+        errors = som.succeed("journalctl _SYSTEMD_UNIT=nginx.service -o cat --no-pager")
+        assert "marker-code" not in errors and "marker-state" not in errors, "the callback's query is in the error log"
+        som.succeed("systemctl start stub-oauth2.service")
+        som.wait_until_succeeds(f"curl -s -o /dev/null -w '%{{http_code}}' {ph} {pub}/webui/ | grep -x 307", timeout=30)
+
     with subtest("webtor button: script injected into the UI's HTML only, served same-origin"):
         page = som.succeed(f"curl -sf -H 'Host: som.lan' {lan}/webui/torrents")
         assert '<script src="/webui-webtor-button.js" defer></script></head>' in page, page[:400]

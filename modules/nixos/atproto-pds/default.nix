@@ -106,8 +106,12 @@
 # The sign-in pages carry request_uri, code, state and tokens in their query:
 # the host's access log leaves queries out (../nginx-log-no-query.nix), and
 # this vhost's error log, which would quote them, is as good as off (`emerg`;
-# a PDS that does not answer still shows as 502 in the access log). tranquil's
-# own journal still names the request_uri when a sign-up fails.
+# a PDS that does not answer still shows as 502 in the access log). tranquil
+# 0.10.0 names the request_uri in its journal when a sign-up or the issue of a
+# code fails; it stays usable for 10 minutes, and once somebody signed in with
+# it, it can be renewed, again and again, at most an hour after it expired.
+# ./tranquil-request-uri-logs.patch (on top of the patches above) drops it
+# from those lines. Not upstream; drop it once tranquil stops logging it.
 #
 # `passwordless` accounts have no password at all (users.password_hash NULL,
 # password_required false: what tranquil's own "remove password" writes): a
@@ -337,13 +341,14 @@ in
 
     services.tranquil-pds = {
       enable = true;
-      # Login CSRF fix, checked client links, stored redirect address: see
-      # the header.
+      # Login CSRF fix, checked client links, stored redirect address,
+      # no request_uri in the journal: see the header.
       package = pkgs.tranquil-pds.overrideAttrs (old: {
         patches = (old.patches or [ ]) ++ [
           ./tranquil-sso-browser-binding.patch
           ./tranquil-client-links.patch
           ./tranquil-stored-redirect.patch
+          ./tranquil-request-uri-logs.patch
         ];
       });
       database.createLocally = true;

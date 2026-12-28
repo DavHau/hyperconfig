@@ -96,7 +96,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/nautilus.nix — Nautilus right-click "Open in Ghostty" (folder background and folder items), via the nautilus-open-any-terminal extensi… <- m/dave.nix
 - modules/nixos/networking-desktop.nix — Desktop networking: NetworkManager and the wired link-local address (./wired-link-local.nix). <- m/dave.nix
 - modules/nixos/networkmanager-restart-late.nix — Keep the network up through switch-to-configuration's daemon-reload. <- modules/flake-parts/nixosConfigurations.nix
-- modules/nixos/nginx-log-no-query.nix — nginx's access log without query strings, for the whole host: <- m/atproto-pds/default.nix
+- modules/nixos/nginx-log-no-query.nix — nginx's access log without query strings, for the whole host: <- modules/clan/oidc/default.nix, m/atproto-pds/default.nix, m/headwind-mdm/default.nix, m/headwind-mdm/test.nix
 - modules/nixos/niri-float-rules.nix — Floating window rules layered on top of the spaces base niri config. <- m/dave.nix
 - modules/nixos/niri-layout-tweaks.nix — Host-local niri layout tweaks layered on top of the spaces base config. <- m/dave.nix
 - modules/nixos/niri-monitor-binds.nix — Laptop niri keybinds layered on top of the spaces base config. <- m/dave.nix

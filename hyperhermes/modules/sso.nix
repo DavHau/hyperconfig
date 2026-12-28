@@ -322,6 +322,9 @@ in
         reverseProxy = true;
         # The socket systemd holds (the header).
         httpAddress = "fd:3";
+        # its request log has the full address, the sign-in's code included;
+        # nginx's access log has the same requests
+        requestLogging = false;
         # No TCP peer can reach it; peers of the unix socket (nginx) are
         # trusted regardless. Narrow anyway, or oauth2-proxy trusts every
         # address.
@@ -347,7 +350,10 @@ in
         };
       };
 
-      services.nginx.virtualHosts.${frontDoor} = exposure.virtualHost frontDoorCert;
+      services.nginx.virtualHosts.${frontDoor} = exposure.virtualHost frontDoorCert // {
+        # nginx's error log quotes the query, here the sign-in's code
+        locations."/oauth2/".extraConfig = "error_log stderr emerg;";
+      };
 
       systemd.sockets.oauth2-proxy = {
         description = "Socket of the hermes front door's oauth2-proxy";

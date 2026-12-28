@@ -224,6 +224,9 @@ in
             };
           in
           {
+            # the issuer's and its clients' sign-in queries
+            imports = [ ../../nixos/nginx-log-no-query.nix ];
+
             assertions = [
               {
                 assertion = lib.length (lib.attrNames roles.server.machines) == 1;

@@ -96,6 +96,9 @@ let
     cookie-samesite = "lax";
     cookie-expire = "168h";
     http-address = "fd:3";
+    # its request log has the full address, the sign-in's code included;
+    # nginx logs the same requests without their query (jackett's not at all)
+    request-logging = "false";
     # Relative: built from the request's host, one of whitelist-domain.
     redirect-url = "/oauth2/callback";
     whitelist-domain = lib.mapAttrsToList (_: s: s.publicHost) publicSites;

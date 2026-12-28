@@ -93,6 +93,7 @@ pkgs.testers.runNixOSTest {
       imports = [
         ./server.nix
         ./agent-sign.nix
+        ../nginx-log-no-query.nix
         clanStub
       ];
       hyper.headwindMdm = {
@@ -274,7 +275,9 @@ pkgs.testers.runNixOSTest {
         assert som.succeed("sha256sum /tmp/enroll.apk").split()[0] == meta["apkSha256"]
         assert code(f"{U}/enroll/") in ("403", "404"), code(f"{U}/enroll/")
         assert code(f"{U}/enroll/x.apk") in ("403", "404")
-        som.succeed("journalctl -t headwind_enroll | grep -q 'GET /enroll/'")
+        assert code(f"'{U}/enroll/x.apk?t=marker-query'") in ("403", "404")
+        som.wait_until_succeeds("journalctl -t headwind_enroll | grep -qF 'GET /enroll/x.apk?'", timeout=30)
+        som.fail("journalctl -t headwind_enroll | grep -q marker-query")
         som.succeed("systemctl stop headwind-mdm-enroll-window.service")
         assert code(f"{U}/enroll/{tok}.apk") == "404"
         som.fail("test -e /run/headwind-mdm-enroll.url")

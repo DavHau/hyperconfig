@@ -28,6 +28,8 @@
 #   gets nothing and the visitor gets 502,
 # - the rendered skill shows the local URLs and the port table; no ACME
 #   certificate and no DNS record in local mode,
+# - no sign-in callback's query (private port, dashboard) is in a log: not in
+#   the login's own, nor in nginx's error log with the backend down,
 # - dan opted out (publish.enable = false): no port sockets, no skill, not
 #   in the table.
 { pkgs, self }:
@@ -379,6 +381,30 @@ pkgs.testers.runNixOSTest (
           machine.wait_for_open_port(${toString alicePublic})
           code, body = curl("${urlOf alicePrivate "alice"}/back", f"-H 'Cookie: _hermes_serve={session}'")
           assert code == "200" and body == "backend ${toString alicePrivate}\n", (code, body)
+
+      with subtest("a sign-in's code stays out of the logs"):
+          def journal_of(unit):
+              machine.succeed("journalctl --sync")
+              return machine.succeed(f"journalctl _SYSTEMD_UNIT={unit}.service -o cat --no-pager")
+          marked = "?code=marker-code&state=marker-state"
+          # the login itself answers: no sign-in was started
+          code, _ = curl("${urlOf alicePrivate "alice"}/.hermes-serve-login/callback" + marked)
+          assert code in ("403", "500"), code
+          leaks = ["oauth2-proxy"] if "marker-" in journal_of("oauth2-proxy-serve") else []
+          # alice's dashboard does not run here; the ports' login is stopped
+          machine.succeed("systemctl stop oauth2-proxy-serve.socket oauth2-proxy-serve.service")
+          for url in ("${urlOf alicePrivate "alice"}/.hermes-serve-login/callback",
+                      *(f"http://alice.${domain}:${toString port}{p}" for p in
+                        ("/auth/callback", "/api/mcp/oauth/callback/x", "/webapp/gateway-connections/oauth/callback"))):
+              assert curl(url + marked)[0] == "502", url
+          # any other page does log its failure
+          assert curl("http://alice.${domain}:${toString port}/x?page=marker-page")[0] == "502"
+          machine.wait_until_succeeds("journalctl _SYSTEMD_UNIT=nginx.service -o cat --no-pager | grep -F marker-page", timeout=30)
+          errors = journal_of("nginx")
+          leaks += [p for p in ("serve-login", "/auth/callback", "/mcp/oauth", "gateway-connections")
+                    if any(p in l and ("marker-code" in l or "marker-state" in l) for l in errors.splitlines())]
+          assert not leaks, f"callback queries logged: {leaks}"
+          machine.succeed("systemctl start oauth2-proxy-serve.socket")
 
       with subtest("the skill shows the local URLs; nothing public"):
           skill = machine.succeed(" ".join(["cat"] + [f"$(ls {d}/serve-ports/SKILL.md 2>/dev/null)" for d in skill_dirs]))

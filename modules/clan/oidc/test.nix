@@ -9,6 +9,8 @@
 #   starts, the proxy keeps retrying and is back by itself afterwards, still
 #   asking for a login. Meanwhile the deploy tool's failed-unit check
 #   (../../nixos/infra-space/auto-deploy) names the proxy, afterwards not.
+#   nginx's access log names the sign-in's paths without their queries, the
+#   proxy's journal has none either.
 #   broken: pocket-id never gets ready: the boot still completes, and the
 #   proxy retries (`activating`, which the sso-unit-restart-loop alert reads)
 #   instead of failing for good.
@@ -208,6 +210,17 @@ pkgs.testers.runNixOSTest {
         assert show(edi, "oauth2-proxy", "NRestarts") == "0"
         assert show(edi, "pocket-id-reconcile", "Result") == "success"
         edi.succeed("journalctl -u pocket-id-reconcile | grep -F Finished")
+
+    with subtest("the logs have the sign-in's paths without their queries"):
+        edi.succeed("curl -s -o /dev/null -e 'https://${issuerHost}/login?state=marker-referer' 'https://${issuerHost}/authorize?state=marker-state'")
+        edi.succeed("curl -s -o /dev/null 'https://${loginHost}/oauth2/callback?code=marker-code&state=marker-state'")
+        for path in ("/authorize", "/oauth2/callback"):
+            edi.wait_until_succeeds(f"grep -F '\"GET {path}?' /var/log/nginx/access.log", timeout=10)
+        edi.succeed("journalctl --sync")
+        logs = {"nginx": edi.succeed("cat /var/log/nginx/access.log"),
+                "oauth2-proxy": edi.succeed("journalctl _SYSTEMD_UNIT=oauth2-proxy.service -o cat --no-pager")}
+        leaks = [name for name, text in logs.items() if "marker-" in text or "code_challenge" in text]
+        assert not leaks, f"callback queries logged: {leaks}"
 
     with subtest("a pocket-id restart leaves the running proxy alone"):
         pid = show(edi, "oauth2-proxy", "MainPID")

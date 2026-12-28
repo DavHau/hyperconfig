@@ -28,7 +28,8 @@
 # sign-in from another browser is refused; a callback without the
 # browser's cookie is refused. SSO sign-up without an invite code is
 # refused; an ID token with a wrong issuer, audience or nonce does not sign
-# in. nginx's logs name the sign-in's paths without their query (code,
+# in. A refused sign-up leaves no request_uri in the PDS's journal.
+# nginx's logs name the sign-in's paths without their query (code,
 # request_uri, state), also when the PDS is down.
 # Back in the first container, Dave's password account with a live
 # OAuth grant (Agave's case on som) is switched to passwordless + SSO by
@@ -418,6 +419,13 @@ pkgs.testers.runNixOSTest {
             assert "REFUSED callback /app/oauth/login?" in out and "LOGIN" not in out, f"{bad}: {out}"
         sso.succeed("rm /run/test-idp-sub.mode")
         assert "LOGIN did:web:dave.davhau.com" in sso.succeed("sso-flow")
+
+    with subtest("sso: a refused sign-up is in the PDS's journal without its request_uri"):
+        out = sso.succeed("sso-flow signup-refused").split()
+        assert out[:2] == ["SIGNUP-REFUSED", "400"], out
+        journal = "journalctl _SYSTEMD_UNIT=tranquil-pds.service -o cat --no-pager"
+        sso.wait_until_succeeds(f"{journal} | grep -F 'non-registration OAuth flow'", timeout=30)
+        assert out[2] not in sso.succeed(journal), "request_uri in the journal"
 
     with subtest("sso: no sign-in secret in nginx's logs"):
         # the PDS away: nginx reports a failed upstream; and a page's Referer

@@ -40,6 +40,7 @@ in
 {
   imports = [
     ../lan-front
+    ../nginx-log-no-query.nix
     ./server.nix
     ./agent-sign.nix
   ];

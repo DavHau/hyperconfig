@@ -279,6 +279,10 @@ in
         locations."/" = location;
         locations.${inputs.hyperhermes.lib.compressedJsonLocation} = compressedJson;
         locations."= /auth/login" = signIn;
+        # the sign-in's code is in the query (../nginx-log-no-query.nix)
+        locations.${inputs.hyperhermes.lib.signInCallbackLocation} = location // {
+          extraConfig = location.extraConfig + "error_log stderr emerg;\n";
+        };
         # (no `{32}`: a brace would end nginx's location line; the service
         # takes exactly 32)
         locations."~ ^/secret/(?<infra_space_secret_id>[0-9a-f]+)$" = secretPage;

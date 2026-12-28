@@ -28,6 +28,8 @@ Modes:
                    with consent remembered (`DIRECT-LOGIN <did>`).
   refresh <state file>   refresh_token grant with the saved key; prints
                    `REFRESHED <sub>` or `REFRESH-FAILED <status>`.
+  signup-refused   finish a sign-up for a request that is none; prints
+                   `SIGNUP-REFUSED <status> <request_uri>`.
   no-cookie-callback   PAR + initiate, then call the callback with the
                    IdP's `state` but without the browser's cookie (what
                    a link opened elsewhere sends); prints the redirect.
@@ -341,6 +343,14 @@ def refresh(path):
     print(f"REFRESHED {tok['sub']}")
 
 
+def signup_refused():
+    b = Browser("browser")
+    request_uri, _, _ = par(b)
+    s, _, _ = b.req("POST", "/oauth/register/complete",
+                    {"request_uri": request_uri, "did": "did:web:dave.davhau.com", "app_password": "x"}, ctype="json")
+    print(f"SIGNUP-REFUSED {s} {request_uri}")
+
+
 def no_cookie_callback():
     b = Browser("browser")
     request_uri, _, _ = par(b)
@@ -358,5 +368,6 @@ def no_cookie_callback():
     "register": lambda: register(*args),
     "password": lambda: password(*args),
     "refresh": lambda: refresh(*args),
+    "signup-refused": signup_refused,
     "no-cookie-callback": no_cookie_callback,
 }[mode]()

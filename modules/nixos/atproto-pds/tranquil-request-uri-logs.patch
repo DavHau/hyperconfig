@@ -1,0 +1,95 @@
+diff --git a/crates/tranquil-accounts/src/provision.rs b/crates/tranquil-accounts/src/provision.rs
+index 839db1e..7fa51ef 100644
+--- a/crates/tranquil-accounts/src/provision.rs
++++ b/crates/tranquil-accounts/src/provision.rs
+@@ -477,10 +477,10 @@ pub async fn bind_oauth_registration(state: &AppState, request_uri: &str, did: &
+     {
+         Ok(true) => {}
+         Ok(false) => {
+-            tracing::warn!(did = %did, request_uri, "OAuth registration request is not bindable");
++            tracing::warn!(did = %did, "OAuth registration request is not bindable");
+         }
+         Err(e) => {
+-            tracing::error!(error = %e, did = %did, request_uri, "Failed to bind OAuth registration request");
++            tracing::error!(error = %e, did = %did, "Failed to bind OAuth registration request");
+         }
+     }
+ }
+diff --git a/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs b/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs
+index 678ec4e..9ecfbf1 100644
+--- a/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs
++++ b/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs
+@@ -108,11 +108,11 @@ async fn store_authorization_code(
+     {
+         Ok(true) => Ok(code),
+         Ok(false) => {
+-            tracing::warn!(request_id = %request_id.as_str(), did = %did, "Authorization request changed before code was issued");
++            tracing::warn!(did = %did, "Authorization request changed before code was issued");
+             Err(StoreCodeError::RequestChanged)
+         }
+         Err(e) => {
+-            tracing::error!(error = ?e, request_id = %request_id.as_str(), "Failed to store authorization code");
++            tracing::error!(error = ?e, did = %did, "Failed to store authorization code");
+             Err(StoreCodeError::Failed)
+         }
+     }
+diff --git a/crates/tranquil-oauth-server/src/endpoints/authorize/registration.rs b/crates/tranquil-oauth-server/src/endpoints/authorize/registration.rs
+index 81e9499..07e0e6a 100644
+--- a/crates/tranquil-oauth-server/src/endpoints/authorize/registration.rs
++++ b/crates/tranquil-oauth-server/src/endpoints/authorize/registration.rs
+@@ -43,7 +43,6 @@ pub async fn register_complete(
+         }
+         Err(e) => {
+             tracing::error!(
+-                request_uri = %form.request_uri,
+                 error = ?e,
+                 "register_complete: failed to fetch authorization request"
+             );
+@@ -76,7 +75,6 @@ pub async fn register_complete(
+ 
+     if request_data.parameters.prompt != Some(Prompt::Create) {
+         tracing::warn!(
+-            request_uri = %form.request_uri,
+             prompt = ?request_data.parameters.prompt,
+             "register_complete called on non-registration OAuth flow"
+         );
+@@ -91,10 +89,7 @@ pub async fn register_complete(
+     }
+ 
+     if request_data.code.is_some() {
+-        tracing::warn!(
+-            request_uri = %form.request_uri,
+-            "register_complete called on already-completed OAuth flow"
+-        );
++        tracing::warn!("register_complete called on already-completed OAuth flow");
+         return (
+             StatusCode::BAD_REQUEST,
+             Json(serde_json::json!({
+@@ -107,7 +102,6 @@ pub async fn register_complete(
+ 
+     if request_data.auth_stage != AuthStage::Registered || request_data.did.as_ref() != Some(&did) {
+         tracing::warn!(
+-            request_uri = %form.request_uri,
+             bound_did = ?request_data.did,
+             attempted_did = %did,
+             "register_complete attempted for an account not created in this request"
+@@ -222,7 +216,6 @@ pub async fn register_complete(
+         Ok(false) => return registration_not_bound(),
+         Err(e) => {
+             tracing::error!(
+-                request_uri = %form.request_uri,
+                 did = %did,
+                 error = ?e,
+                 "register_complete: failed to complete authorization"
+diff --git a/crates/tranquil-oauth-server/src/sso_endpoints.rs b/crates/tranquil-oauth-server/src/sso_endpoints.rs
+index cdc0436..a740b83 100644
+--- a/crates/tranquil-oauth-server/src/sso_endpoints.rs
++++ b/crates/tranquil-oauth-server/src/sso_endpoints.rs
+@@ -334,7 +334,6 @@ async fn sso_callback_bound(
+     tracing::debug!(
+         provider = %auth_state.provider.as_str(),
+         action = %auth_state.action,
+-        request_uri = %auth_state.request_uri,
+         "SSO auth state retrieved"
+     );
+ 
