@@ -12,6 +12,7 @@ Messages, little endian; `at` is the watch's clock in ms (u32, may wrap):
                   07 ALIVE  session at
   here -> watch   81 STATE  session state             82 RESULT session n result
                   83 PLAYS  session playing (0 no, 1 yes, 2 paused, 3 unknown)
+                  84 STEERS session how (0 arrow, 1 arrow keys: a click is OK, aimed or not)
 """
 
 import asyncio
@@ -33,7 +34,7 @@ import tv_control
 
 log = logging.getLogger("tv-pointer")
 HELLO, MOVE, CLICK, SCROLL, KEY, STOP, ALIVE = range(1, 8)
-STATE, RESULT, PLAYS = 0x81, 0x82, 0x83
+STATE, RESULT, PLAYS, STEERS = 0x81, 0x82, 0x83, 0x84
 CONNECTING, READY, TV_OFF, TV_GONE, REFUSED = range(1, 6)
 FORMATS = {
     HELLO: struct.Struct("<BBB"),
@@ -52,7 +53,7 @@ SILENT_S = 3
 START_S = 10  # a TV just switched on is slow
 NO_FRAME = 0x8000
 W, H = 1920, 1080
-FROM_TV = re.compile(r"r (\d{1,3}) (ok|none|changed|failed)|m ([A-Za-z0-9_.-]{1,100}) (-?\d{1,2})|(ready)|(broken) .*|(off)")
+FROM_TV = re.compile(r"r (\d{1,3}) (ok|none|changed|failed)|m ([A-Za-z0-9_.-]{1,100}) (-?\d{1,2})|(ready)|(broken) .*|(off)|n (keys|arrow)")
 
 
 class Lateness:
@@ -318,7 +319,10 @@ class Bridge:
                     log.warning("on the TV: %s", m[0][:200])
                     return
                 elif m[1]:
+                    log.info("answer %s: %s", m[1], m[2])  # which app: nobody's business, not even the log's
                     await tell(RESULT, int(m[1]) & 0xFF, RESULTS[m[2]])
+                elif m[8]:
+                    await tell(STEERS, int(m[8] == "keys"))
                 else:
                     await tell(PLAYS, playing(m[3], int(m[4])))
 
@@ -336,6 +340,8 @@ class Bridge:
                 if isinstance(out, tuple):
                     await tell(RESULT, out[0], RESULTS[out[1]])
                 elif out is not None and ready.is_set():
+                    if out[0] in "ck":
+                        log.info("%s", "click " + out.split()[1] if out[0] == "c" else "key " + out[2:])
                     stream.send(out)
 
         async def in_time():

@@ -8,6 +8,7 @@ import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
+import android.media.AudioManager;
 import android.media.session.MediaController;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
@@ -28,7 +29,12 @@ import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * The TV's end of the watch's pointer. Runs as the adb shell user, started over adb and living only as long as that
@@ -36,6 +42,8 @@ import java.util.List;
  *
  * It draws its own arrow, frames the element that a click would hit, and activates exactly that one through
  * the accessibility tree: a mouse click only moves the focus in SmartTube and does nothing in Nuvio.
+ * Apps that draw everything themselves (Netflix, YouTube, Kodi) show no element there: the arm then moves their own
+ * focus with arrow keys and a click is OK, without an arrow, which would point at something else than OK hits.
  *
  * Lines in (anything else is ignored):
  *   p X Y         arrow to this place, shown        h             arrow hidden
@@ -43,6 +51,7 @@ import java.util.List;
  *   c N X Y AGO   click where it was AGO ms before  s X Y DX DY   scroll there, in wheel notches
  *   k N NAME      one of KEYS, or `again`: text     t N           answer (to measure the way)
  * Lines out: ready | broken WHY | off (the screen; the end) | r N ok|none|changed|failed | e N | m PACKAGE STATE (media state, 3 = playing, -1 = no session)
+ *   n keys|arrow (how the app in front is steered)
  */
 public final class PointerService {
   private static final int W = 1920, H = 1080;
@@ -51,10 +60,17 @@ public final class PointerService {
   private static final long GONE_MS = 15000;   // still nothing: the connection died without an end
   private static final long BUSY_MS = 15000;
   private static final long STIR_MS = 1500;    // so long the page may still be moving
+  private static final String HOME = "com.conreo.couchytv";
   private static final String SMARTTUBE = "org.smarttube.stable";
   private static final long LATE_MS = 500, AGAIN_MS = 3000;
   private static final float NOTCHES = 3.3f;
+  private static final Pattern NAME = Pattern.compile("[A-Za-z0-9_.-]{1,100}");
   private static final int FAST = 1200;        // pixels a second: no frame meanwhile
+  private static final int STEP_X = 220, STEP_Y = 180, JUMP = 400;   // pixels of the arrow for one key; more at once: it was centred
+  private static final long STEP_MS = 150, WHEEL_MS = 700, SILENT_MS = 3000, NOTE_MS = 4000, LOAD_MS = 10000, PREVIEW_MS = 120_000, ONCE_MS = 1000;
+  /** They draw everything themselves and show no element (seen on the TV; Prime Video: one, the whole screen). */
+  private static final Set<String> OWN_FOCUS =
+      Set.of("com.netflix.ninja", "com.google.android.youtube.tv", "org.xbmc.kodi", "com.amazon.amazonvideo.livingroom");
 
   private static final class Element {
     AccessibilityNodeInfo node;
@@ -67,6 +83,7 @@ public final class PointerService {
 
   private static final class Page {
     long at;
+    String app = "";   // whose elements these are
     boolean read;   // false: the reading failed, so nothing is known about it
     List<Element> elements = new ArrayList<>();
     final List<String> texts = new ArrayList<>();   // while reading: all so far
@@ -76,6 +93,7 @@ public final class PointerService {
   private final UiAutomation ui;
   private final Handler draw, tree;
   private final MediaSessionManager media;
+  private final AudioManager audio;
   private final PowerManager power;
   private final View view;
   private final ArrayDeque<Page> pages = new ArrayDeque<>();   // guarded by itself, newest last
@@ -93,6 +111,18 @@ public final class PointerService {
   private boolean quiet;   // no film in front that a push sideways could wind
   private boolean film;   // the app in front plays or has paused; only the tree thread uses it
   private boolean queued;
+  // Tree thread only, but for the volatile ones
+  private final Set<String> wheel = new HashSet<>(), doubted = new HashSet<>(), told = new HashSet<>();   // packages
+  private final Set<String> noWheel = new HashSet<>(Set.of("com.conreo.couchytv"));   // his home screen: known, so that no push is lost
+  private long nudgedAt, okAt = -LOAD_MS, soundAt = SystemClock.uptimeMillis();   // sound: unknown at the start, so as if there were
+  private volatile boolean own, keys;   // an app of OWN_FOCUS in front; and no film in it, so arrow keys
+  private volatile long noArrowAt = -NOTE_MS;
+  private boolean menu;   // he opened the app or moved through a menu since the last OK or Back: what sounds there is a preview
+  private final Map<String, Boolean> menus = new HashMap<>();   // `menu` of the apps he left, so that a film stays one
+  private String lastApp = "";   // the last one in front that could be read
+  private int fromX = -1, fromY, lastX, lastY;
+  private boolean wheelAsked;
+  private long backAt = -LOAD_MS, noisyFrom = SystemClock.uptimeMillis();   // the last Back in a film; since when it sounds without a break, in this app and page
 
   // ---- what lies under the arrow
 
@@ -182,6 +212,7 @@ public final class PointerService {
         // Nuvio scrolls without an event for every element: their old places would stay. Not always, it costs 100 to 200 ms.
         if (SystemClock.uptimeMillis() - stirred < STIR_MS) ui.clearCache();
         AccessibilityNodeInfo root = ui.getRootInActiveWindow();
+        if (root != null && root.getPackageName() != null) p.app = root.getPackageName().toString();
         collect(root, p, new int[1], 0);
         p.read = root != null;
       } catch (RuntimeException e) {   // the page went away meanwhile
@@ -195,6 +226,81 @@ public final class PointerService {
       aim();
     }
     tellMedia();
+    steer();
+  }
+
+  /** How the app in front is steered; the watch is told, it says so and clicks without aiming. */
+  private void steer() {
+    own = OWN_FOCUS.contains(front);
+    boolean k = own && !film;
+    if (k == keys) return;
+    keys = k;
+    fromX = -1;
+    if (k && told.add(front)) {
+      noArrowAt = SystemClock.uptimeMillis();
+      view.postInvalidateDelayed(NOTE_MS + 50);
+    }
+    view.postInvalidate();
+    say(k ? "n keys" : "n arrow");
+  }
+
+  /** No film that an arrow key could wind: silence, or the sound began while he moved through a menu. */
+  private boolean browsing() { return menu || SystemClock.uptimeMillis() - soundAt > SILENT_MS; }
+
+  /** The last reading may be old: another app or a dialog of one may have come. */
+  private boolean stillFront() {
+    AccessibilityNodeInfo root = ui.getRootInActiveWindow();
+    return root != null && root.getPackageName() != null && front.contentEquals(root.getPackageName());
+  }
+
+  /** The arm's way becomes arrow keys: one for each STEP, along the longer side. */
+  private void nudge(int nx, int ny, boolean aimed) {
+    boolean jump = Math.hypot(nx - lastX, ny - lastY) > JUMP;
+    lastX = nx;
+    lastY = ny;
+    if (!keys || !aimed || fromX < 0 || jump) {
+      fromX = keys && aimed ? nx : -1;
+      fromY = ny;
+      return;
+    }
+    float dx = (nx - fromX) / (float) STEP_X, dy = (ny - fromY) / (float) STEP_Y;
+    long now = SystemClock.uptimeMillis();
+    if (Math.max(Math.abs(dx), Math.abs(dy)) < 1 || now - nudgedAt < STEP_MS) return;
+    fromX = nx;
+    fromY = ny;
+    if (!browsing() || !stillFront()) return;
+    nudgedAt = now;
+    menu |= now - okAt > LOAD_MS;   // sooner a film may be loading
+    press(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? KeyEvent.KEYCODE_DPAD_RIGHT : KeyEvent.KEYCODE_DPAD_LEFT)
+        : dy > 0 ? KeyEvent.KEYCODE_DPAD_DOWN : KeyEvent.KEYCODE_DPAD_UP);
+  }
+
+  private static boolean moved(Page a, Page b) {
+    if (a.elements.size() != b.elements.size()) return true;
+    for (int i = 0; i < a.elements.size(); i++) if (!a.elements.get(i).same(b.elements.get(i))) return true;
+    return false;
+  }
+
+  /** Did the wheel do anything? Two pushes down without effect, then this app gets arrow keys, the first at once. */
+  private void judgeWheel(float dx, float dy) {
+    if (wheelAsked || wheel.contains(front) || dy <= 0) return;
+    final String app = front;
+    final Page before = page(Long.MAX_VALUE);
+    if (before == null || !before.read || !before.app.equals(app) || before.elements.isEmpty()) return;
+    wheelAsked = true;
+    tree.postDelayed(() -> {
+      wheelAsked = false;
+      read();
+      Page after = page(Long.MAX_VALUE);
+      if (!front.equals(app) || after == null || !after.read || !after.app.equals(app) || after.at <= before.at) return;
+      if (moved(before, after)) {
+        wheel.add(app);
+      } else if (!doubted.add(app)) {
+        noWheel.add(app);
+        needScreen();
+        if (!film && stillFront()) steps(dx, dy);
+      }
+    }, WHEEL_MS);
   }
 
   /** On a change on the screen at once, otherwise a few times a second. */
@@ -222,14 +328,37 @@ public final class PointerService {
     String line = "m - -1";
     film = quiet = false;
     front = "";
+    long now = SystemClock.uptimeMillis();
+    boolean sounds = audio.isMusicActive();
+    if (sounds && now - soundAt > SILENT_MS) noisyFrom = now;
+    if (sounds) soundAt = now;
+    if (sounds && now - Math.max(noisyFrom, nudgedAt) > PREVIEW_MS) menu = false;   // too long for a preview: chosen with another remote
     try {
       AccessibilityNodeInfo root = ui.getRootInActiveWindow();
       if (root != null && root.getPackageName() != null) {
         front = root.getPackageName().toString();
+        if (!NAME.matcher(front).matches()) front = "-";
+        if (!front.equals(lastApp)) {
+          menus.put(lastApp, menu);
+          noisyFrom = now;
+          menu = lastApp.equals(HOME) || menus.getOrDefault(front, !lastApp.isEmpty());   // in front since before the session: not known, so as if a film
+          lastApp = front;
+        }
         int state = -1;
         for (MediaController c : media.getActiveSessions(null)) {
           PlaybackState s = c.getPlaybackState();
-          if (c.getPackageName().equals(front) && s != null) state = s.getState();
+          if (!c.getPackageName().equals(front) || s == null) continue;
+          state = s.getState();
+          // Netflix says "playing" in its menus too, without a title; YouTube does for its previews. Silent, that is no film; with
+          // sound it may be a film: not known (6, buffering). The position says nothing: Android adds the time since the last report.
+          boolean titled = c.getMetadata() != null && c.getMetadata().size() > 0;
+          if (titled && !menu && state == PlaybackState.STATE_BUFFERING) soundAt = now;   // a film that waits for its data
+          if (OWN_FOCUS.contains(front) && state == PlaybackState.STATE_PLAYING && (!titled || menu))
+            state = browsing() ? PlaybackState.STATE_NONE : PlaybackState.STATE_BUFFERING;
+        }
+        if (state <= PlaybackState.STATE_STOPPED && backAt > okAt && now - backAt < LOAD_MS && OWN_FOCUS.contains(front)) {   // Back ended the film
+          menu = true;
+          noisyFrom = now;
         }
         line = "m " + front + " " + state;
         // SmartTube: not even while one is loading. The others may keep the session of a film that is over.
@@ -255,6 +384,12 @@ public final class PointerService {
 
   private String click(int px, int py, long ago, long asked) {
     if (late(asked)) return "failed";
+    if (keys) {   // he sees the app's own selection, so without aiming too; but not one that moved after the hand began
+      if (nudgedAt > asked - ago - STEP_MS || asked - ago - okAt < ONCE_MS || !stillFront()) return "changed";
+      menu = false;
+      okAt = SystemClock.uptimeMillis();
+      return press(KeyEvent.KEYCODE_DPAD_CENTER) ? "ok" : "failed";
+    }
     if (!shown || !aimed) return "none";
     Page seen = page(asked - ago);
     if (seen == null || !seen.read) return "none";
@@ -319,6 +454,13 @@ public final class PointerService {
       steps(dx, dy);
       return;
     }
+    if (own || noWheel.contains(front)) {
+      // Up and down wind nothing: the way on when a preview was taken for a film
+      if (film && !own || own && !browsing() && Math.abs(dx) > Math.abs(dy) || (film || own && !browsing()) && front.equals("org.xbmc.kodi") || !stillFront()) return;   // Kodi winds with up and down too
+      steps(dx, dy);
+      return;
+    }
+    judgeWheel(dx, dy);
     if (front.equals("com.nuvio.tv")) {
       // Seen on the TV: over the picture at the top and at the left edge 12 notches move it by 77 pixels, over the lists by two rows
       px = Math.max(px, 240);
@@ -372,10 +514,16 @@ public final class PointerService {
         movedAt = asked;
         show(true);
         aim();
+        final boolean p = aimed;
+        tree.post(() -> {
+          if (keys) needScreen();
+          nudge(nx, ny, p && !late(asked));   // a late one is only a new start
+        });
         break;
       }
       case "h":
         show(false);
+        tree.post(() -> fromX = -1);
         break;
       case "c": {
         int n = Integer.parseInt(a[1]), px = within(a[2], W - 1), py = within(a[3], H - 1), ago = within(a[4], 1000);
@@ -409,6 +557,8 @@ public final class PointerService {
         }
         if (code != 0) tree.post(() -> {
           needScreen();
+          if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_DPAD_CENTER) menu = false;
+          if (code == KeyEvent.KEYCODE_BACK && film) backAt = SystemClock.uptimeMillis();
           say("r " + n + " " + (!late(asked) && press(code) ? "ok" : "failed"));
         });
         break;
@@ -465,7 +615,12 @@ public final class PointerService {
         c.drawRoundRect(W / 2 - 330, H - 190, W / 2 + 330, H - 90, 30, 30, dark);
         c.drawText("Once more to go back", W / 2, H - 123, text);
       }
-      if (!s.shown) return;
+      if (fonts && s.own && now - s.noArrowAt < NOTE_MS) {
+        c.drawRoundRect(W / 2 - 560, H - 250, W / 2 + 560, H - 90, 30, 30, dark);
+        c.drawText("No arrow here. Your arm moves the selection.", W / 2, H - 183, text);
+        c.drawText("Burst = OK", W / 2, H - 117, text);
+      }
+      if (!s.shown || s.own) return;
       Element e = s.target;
       if (e != null && now - s.fastAt > 100) c.drawRoundRect(e.box.left - 5, e.box.top - 5, e.box.right + 5, e.box.bottom + 5, 14, 14, frame);
       float off = 0;
@@ -507,6 +662,7 @@ public final class PointerService {
     Context shell = system.createPackageContext("com.android.shell", 0);
     media = shell.getSystemService(MediaSessionManager.class);
     power = shell.getSystemService(PowerManager.class);
+    audio = shell.getSystemService(AudioManager.class);
     DisplayManager displays = system.getSystemService(DisplayManager.class);
     Context ctx = shell.createDisplayContext(displays.getDisplay(0));
     Arrow arrow = new Arrow(ctx);

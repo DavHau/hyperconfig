@@ -64,7 +64,7 @@ let
                 print("refused", e.status)
                 sys.exit(3)
             await ws.send_bytes(b"\x01\x07\x01")
-            for want in (b"\x81\x07\x01", b"\x81\x07\x02", b"\x83\x07\x01"):  # connecting, ready, a film plays
+            for want in (b"\x81\x07\x01", b"\x81\x07\x02", b"\x83\x07\x01", b"\x84\x07\x01"):  # connecting, ready, a film plays, arrow keys
                 got = (await asyncio.wait_for(ws.receive(), 30)).data
                 assert got == want, (got, want)
             await ws.send_bytes(struct.pack("<BBIHH", 2, 7, 5, 10, 20))

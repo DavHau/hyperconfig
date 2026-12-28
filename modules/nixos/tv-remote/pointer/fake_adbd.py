@@ -81,7 +81,7 @@ class FakeAdbd:
                     self.note("START")
                     if not self.silent:
                         send(WRTE, a, a, b"ready\nm org.exam")  # cut anywhere, as a stream is
-                        send(WRTE, a, a, b"ple.tv 3\n")
+                        send(WRTE, a, a, b"ple.tv 3\nn keys\n")
                 else:
                     self.note(f"UNEXPECTED {name}")
             elif kind == WRTE and a in streams:

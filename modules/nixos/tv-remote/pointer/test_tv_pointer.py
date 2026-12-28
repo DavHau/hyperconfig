@@ -134,7 +134,7 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_session(self):
         ws = await self.dial()
-        self.assertEqual(await self.read(ws, 3), [b"\x81\x07\x01", b"\x81\x07\x02", b"\x83\x07\x01"])
+        self.assertEqual(await self.read(ws, 4), [b"\x81\x07\x01", b"\x81\x07\x02", b"\x83\x07\x01", b"\x84\x07\x01"])
         await ws.send_bytes(msg(t.MOVE, 5, 10, 20))
         await ws.send_bytes(msg(t.CLICK, 6, 3, 10, 20, 0))
         self.assertEqual(await self.read(ws, 1), [b"\x82\x07\x03\x01"])
@@ -145,10 +145,20 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: "END" in self.told())
         self.assertEqual(self.told(), ["PUSH /data/local/tmp/tv-pointer.dex", "START", "p 10 20", "c 3 10 20 0", "s 10 20 0 5", "k 4 playpause", "END"])
 
+    async def test_the_log_has_keys_and_answers_but_no_app(self):
+        with self.assertLogs("tv-pointer", "INFO") as logs:
+            ws = await self.dial()
+            await self.read(ws, 4)
+            await ws.send_bytes(msg(t.KEY, 7, 4, 1))
+            self.assertEqual(await self.read(ws, 1), [b"\x82\x07\x04\x00"])
+        self.assertIn("INFO:tv-pointer:key 4 back", logs.output)
+        self.assertIn("INFO:tv-pointer:answer 4: ok", logs.output)
+        self.assertNotIn("example", "".join(logs.output))
+
     async def test_nonsense_ends_it_and_reaches_nothing(self):
         for bad in (b"p 1 1\nk 1 back", msg(t.MOVE, 5, 5000, 1), msg(t.MOVE, 5, 1, 1, session=8)):
             ws = await self.dial()
-            await self.read(ws, 3)
+            await self.read(ws, 4)
             await ws.send_bytes(bad)
             await self.closed(ws)
             await self.until(lambda: self.told()[-1:] == ["END"])
@@ -164,7 +174,7 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_new_session_ends_the_old_one(self):
         first = await self.dial()
-        await self.read(first, 3)
+        await self.read(first, 4)
         end = asyncio.create_task(first.receive())
         second = await self.dial(b"\x01\x08\x01")
         self.assertEqual((await asyncio.wait_for(end, 5)).data, 4001)
@@ -221,7 +231,7 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_screen_that_goes_off_is_said(self):
         ws = await self.dial()
-        await self.read(ws, 3)
+        await self.read(ws, 4)
         await ws.send_bytes(msg(t.KEY, 5, 8, 9))  # the fake says so on this
         self.assertIn(b"\x81\x07\x03", await self.read(ws, 2))
         await self.until(lambda: self.told()[-1:] == ["END"])
@@ -249,7 +259,7 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.told(), [], "adb isn't even tried")
         self.cfg["screenPort"] = port
         ws = await self.dial()
-        await self.read(ws, 3)
+        await self.read(ws, 4)
         await ws.send_bytes(msg(t.KEY, 5, 9, 9))  # the fake ends on this
         self.assertIn(b"\x81\x07\x04", await self.read(ws, 2))
 
@@ -260,7 +270,7 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_busy_tv_gets_only_the_newest_place_and_no_old_click(self):
         ws = await self.dial()
-        await self.read(ws, 3)
+        await self.read(ws, 4)
         self.tv.confirm.clear()
         await ws.send_bytes(msg(t.MOVE, 1, 1, 1))
         await asyncio.sleep(0.1)  # this one is on its way, the others have to wait
@@ -279,7 +289,7 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_hanging_tv_ends_it(self):
         ws = await self.dial()
-        await self.read(ws, 3)
+        await self.read(ws, 4)
         self.tv.confirm.clear()
         for x in range(1, 40):
             if ws.closed:
