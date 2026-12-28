@@ -201,6 +201,8 @@ pkgs.testers.runNixOSTest {
         machine.succeed(ssh("alice", "test -e /var/tmp/in-use"))
         machine.succeed(f"nsenter -t {pid} -m test -e /var/tmp/in-use")
         machine.succeed("systemctl show -P Result per-user-tmp-move-in.service | grep -qx success")
+        # created, but not mounted before the next boot: the metrics leave it out
+        machine.succeed("systemctl start zfs-growth-metrics.service")
         machine.shutdown()
 
     move_in = "per-user-tmp-move-in.service"
@@ -209,6 +211,8 @@ pkgs.testers.runNixOSTest {
         moved.start()
         moved.wait_for_unit("multi-user.target")
         assert moved.succeed(source).strip() == dataset
+        # mounted and still empty
+        moved.succeed("systemctl start zfs-growth-metrics.service")
         moved.succeed(
             "mkdir /under && mount --bind /var /under",
             "install -d -m 0000 /under/tmp/.inst && install -d -m 1777 /under/tmp/.inst/{alice,bob,gone}",

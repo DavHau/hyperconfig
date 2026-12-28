@@ -30,6 +30,8 @@ let
     [ "$type" != zfs ] || datasets+=("$root")
     for ds in "''${datasets[@]}"; do
       zfs list -H -o name "$ds" >/dev/null 2>&1 || continue
+      # Not mounted: nobody writes there, and ZFS refuses to read one that was never written to.
+      [ "$(zfs get -H -o value mounted "$ds")" != no ] || continue
       zfs userspace -Hpn -o name,used "$ds" | while IFS=$'\t' read -r uid used; do
         if ! [[ $uid =~ ^[0-9]+$ && $used =~ ^[0-9]+$ ]] || ((used < 1000000000)); then continue; fi
         name=
