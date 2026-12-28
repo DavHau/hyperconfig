@@ -407,6 +407,7 @@ class Roots:
             self.state["lost"] = 0
         self.records = self.state.setdefault("containers", {})
         self.chosen = {}  # {container: the paths take_up_own() chose}
+        self.spares = {}  # {container: number of its spare roots}, once root() needs it
         # {container: records of kind own}, which don't count in take_up_in()
         self.owns = {n: sum(x.get("kind") == "own" for x in r.values()) for n, r in self.records.items()}
         # {container: {name of a root: what it should name, by the records}}; not of a link that could
@@ -455,6 +456,8 @@ class Roots:
             self.known.get(name, {}).pop(n, None)
             try:
                 os.unlink(os.path.join(self.conf["rootsDir"], name, n))
+                if "-was" in n and name in self.spares:
+                    self.spares[name] -= 1
             except FileNotFoundError:
                 pass
 
@@ -540,7 +543,8 @@ class Roots:
         """Choose among the links of the container's own gcroots, all of them at once: 4 * maxLinks,
         those in use first, then the newest, and one for each path before a second one for any. New
         roots here, a new name's before one that changes; check() drops the records of the others,
-        settle() their roots after that. So a path that some link names keeps a root throughout."""
+        settle() their roots after that. So a path that some link names keeps a root throughout,
+        unless runs that were stopped have left more than wait here or in root()."""
         records, used = self.records[c.name], self.own_used(now).get(c.name, {})
         links, barred = [], []
         found = c.own_links(progress)
@@ -573,12 +577,22 @@ class Roots:
         chosen = (first + again)[:4 * c.conf["maxLinks"]]
         self.chosen[c.name] = {path for path, _ in chosen + barred}
         wanted = {r["store"] for _, r in chosen}
-        for path in [p for p, r in records.items() if r.get("kind") == "own" and p not in self.chosen[c.name]]:
-            if records[path].get("store") in wanted:  # one for each, until the new link has its root
-                wanted.discard(records[path]["store"])
-            else:
-                del records[path]
-                self.unroot(c.name, path)
+        # The others wait for check(), once all links are read: any may name the same path by now. As
+        # many as one run leaves; more are what stopped runs have added up. One for each path that is
+        # wanted waits before the rest.
+        first, rest = [], []
+        for path in sorted((p for p, r in records.items() if r.get("kind") == "own" and p not in self.chosen[c.name]),
+                           key=lambda p: (bool(self.barred(records[p])), rank(records[p]))):
+            (first if records[path].get("store") in wanted else rest).append(path)
+            wanted.discard(records[path].get("store"))
+        for path in (first + rest)[4 * c.conf["maxLinks"]:]:
+            del records[path]
+            self.unroot(c.name, path)
+        for path in (first + rest)[:4 * c.conf["maxLinks"]]:
+            records[path]["gone"] = True  # choose(): if this run is stopped before check()
+        for _, r in chosen + barred:
+            if r.pop("gone", False):
+                r.pop("kept", None)  # back: to be counted again
         for path, r in sorted(chosen, key=lambda x: x[0] in records):
             progress()
             if records.get(path) is not r:
@@ -723,6 +737,9 @@ class Roots:
         for path in sorted(records, key=lambda p: rank(records[p])):
             r = records[path]
             r["bytes"] = None
+            if r.get("gone"):  # as it was, until check(), and no share for it
+                r.setdefault("kept", True)
+                continue
             r.pop("kept", None)
             if not r.get("store"):
                 continue
@@ -901,7 +918,7 @@ class Roots:
                 continue
             for path, r in list(records.items()):
                 old = before.get(name, {}).get(path)
-                same = old and all(old.get(k) == r.get(k) for k in ("store", "forgotten"))
+                same = old and all(old.get(k) == r.get(k) for k in ("store", "forgotten", "gone"))
                 if same and old.get("registered") != r.get("registered"):
                     renewed.add((name, path))
                     same = last and (name, path) in earlier
@@ -961,12 +978,19 @@ class Roots:
             os.symlink(store, tmp)
             if known and os.path.islink(p):
                 # Another link may name what this one did, and have no root yet: under a spare name
-                # until unlink().
+                # until unlink(). As many as a full run leaves links (4 * maxLinks own ones, as many
+                # registered); only stopped runs in a row can need more.
                 spares = spare_names(n)
+                if name not in self.spares:
+                    self.spares[name] = sum("-was" in s for s in os.listdir(d))
                 if not any(s in self.known[name] for s in spares):  # the first one of this run
-                    spare = next((s for s in spares if not os.path.lexists(os.path.join(d, s))), spares[-1])
-                    self.known[name][spare] = os.readlink(p)
-                    os.replace(p, os.path.join(d, spare))
+                    free = next((s for s in spares if not os.path.lexists(os.path.join(d, s))), None)
+                    if not free or self.spares[name] < 8 * self.conf_of(name)["maxLinks"]:
+                        spare, was = free or spares[-1], os.readlink(p)
+                        os.utime(p, follow_symlinks=False)  # its days start now: unlink() of account()
+                        os.replace(p, os.path.join(d, spare))
+                        self.spares[name] += bool(free)
+                        self.known[name][spare] = was
             os.replace(tmp, p)
 
     def link(self, keep, read=True):

@@ -25,7 +25,9 @@
   `hyper.fastNixGc.countTimeout`, and not on a nearly full disk. So a new link can hold more than its
   container's share until it is counted: for as long as the counting fails
   or takes longer, or if someone in the container keeps making links anew,
-  or under other names, while a GC waits (16 * `maxLinks` of them at most).
+  or under other names, while a GC waits (16 * `maxLinks` of them at most,
+  and what they named before, below). Links of its own gcroots that are gone
+  (4 * `maxLinks` at most) keep theirs uncounted until a run gets through.
   guest-gcroots.service may take as long as it gets on, and is stopped once
   it is stuck for `stallTimeout`. Each trigger starts both anew, so a lasting
   failure would never show as failed for long: guest-gcroots-failing@<unit>
@@ -85,10 +87,15 @@
 
   A flood of registrations costs the container it comes from: every one is
   read, however many there are, 100000 held in memory at most, and each
-  container has a bounded number of records (8 * `maxLinks`, own ones apart), each with one
-  root, or two while its directory may not be mounted. Its own newer links
-  push out the older ones. For the others the run only takes longer, unless
-  a GC on a nearly full disk does not wait for it (above).
+  container has a bounded number of records: 8 * `maxLinks` while the links
+  are read, and as many for its own gcroots' (below); half of each after a
+  full run, besides own ones that are past their days or forgotten. Each
+  has one root, or two while its directory may not be mounted. What a
+  changed link named before stays rooted until the run is through: 8 *
+  `maxLinks` such roots at most, also after several runs that were stopped.
+  Its own newer links push out the older ones. For the others the run only
+  takes longer, unless a GC on a nearly full disk does not wait for it
+  (above).
 
   A container's own gcroots directory (per-container/<name> here) is its
   root's to write at any moment, so no check of it could hold: neither GC

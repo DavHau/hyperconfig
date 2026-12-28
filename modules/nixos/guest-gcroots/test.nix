@@ -956,6 +956,7 @@ pkgs.testers.runNixOSTest {
                 g.json.dump({"at": time.time(), "links": {"c": {"/nix/var/nix/gcroots/busy": P(3)}}}, h)
             def dup_anew():
                 os.unlink(f"{top}/dup-state/state.json")
+                os.makedirs(f"{top}/dup-roots/c", exist_ok=True)
                 for n in os.listdir(f"{top}/dup-roots/c"):
                     os.unlink(f"{top}/dup-roots/c/{n}")
             dup_anew()
@@ -1193,6 +1194,285 @@ pkgs.testers.runNixOSTest {
             g.read_link = read_link
             with open(f"{top}/dup-state/state.json") as h:
                 assert "/nix/var/nix/gcroots/good" not in g.json.load(h)["own"]["c"]
+
+            # Runs that are stopped. First: a spare root's days start when it is made, so account(), which
+            # systemd starts after such a run, leaves it, however old the root was that it comes from.
+            def dup_empty():
+                for n in os.listdir(f"{top}/dup/c"):
+                    os.unlink(f"{top}/dup/c/{n}")
+                for n in os.listdir(f"{top}/dup-auto"):
+                    os.unlink(f"{top}/dup-auto/{n}")
+                dup_anew()
+            def dup_link(n, i):
+                if os.path.lexists(f"{top}/dup/c/{n}"):
+                    os.unlink(f"{top}/dup/c/{n}")
+                os.symlink(P(i), f"{top}/dup/c/{n}")
+                time.sleep(0.02)
+            def dup_registered(n, i):
+                for p, to in ((f"{top}/c/{n}", P(i)), (f"{top}/dup-auto/{n}", f"/{n}")):
+                    if os.path.lexists(p):
+                        os.unlink(p)
+                    os.symlink(to, p)
+            def dup_stopped():
+                try:
+                    g.register(dup)
+                except SystemExit:
+                    return
+                raise AssertionError("not stopped")
+            dup_check = g.Roots.check
+            dup_empty()
+            dup_link("previous", 1)
+            dup_link("current", 2)
+            assert g.register(dup) and g.account(dup) and dup_kept() == {1, 2}, dup_kept()
+            for n in os.listdir(f"{top}/dup-roots/c"):
+                os.utime(f"{top}/dup-roots/c/{n}", (time.time() - 30 * 86400,) * 2, follow_symlinks=False)
+            with open(f"{top}/dup-state/state.json") as h:
+                month = g.json.load(h)
+            month["lost"] = 30 * 86400
+            with open(f"{top}/dup-state/state.json", "w") as h:
+                g.json.dump(month, h)
+            dup_link("previous", 2)
+            dup_link("current", 3)
+            def one_root(self, *a, **k):
+                root_one(self, *a, **k)
+                raise SystemExit
+            g.Roots.root = one_root
+            dup_stopped()
+            g.Roots.root = root_one
+            assert {2, 3} <= dup_kept(), dup_kept()
+            assert g.account(dup) and {2, 3} <= dup_kept(), dup_kept()
+            assert g.register(dup) and dup_kept() == {2, 3}, dup_kept()
+            # an own link that is gone keeps its root until the registered ones are read: one may name its path
+            dup_empty()
+            dup_link("gone", 5)
+            dup_registered("moved", 4)
+            assert g.register(dup) and g.account(dup) and dup_kept() == {4, 5}, dup_kept()
+            os.unlink(f"{top}/dup/c/gone")
+            os.unlink(f"{top}/c/moved")
+            os.symlink(P(5), f"{top}/c/moved")
+            g.Roots.check = stop
+            dup_stopped()
+            assert 5 in dup_kept(), dup_kept()
+            assert g.account(dup) and 5 in dup_kept(), dup_kept()
+            g.Roots.check = dup_check
+            assert g.register(dup) and dup_kept() == {5}, dup_kept()
+            # the same for a path that only a spare root holds, whose link is gone by the next run
+            dup_empty()
+            dup_link("current", 2)
+            assert g.register(dup) and dup_kept() == {2}, dup_kept()
+            dup_link("current", 3)
+            g.Roots.check = stop
+            dup_stopped()
+            g.Roots.check = dup_check
+            os.unlink(f"{top}/dup/c/current")
+            dup_link("previous", 2)
+            unroot_one = g.Roots.unroot
+            def looks(what):
+                def f(self, *a, **k):
+                    what(self, *a, **k)
+                    assert 2 in dup_kept(), "no root meanwhile"
+                return f
+            g.Roots.root, g.Roots.unroot = looks(root_one), looks(unroot_one)
+            assert g.register(dup) and dup_kept() == {2}, dup_kept()
+            g.Roots.root, g.Roots.unroot = root_one, unroot_one
+            # where more are gone than may wait, one for each path that is wanted waits before the others
+            dup_empty()
+            dup_link("only", 4)
+            for i in range(19):
+                dup_link(f"d{i}", 1 + i % 2)
+            g.Roots.check = stop
+            dup_stopped()
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            for i in range(20):
+                dup_link(f"e{i}", 1 + i % 2)
+            dup_stopped()
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            dup_link("again", 4)
+            def four(self, *a, **k):
+                assert 4 in dup_kept(), "no root meanwhile"
+                root_one(self, *a, **k)
+            g.Roots.root = four
+            dup_stopped()
+            g.Roots.root, g.Roots.check = root_one, dup_check
+            assert g.register(dup) and dup_kept() == {4}, dup_kept()
+            # all links changed under the same names before each of several stopped runs: default.nix's bound
+            dup_empty()
+            g.Roots.check = stop
+            for turn in range(7):
+                for i in range(20):
+                    p = f"{top}/dup/c/a{i}"
+                    if os.path.lexists(p):
+                        os.unlink(p)
+                    os.symlink(P(1 + (i + 7 * turn) % 55), p)
+                for i in range(40):
+                    dup_registered(f"b{i}", 1 + (i + 7 * turn) % 55)
+                time.sleep(0.02)
+                dup_stopped()
+                assert len(os.listdir(f"{top}/dup-roots/c")) <= 24 * 5, (turn, len(os.listdir(f"{top}/dup-roots/c")))
+            assert len(os.listdir(f"{top}/dup-roots/c")) == 60 + 8 * 5, len(os.listdir(f"{top}/dup-roots/c"))
+            g.Roots.check = dup_check
+            assert g.register(dup) and len(os.listdir(f"{top}/dup-roots/c")) <= 8 * 5
+            for i in range(40):
+                os.unlink(f"{top}/c/b{i}")
+            # own records don't count when registered links are held to their number while they are read
+            dup_empty()
+            for i in range(20):
+                dup_link(f"a{i}", 1 + i % 2)
+            assert g.register(dup)
+            for i in range(30):
+                dup_registered(f"b{i}", 10 + i)
+            take_own = g.Roots.take_up_own
+            def all_read(self, *a, **k):
+                assert set(range(10, 40)) <= dup_kept(), dup_kept()
+                return take_own(self, *a, **k)
+            g.Roots.take_up_own = all_read
+            assert g.register(dup)
+            g.Roots.take_up_own = take_own
+            for i in range(30):
+                os.unlink(f"{top}/c/b{i}")
+            # forgetting a link after a stopped run forgets its spare root, too
+            dup_empty()
+            dup_link("current", 2)
+            assert g.register(dup)
+            dup_link("current", 3)
+            g.Roots.check = stop
+            dup_stopped()
+            g.Roots.check = dup_check
+            assert dup_kept() == {2, 3}, dup_kept()
+            with open(f"{top}/dup.json", "w") as h:
+                g.json.dump(dup, h)
+            os.environ["GUEST_GCROOTS_CONFIG"] = f"{top}/dup.json"
+            g.sys.argv = ["guest-gcroots", "forget", "c", "/nix/var/nix/gcroots/current"]
+            g.main()
+            assert not os.path.isdir(f"{top}/dup-roots/c") or not dup_kept(), dup_kept()
+
+            # after a stopped run a link that is gone, but not dropped yet, takes no share from the others
+            dup_empty()
+            small = {**dup, "containers": {"c": {**dup["containers"]["c"], "maxBytes": 120}}}  # two paths of 40 as pins
+            def small_stopped():
+                g.Roots.check = stop
+                try:
+                    g.register(small)
+                    raise AssertionError("not stopped")
+                except SystemExit:
+                    pass
+                g.Roots.check = dup_check
+            dup_link("stays", 1)
+            dup_link("goes", 2)
+            assert g.register(small) and g.account(small) and dup_kept() == {1, 2}, dup_kept()
+            os.unlink(f"{top}/dup/c/goes")
+            dup_link("new", 3)
+            small_stopped()
+            assert g.account(small) and {1, 3} <= dup_kept(), dup_kept()
+            assert g.register(small) and dup_kept() == {1, 3}, dup_kept()
+            assert g.account(small) and dup_kept() == {1, 3}, dup_kept()
+            # one that is back, as it was, is counted again
+            own_links = g.Container.own_links
+            container_read = g.Container.read
+            g.Container.own_links = lambda self, progress: [x for x in own_links(self, progress) if not x[1].endswith("/stays")]
+            g.Container.read = lambda self, path, new=False: None if path.endswith("/stays") else container_read(self, path, new)
+            small_stopped()
+            g.Container.own_links, g.Container.read = own_links, container_read
+            assert g.register(small)
+            with open(f"{top}/dup-state/state.json") as h:
+                back = g.json.load(h)["own"]["c"]["/nix/var/nix/gcroots/stays"]
+            assert "gone" not in back and "kept" not in back, back
+            # a spare root that could not be made isn't taken for one
+            dup_empty()
+            dup_link("current", 4)
+            assert g.register(dup)
+            r = g.Roots(dup)
+            utime = os.utime
+            def no_space(p, *a, **k):
+                raise OSError(28, "No space left on device")
+            os.utime = no_space
+            name = g.link_name("/nix/var/nix/gcroots/current")
+            try:
+                r.root("c", name, P(5))
+                raise AssertionError
+            except OSError:
+                pass
+            os.utime = utime
+            r.root("c", name, P(5))
+            assert dup_kept() == {4, 5} and r.spares == {"c": 1}, (dup_kept(), r.spares)
+            # and one that is removed makes room
+            r.unroot("c", "/nix/var/nix/gcroots/current")
+            assert not dup_kept() and r.spares == {"c": 0}, (dup_kept(), r.spares)
+            r.lock.close()
+            # a forgotten link has no root, so it is not the one that waits for a path
+            dup_empty()
+            dup_link("only", 4)
+            for i in range(18):
+                dup_link(f"d{i}", 1 + i % 2)
+            dup_link("forgotten", 4)
+            assert g.register(dup)
+            with open(f"{top}/dup-state/state.json") as h:
+                s = g.json.load(h)
+            f = s["own"]["c"]["/nix/var/nix/gcroots/forgotten"]
+            f["forgotten"] = f["registered"]
+            with open(f"{top}/dup-state/state.json", "w") as h:
+                g.json.dump(s, h)
+            assert g.account(dup) and dup_kept() == {1, 2, 4}, dup_kept()
+            g.Roots.check = stop
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            for i in range(20):
+                dup_link(f"e{i}", 1 + i % 2)
+            dup_stopped()
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            dup_link("again", 4)
+            g.Roots.root = four
+            dup_stopped()
+            g.Roots.root, g.Roots.check = root_one, dup_check
+
+            # links that are there, but more than are chosen, and refused by the limit: stopped runs in a row
+            # don't give them roots
+            connect = g.Store.connect
+            def more_paths(self):
+                connect(self)
+                self.db.executemany("insert into ValidPaths values (?, ?, 40)", [(i, P(i)) for i in range(9, 41)])
+            g.Store.connect = more_paths
+            dup_empty()
+            for i in range(20):
+                dup_link(f"a{i}", 1 + i)
+            assert g.register(small) and g.account(small) and len(dup_kept()) == 2, dup_kept()
+            for i in range(20):
+                dup_link(f"b{i}", 21 + i)
+            for turn in range(3):
+                small_stopped()
+                assert g.account(small) and len(dup_kept()) <= 4, (turn, dup_kept())
+            assert g.register(small) and g.account(small) and len(dup_kept()) == 2, dup_kept()
+            g.Store.connect = connect
+            # one that comes back while account() counts, which left it out, waits for a count of its own
+            dup_empty()
+            for n, i in (("B", 1), ("C", 2), ("D", 3)):
+                dup_link(n, i)
+            assert g.register(small) and g.account(small) and dup_kept() == {2, 3}, dup_kept()
+            os.unlink(f"{top}/dup/c/C")
+            g.Container.own_links = lambda self, progress: [x for x in own_links(self, progress) if not x[1].endswith("/B")]
+            g.Container.read = lambda self, path, new=False: None if path.endswith("/B") else container_read(self, path, new)
+            small_stopped()
+            count, counts = g.Roots.count, []
+            def back_meanwhile(self, failed):
+                count(self, failed)
+                counts.append(1)
+                if len(counts) == 1:
+                    g.Container.own_links, g.Container.read = own_links, container_read
+                    assert g.register(small)
+            g.Roots.count = back_meanwhile
+            assert g.account(small) and dup_kept() == {1, 3}, dup_kept()
+            # one that was never counted before it went doesn't make account() count again and again
+            dup_empty()
+            dup_link("brief", 1)
+            small_stopped()
+            os.unlink(f"{top}/dup/c/brief")
+            small_stopped()
+            counts = [1]
+            assert g.account(small) and len(counts) == 2, counts
+            g.Roots.count = count
 
             # a container's link can't make the run fail through a path with ..
             make("..-1-link", 7)
