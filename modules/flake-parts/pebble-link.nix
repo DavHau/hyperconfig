@@ -3,6 +3,8 @@
 # SDK (its own pinned nixpkgs), as ./voice-unlock.nix does.
 # legacyPackages.pebble-apps.<name>: the faces and apps for the watch.
 # packages.pebble-emulator: the emulated watch and the python its tests use.
+# packages.pebble-workshop: builds, tests and applies faces, apps and firmware
+# (../nixos/pebble-workshop).
 # packages.pebble-watch: the declared watch, for `pebblectl plan|apply`.
 { inputs, ... }:
 {
@@ -17,6 +19,7 @@
         };
       };
       pebble-apps = pkgs.callPackage ../nixos/pebble-link/apps { };
+      pebble-emulator = pkgs.callPackage ../nixos/pebble-link/emulator { };
     in
     {
       legacyPackages = pkgs.lib.optionalAttrs (system == "x86_64-linux") { inherit pebble-apps; };
@@ -26,7 +29,8 @@
           # The Android pin's rsync 3.5.0 fails below a directory it cannot list.
           inherit (pkgs) rsync;
         };
-        pebble-emulator = pkgs.callPackage ../nixos/pebble-link/emulator { };
+        inherit pebble-emulator;
+        pebble-workshop = pkgs.callPackage ../nixos/pebble-workshop { inherit pebble-apps pebble-emulator; };
         tv-pointer-dex = androidPkgs.callPackage ../nixos/tv-remote/pointer/dex.nix {
           androidHome = inputs.self.packages.${system}.pebble-link-apk.ANDROID_HOME;
         };

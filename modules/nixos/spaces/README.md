@@ -90,6 +90,24 @@ geninf-space gets one physical socket per machine (both of its ports,
 - A container restart, including a reboot or poweroff from inside the
   guest, hands everything over again.
 
+## A Pebble watch: `pebbleWorkshop`
+
+`hyper.spaces.<name>.pebbleWorkshop.enable` gives a space the command
+`pebble-workshop` (`../pebble-workshop`, the package infra-space uses too):
+faces, apps and firmware are built and tried on an emulated watch inside the
+guest and put on its owner's watch through the guest's own `pebblectl`. No
+deploy of this host is part of that. On for agave-roman.
+
+- The project, his faces and notes are his files (`~/fleet/pebble`,
+  `pebble-workshop init`). The package, its example and the skill come from
+  here and follow every deploy; none of them overwrites a file of his.
+- Limits: `cpus` for the whole container, its `memoryMax` with 2 GB of swap,
+  and `quota` (12G) for `/var/lib/pebble-firmware`, a dataset of its own
+  without backup. Its home and the store have none.
+  Compiling runs in the guest, not on this host's nix-daemon.
+- About 340 MB in this host's store. A firmware build fetches another 4.6 GB
+  of compiler, only when he makes one.
+
 ## History
 
 The gi-infra and agave spaces ran on amy until 2026-11-10 and moved to

@@ -285,7 +285,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/fleet-deploy-guard/test.nix — ./fleet-deploy-guard.sh with a local repository standing in for GitHub: <- flake.nix
 - modules/nixos/framework-fan/fan_floor.py — - <- m/framework-fan/test.nix
 - modules/nixos/framework-fan/test.nix — checks.x86_64-linux.framework-fan: <- flake.nix
-- modules/nixos/guest-gcroots/default.nix — GC roots that containers register with this host's nix-daemon (imported by ../fast-nix-gc, so every machine has it; <- m/fast-nix-gc/default.nix, m/infra-space/gcroots.nix
+- modules/nixos/guest-gcroots/default.nix — GC roots that containers register with this host's nix-daemon (imported by ../fast-nix-gc, so every machine has it; <- m/fast-nix-gc/default.nix, m/infra-space/gcroots.nix, m/spaces/pebble-workshop.nix
 - modules/nixos/guest-gcroots/guest-gcroots.py — - <- m/guest-gcroots/default.nix, m/guest-gcroots/test.nix
 - modules/nixos/guest-gcroots/test.nix — VM test of ./default.nix (check guest-gcroots): <- flake.nix
 - modules/nixos/ha-climate/default.nix — An aircon control in the desktop's noctalia bar: <- amy
@@ -342,7 +342,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/public-members.nix — Every member of ./members.nix with its mesh address and its container's pinned host key, from the members' public clan… <- m/infra-space/default.nix, m/spaces/public.nix
 - modules/nixos/infra-space/review-jobs.nix — The infra agent's weekly reviews: <- m/infra-space/hermes.nix
 - modules/nixos/infra-space/security-jobs.nix — The security nights of the infra agent: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/infra-space/review-jobs.nix
-- modules/nixos/infra-space/test-clan-stub.nix — What clan provides to ./default.nix in the VM tests (./test.nix, ./agent-tools-test.nix, ../pebble-link/test.nix): <- m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/pebble-link/test.nix
+- modules/nixos/infra-space/test-clan-stub.nix — What clan provides to ./default.nix in the VM tests (./test.nix, ./agent-tools-test.nix, ../pebble-link/test.nix): <- m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/pebble-link/test.nix, m/pebble-workshop/test.nix
 - modules/nixos/infra-space/test-oidc.py — - <- m/infra-space/test.nix
 - modules/nixos/infra-space/test-toolsets.py — - <- m/infra-space/test.nix
 - modules/nixos/infra-space/test.nix — ./default.nix on two members and ./fleet-access.nix on a third machine: <- flake.nix, m/infra-space/guest.nix, m/infra-space/job-doctor.nix
@@ -474,23 +474,26 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/owntracks/skill/SKILL.md — "Where is Dave right now (or recently)? Read the location his phone reports (OwnTracks via Home Assistant): position, ac <- m/owntracks/agents.nix, m/owntracks/test.nix
 - modules/nixos/p2p-ssh-iroh/default.nix — The fallback SSH route's dumbpipe (clan-core's p2p-ssh-iroh service: <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/p2p-ssh-iroh/test.nix — The fallback SSH route (./default.nix) survives packets it can't accept. <- flake.nix
-- modules/nixos/pebble-link/default.nix — Remote control of a Pebble watch through the phone that holds its Bluetooth connection: <- machines/som/pebble-link.nix, m/infra-space/agent-tools.nix, m/pebble-link/test.nix, m/voice-sophon/default.nix
+- modules/nixos/pebble-link/default.nix — Remote control of a Pebble watch through the phone that holds its Bluetooth connection: <- machines/som/pebble-link.nix, m/infra-space/agent-tools.nix, m/pebble-link/test.nix, m/spaces/pebble-workshop.nix, m/voice-sophon/default.nix
 - modules/nixos/pebble-link/release.nix — Signs an update of the phone app without a deploy of this host: <- m/pebble-link/default.nix
 - modules/nixos/pebble-link/stamp-apk.sh — !/usr/bin/env bash stamp-apk IN OUT <config.json: <- m/pebble-link/default.nix, m/pebble-link/test.nix
 - modules/nixos/pebble-link/test.nix — ./release.nix with the real signing module, a throwaway key and a git server in place of GitHub (VM: <- flake.nix
 - modules/nixos/pebble-link/android/dev.sh — pebble-link-dev [release/debug]: <- m/pebble-link/android/package.nix
 - modules/nixos/pebble-link/android/package.nix — The phone app of the Pebble link, unsigned and zip-aligned: <- modules/flake-parts/pebble-link.nix
 - modules/nixos/pebble-link/android/link/src/test/resources/hrv_reference.py — -
-- modules/nixos/pebble-link/apps/buildPebbleApp.nix — buildPebbleApp: turns a C face or app into a .pbw that is the same byte for byte on every build (../server/declared.py… <- m/pebble-link/apps/default.nix, m/voice-gateway/pebble/package.nix
+- modules/nixos/pebble-link/apps/buildPebbleApp.nix — buildPebbleApp: turns a C face or app into a .pbw that is the same byte for byte on every build (../server/declared.py… <- m/pebble-link/apps/default.nix, m/pebble-workshop/default.nix, m/voice-gateway/pebble/package.nix
 - modules/nixos/pebble-link/apps/default.nix — Faces and apps for the watch, as .pbw packages; <- modules/flake-parts/pebble-link.nix
-- modules/nixos/pebble-link/apps/normalize.py — - <- m/pebble-link/apps/buildPebbleApp.nix
+- modules/nixos/pebble-link/apps/normalize.py — - <- m/pebble-link/apps/buildPebbleApp.nix, m/pebble-workshop/default.nix
+- modules/nixos/pebble-link/apps/toolchain.nix — The part of nixpkgs' gcc-arm-embedded that Pebble apps need: <- m/pebble-link/apps/buildPebbleApp.nix
 - modules/nixos/pebble-link/apps/tv-pointer/test/test_main.py — !/usr/bin/env python3
 - modules/nixos/pebble-link/apps/tv-pointer/test/test_pointer.py — !/usr/bin/env python3
 - modules/nixos/pebble-link/e2e/adb.py — -
 - modules/nixos/pebble-link/e2e/run.py — -
 - modules/nixos/pebble-link/e2e/voice.py — -
 - modules/nixos/pebble-link/emulator/default.nix — packages.pebble-emulator: <- modules/flake-parts/pebble-link.nix
+- modules/nixos/pebble-link/emulator/face-shot.py — !/usr/bin/env python3 <- m/pebble-link/emulator/default.nix
 - modules/nixos/pebble-link/emulator/pebble-emu.py — !/usr/bin/env python3 <- m/pebble-link/emulator/default.nix
+- modules/nixos/pebble-link/emulator/phone.py — !/usr/bin/env python3 <- m/pebble-link/emulator/default.nix
 - modules/nixos/pebble-link/release/inspect_apk.py — - <- m/pebble-link/release.nix
 - modules/nixos/pebble-link/release/release.py — -
 - modules/nixos/pebble-link/release/test_release.py — -
@@ -502,6 +505,15 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/pebble-link/server/test_declared.py — -
 - modules/nixos/pebble-link/server/test_linkd.py — -
 - modules/nixos/pebble-link/server/test_release_app.py — -
+- modules/nixos/pebble-workshop/default.nix — packages.pebble-workshop: <- modules/flake-parts/pebble-link.nix, m/spaces/pebble-workshop.nix
+- modules/nixos/pebble-workshop/firmware-build.sh — firmware-build.sh emulator/watch SRC OUT: <- m/pebble-workshop/default.nix
+- modules/nixos/pebble-workshop/gate.py — - <- m/pebble-workshop/default.nix
+- modules/nixos/pebble-workshop/rig_phone.py — - <- m/pebble-workshop/test.nix
+- modules/nixos/pebble-workshop/test.nix — checks.pebble-workshop: Roman's Agave space with `pebbleWorkshop` (../spaces/pebble-workshop.nix) on a host with ZFS, e… <- flake.nix
+- modules/nixos/pebble-workshop/test_workshop.py — - <- m/pebble-workshop/default.nix
+- modules/nixos/pebble-workshop/workshop.py — - <- m/pebble-workshop/default.nix
+- modules/nixos/pebble-workshop/skill/SKILL.md — Read before changing anything on the person's Pebble watch (Pebble Time 2) - a watch face, an app, a setting, a screensh
+- modules/nixos/pebble-workshop/template/watch.nix — What is on the watch: faces, apps, the active face, settings. pebble-workshop plan     shows what would change pebble-w…
 - modules/nixos/per-user-tmp/default.nix — A private /tmp and /var/tmp for every normal user (pam_namespace polyinstantiation). <- som, m/per-user-tmp/test.nix
 - modules/nixos/per-user-tmp/move-in.sh — per-user-tmp-move-in: what the /var/tmp under the dataset's mount (./storage.sh) still holds goes onto the dataset: eac… <- m/per-user-tmp/default.nix
 - modules/nixos/per-user-tmp/storage.sh — per-user-tmp-storage: $DATASET (snapshots off) on /var/tmp, and each user's limit there ($QUOTA, empty: none). "$@" = t… <- m/per-user-tmp/default.nix
@@ -593,7 +605,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/spaces/agave-fleet-sync-test.nix — Agave's force-push handling (./agave-fleet-gate.sh, ./agave-fleet-follow-main.sh) and its deploy's "only main" step (./… <- flake.nix
 - modules/nixos/spaces/blocked-destinations.nix — What a confined space's guest may not reach (./host.nix `confine`): <- m/dave-desktop/isolated-apps.nix, m/dubbing/worker.nix, m/spaces/default.nix
 - modules/nixos/spaces/client.nix — Dave's way into every space-like container, on his desktops (../dave-desktop): <- m/dave-desktop/default.nix, m/herdr-omp-resume/default.nix, m/spaces/default.nix, m/spaces/instance.nix, m/spaces/slot-forwards.nix, m/spaces/test.nix
-- modules/nixos/spaces/default.nix — Named agent spaces: NixOS containers like infra-space (../infra-space), each for one job, none of them a fleet admin bu… <- amy, som, m/spaces/agave/default.nix, m/spaces/client.nix, m/spaces/forges.nix, m/spaces/geninf-space.nix, m/spaces/guest.nix, m/spaces/host.nix, +4
+- modules/nixos/spaces/default.nix — Named agent spaces: NixOS containers like infra-space (../infra-space), each for one job, none of them a fleet admin bu… <- amy, som, m/pebble-workshop/test.nix, m/spaces/agave/default.nix, m/spaces/client.nix, m/spaces/forges.nix, m/spaces/geninf-space.nix, m/spaces/guest.nix, +5
 - modules/nixos/spaces/forge-check.sh — Post-deploy check of tea's forge logins (./forge-cli.nix), run as their user: <- m/hermes-agent-forges.nix, m/spaces/forge-cli.nix, m/spaces/forges.nix
 - modules/nixos/spaces/forge-cli-config.sh — Writes tea's config for a user: <- m/spaces/forge-cli.nix
 - modules/nixos/spaces/forge-cli.nix — tea (Gitea's CLI) logins for a bot account on Gitea/Forgejo forges, as functions shared by the spaces' forge logins (./… <- m/hermes-agent-forges.nix, m/spaces/forges.nix
@@ -608,17 +620,18 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/spaces/host.nix — The host side of one space container: <- m/dave-desktop/isolated-apps.nix, m/dave-desktop/mesh-dashboards.nix, m/infra-space/default.nix, m/space-gui/default.nix, m/space-gui/test.nix, m/spaces/agave/default.nix, m/spaces/agave/guest.nix, m/spaces/default.nix, +6
 - modules/nixos/spaces/immutable-helper.py — One request of a space guest's root (./host.nix, immutableHelper): <- m/spaces/host.nix
 - modules/nixos/spaces/instance.nix — One space-like container on this host, everything infra-space (../infra-space) and the named spaces (./default.nix) sha… <- m/infra-space/default.nix, m/spaces/afk.nix, m/spaces/agave/default.nix, m/spaces/default.nix, m/spaces/guest.nix
+- modules/nixos/spaces/pebble-workshop.nix — hyper.spaces.<name>.pebbleWorkshop: <- m/spaces/default.nix
 - modules/nixos/spaces/public.nix — Every space-like container Dave reaches from his desktops, one entry per copy: <- m/agave-tunnel.nix, m/spaces/client.nix, m/spaces/default.nix
 - modules/nixos/spaces/publish-guest.nix — A space's published web apps, the guest's side (./publish.nix has the host's, ./default.nix wires both from hyper.space… <- m/spaces/default.nix, m/spaces/guest.nix, m/spaces/publish.nix
 - modules/nixos/spaces/publish.nix — The spaces' published web apps, the host's front (som: <- som, m/spaces/default.nix, m/spaces/publish-guest.nix
 - modules/nixos/spaces/registry.nix — The named agent spaces (./default.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/default.nix, m/spaces/agave/default.nix, m/spaces/client.nix, m/spaces/default.nix, m/spaces/geninf-space.nix, m/spaces/public.nix, m/spaces/publish.nix, +2
 - modules/nixos/spaces/slot-forwards.nix — The mesh way into the container slots of ./slots.nix on this machine: <- m/spaces/default.nix
 - modules/nixos/spaces/slots.nix — Container slots (hyperhermes' container-slots, deployed from other repos) that Dave reaches from his desktops like a sp… <- machines/som/dave-hermes-nmm.nix, m/spaces/client.nix, m/spaces/public.nix, m/spaces/slot-forwards.nix
-- modules/nixos/spaces/test-daemon.nix — Shared by the `spaces`, `infra-space` and `infra-space-agent-tools` VM tests (./test.nix, ../infra-space/test.nix, ../i… <- m/guest-gcroots/test.nix, m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/space-gui/test.nix, m/spaces/test.nix
+- modules/nixos/spaces/test-daemon.nix — Shared by the `spaces`, `infra-space` and `infra-space-agent-tools` VM tests (./test.nix, ../infra-space/test.nix, ../i… <- m/guest-gcroots/test.nix, m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/pebble-workshop/test.nix, m/space-gui/test.nix, m/spaces/test.nix
 - modules/nixos/spaces/test.nix — The named spaces (./default.nix) on one host beside infra-space, and Dave's side of them (./client.nix) on the same hos… <- flake.nix, m/herdr-omp-resume/default.nix
 - modules/nixos/spaces/usb-ports.nix — USB ports of this host handed to a space container (hyper.spaces.<name>.usbPorts): <- m/spaces/default.nix
 - modules/nixos/spaces/usb-ports.py — - <- m/spaces/usb-ports.nix
-- modules/nixos/spaces/agave/default.nix — Self-hosted Agave instances: <- m/agave-tunnel.nix, m/spaces/agave-fleet-deploy.nix, m/spaces/agave/guest.nix, m/spaces/agave/state.nix, m/spaces/default.nix
+- modules/nixos/spaces/agave/default.nix — Self-hosted Agave instances: <- m/agave-tunnel.nix, m/spaces/agave-fleet-deploy.nix, m/spaces/agave/guest.nix, m/spaces/agave/state.nix, m/spaces/default.nix, m/spaces/pebble-workshop.nix
 - modules/nixos/spaces/agave/guest.nix — A self-hosted Agave instance, the guest's side (./default.nix has the host's and the design): <- m/spaces/agave/default.nix
 - modules/nixos/spaces/agave/import.sh — agave-import [--replace]: <- m/spaces/agave/state.nix
 - modules/nixos/spaces/agave/instances.nix — The self-hosted Agave instances (./default.nix), one entry per space of ../registry.nix. <- m/spaces/agave/default.nix, m/spaces/agave/guest.nix, m/spaces/test.nix

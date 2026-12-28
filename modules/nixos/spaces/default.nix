@@ -172,6 +172,8 @@ in
     ./agave
     ./agave-fleet-sync-metrics.nix
     ./usb-ports.nix
+    # builds for the owner's Pebble watch
+    ./pebble-workshop.nix
     # the mesh ssh forwards of ./slots.nix's container slots
     ./slot-forwards.nix
   ];

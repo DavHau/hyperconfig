@@ -60,6 +60,12 @@ vanishes without closing its connections (a power cut) is noticed after 9 to 19 
 
 Test: `e2e/run.py --reconnect` (40 minutes, no watch).
 
+## Building for a watch
+
+`packages.pebble-workshop` (`../pebble-workshop`) is one command for everything between an idea and the watch: compile a face,
+picture from the emulated watch, plan, apply, picture of the real one, undo, and firmware with its gate. infra-space can use
+it, and spaces with `pebbleWorkshop` (`../spaces/README.md`) have it. The e2e below tests the link itself.
+
 ## The declared watch
 
 `machines/som/pebble-watch.nix` says what is on the watch; `nix build .#pebble-watch` makes the JSON file.

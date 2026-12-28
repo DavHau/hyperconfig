@@ -1,0 +1,32 @@
+{
+  "name": "example",
+  "author": "pebble-workshop",
+  "version": "1.0.0",
+  "private": true,
+  "keywords": [
+    "pebble-app"
+  ],
+  "dependencies": {},
+  "pebble": {
+    "displayName": "Example",
+    "uuid": "00000000-0000-4000-8000-000000000000",
+    "sdkVersion": "3",
+    "projectType": "native",
+    "enableMultiJS": false,
+    "targetPlatforms": [
+      "emery"
+    ],
+    "capabilities": [
+      "health"
+    ],
+    "watchapp": {
+      "watchface": true,
+      "hiddenApp": false,
+      "onlyShownOnCommunication": false
+    },
+    "messageKeys": {},
+    "resources": {
+      "media": []
+    }
+  }
+}

@@ -19,6 +19,9 @@ sshkey machines/som/slot-host-keys.nix              # container slots' own host 
 sshkey machines/nas/users.nix                       # nas' own root and its users (backup, david, ...)
 sshkey hyperhermes/checks/*                         # test keys
 
+# unimported: files that are data for a program.
+unimported modules/nixos/pebble-workshop/template/watch.nix   # copied into a person's watch project, evaluated there
+
 # dangling: fixture paths inside tests, sibling checkouts named in comments.
 dangling modules/nixos/infra-space/nixpkgs-bump/*-test.nix   # paths inside the test's scratch repo
 dangling modules/nixos/security-fixes/overlays.nix ./CVE-2026-12345.patch  # the example in its header comment

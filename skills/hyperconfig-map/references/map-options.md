@@ -14,7 +14,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - browser.enable: hyperhermes/modules/browser/options.nix
 - clan.core: machines/bam/nextcloud-test.nix, modules/clan/oidc/test.nix, modules/nixos/agave-tunnel-test.nix
 - clan.core.postgresql: modules/nixos/atproto-pds/test-parts.nix
-- clan.core.settings: modules/nixos/spaces/test.nix
+- clan.core.settings: modules/nixos/pebble-workshop/test.nix, modules/nixos/spaces/test.nix
 - clan.core.settings.directory: modules/nixos/infra-space/agent-tools-test.nix, modules/nixos/ipv4-forward-slots-test/default.nix
 - clan.core.state: modules/nixos/atproto-pds/test-parts.nix, modules/nixos/headwind-mdm/test.nix
 - clan.core.vars: modules/nixos/clan-vars-restart-units-test.nix
@@ -117,7 +117,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.selfHeal.watchdog: modules/nixos/self-heal/watchdog.nix
 - hyper.slotApiClients: modules/nixos/slot-api-clients/default.nix
 - hyper.spaceGui: modules/nixos/space-gui/default.nix
-- hyper.spaces: modules/nixos/spaces/default.nix, modules/nixos/spaces/usb-ports.nix
+- hyper.spaces: modules/nixos/spaces/default.nix, modules/nixos/spaces/pebble-workshop.nix, modules/nixos/spaces/usb-ports.nix
 - hyper.spacesClient: modules/nixos/spaces/client.nix
 - hyper.spacesHomeDataset: modules/nixos/spaces/default.nix
 - hyper.subtitleAi: modules/nixos/subtitle-ai/default.nix
@@ -172,6 +172,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - openrouter: machines/som/hermes-inference.nix
 - path: modules/clan/oidc/test.nix, modules/nixos/atproto-pds/test-parts.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/nuvio-addon/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
 - paused: hyperhermes/modules/core/paused.nix
+- pebbleWorkshop: modules/nixos/spaces/pebble-workshop.nix
 - port: modules/clan/wireguard/default.nix
 - publish.enable: hyperhermes/modules/publish/default.nix
 - rea.enable: hyperhermes/modules/rea/default.nix

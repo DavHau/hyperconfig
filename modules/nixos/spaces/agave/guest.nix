@@ -49,6 +49,11 @@ in
       example = "16G";
       description = "Memory limit of the agent's sandbox unit; null is upstream's 4G.";
     };
+    agentWritePaths = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Directories outside the tenant's home that the agent's sandbox unit may write to.";
+    };
     tenantFiles = lib.mkOption {
       default = { };
       description = "Path below the tenant's home -> what agave-tenant-keys writes there at every start.";
@@ -100,14 +105,17 @@ in
     # sshd serves (../guest-base.nix).
     environment.etc."ssh/ssh_host_ed25519_key.pub".source = hostKeyPub;
 
-    # More memory for the agent's transient sandbox unit.
-    systemd.units."agave-agent.service" = lib.mkIf (cfg.agentMemoryMax != null) {
-      overrideStrategy = "asDropin";
-      text = ''
-        [Service]
-        MemoryMax=${cfg.agentMemoryMax}
-      '';
-    };
+    # What the agent's transient sandbox unit gets beyond upstream's settings.
+    systemd.units."agave-agent.service" =
+      lib.mkIf (cfg.agentMemoryMax != null || cfg.agentWritePaths != [ ])
+        {
+          overrideStrategy = "asDropin";
+          text = lib.concatLines (
+            [ "[Service]" ]
+            ++ lib.optional (cfg.agentMemoryMax != null) "MemoryMax=${cfg.agentMemoryMax}"
+            ++ map (p: "ReadWritePaths=-${p}") cfg.agentWritePaths
+          );
+        };
 
     systemd.services = {
       "${name}-secrets".serviceConfig.ExecStartPost = toString (

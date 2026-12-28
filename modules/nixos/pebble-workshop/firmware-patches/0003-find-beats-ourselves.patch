@@ -1,0 +1,2936 @@
+From 405cd84797acd1dd9cd2fc50abbd200877597d2a Mon Sep 17 00:00:00 2001
+From: "infra-space (som)" <infra-space@som.d>
+Date: Sun, 27 Dec 2026 09:52:01 +0700
+Subject: [PATCH 3/4] services/hrm: find the heart beats ourselves
+
+Goodix' HRV library reports once per 100 samples whatever the heart
+does: at low heart rates more values than beats, adding up to more than
+the elapsed time. Nothing can be said about the difference of two beats
+from that.
+
+Take the 100 Hz green samples the driver gets anyway and find the beats
+in them: the steepest rise, timed between the samples by the fit of the
+wearer's average pulse, with that fit as quality. Beats are timed on the
+sensor's sample counter, so intervals add up to the elapsed time.
+Restarts, lost samples and time off the wrist are marked. The library
+stays linked for the demo layer's version call but gets no samples.
+
+The log's records carry beat times now (version 2). hrvRawRequest records
+the samples themselves for up to 10 minutes, to check the detector
+against. QEMU protocol 200 injects samples instead of intervals.
+
+Assisted-by: LLM
+Signed-off-by: infra-space (som) <infra-space@som.d>
+---
+ drivers/hrm/Kconfig                           |   6 +-
+ drivers/hrm/gh3x2x.c                          |  76 ++--
+ pebble/debug/qemu/serial.c                    |  82 ++--
+ pebble/debug/qemu/serial.h                    |  18 +-
+ .../pebble/services/activity/activity_hrv.h   | 123 ++++--
+ .../data_logging/data_logging_service.h       |   6 +-
+ pebble/include/pebble/services/hrm/hrm_hrv.h  |  91 ++++
+ .../include/pebble/services/hrm/hrm_manager.h |  35 --
+ .../include/pebble/services/hrm/ppg_beats.h   | 108 +++++
+ pebble/services/activity/Kconfig              |   2 +-
+ pebble/services/activity/activity_hrv.c       | 335 ++++++++++-----
+ pebble/services/blob_db/settings_blob_db.c    |   1 +
+ pebble/services/data_logging/dls_storage.c    |   2 +
+ pebble/services/hrm/CMakeLists.txt            |   1 +
+ pebble/services/hrm/hrm_hrv.c                 | 151 +++++++
+ pebble/services/hrm/hrm_manager.c             |  17 +-
+ pebble/services/hrm/ppg_beats.c               | 267 ++++++++++++
+ pebble/shell/normal/prefs.c                   |  11 +-
+ pebble/shell/normal/prefs_values.h.inc        |   1 +
+ tests/pebble/services/CMakeLists.txt          |   8 +
+ .../services/activity/test_activity_hrv.c     | 318 +++++++++++---
+ tests/pebble/services/test_hrm_hrv.c          | 400 ++++++++++++++++++
+ tests/pebble/test_data_logging.c              |  64 +++
+ third_party/nonfree/CMakeLists.txt            |   2 +
+ 24 files changed, 1809 insertions(+), 316 deletions(-)
+ create mode 100644 pebble/include/pebble/services/hrm/hrm_hrv.h
+ create mode 100644 pebble/include/pebble/services/hrm/ppg_beats.h
+ create mode 100644 pebble/services/hrm/hrm_hrv.c
+ create mode 100644 pebble/services/hrm/ppg_beats.c
+ create mode 100644 tests/pebble/services/test_hrm_hrv.c
+
+diff --git a/drivers/hrm/Kconfig b/drivers/hrm/Kconfig
+index 5953eb272..79b5f07ac 100644
+--- a/drivers/hrm/Kconfig
++++ b/drivers/hrm/Kconfig
+@@ -15,9 +15,9 @@ config HRM_HRV
+     depends on HRM_GH3X2X || HRM_QEMU
+     help
+       Expose heart-rate-variability (RR/inter-beat interval) data from the
+-      HRM sensor. Enables the Goodix HRV algorithm and links the nonfree
+-      HRV library. Off by default; HRV is only sampled while an app holds
+-      an HRV subscription.
++      HRM sensor. The beats are found by our own detector
++      (pebble/services/hrm/ppg_beats.c) in the 100 Hz green PPG samples.
++      Off by default; HRV is only sampled while someone subscribes to it.
+ 
+ rsource "Kconfig.qemu"
+ 
+diff --git a/drivers/hrm/gh3x2x.c b/drivers/hrm/gh3x2x.c
+index d4d16d09a..6ab787e82 100644
+--- a/drivers/hrm/gh3x2x.c
++++ b/drivers/hrm/gh3x2x.c
+@@ -7,17 +7,20 @@
+ #include <pbl/drivers/hrm/gh3x2x.h>
+ #include <pbl/logging/logging.h>
+ #include <pbl/util/math.h>
++#include <pbl/util/size.h>
+ 
+ #ifdef CONFIG_GH3X2X_ALGO
+ #include <math.h>
+ 
+ #include <pbl/kernel/work.h>
+ 
++#include <gh3x2x_demo_algo_call.h>
+ #include <gh3x2x_demo_mp.h>
+ #include <gh_demo.h>
+ #include <gh_demo_inner.h>
+ #include <goodix_hba.h>
+ #include <kernel/events.h>
++#include <pebble/services/hrm/hrm_hrv.h>
+ #include <pebble/services/hrm/hrm_manager.h>
+ #endif // CONFIG_GH3X2X_ALGO
+ 
+@@ -50,9 +53,9 @@ extern void Gh3x2xSetHbaMode(GS32 nHbaScenario);
+ // is watching.
+ #define GH3X2X_FIFO_WATERMARK_LOW_LATENCY 25
+ #define GH3X2X_HR_SAMPLING_RATE           25
+-#define GH3X2X_HRV_SAMPLING_RATE          100
+-// The Goodix HRV algorithm reports at most 4 RR intervals per result
+-#define GH3X2X_HRV_MAX_RRI_PER_RESULT 4
++// Sample code without any light
++#define GH3X2X_RAW_ZERO          (1 << 23)
++#define GH3X2X_HRV_SAMPLING_RATE PPG_BEATS_RATE_HZ
+ 
+ static volatile uint32_t s_hrm_int_flag = false;
+ 
+@@ -191,40 +194,47 @@ void gh3x2x_spo2_result_report(uint8_t pct, uint8_t confidence, uint8_t valid_le
+ 
+   hrm_manager_new_data_cb(&hrm_data);
+ }
++
++// The HRV function of the sensor, at 100 Hz. Goodix' library reports a smoothed interval once a
++// second whatever the heart does, not one per beat, so the samples go to our own detector instead.
++// These three replace gh3x2x_demo_algo_call_hrv.c in the algorithm table of the demo layer.
++
++GS8 GH3x2xHrvAlgoInit(const STGh3x2xFrameInfo *const pstFrameInfo) {
+ #ifdef CONFIG_HRM_HRV
+-void gh3x2x_hrv_result_report(const int32_t *rri, int32_t confidence, int32_t valid_num) {
+-  PBL_LOG_DBG("GH3X2X HRV n=%" PRId32 " (conf=%" PRId32 ", wear=%u)", valid_num, confidence,
+-              HRM->state->is_wear);
+-  hrm_manager_hrv_report(&(HRMHRVReport){
+-    .intervals_ms = rri,
+-    .num_intervals = (uint8_t)PBL_CLAMP(valid_num, 0, GH3X2X_HRV_MAX_RRI_PER_RESULT),
++  hrm_hrv_restart();
++#endif
++  return GH3X2X_RET_OK;
++}
++
++GS8 GH3x2xHrvAlgoDeinit(const STGh3x2xFrameInfo *const pstFrameInfo) {
++  return GH3X2X_RET_OK;
++}
++
++GS8 GH3x2xHrvAlgoExe(const STGh3x2xFrameInfo *const pstFrameInfo) {
++#ifdef CONFIG_HRM_HRV
++  // Receiver gain by code, in kilohms
++  static const uint16_t s_gain_kohm[] = {10,  25,   50,   75,   100,  250, 500,
++                                         750, 1000, 1250, 1500, 1750, 2000};
++  HRMPPGSample sample = {
++    .number = *pstFrameInfo->punFrameCnt,
+     .off_wrist = !HRM->state->is_wear,
+-    .confidence = (uint8_t)PBL_CLAMP(confidence, 0, 100),
+-    .frame = *g_pstGh3x2xFrameInfo[GH3X2X_FUNC_OFFSET_HRV]->punFrameCnt,
+-  });
+-  if (!HRM->state->is_wear) {
+-    HRMData hrm_data = {};
+-    hrm_data.features = HRMFeature_HRV;
+-    hrm_data.off_wrist = true;
+-    hrm_manager_new_data_cb(&hrm_data);
+-    return;
+-  }
+-  if (valid_num > GH3X2X_HRV_MAX_RRI_PER_RESULT) {
+-    valid_num = GH3X2X_HRV_MAX_RRI_PER_RESULT;
+-  }
+-  for (int32_t i = 0; i < valid_num; i++) {
+-    if ((rri[i] <= 0) || (rri[i] > UINT16_MAX)) {
+-      // Not a plausible RR interval; don't let the uint16_t cast wrap it into one
+-      continue;
+-    }
+-    HRMData hrm_data = {};
+-    hrm_data.features = HRMFeature_HRV;
+-    hrm_data.hrv_ppi_ms = (uint16_t)rri[i];
+-    hrm_data.hrv_confidence = (uint8_t)PBL_CLAMP(confidence, 0, 100);
+-    hrm_manager_new_data_cb(&hrm_data);
++    .num_channels = PBL_MIN(pstFrameInfo->pstFunctionInfo->uchChnlNum, PPG_BEATS_MAX_CHANNELS),
++  };
++  for (uint8_t i = 0; i < sample.num_channels; i++) {
++    // Gain code, two LED currents and the DC cancel current, a byte each
++    const uint32_t settings = pstFrameInfo->punFrameAgcInfo[i];
++    const uint32_t gain = PBL_MIN(settings & 0xfU, PBL_ARRAY_SIZE(s_gain_kohm) - 1U);
++    const uint32_t current = ((settings >> 8) & 0xffU) + ((settings >> 16) & 0xffU);
++    sample.channels[i] = (PPGBeatsChannel){
++      .value = (int32_t)pstFrameInfo->punFrameRawdata[i] - GH3X2X_RAW_ZERO,
++      .sensitivity = s_gain_kohm[gain] * current,
++      .settings = settings,
++    };
+   }
+-}
++  hrm_hrv_handle_sample(&sample);
+ #endif
++  return GH3X2X_RET_OK;
++}
+ 
+ void gh3x2x_wear_evt_notify(bool is_wear) {
+   PBL_LOG_DBG("GH3X2X wear state: %d", is_wear);
+diff --git a/pebble/debug/qemu/serial.c b/pebble/debug/qemu/serial.c
+index e056d33d8..626076d1a 100644
+--- a/pebble/debug/qemu/serial.c
++++ b/pebble/debug/qemu/serial.c
+@@ -39,6 +39,7 @@
+ #include <pebble/services/activity/activity.h>
+ #include <pebble/services/activity/activity_private.h>
+ #include <pebble/services/clock.h>
++#include <pebble/services/hrm/hrm_hrv.h>
+ #include <pebble/services/hrm/hrm_manager.h>
+ #include <popups/timeline/peek.h>
+ #include <process_management/app_manager.h>
+@@ -308,48 +309,49 @@ static void prv_heart_rate_msg_callback(const uint8_t *data, uint32_t len) {
+ }
+ 
+ // -----------------------------------------------------------------------------------------
+-// Handle incoming beat intervals (QemuProtocol_HRV), one algorithm result per message
++// Handle incoming PPG samples (QemuProtocol_HRV)
+ #ifdef CONFIG_HRM_HRV
+ typedef struct {
+-  int8_t confidence;
+-  uint8_t count;
+-  int32_t rr_ms[4];
+-} QemuHRVResult;
++  bool off_wrist;
++  bool restart;
++  uint8_t num_channels;
++  uint16_t skip;
++  uint32_t settings;
++  uint32_t count;
++  int32_t values[];
++} QemuHRVSamples;
+ 
+ // On SysWorkq, where the GH3X2X driver reports from
+ static void prv_hrv_sys_work_cb(void *data) {
+-  QemuHRVResult *result = data;
+-  static uint32_t s_frame;
+-  const bool off_wrist = result->confidence < 0;
+-  const uint8_t confidence = off_wrist ? 0 : (uint8_t)result->confidence;
+-  for (uint8_t i = 0; i < result->count; i++) {
+-    s_frame += result->rr_ms[i] / 10;
++  static uint32_t s_number;
++  QemuHRVSamples *samples = data;
++  if (samples->restart) {
++    s_number = 0;
+   }
+-  hrm_manager_hrv_report(&(HRMHRVReport){
+-    .intervals_ms = result->rr_ms,
+-    .num_intervals = result->count,
+-    .off_wrist = off_wrist,
+-    .confidence = confidence,
+-    .frame = s_frame,
+-  });
+-  if (off_wrist) {
+-    hrm_manager_new_data_cb(&(HRMData){.features = HRMFeature_HRV, .off_wrist = true});
+-  }
+-  for (uint8_t i = 0; i < result->count && !off_wrist; i++) {
+-    hrm_manager_new_data_cb(&(HRMData){
+-      .features = HRMFeature_HRV,
+-      .hrv_ppi_ms = (uint16_t)result->rr_ms[i],
+-      .hrv_confidence = confidence,
+-    });
++  s_number += samples->skip;
++  for (uint32_t i = 0; i < samples->count; i++) {
++    HRMPPGSample sample = {
++      .number = s_number++,
++      .off_wrist = samples->off_wrist,
++      .num_channels = samples->num_channels,
++    };
++    for (uint8_t c = 0; c < samples->num_channels; c++) {
++      sample.channels[c] = (PPGBeatsChannel){
++        .value = samples->values[i * samples->num_channels + c],
++        .sensitivity = 1000,
++        .settings = samples->settings,
++      };
++    }
++    hrm_hrv_handle_sample(&sample);
+   }
+-  pbl_free(result);
++  pbl_free(samples);
+ }
+ #endif
+ 
+ static void prv_hrv_msg_callback(const uint8_t *data, uint32_t len) {
+   const QemuProtocolHRVHeader *hdr = (const QemuProtocolHRVHeader *)data;
+-  if (len < sizeof(*hdr) || (len - sizeof(*hdr)) % sizeof(hdr->rr_ms[0]) != 0 ||
+-      (len - sizeof(*hdr)) / sizeof(hdr->rr_ms[0]) > 4) {
++  if (len < sizeof(*hdr) || hdr->num_channels < 1 || hdr->num_channels > 2 ||
++      (len - sizeof(*hdr)) % (hdr->num_channels * sizeof(hdr->values[0])) != 0) {
+     PBL_LOG_ERR("Invalid packet length");
+     return;
+   }
+@@ -357,15 +359,21 @@ static void prv_hrv_msg_callback(const uint8_t *data, uint32_t len) {
+   if (!hrm_is_enabled(HRM)) {
+     return;
+   }
+-  QemuHRVResult *result = pbl_malloc_check(sizeof(*result));
+-  *result = (QemuHRVResult){
+-    .confidence = hdr->confidence,
+-    .count = (len - sizeof(*hdr)) / sizeof(hdr->rr_ms[0])
++  const uint32_t num_values = (len - sizeof(*hdr)) / sizeof(hdr->values[0]);
++  QemuHRVSamples *samples =
++      pbl_malloc_check(sizeof(*samples) + num_values * sizeof(samples->values[0]));
++  *samples = (QemuHRVSamples){
++    .off_wrist = hdr->flags & 1,
++    .restart = hdr->flags & 2,
++    .num_channels = hdr->num_channels,
++    .skip = pbl_be16_to_cpu(hdr->skip),
++    .settings = pbl_be32_to_cpu(hdr->settings),
++    .count = num_values / hdr->num_channels,
+   };
+-  for (uint8_t i = 0; i < result->count; i++) {
+-    result->rr_ms[i] = pbl_be16_to_cpu(hdr->rr_ms[i]);
++  for (uint32_t i = 0; i < num_values; i++) {
++    samples->values[i] = (int32_t)pbl_be32_to_cpu((uint32_t)hdr->values[i]);
+   }
+-  pbl_sys_work_call(prv_hrv_sys_work_cb, result);
++  pbl_sys_work_call(prv_hrv_sys_work_cb, samples);
+ #endif
+ }
+ 
+diff --git a/pebble/debug/qemu/serial.h b/pebble/debug/qemu/serial.h
+index 45c40a455..f539bfaaf 100644
+--- a/pebble/debug/qemu/serial.h
++++ b/pebble/debug/qemu/serial.h
+@@ -57,7 +57,7 @@ typedef enum {
+   QemuProtocol_HeartRate = 13,
+   /** Microphone audio from the host: 16 kHz mono signed 16-bit little-endian PCM. */
+   QemuProtocol_MicAudio = 14,
+-  /** Beat intervals, @ref QemuProtocolHRVHeader. Far from the values upstream hands out. */
++  /** PPG samples, @ref QemuProtocolHRVHeader. Far from the values upstream hands out. */
+   QemuProtocol_HRV = 200,
+ } QemuProtocol;
+ 
+@@ -184,12 +184,18 @@ typedef struct PBL_PACKED {
+   int8_t quality;
+ } QemuProtocolHeartRateHeader;
+ 
+-/** @brief @ref QemuProtocol_HRV payload. */
++/** @brief @ref QemuProtocol_HRV payload: samples of the green path at 100 Hz. */
+ typedef struct PBL_PACKED {
+-  /** Algorithm confidence, 0 to 100, or -1 for off wrist. */
+-  int8_t confidence;
+-  /** Up to 4 intervals in milliseconds, big endian; as many as the length says. */
+-  uint16_t rr_ms[];
++  /** Bit 0: off wrist. Bit 1: the sensor restarted, sample numbers begin again. */
++  uint8_t flags;
++  /** Channels per sample, 1 or 2. */
++  uint8_t num_channels;
++  /** Samples lost before these, big endian. */
++  uint16_t skip;
++  /** Settings of the sensor, big endian. */
++  uint32_t settings;
++  /** Samples, channel by channel, big endian; as many as the length says. */
++  int32_t values[];
+ } QemuProtocolHRVHeader;
+ 
+ /**
+diff --git a/pebble/include/pebble/services/activity/activity_hrv.h b/pebble/include/pebble/services/activity/activity_hrv.h
+index 8fb488348..5c4859be7 100644
+--- a/pebble/include/pebble/services/activity/activity_hrv.h
++++ b/pebble/include/pebble/services/activity/activity_hrv.h
+@@ -11,12 +11,13 @@
+ #include <pbl/kernel/compiler.h>
+ 
+ #include <applib/accel_service.h>
++#include <pebble/services/hrm/hrm_hrv.h>
+ #include <pebble/services/hrm/hrm_manager_private.h>
+ 
+ /**
+  * @defgroup services_activity_hrv Heart rate variability log
+  * @ingroup services_activity
+- * @brief Records every beat interval of scheduled or requested windows and logs it to the phone.
++ * @brief Records every heart beat of scheduled or requested windows and logs it to the phone.
+  *
+  * No metric is computed on the watch. The log is off by default. All functions but
+  * activity_hrv_prefs_changed() must be called from SysWorkq.
+@@ -81,7 +82,7 @@ typedef struct PBL_PACKED ActivityHRVRequest {
+ #define ACTIVITY_HRV_WARM_UP_SEC HRM_SENSOR_SPIN_UP_SEC
+ /** @brief Wait after a scheduled window broke off, in seconds. */
+ #define ACTIVITY_HRV_RETRY_SEC (5 * 60)
+-/** @brief A scheduled window without any interval ends after this time, in seconds. */
++/** @brief A scheduled window without any beat ends after this time, in seconds. */
+ #define ACTIVITY_HRV_NO_SIGNAL_SEC 120
+ /** @brief A window ends after this long off the wrist, in seconds. */
+ #define ACTIVITY_HRV_OFF_WRIST_SEC 10
+@@ -89,14 +90,14 @@ typedef struct PBL_PACKED ActivityHRVRequest {
+  * @brief Unsent bytes at which measuring stops.
+  *
+  * Data logging has one quota for all sessions; a phone that stays away must not cost steps and
+- * sleep their share. Holds 45000 intervals: 10 hours at 75 bpm.
++ * sleep their share. Holds 45000 beats: 10 hours at 75 bpm.
+  */
+ #define ACTIVITY_HRV_MAX_UNSENT_BYTES (256 * 1024)
+ 
+-/** @brief @ref ActivityHRVRecord version. */
+-#define ACTIVITY_HRV_RECORD_VERSION 1
+-/** @brief Intervals per record. */
+-#define ACTIVITY_HRV_RECORD_INTERVALS 11
++/** @brief @ref ActivityHRVRecord version. Version 1 held the intervals of Goodix' library. */
++#define ACTIVITY_HRV_RECORD_VERSION 2
++/** @brief Beats per record. */
++#define ACTIVITY_HRV_RECORD_BEATS 11
+ 
+ /** @brief Record flag: first record of a window, or a record before this one was lost. */
+ #define ACTIVITY_HRV_FLAG_DISCONTINUITY 0x01
+@@ -105,6 +106,28 @@ typedef struct PBL_PACKED ActivityHRVRequest {
+ /** @brief Record flag: last record of the window; the end reason is valid. */
+ #define ACTIVITY_HRV_FLAG_LAST 0x04
+ 
++/** @brief Beat flags: why no interval ends at the beat, an @ref HRMBeatGap value. */
++#define ACTIVITY_HRV_BEAT_GAP_MASK 0x03
++/** @brief Beat flag: settings of the sensor changed close to the beat. */
++#define ACTIVITY_HRV_BEAT_DISTURBED 0x04
++
++/** @brief Longest capture of raw samples, in minutes. */
++#define ACTIVITY_HRV_RAW_MAX_MIN 10
++/** @brief Unsent bytes, beats included, at which a capture stops; 10 minutes take 280 KB. */
++#define ACTIVITY_HRV_RAW_MAX_UNSENT_BYTES (320 * 1024)
++/**
++ * @brief Unsent bytes, samples included, at which measuring stops.
++ *
++ * Well below the quota of 560 KB: every session's file has up to 100 KB of free space in it.
++ */
++#define ACTIVITY_HRV_TOTAL_MAX_UNSENT_BYTES (400 * 1024)
++/** @brief @ref ActivityHRVRawRecord version. */
++#define ACTIVITY_HRV_RAW_RECORD_VERSION 1
++/** @brief Channels in a raw record. */
++#define ACTIVITY_HRV_RAW_CHANNELS 2
++/** @brief Differences in a raw record, over all channels. */
++#define ACTIVITY_HRV_RAW_STEPS 112
++
+ /** @brief Why a window ended. Values are logged to the phone. */
+ typedef enum {
+   /** Not ended. */
+@@ -115,7 +138,7 @@ typedef enum {
+   ActivityHRVEnd_OffWrist,
+   /** Battery too low. */
+   ActivityHRVEnd_Battery,
+-  /** No interval came. */
++  /** No beat came. */
+   ActivityHRVEnd_NoSignal,
+   /** Settings changed, or the request was withdrawn or replaced. */
+   ActivityHRVEnd_Stopped,
+@@ -131,27 +154,25 @@ typedef enum {
+   ActivityHRVEnd_Awake,
+ } ActivityHRVEnd;
+ 
+-/** @brief Why intervals are missing at a gap marker. Values are logged to the phone. */
+-typedef enum {
+-  /** The sensor was started again. */
+-  ActivityHRVGap_Restart = 1,
+-  /** The algorithm reported an interval that is none. */
+-  ActivityHRVGap_Implausible,
+-  /** The watch was off the wrist for a moment. */
+-  ActivityHRVGap_OffWrist,
+-} ActivityHRVGap;
+-
+-/** @brief One interval, or a gap marker. */
++/** @brief One beat. */
+ typedef struct PBL_PACKED {
+-  /** Interval in milliseconds, 0 for a gap marker. */
+-  uint16_t rr_ms;
+-  /** Algorithm confidence, 0-100; @ref ActivityHRVGap for a gap marker. */
+-  uint8_t confidence;
+-  /** Arrival after the record's offset, in 100 ms. The algorithm reports in bursts. */
+-  uint8_t arrival_ds;
+-} ActivityHRVInterval;
+-
+-/** @brief Data logging record, tag @c DlsSystemTagHRVIntervals (little endian). */
++  /**
++   * Time since the beat before it in the record, in 1 / @ref HRM_HRV_TIME_HZ seconds; 0 for the
++   * first.
++   */
++  uint16_t since_last;
++  /** Similarity with the wearer's average pulse, 0-100. */
++  uint8_t quality;
++  /** ACTIVITY_HRV_BEAT_* flags. */
++  uint8_t flags;
++} ActivityHRVBeat;
++
++/**
++ * @brief Data logging record, tag @c DlsSystemTagHRVBeats (little endian).
++ *
++ * Beat times are on the sensor's clock, across records too, so intervals add up to the elapsed
++ * time. The clock starts again only where a beat has @ref HRMBeatGap_Restart.
++ */
+ typedef struct PBL_PACKED {
+   /** @ref ACTIVITY_HRV_RECORD_VERSION. */
+   uint8_t version;
+@@ -161,21 +182,52 @@ typedef struct PBL_PACKED {
+   uint16_t seq;
+   /** UTC start of the window, its identity. */
+   uint32_t window_utc;
+-  /** Uptime from the window start to the record's first interval, in milliseconds. */
++  /** Uptime from the window start to the report of the first beat, in milliseconds. */
+   uint32_t offset_ms;
+-  /** Frame count of the sensor (100 Hz) at the first interval; restarts with the sensor. */
+-  uint32_t frame;
++  /** Time of the first beat since the sensor started, in 1 / @ref HRM_HRV_TIME_HZ seconds. */
++  uint32_t time;
+   /** Mean change between accelerometer samples since the last record, summed over axes, in mG. */
+   uint16_t motion_mg;
+   /** @ref ActivitySleepState in the low nibble, @ref ActivityHRVEnd in the high one. */
+   uint8_t state;
+-  /** Valid entries in @ref intervals. */
++  /** Valid entries in @ref beats. */
+   uint8_t count;
+-  /** Intervals, oldest first. */
+-  ActivityHRVInterval intervals[ACTIVITY_HRV_RECORD_INTERVALS];
++  /** Beats, oldest first. */
++  ActivityHRVBeat beats[ACTIVITY_HRV_RECORD_BEATS];
+ } ActivityHRVRecord;
+ static_assert(sizeof(ActivityHRVRecord) == 64, "The phone parses this layout");
+ 
++/**
++ * @brief Raw samples, tag @c DlsSystemTagHRVSamples (little endian).
++ *
++ * All samples of a record have consecutive numbers and the same settings.
++ */
++typedef struct PBL_PACKED {
++  /** @ref ACTIVITY_HRV_RAW_RECORD_VERSION. */
++  uint8_t version;
++  /** Reserved, 0. */
++  uint8_t flags;
++  /** Record number within the window; a hole is a lost record. */
++  uint16_t seq;
++  /** UTC start of the window; its beats are logged as well. */
++  uint32_t window_utc;
++  /** Number of the first sample since the sensor started. */
++  uint32_t number;
++  /** Channels per sample. */
++  uint8_t num_channels;
++  /** Samples after the first one. */
++  uint8_t num_steps;
++  /** Mean change between accelerometer samples in this beat record so far, in mG. */
++  uint16_t motion_mg;
++  /** Settings of the sensor by channel, see @ref PPGBeatsChannel. */
++  uint32_t settings[ACTIVITY_HRV_RAW_CHANNELS];
++  /** First sample. */
++  int32_t first[ACTIVITY_HRV_RAW_CHANNELS];
++  /** Change from the sample before, channel by channel. */
++  int16_t steps[ACTIVITY_HRV_RAW_STEPS];
++} ActivityHRVRawRecord;
++static_assert(sizeof(ActivityHRVRawRecord) == 256, "The phone parses this layout");
++
+ /**
+  * @brief Check settings from the phone.
+  *
+@@ -219,8 +271,9 @@ void activity_hrv_prefs_changed(void);
+  * @brief Handle a request from the phone. Callable from any task.
+  *
+  * @param request Request.
++ * @param raw Log the sensor's samples too, for at most @ref ACTIVITY_HRV_RAW_MAX_MIN minutes.
+  */
+-void activity_hrv_request(const ActivityHRVRequest *request);
++void activity_hrv_request(const ActivityHRVRequest *request, bool raw);
+ 
+ /**
+  * @brief Get the schedule (shell/normal/prefs.c).
+diff --git a/pebble/include/pebble/services/data_logging/data_logging_service.h b/pebble/include/pebble/services/data_logging/data_logging_service.h
+index 3b29f6508..272e09d3e 100644
+--- a/pebble/include/pebble/services/data_logging/data_logging_service.h
++++ b/pebble/include/pebble/services/data_logging/data_logging_service.h
+@@ -62,8 +62,10 @@ typedef enum {
+   // Tag 86 is retired; do not reuse.
+   /** Native analytics heartbeat. */
+   DlsSystemTagAnalyticsNativeHeartbeat = 87,
+-  /** Beat intervals, see @ref services_activity_hrv. Not from the shared range above. */
+-  DlsSystemTagHRVIntervals = 0x485256,
++  /** Heart beats, see @ref services_activity_hrv. Not from the shared range above. */
++  DlsSystemTagHRVBeats = 0x485256,
++  /** Raw PPG samples, see @ref services_activity_hrv. */
++  DlsSystemTagHRVSamples = 0x485257,
+ } DlsSystemTag;
+ 
+ /**
+diff --git a/pebble/include/pebble/services/hrm/hrm_hrv.h b/pebble/include/pebble/services/hrm/hrm_hrv.h
+new file mode 100644
+index 000000000..6b2361edd
+--- /dev/null
++++ b/pebble/include/pebble/services/hrm/hrm_hrv.h
+@@ -0,0 +1,91 @@
++/* SPDX-FileCopyrightText: 2026 Core Devices LLC */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include <pebble/services/hrm/ppg_beats.h>
++
++/**
++ * @defgroup services_hrm_hrv Beat times
++ * @ingroup services_hrm
++ * @brief Turns the sensor's green PPG samples into heart beats on the sensor's own clock.
++ *
++ * The driver hands over every sample while HRV is measured. All functions but hrm_hrv_restart()
++ * run on SysWorkq.
++ * @{
++ */
++
++/** @brief Beat time units per second: samples times @ref PPG_BEATS_TIME_SCALE. */
++#define HRM_HRV_TIME_HZ (PPG_BEATS_RATE_HZ * PPG_BEATS_TIME_SCALE)
++
++/** @brief One sample of the sensor. */
++typedef struct {
++  /** Number of the sample since the sensor started; the next sample has the next number. */
++  uint32_t number;
++  /** The watch is off the wrist. */
++  bool off_wrist;
++  /** Channels in use. */
++  uint8_t num_channels;
++  /** Channels, see @ref PPGBeatsChannel. */
++  PPGBeatsChannel channels[PPG_BEATS_MAX_CHANNELS];
++} HRMPPGSample;
++
++/** @brief Why a beat does not follow the beat before it. Values are logged to the phone. */
++typedef enum {
++  /** It does. */
++  HRMBeatGap_None = 0,
++  /** The sensor started, and its clock with it. */
++  HRMBeatGap_Restart = 1,
++  /** Samples are missing in between, or somewhere in the 20 s before. */
++  HRMBeatGap_Lost = 2,
++  /** The watch was off the wrist in between. */
++  HRMBeatGap_OffWrist = 3,
++} HRMBeatGap;
++
++/** @brief A heart beat. */
++typedef struct {
++  /** Time since the sensor started, in 1 / @ref HRM_HRV_TIME_HZ seconds. */
++  uint32_t time;
++  /** Similarity with the wearer's average pulse, 0-100. */
++  uint8_t quality;
++  /** Settings of the sensor changed close to the beat. */
++  bool disturbed;
++  /** Why no interval ends at this beat. */
++  HRMBeatGap gap;
++} HRMBeat;
++
++/** @brief Receives every beat, in order. */
++typedef void (*HRMBeatSink)(const HRMBeat *beat);
++/** @brief Receives every sample as it came. */
++typedef void (*HRMPPGSink)(const HRMPPGSample *sample);
++
++/**
++ * @brief Set the one receiver of beats.
++ *
++ * Events carry single intervals through queues that can overflow; this does not.
++ *
++ * @param sink Receiver, NULL for none.
++ */
++void hrm_hrv_set_beat_sink(HRMBeatSink sink);
++
++/**
++ * @brief Set the one receiver of samples.
++ *
++ * @param sink Receiver, NULL for none.
++ */
++void hrm_hrv_set_ppg_sink(HRMPPGSink sink);
++
++/** @brief The sensor was started. Callable from any task. */
++void hrm_hrv_restart(void);
++
++/**
++ * @brief Take a sample from the driver.
++ *
++ * @param sample Sample.
++ */
++void hrm_hrv_handle_sample(const HRMPPGSample *sample);
++
++/** @} */
+diff --git a/pebble/include/pebble/services/hrm/hrm_manager.h b/pebble/include/pebble/services/hrm/hrm_manager.h
+index 49ecfdf7d..95758b542 100644
+--- a/pebble/include/pebble/services/hrm/hrm_manager.h
++++ b/pebble/include/pebble/services/hrm/hrm_manager.h
+@@ -278,41 +278,6 @@ typedef struct {
+ #endif
+ } HRMData;
+ 
+-/** @brief One result of the HRV algorithm. */
+-typedef struct {
+-  /** Peak-to-peak intervals as reported, in milliseconds, oldest first. */
+-  const int32_t *intervals_ms;
+-  /** Number of intervals; 0 when the sensor was just started. */
+-  uint8_t num_intervals;
+-  /** The sensor was just started: intervals before and after do not join. */
+-  bool restarted;
+-  /** The watch is off the wrist. */
+-  bool off_wrist;
+-  /** Algorithm confidence, 0-100. */
+-  uint8_t confidence;
+-  /** Frame count of the sensor. */
+-  uint32_t frame;
+-} HRMHRVReport;
+-
+-/** @brief Receives every HRV result directly, on SysWorkq. Must not call the HRM manager. */
+-typedef void (*HRMHRVSink)(const HRMHRVReport *report);
+-
+-/**
+- * @brief Set the one receiver of complete HRV results.
+- *
+- * Events carry single intervals through queues that can overflow; this does not.
+- *
+- * @param sink Receiver, NULL for none.
+- */
+-void hrm_manager_set_hrv_sink(HRMHRVSink sink);
+-
+-/**
+- * @brief Report a complete HRV result from the HRM driver, before hrm_manager_new_data_cb().
+- *
+- * @param report Result.
+- */
+-void hrm_manager_hrv_report(const HRMHRVReport *report);
+-
+ /**
+  * @brief Report new data from the HRM driver.
+  *
+diff --git a/pebble/include/pebble/services/hrm/ppg_beats.h b/pebble/include/pebble/services/hrm/ppg_beats.h
+new file mode 100644
+index 000000000..1c809a839
+--- /dev/null
++++ b/pebble/include/pebble/services/hrm/ppg_beats.h
+@@ -0,0 +1,108 @@
++/* SPDX-FileCopyrightText: 2026 Core Devices LLC */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/**
++ * @defgroup services_hrm_ppg_beats PPG beat detection
++ * @ingroup services_hrm
++ * @brief Finds every heart beat in a green PPG signal and times it on the sensor's sample counter.
++ *
++ * A beat is the steepest rise of blood volume, which is sharper than the peak of the pulse and
++ * hardly moves with the baseline. Its time comes from the best fit of the wearer's average pulse,
++ * between samples. Intervals are differences of beat times, so they add up to the elapsed time.
++ * Made for a wearer at rest: 30 to 150 beats a minute, above that beats go missing.
++ * Plain C without other services: the validation against ECG runs this file.
++ * @{
++ */
++
++/** @brief Sample rate the detector is made for, in hertz. */
++#define PPG_BEATS_RATE_HZ 100
++/** @brief Beat time units per sample. */
++#define PPG_BEATS_TIME_SCALE 64
++/** @brief Most channels taken into account. */
++#define PPG_BEATS_MAX_CHANNELS 4
++
++/** @cond INTERNAL_HIDDEN */
++#define PPG_BEATS_FIR_HALF 10
++#define PPG_BEATS_FIR_LEN  (2 * PPG_BEATS_FIR_HALF + 1)
++#define PPG_BEATS_RING     256
++#define PPG_BEATS_PRE      15
++#define PPG_BEATS_POST     25
++#define PPG_BEATS_TEMPLATE (PPG_BEATS_PRE + PPG_BEATS_POST + 1)
++#define PPG_BEATS_HISTORY  9
++/** @endcond */
++
++/** @brief One channel of one sample. */
++typedef struct {
++  /** Light received, 0 for darkness, in any linear unit. It falls when blood volume rises. */
++  int32_t value;
++  /** Relative sensitivity (gain times LED current) the sample was taken with; 0 to ignore it. */
++  uint32_t sensitivity;
++  /** Any number that differs when a setting of the sensor differs. */
++  uint32_t settings;
++} PPGBeatsChannel;
++
++/** @brief A detected beat. */
++typedef struct {
++  /** Time since the restart, in 1 / @ref PPG_BEATS_TIME_SCALE samples. */
++  uint32_t time;
++  /** Similarity with the wearer's average pulse, 0-100; 0 until there is one. */
++  uint8_t quality;
++  /** The sensor's settings changed close to the beat. */
++  bool disturbed;
++} PPGBeat;
++
++/** @brief Detector state. */
++typedef struct {
++  /** Samples since the restart. */
++  uint32_t num_samples;
++  uint32_t changes[PPG_BEATS_RING / 32];
++  uint8_t num_channels;
++  struct {
++    int32_t value;
++    uint32_t settings;
++    bool valid;
++    float step;
++    float level;
++  } channels[PPG_BEATS_MAX_CHANNELS];
++  float input[PPG_BEATS_FIR_LEN];
++  float slope[PPG_BEATS_RING];
++  float pulse[PPG_BEATS_TEMPLATE];
++  uint8_t num_pulses;
++  float heights[PPG_BEATS_HISTORY];
++  uint8_t num_heights;
++  uint8_t next_height;
++  uint16_t intervals[PPG_BEATS_HISTORY];
++  uint8_t num_intervals;
++  uint8_t next_interval;
++  bool have_last;
++  uint32_t last_sample;
++  uint32_t last_time;
++} PPGBeats;
++
++/**
++ * @brief Start over, as after a sensor restart or lost samples.
++ *
++ * @param state Detector state.
++ */
++void ppg_beats_restart(PPGBeats *state);
++
++/**
++ * @brief Take the next sample.
++ *
++ * A beat is reported 0.75 s after it happened, and never more than one per sample.
++ *
++ * @param state Detector state.
++ * @param channels Channels of the sample, the same ones every time.
++ * @param num_channels Number of channels.
++ * @param[out] beat Beat found, if any.
++ * @return true if a beat was found.
++ */
++bool ppg_beats_process(PPGBeats *state, const PPGBeatsChannel *channels, uint8_t num_channels,
++                       PPGBeat *beat);
++
++/** @} */
+diff --git a/pebble/services/activity/Kconfig b/pebble/services/activity/Kconfig
+index 21dc17993..0a783e588 100644
+--- a/pebble/services/activity/Kconfig
++++ b/pebble/services/activity/Kconfig
+@@ -58,7 +58,7 @@ config SERVICE_ACTIVITY_HRV
+     default y
+     depends on HRM_HRV
+     help
+-      Log every beat interval of scheduled or requested windows to the
++      Log every heart beat of scheduled or requested windows to the
+       phone. Measures nothing until the phone sets a schedule or asks.
+ 
+ module = SERVICE_ACTIVITY
+diff --git a/pebble/services/activity/activity_hrv.c b/pebble/services/activity/activity_hrv.c
+index eb824090d..3f2c56a0f 100644
+--- a/pebble/services/activity/activity_hrv.c
++++ b/pebble/services/activity/activity_hrv.c
+@@ -5,6 +5,7 @@
+ #include <string.h>
+ 
+ #include <pbl/kernel/assert.h>
++#include <pbl/kernel/malloc.h>
+ #include <pbl/kernel/time.h>
+ #include <pbl/kernel/work.h>
+ #include <pbl/logging/logging.h>
+@@ -27,7 +28,24 @@ PBL_LOG_MODULE_DECLARE(service_activity, CONFIG_SERVICE_ACTIVITY_LOG_LEVEL);
+ 
+ // Steps in the last minute above which no scheduled window opens
+ #define MAX_STEPS_PER_MIN 10
+-#define MAX_ARRIVAL_DS    UINT8_MAX
++// Above the minutes of a request on its way to SysWorkq
++#define RAW_REQUEST 0x100U
++
++// A FIFO drain fills up to two records, and one after a stall more
++#define RAW_QUEUE 6
++
++typedef struct {
++  DataLoggingSession *dls_session;
++  uint16_t seq;
++  // Last sample in the record being filled
++  uint32_t number;
++  int32_t values[ACTIVITY_HRV_RAW_CHANNELS];
++  // Written from the bottom of the stack, not from within the driver
++  uint8_t num_queued;
++  bool write_pending;
++  // One more than the queue: the record being filled
++  ActivityHRVRawRecord records[RAW_QUEUE + 1];
++} RawCapture;
+ 
+ typedef struct {
+   bool started;
+@@ -42,19 +60,18 @@ typedef struct {
+   uint64_t start_ms;
+   uint32_t length_ms;
+   uint16_t seq;
+-  uint32_t num_intervals;
++  uint32_t num_beats;
+   // First off-wrist report in a row, 0 if worn
+   uint64_t off_wrist_since_ms;
+-  // The sensor started again since the last result
+-  bool restarted;
+-  bool last_was_gap;
+-  uint32_t last_frame;
++  // Of the last beat, on the sensor's clock
++  uint32_t last_time;
+ 
+   // Uptime from which the next scheduled window may open
+   uint64_t next_scheduled_ms;
+ 
+   // Requested window waiting for SpO2 to finish; 0 minutes for none
+   uint8_t pending_minutes;
++  bool pending_raw;
+ 
+   ActivityHRVRecord record;
+   bool discontinuity;
+@@ -63,13 +80,15 @@ typedef struct {
+   bool have_accel;
+   uint32_t motion_sum;
+   uint32_t motion_samples;
++
++  RawCapture *raw;
+ } HRVState;
+ 
+ // Only touched from SysWorkq
+ static HRVState s_hrv;
+ 
+ // Only touched where settings arrive
+-static uint32_t s_last_request_utc;
++static uint32_t s_last_request_utc[2];
+ 
+ bool activity_hrv_settings_valid(const ActivityHRVSettings *s) {
+   return s->mode < ActivityHRVModeCount && s->start_minute < PBL_MIN_PER_DAY &&
+@@ -79,6 +98,9 @@ bool activity_hrv_settings_valid(const ActivityHRVSettings *s) {
+ }
+ 
+ static void prv_set_sampling(bool on) {
++  if (s_hrv.hrm_session == HRM_INVALID_SESSION_REF) {
++    return;
++  }
+   // Without features the manager ignores the session. BPM comes with the green path anyway; asking
+   // for it counts the session as served and brings the wear state.
+   sys_hrm_manager_set_features(s_hrv.hrm_session,
+@@ -91,24 +113,38 @@ static void prv_set_sampling(bool on) {
+ static DataLoggingSession *prv_dls_session(void) {
+   if (!s_hrv.dls_session) {
+     // Created with the first window: a watch that never measures keeps the slot free
+-    s_hrv.dls_session = dls_create(DlsSystemTagHRVIntervals, DATA_LOGGING_BYTE_ARRAY,
++    s_hrv.dls_session = dls_create(DlsSystemTagHRVBeats, DATA_LOGGING_BYTE_ARRAY,
+                                    sizeof(ActivityHRVRecord), true, false, &(Uuid)UUID_SYSTEM);
+   }
+   return s_hrv.dls_session;
+ }
+ 
++typedef struct {
++  uint32_t beats;
++  uint32_t samples;
++} UnsentBytes;
++
+ static bool prv_add_unsent_cb(DataLoggingSession *session, void *data) {
+-  if (session->tag == DlsSystemTagHRVIntervals) {
+-    *(uint32_t *)data += session->storage.num_bytes;
++  UnsentBytes *unsent = data;
++  if (session->tag == DlsSystemTagHRVBeats) {
++    unsent->beats += session->storage.num_bytes;
++  } else if (session->tag == DlsSystemTagHRVSamples) {
++    unsent->samples += session->storage.num_bytes;
+   }
+   return true;
+ }
+ 
+ // Sessions from before a reboot count too
+-static bool prv_store_full(void) {
+-  uint32_t unsent = 0;
++static UnsentBytes prv_unsent_bytes(void) {
++  UnsentBytes unsent = {};
+   dls_list_for_each_session(prv_add_unsent_cb, &unsent);
+-  return unsent >= ACTIVITY_HRV_MAX_UNSENT_BYTES;
++  return unsent;
++}
++
++static uint16_t prv_motion_mg(void) {
++  return s_hrv.motion_samples
++             ? (uint16_t)PBL_MIN(s_hrv.motion_sum / s_hrv.motion_samples, UINT16_MAX)
++             : 0;
+ }
+ 
+ static void prv_log_record(uint8_t extra_flags, ActivityHRVEnd end) {
+@@ -121,9 +157,7 @@ static void prv_log_record(uint8_t extra_flags, ActivityHRVEnd end) {
+              (s_hrv.discontinuity ? ACTIVITY_HRV_FLAG_DISCONTINUITY : 0);
+   r->seq = s_hrv.seq++;
+   r->window_utc = s_hrv.window_utc;
+-  r->motion_mg = s_hrv.motion_samples
+-                     ? (uint16_t)PBL_MIN(s_hrv.motion_sum / s_hrv.motion_samples, UINT16_MAX)
+-                     : 0;
++  r->motion_mg = prv_motion_mg();
+   const ActivityState *activity = activity_private_state();
+   const uint8_t sleep = activity ? (uint8_t)activity->sleep_data.cur_state : 0;
+   r->state = (uint8_t)((sleep & 0x0f) | (end << 4));
+@@ -140,18 +174,131 @@ static void prv_log_record(uint8_t extra_flags, ActivityHRVEnd end) {
+   s_hrv.motion_samples = 0;
+ }
+ 
++static void prv_raw_write(void) {
++  RawCapture *raw = s_hrv.raw;
++  if (raw->num_queued == 0) {
++    return;
++  }
++  const UnsentBytes unsent = prv_unsent_bytes();
++  const bool full = unsent.beats + unsent.samples >= ACTIVITY_HRV_RAW_MAX_UNSENT_BYTES;
++  // One by one: data logging cuts what it gets at once into chunks, and never sends items that do
++  // not end with a chunk within one message. Three of these would be stuck, and everything after
++  // them.
++  for (uint8_t i = 0; i < raw->num_queued && !full; i++) {
++    if (dls_log(raw->dls_session, &raw->records[i], 1) != DATA_LOGGING_SUCCESS) {
++      PBL_LOG_WRN("PPG samples not stored");
++    }
++  }
++  // The record being filled follows
++  memmove(&raw->records[0], &raw->records[raw->num_queued], sizeof(raw->records[0]));
++  raw->num_queued = 0;
++}
++
++static void prv_raw_write_sys_work_cb(void *unused) {
++  if (s_hrv.raw) {
++    s_hrv.raw->write_pending = false;
++    prv_raw_write();
++  }
++}
++
++static void prv_raw_finish_record(void) {
++  RawCapture *raw = s_hrv.raw;
++  ActivityHRVRawRecord *r = &raw->records[raw->num_queued];
++  if (r->num_channels == 0) {
++    return;
++  }
++  r->version = ACTIVITY_HRV_RAW_RECORD_VERSION;
++  r->seq = raw->seq++;
++  r->window_utc = s_hrv.window_utc;
++  r->motion_mg = prv_motion_mg();
++  if (raw->num_queued < RAW_QUEUE) {
++    raw->num_queued++;
++  } else {
++    // The hole in the numbering tells
++    PBL_LOG_WRN("PPG samples lost, queue full");
++  }
++  memset(&raw->records[raw->num_queued], 0, sizeof(*r));
++  if (!raw->write_pending) {
++    raw->write_pending = pbl_sys_work_call(prv_raw_write_sys_work_cb, nullptr);
++  }
++}
++
++PBL_T_STATIC void prv_ppg_sink(const HRMPPGSample *sample) {
++  RawCapture *raw = s_hrv.raw;
++  if (!raw || sample->num_channels == 0) {
++    return;
++  }
++  const uint8_t channels = PBL_MIN(sample->num_channels, ACTIVITY_HRV_RAW_CHANNELS);
++  ActivityHRVRawRecord *r = &raw->records[raw->num_queued];
++  bool follows = r->num_channels == channels && sample->number == raw->number + 1 &&
++                 (r->num_steps + 1) * channels <= ACTIVITY_HRV_RAW_STEPS;
++  for (uint8_t i = 0; i < channels && follows; i++) {
++    const int64_t step = (int64_t)sample->channels[i].value - raw->values[i];
++    follows =
++        sample->channels[i].settings == r->settings[i] && step >= INT16_MIN && step <= INT16_MAX;
++  }
++  if (!follows) {
++    prv_raw_finish_record();
++    r = &raw->records[raw->num_queued];
++    r->num_channels = channels;
++    r->number = sample->number;
++  }
++  for (uint8_t i = 0; i < channels; i++) {
++    const int32_t value = sample->channels[i].value;
++    if (follows) {
++      r->steps[r->num_steps * channels + i] = (int16_t)(value - raw->values[i]);
++    } else {
++      r->settings[i] = sample->channels[i].settings;
++      r->first[i] = value;
++    }
++    raw->values[i] = value;
++  }
++  r->num_steps += follows;
++  raw->number = sample->number;
++}
++
++static void prv_raw_start(void) {
++  RawCapture *raw = pbl_zalloc(sizeof(*raw));
++  if (!raw) {
++    PBL_LOG_ERR("No memory for PPG samples");
++    return;
++  }
++  // Unbuffered: the service's buffer holds one record only
++  raw->dls_session = dls_create(DlsSystemTagHRVSamples, DATA_LOGGING_BYTE_ARRAY,
++                                sizeof(ActivityHRVRawRecord), false, false, &(Uuid)UUID_SYSTEM);
++  if (!raw->dls_session) {
++    PBL_LOG_ERR("No session for PPG samples");
++    pbl_free(raw);
++    return;
++  }
++  s_hrv.raw = raw;
++}
++
++static void prv_raw_stop(void) {
++  if (!s_hrv.raw) {
++    return;
++  }
++  prv_raw_finish_record();
++  prv_raw_write();
++  // Its data is still sent
++  dls_finish(s_hrv.raw->dls_session);
++  pbl_free(s_hrv.raw);
++  s_hrv.raw = nullptr;
++}
++
+ static void prv_end_window(ActivityHRVEnd end) {
+   if (!s_hrv.open) {
+     return;
+   }
+   prv_set_sampling(false);
++  prv_raw_stop();
+   prv_log_record(ACTIVITY_HRV_FLAG_LAST, end);
+   s_hrv.open = false;
+   if (!s_hrv.requested && end != ActivityHRVEnd_Complete && end != ActivityHRVEnd_OutOfRange) {
+     // Broken off: a window can be the whole night, so do not wait for the next period
+     s_hrv.next_scheduled_ms = pbl_uptime_ms() + ACTIVITY_HRV_RETRY_SEC * PBL_MSEC_PER_SEC;
+   }
+-  PBL_LOG_INFO("HRV window ended: %d, %" PRIu32 " intervals", (int)end, s_hrv.num_intervals);
++  PBL_LOG_INFO("HRV window ended: %d, %" PRIu32 " beats", (int)end, s_hrv.num_beats);
+   if (s_hrv.requested) {
+     // Someone is waiting for it
+     dls_send_all_sessions();
+@@ -166,11 +313,8 @@ static void prv_open_window(uint32_t minutes, bool requested, time_t now_utc) {
+   s_hrv.start_ms = pbl_uptime_ms();
+   s_hrv.length_ms = (minutes * PBL_SEC_PER_MIN + ACTIVITY_HRV_WARM_UP_SEC) * PBL_MSEC_PER_SEC;
+   s_hrv.seq = 0;
+-  s_hrv.num_intervals = 0;
++  s_hrv.num_beats = 0;
+   s_hrv.off_wrist_since_ms = 0;
+-  s_hrv.restarted = false;
+-  s_hrv.last_was_gap = false;
+-  s_hrv.last_frame = 0;
+   s_hrv.discontinuity = true;
+   s_hrv.have_accel = false;
+   s_hrv.motion_sum = 0;
+@@ -190,7 +334,9 @@ static ActivityHRVEnd prv_blocked(const ActivityHRVSettings *settings, time_t no
+   if (battery.is_plugged || battery.charge_percent < settings->min_battery_pct) {
+     return ActivityHRVEnd_Battery;
+   }
+-  if (prv_store_full()) {
++  const UnsentBytes unsent = prv_unsent_bytes();
++  if (unsent.beats >= ACTIVITY_HRV_MAX_UNSENT_BYTES ||
++      unsent.beats + unsent.samples >= ACTIVITY_HRV_TOTAL_MAX_UNSENT_BYTES) {
+     return ActivityHRVEnd_StoreFull;
+   }
+   // While a window runs its own reports tell, see prv_hrm_cb()
+@@ -228,92 +374,63 @@ static ActivityHRVEnd prv_off_schedule(const ActivityHRVSettings *settings, time
+   return ActivityHRVEnd_None;
+ }
+ 
+-static void prv_add(uint16_t rr_ms, uint8_t confidence, uint32_t frame, uint64_t now_ms) {
+-  ActivityHRVRecord *r = &s_hrv.record;
+-  const uint32_t offset_ms = (uint32_t)(now_ms - s_hrv.start_ms);
+-  if (r->count > 0 && (offset_ms - r->offset_ms) / 100 > MAX_ARRIVAL_DS) {
+-    prv_log_record(0, ActivityHRVEnd_None);
+-  }
+-  if (r->count == 0) {
+-    r->offset_ms = offset_ms;
+-    r->frame = frame;
+-  }
+-  r->intervals[r->count++] = (ActivityHRVInterval){
+-    .rr_ms = rr_ms,
+-    .confidence = confidence,
+-    .arrival_ds = (uint8_t)((offset_ms - r->offset_ms) / 100),
+-  };
+-  s_hrv.last_was_gap = (rr_ms == 0);
+-  if (r->count == ACTIVITY_HRV_RECORD_INTERVALS) {
+-    prv_log_record(0, ActivityHRVEnd_None);
+-  }
+-}
+-
+-static void prv_add_gap(ActivityHRVGap gap, uint32_t frame, uint64_t now_ms) {
+-  // One marker per gap, and none before the first interval
+-  if (s_hrv.num_intervals > 0 && !s_hrv.last_was_gap) {
+-    prv_add(0, gap, frame, now_ms);
+-  }
+-}
+-
+-// Returns false if the window ended
+-static bool prv_check_worn(bool off_wrist, uint32_t frame, uint64_t now_ms) {
++static void prv_check_worn(bool off_wrist, uint64_t now_ms) {
+   if (!off_wrist) {
+     s_hrv.off_wrist_since_ms = 0;
+-    return true;
+-  }
+-  if (s_hrv.off_wrist_since_ms == 0) {
++  } else if (s_hrv.off_wrist_since_ms == 0) {
+     s_hrv.off_wrist_since_ms = now_ms;
+-    prv_add_gap(ActivityHRVGap_OffWrist, frame, now_ms);
+   } else if (now_ms - s_hrv.off_wrist_since_ms >= ACTIVITY_HRV_OFF_WRIST_SEC * PBL_MSEC_PER_SEC) {
+     prv_end_window(ActivityHRVEnd_OffWrist);
+-    return false;
+   }
+-  return true;
+ }
+ 
+-// Called straight from the driver, or with the HRM manager locked for a restart
+-PBL_T_STATIC void prv_hrv_sink(const HRMHRVReport *report) {
+-  if (!s_hrv.open) {
+-    return;
++// Ending writes to flash, which needs more stack than the driver leaves
++static void prv_complete_sys_work_cb(void *unused) {
++  if (s_hrv.open && pbl_uptime_ms() - s_hrv.start_ms >= s_hrv.length_ms) {
++    prv_end_window(ActivityHRVEnd_Complete);
+   }
+-  if (report->restarted) {
+-    s_hrv.restarted = true;
++}
++
++// Called from the driver, which does not hold the HRM manager's lock
++PBL_T_STATIC void prv_beat_sink(const HRMBeat *beat) {
++  if (!s_hrv.open) {
+     return;
+   }
+   const uint64_t now_ms = pbl_uptime_ms();
+-  // The sensor's own recovery restarts it without the HRM manager
+-  if (s_hrv.restarted || report->frame < s_hrv.last_frame) {
+-    s_hrv.restarted = false;
+-    prv_add_gap(ActivityHRVGap_Restart, report->frame, now_ms);
+-  }
+-  s_hrv.last_frame = report->frame;
+-  // Ending a window calls the HRM manager, which the driver does not hold here
+-  if (!prv_check_worn(report->off_wrist, report->frame, now_ms) || report->off_wrist) {
+-    return;
++  ActivityHRVRecord *r = &s_hrv.record;
++  // The record's times go on from its first one
++  const uint32_t since_last = beat->time - s_hrv.last_time;
++  if (r->count > 0 && (beat->gap == HRMBeatGap_Restart || since_last > UINT16_MAX)) {
++    prv_log_record(0, ActivityHRVEnd_None);
+   }
+-  for (uint8_t i = 0; i < report->num_intervals; i++) {
+-    const int32_t rr_ms = report->intervals_ms[i];
+-    if (rr_ms <= 0 || rr_ms > UINT16_MAX) {
+-      prv_add_gap(ActivityHRVGap_Implausible, report->frame, now_ms);
+-      continue;
+-    }
+-    s_hrv.num_intervals++;
+-    prv_add((uint16_t)rr_ms, report->confidence, report->frame, now_ms);
++  if (r->count == 0) {
++    r->offset_ms = (uint32_t)(now_ms - s_hrv.start_ms);
++    r->time = beat->time;
++  }
++  r->beats[r->count] = (ActivityHRVBeat){
++    .since_last = r->count > 0 ? (uint16_t)since_last : 0,
++    .quality = beat->quality,
++    .flags = (uint8_t)(beat->gap | (beat->disturbed ? ACTIVITY_HRV_BEAT_DISTURBED : 0)),
++  };
++  r->count++;
++  s_hrv.last_time = beat->time;
++  s_hrv.num_beats++;
++  if (r->count == ACTIVITY_HRV_RECORD_BEATS) {
++    prv_log_record(0, ActivityHRVEnd_None);
+   }
+   if (now_ms - s_hrv.start_ms >= s_hrv.length_ms) {
+-    prv_end_window(ActivityHRVEnd_Complete);
++    pbl_sys_work_call(prv_complete_sys_work_cb, nullptr);
+   }
+ }
+ 
+-// Intervals come through the sink; the subscription keeps the sensor on and brings the wear state
++// Beats come through the sink; the subscription keeps the sensor on and brings the wear state
+ PBL_T_STATIC void prv_hrv_hrm_cb(PebbleHRMEvent *event, void *context) {
+   if (s_hrv.open && event->event_type == HRMEvent_BPM) {
+-    (void)prv_check_worn(event->bpm.off_wrist, 0, pbl_uptime_ms());
++    prv_check_worn(event->bpm.off_wrist, pbl_uptime_ms());
+   }
+ }
+ 
+-static void prv_start_or_refuse(uint32_t minutes, bool requested, ActivityHRVEnd blocked,
++static void prv_start_or_refuse(uint32_t minutes, bool requested, bool raw, ActivityHRVEnd blocked,
+                                 time_t now_utc) {
+   prv_open_window(minutes, requested, now_utc);
+   if (blocked != ActivityHRVEnd_None) {
+@@ -321,6 +438,9 @@ static void prv_start_or_refuse(uint32_t minutes, bool requested, ActivityHRVEnd
+     prv_end_window(blocked);
+     return;
+   }
++  if (raw) {
++    prv_raw_start();
++  }
+   prv_set_sampling(true);
+ }
+ 
+@@ -341,7 +461,7 @@ void activity_hrv_update(time_t now_utc) {
+       prv_end_window(ActivityHRVEnd_Complete);
+     } else if (!s_hrv.requested && off_schedule != ActivityHRVEnd_None) {
+       prv_end_window(off_schedule);
+-    } else if (!s_hrv.requested && s_hrv.num_intervals == 0 &&
++    } else if (!s_hrv.requested && s_hrv.num_beats == 0 &&
+                elapsed_ms >= ACTIVITY_HRV_NO_SIGNAL_SEC * PBL_MSEC_PER_SEC) {
+       prv_end_window(ActivityHRVEnd_NoSignal);
+     }
+@@ -356,7 +476,7 @@ void activity_hrv_update(time_t now_utc) {
+     const uint8_t minutes = s_hrv.pending_minutes;
+     s_hrv.pending_minutes = 0;
+     prv_end_window(ActivityHRVEnd_Stopped);
+-    prv_start_or_refuse(minutes, true, blocked, now_utc);
++    prv_start_or_refuse(minutes, true, s_hrv.pending_raw, blocked, now_utc);
+     return;
+   }
+ 
+@@ -368,7 +488,7 @@ void activity_hrv_update(time_t now_utc) {
+   }
+   s_hrv.next_scheduled_ms =
+       now_ms + (uint64_t)s_hrv.settings.period_min * PBL_SEC_PER_MIN * PBL_MSEC_PER_SEC;
+-  prv_start_or_refuse(s_hrv.settings.window_min, false, ActivityHRVEnd_None, now_utc);
++  prv_start_or_refuse(s_hrv.settings.window_min, false, false, ActivityHRVEnd_None, now_utc);
+ }
+ 
+ bool activity_hrv_is_measuring(void) {
+@@ -411,32 +531,47 @@ void activity_hrv_prefs_changed(void) {
+   pbl_sys_work_call(prv_prefs_changed_sys_work_cb, nullptr);
+ }
+ 
++// Without activity tracking, which stops on the charger too: an empty window tells the phone why
++static void prv_refuse_untracked(uint32_t minutes) {
++  prv_open_window(minutes, true, pbl_realtime());
++  prv_end_window(battery_get_charge_state().is_plugged ? ActivityHRVEnd_Battery
++                                                       : ActivityHRVEnd_TrackingStopped);
++}
++
+ static void prv_request_sys_work_cb(void *data) {
+   const uint32_t packed = (uint32_t)(uintptr_t)data;
++  const uint32_t minutes = packed & UINT8_MAX;
+   if (!s_hrv.started) {
++    if (minutes > 0) {
++      prv_refuse_untracked(minutes);
++    }
+     return;
+   }
+-  if (packed == 0) {
++  if (minutes == 0) {
+     s_hrv.pending_minutes = 0;
+     if (s_hrv.open && s_hrv.requested) {
+       prv_end_window(ActivityHRVEnd_Stopped);
+     }
+     return;
+   }
+-  s_hrv.pending_minutes = (uint8_t)PBL_MIN(packed, ACTIVITY_HRV_REQUEST_MAX_MIN);
++  s_hrv.pending_raw = packed & RAW_REQUEST;
++  s_hrv.pending_minutes = (uint8_t)PBL_MIN(
++      minutes, s_hrv.pending_raw ? ACTIVITY_HRV_RAW_MAX_MIN : ACTIVITY_HRV_REQUEST_MAX_MIN);
+   activity_hrv_update(pbl_realtime());
+ }
+ 
+-void activity_hrv_request(const ActivityHRVRequest *request) {
++void activity_hrv_request(const ActivityHRVRequest *request, bool raw) {
+   // The value is a stored setting: the phone may deliver it again, or late
+   const int64_t age = (int64_t)pbl_realtime() - request->requested_utc;
+-  if (request->requested_utc == s_last_request_utc ||
+-      llabs(age) > ACTIVITY_HRV_REQUEST_MAX_AGE_SEC) {
++  // By setting: one delivered again must not end the window the other one asked for
++  uint32_t *last_utc = &s_last_request_utc[raw ? 1 : 0];
++  if (request->requested_utc == *last_utc || llabs(age) > ACTIVITY_HRV_REQUEST_MAX_AGE_SEC) {
+     PBL_LOG_DBG("HRV request ignored, age %d s", (int)age);
+     return;
+   }
+-  s_last_request_utc = request->requested_utc;
+-  pbl_sys_work_call(prv_request_sys_work_cb, (void *)(uintptr_t)request->minutes);
++  *last_utc = request->requested_utc;
++  const uint32_t packed = request->minutes | (raw ? RAW_REQUEST : 0U);
++  pbl_sys_work_call(prv_request_sys_work_cb, (void *)(uintptr_t)packed);
+ }
+ 
+ void activity_hrv_init(void) {
+@@ -444,7 +579,8 @@ void activity_hrv_init(void) {
+       INSTALL_ID_INVALID, ACTIVITY_HRM_SUBSCRIPTION_OFF_PERIOD_SEC, 0, (HRMFeature)0, false,
+       prv_hrv_hrm_cb, nullptr);
+   PBL_ASSERTN(s_hrv.hrm_session != HRM_INVALID_SESSION_REF);
+-  hrm_manager_set_hrv_sink(prv_hrv_sink);
++  hrm_hrv_set_beat_sink(prv_beat_sink);
++  hrm_hrv_set_ppg_sink(prv_ppg_sink);
+   s_hrv.settings = activity_prefs_get_hrv_settings();
+   s_hrv.next_scheduled_ms = 0;
+   s_hrv.pending_minutes = 0;
+@@ -456,8 +592,13 @@ void activity_hrv_deinit(void) {
+     return;
+   }
+   prv_end_window(ActivityHRVEnd_TrackingStopped);
++  if (s_hrv.pending_minutes > 0) {
++    prv_refuse_untracked(s_hrv.pending_minutes);
++    s_hrv.pending_minutes = 0;
++  }
+   s_hrv.started = false;
+-  hrm_manager_set_hrv_sink(nullptr);
++  hrm_hrv_set_beat_sink(nullptr);
++  hrm_hrv_set_ppg_sink(nullptr);
+   sys_hrm_manager_unsubscribe(s_hrv.hrm_session);
+   s_hrv.hrm_session = HRM_INVALID_SESSION_REF;
+ }
+diff --git a/pebble/services/blob_db/settings_blob_db.c b/pebble/services/blob_db/settings_blob_db.c
+index 85688236c..8c43d244f 100644
+--- a/pebble/services/blob_db/settings_blob_db.c
++++ b/pebble/services/blob_db/settings_blob_db.c
+@@ -129,6 +129,7 @@ static const char *s_syncable_settings[] = {
+ #ifdef CONFIG_SERVICE_ACTIVITY_HRV
+   "hrvPreferences",
+   "hrvRequest",
++  "hrvRawRequest",
+ #endif
+ 
+   // Menu wrap around preferences
+diff --git a/pebble/services/data_logging/dls_storage.c b/pebble/services/data_logging/dls_storage.c
+index 86986378f..26466af93 100644
+--- a/pebble/services/data_logging/dls_storage.c
++++ b/pebble/services/data_logging/dls_storage.c
+@@ -384,6 +384,8 @@ static bool prv_get_session_file(DataLoggingSession *session, uint32_t space_nee
+     goto exit;
+   }
+   uint32_t consume_bytes = PBL_MAX(session->storage.num_bytes / 2, min_delta_size);
++  // Whole items: data that starts within one is never sent if items are larger than a chunk
++  consume_bytes = PBL_DIV_ROUND_UP(consume_bytes, session->item_size) * session->item_size;
+   if (dls_storage_consume(session, consume_bytes) < 0) {
+     // We failed to lop off the used bytes
+     goto exit;
+diff --git a/pebble/services/hrm/CMakeLists.txt b/pebble/services/hrm/CMakeLists.txt
+index 91ff774c8..f71090000 100644
+--- a/pebble/services/hrm/CMakeLists.txt
++++ b/pebble/services/hrm/CMakeLists.txt
+@@ -3,3 +3,4 @@
+ 
+ pbl_library()
+ pbl_library_sources(hrm_manager.c)
++pbl_library_sources_ifdef(CONFIG_HRM_HRV hrm_hrv.c ppg_beats.c)
+diff --git a/pebble/services/hrm/hrm_hrv.c b/pebble/services/hrm/hrm_hrv.c
+new file mode 100644
+index 000000000..bc7dcf741
+--- /dev/null
++++ b/pebble/services/hrm/hrm_hrv.c
+@@ -0,0 +1,151 @@
++/* SPDX-FileCopyrightText: 2026 Core Devices LLC */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#include <pbl/kernel/time.h>
++#include <pbl/logging/logging.h>
++#include <pbl/util/math.h>
++#include <pbl/util/units.h>
++
++#include <pebble/services/hrm/hrm_hrv.h>
++#include <pebble/services/hrm/hrm_manager.h>
++
++PBL_LOG_MODULE_DECLARE(service_hrm, CONFIG_SERVICE_HRM_LOG_LEVEL);
++
++#define SAMPLE_MS (PBL_MSEC_PER_SEC / PPG_BEATS_RATE_HZ)
++
++// A sensor FIFO that overflows drops samples without a trace, and the sample count falls behind
++// the watch's clock for good. Samples come in batches, so only the most punctual one of a block
++// tells. The two clocks drift apart by some 0.1 ms in a second.
++// This notices a loss up to two blocks late: the phone distrusts that much before the gap.
++#define BLOCK_SAMPLES (10 * PPG_BEATS_RATE_HZ)
++#define LOST_MS       250
++
++static HRMBeatSink s_beat_sink;
++static HRMPPGSink s_ppg_sink;
++static volatile bool s_restarted = true;
++
++static struct {
++  PPGBeats beats;
++  // Number of the detector's first sample
++  uint32_t first;
++  uint32_t next;
++  HRMBeatGap gap;
++  uint32_t last_time;
++  uint8_t last_quality;
++  bool off_wrist;
++
++  uint32_t block_samples;
++  int64_t block_lateness;
++  int64_t lateness;
++  bool have_lateness;
++} s_hrv;
++
++void hrm_hrv_set_beat_sink(HRMBeatSink sink) {
++  s_beat_sink = sink;
++}
++
++void hrm_hrv_set_ppg_sink(HRMPPGSink sink) {
++  s_ppg_sink = sink;
++}
++
++void hrm_hrv_restart(void) {
++  s_restarted = true;
++}
++
++static void prv_start_over(uint32_t number, HRMBeatGap gap) {
++  ppg_beats_restart(&s_hrv.beats);
++  s_hrv.first = number;
++  // More can happen before the next beat. The phone distrusts most after a restart, then after a
++  // loss.
++  static_assert(HRMBeatGap_Restart < HRMBeatGap_Lost && HRMBeatGap_Lost < HRMBeatGap_OffWrist);
++  if (s_hrv.gap == HRMBeatGap_None || gap < s_hrv.gap) {
++    s_hrv.gap = gap;
++  }
++}
++
++static void prv_forget_lateness(void) {
++  s_hrv.block_samples = 0;
++  s_hrv.block_lateness = INT64_MAX;
++  s_hrv.have_lateness = false;
++}
++
++static bool prv_samples_lost(uint32_t number) {
++  const int64_t lateness = (int64_t)pbl_uptime_ms() - (int64_t)number * SAMPLE_MS;
++  s_hrv.block_lateness = PBL_MIN(s_hrv.block_lateness, lateness);
++  if (++s_hrv.block_samples < BLOCK_SAMPLES) {
++    return false;
++  }
++  const bool lost = s_hrv.have_lateness && s_hrv.block_lateness > s_hrv.lateness + LOST_MS;
++  s_hrv.lateness = s_hrv.block_lateness;
++  s_hrv.have_lateness = true;
++  s_hrv.block_samples = 0;
++  s_hrv.block_lateness = INT64_MAX;
++  return lost;
++}
++
++// For apps, which get intervals
++static void prv_report_interval(const HRMBeat *beat) {
++  const uint64_t since_last = beat->time - s_hrv.last_time;
++  const uint64_t interval_ms =
++      (since_last * PBL_MSEC_PER_SEC + HRM_HRV_TIME_HZ / 2) / HRM_HRV_TIME_HZ;
++  if (beat->gap != HRMBeatGap_None || interval_ms > UINT16_MAX) {
++    return;
++  }
++  hrm_manager_new_data_cb(&(HRMData){
++    .features = HRMFeature_HRV,
++    .hrv_ppi_ms = (uint16_t)interval_ms,
++    .hrv_confidence = PBL_MIN(beat->quality, s_hrv.last_quality),
++  });
++}
++
++void hrm_hrv_handle_sample(const HRMPPGSample *sample) {
++  if (s_restarted || sample->number < s_hrv.next) {
++    // The driver's own recovery restarts the sensor too
++    s_restarted = false;
++    s_hrv.off_wrist = false;
++    s_hrv.gap = HRMBeatGap_None;
++    prv_start_over(sample->number, HRMBeatGap_Restart);
++    prv_forget_lateness();
++  } else if (sample->number > s_hrv.next) {
++    prv_start_over(sample->number, HRMBeatGap_Lost);
++  }
++  s_hrv.next = sample->number + 1;
++  if (prv_samples_lost(sample->number)) {
++    PBL_LOG_WRN("PPG samples lost");
++    prv_start_over(sample->number, HRMBeatGap_Lost);
++  }
++
++  if (s_ppg_sink) {
++    s_ppg_sink(sample);
++  }
++
++  if (sample->off_wrist) {
++    if (!s_hrv.off_wrist) {
++      s_hrv.off_wrist = true;
++      hrm_manager_new_data_cb(&(HRMData){.features = HRMFeature_HRV, .off_wrist = true});
++    }
++    return;
++  }
++  if (s_hrv.off_wrist) {
++    s_hrv.off_wrist = false;
++    prv_start_over(sample->number, HRMBeatGap_OffWrist);
++  }
++
++  PPGBeat found;
++  if (!ppg_beats_process(&s_hrv.beats, sample->channels, sample->num_channels, &found)) {
++    return;
++  }
++  const HRMBeat beat = {
++    .time = s_hrv.first * PPG_BEATS_TIME_SCALE + found.time,
++    .quality = found.quality,
++    .disturbed = found.disturbed,
++    .gap = s_hrv.gap,
++  };
++  s_hrv.gap = HRMBeatGap_None;
++  if (s_beat_sink) {
++    s_beat_sink(&beat);
++  }
++  prv_report_interval(&beat);
++  s_hrv.last_time = beat.time;
++  s_hrv.last_quality = beat.quality;
++}
+diff --git a/pebble/services/hrm/hrm_manager.c b/pebble/services/hrm/hrm_manager.c
+index fa2d43259..b37c1ea02 100644
+--- a/pebble/services/hrm/hrm_manager.c
++++ b/pebble/services/hrm/hrm_manager.c
+@@ -27,6 +27,7 @@
+ #include <applib/health_service.h>
+ #include <kernel/events.h>
+ #include <pebble/services/battery/battery_charger.h>
++#include <pebble/services/hrm/hrm_hrv.h>
+ #include <pebble/services/hrm/hrm_manager.h>
+ #include <pebble/services/hrm/hrm_manager_private.h>
+ #include <syscall/syscall.h>
+@@ -50,7 +51,6 @@ PBL_LOG_MODULE_DEFINE(service_hrm, CONFIG_SERVICE_HRM_LOG_LEVEL);
+ #endif
+ 
+ static struct HRMManagerState s_manager_state;
+-static HRMHRVSink s_hrv_sink;
+ 
+ // Forward declarations
+ static void prv_update_enable_timer_cb(struct pbl_work *work);
+@@ -320,7 +320,9 @@ static bool prv_sensor_enable(HRMFeature features, bool low_latency) {
+     return false;
+   }
+ 
+-  hrm_manager_hrv_report(&(HRMHRVReport){.restarted = true});
++#ifdef CONFIG_HRM_HRV
++  hrm_hrv_restart();
++#endif
+ 
+   // Success - reset failure counter and track what we're sampling
+   s_manager_state.enable_failure_count = 0;
+@@ -686,17 +688,6 @@ PBL_T_STATIC void prv_charger_event_cb(PebbleEvent *e, void *context) {
+   pbl_sys_work_call(prv_update_hrm_enable_system_cb, nullptr);
+ }
+ 
+-void hrm_manager_set_hrv_sink(HRMHRVSink sink) {
+-  s_hrv_sink = sink;
+-}
+-
+-void hrm_manager_hrv_report(const HRMHRVReport *report) {
+-  const HRMHRVSink sink = s_hrv_sink;
+-  if (sink) {
+-    sink(report);
+-  }
+-}
+-
+ #ifdef CONFIG_HRM_HRV
+ // The background log alone must not wake KernelMain on every beat
+ static bool prv_process_wants_hrv(void) {
+diff --git a/pebble/services/hrm/ppg_beats.c b/pebble/services/hrm/ppg_beats.c
+new file mode 100644
+index 000000000..59ce8c682
+--- /dev/null
++++ b/pebble/services/hrm/ppg_beats.c
+@@ -0,0 +1,267 @@
++/* SPDX-FileCopyrightText: 2026 Core Devices LLC */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#include <math.h>
++#include <string.h>
++
++#include <pebble/services/hrm/ppg_beats.h>
++
++// Samples after a candidate that must be there before it is judged
++#define LOOK_AHEAD 64
++// A pulse changes the light by a few percent in a tenth of a second. A larger step from one sample
++// to the next is a change of settings that was announced a little early or late, or a knock.
++#define MIN_LEVEL_PER_STEP 50.0f
++// Half the time in which only the steepest rise counts, as a share of the usual interval
++#define NEIGHBOURHOOD     0.45f
++#define NEIGHBOURHOOD_MIN 28
++#define DEFAULT_INTERVAL  80
++// A rise this much lower than usual is no beat...
++#define MIN_HEIGHT 0.4f
++// ...but the longer none came, the less is asked for
++#define MIN_HEIGHT_LATE 0.12f
++// Without a beat for this long everything learned is forgotten
++#define FORGET_SAMPLES 500
++#define MIN_INTERVAL   30
++#define MAX_INTERVAL   220
++#define SEARCH         4
++#define GOOD_FIT       0.7f
++#define LEARN          0.1f
++#define LEARN_BAD      0.02f
++
++// Derivative of a Gaussian of 30 ms, for a falling input: g[i] = i * exp(-i^2 / 18), odd
++static const float s_slope_filter[PPG_BEATS_FIR_HALF] = {
++  0.945959f, 1.601475f, 1.819592f, 1.644449f, 1.246761f,
++  0.812012f, 0.460100f, 0.228524f, 0.099981f, 0.038659f,
++};
++
++static float prv_slope_at(const PPGBeats *s, uint32_t sample) {
++  return s->slope[sample % PPG_BEATS_RING];
++}
++
++static float prv_median(const float *values, uint8_t count) {
++  float sorted[PPG_BEATS_HISTORY];
++  for (uint8_t i = 0; i < count; i++) {
++    uint8_t at = i;
++    for (; at > 0 && sorted[at - 1] > values[i]; at--) {
++      sorted[at] = sorted[at - 1];
++    }
++    sorted[at] = values[i];
++  }
++  return sorted[count / 2];
++}
++
++static float prv_usual_interval(const PPGBeats *s) {
++  if (s->num_intervals < 3) {
++    return DEFAULT_INTERVAL;
++  }
++  float values[PPG_BEATS_HISTORY];
++  for (uint8_t i = 0; i < s->num_intervals; i++) {
++    values[i] = s->intervals[i];
++  }
++  return prv_median(values, s->num_intervals);
++}
++
++void ppg_beats_restart(PPGBeats *state) {
++  memset(state, 0, sizeof(*state));
++}
++
++// Sums the channels in one unit. A change of gain or LED current would look like a huge pulse, so
++// the level is carried on across it: only the change from sample to sample counts here.
++static float prv_combine(PPGBeats *s, const PPGBeatsChannel *channels, uint8_t num_channels) {
++  if (num_channels > PPG_BEATS_MAX_CHANNELS) {
++    num_channels = PPG_BEATS_MAX_CHANNELS;
++  }
++  float sum = 0.0f;
++  for (uint8_t i = 0; i < num_channels; i++) {
++    typeof(&s->channels[0]) c = &s->channels[i];
++    if (channels[i].sensitivity == 0) {
++      c->valid = false;
++      sum += c->level;
++      continue;
++    }
++    const float step = (float)channels[i].value - (float)c->value;
++    if (c->valid && c->settings == channels[i].settings &&
++        fabsf(step) * MIN_LEVEL_PER_STEP <= fabsf((float)channels[i].value)) {
++      c->step = step / (float)channels[i].sensitivity;
++    } else {
++      // The last step again; the next one is measured
++      if (s->num_samples > 0) {
++        const uint32_t bit = s->num_samples % PPG_BEATS_RING;
++        s->changes[bit / 32] |= 1U << (bit % 32);
++      }
++      c->settings = channels[i].settings;
++      c->valid = true;
++    }
++    c->value = channels[i].value;
++    c->level += c->step;
++    sum += c->level;
++  }
++  return sum;
++}
++
++// Whether the settings changed at a sample that the slopes of the pulse are made of
++static bool prv_is_disturbed(const PPGBeats *s, uint32_t at) {
++  for (int i = -PPG_BEATS_PRE - PPG_BEATS_FIR_HALF; i <= PPG_BEATS_POST + PPG_BEATS_FIR_HALF; i++) {
++    const uint32_t bit = (at + i) % PPG_BEATS_RING;
++    if (s->changes[bit / 32] & (1U << (bit % 32))) {
++      return true;
++    }
++  }
++  return false;
++}
++
++static void prv_forget(PPGBeats *s) {
++  s->num_heights = s->next_height = 0;
++  s->num_intervals = s->next_interval = 0;
++}
++
++// Correlation of the slope around a sample with the average pulse, both without their mean
++static float prv_fit(const PPGBeats *s, uint32_t sample) {
++  float mean = 0.0f;
++  for (int i = 0; i < PPG_BEATS_TEMPLATE; i++) {
++    mean += prv_slope_at(s, sample - PPG_BEATS_PRE + i);
++  }
++  mean /= PPG_BEATS_TEMPLATE;
++  float product = 0.0f;
++  float energy = 0.0f;
++  float pulse_energy = 0.0f;
++  for (int i = 0; i < PPG_BEATS_TEMPLATE; i++) {
++    const float v = prv_slope_at(s, sample - PPG_BEATS_PRE + i) - mean;
++    product += v * s->pulse[i];
++    energy += v * v;
++    pulse_energy += s->pulse[i] * s->pulse[i];
++  }
++  const float norm = energy * pulse_energy;
++  return norm > 0.0f ? product / sqrtf(norm) : 0.0f;
++}
++
++static void prv_learn(PPGBeats *s, uint32_t sample, float weight) {
++  float mean = 0.0f;
++  for (int i = 0; i < PPG_BEATS_TEMPLATE; i++) {
++    mean += prv_slope_at(s, sample - PPG_BEATS_PRE + i);
++  }
++  mean /= PPG_BEATS_TEMPLATE;
++  float energy = 0.0f;
++  for (int i = 0; i < PPG_BEATS_TEMPLATE; i++) {
++    const float v = prv_slope_at(s, sample - PPG_BEATS_PRE + i) - mean;
++    energy += v * v;
++  }
++  if (energy <= 0.0f) {
++    return;
++  }
++  const float scale = 1.0f / sqrtf(energy);
++  mean *= scale;
++  float pulse_mean = 0.0f;
++  for (int i = 0; i < PPG_BEATS_TEMPLATE; i++) {
++    const float v = prv_slope_at(s, sample - PPG_BEATS_PRE + i) * scale - mean;
++    s->pulse[i] += weight * (v - s->pulse[i]);
++    pulse_mean += s->pulse[i];
++  }
++  pulse_mean /= PPG_BEATS_TEMPLATE;
++  for (int i = 0; i < PPG_BEATS_TEMPLATE; i++) {
++    s->pulse[i] -= pulse_mean;
++  }
++}
++
++// Vertex of the parabola through three neighbours, relative to the middle one
++static float prv_vertex(float before, float middle, float after) {
++  const float bend = before - 2.0f * middle + after;
++  return bend < 0.0f ? 0.5f * (before - after) / bend : 0.0f;
++}
++
++static bool prv_is_beat(PPGBeats *s, uint32_t at, float height) {
++  const float interval = prv_usual_interval(s);
++  int reach = (int)(NEIGHBOURHOOD * interval);
++  reach = reach < NEIGHBOURHOOD_MIN ? NEIGHBOURHOOD_MIN : reach > LOOK_AHEAD ? LOOK_AHEAD : reach;
++  for (int i = 1; i <= reach; i++) {
++    if (prv_slope_at(s, at + i) > height || prv_slope_at(s, at - i) >= height) {
++      return false;
++    }
++  }
++  const uint32_t since = at - s->last_sample;
++  if (s->have_last && since > FORGET_SAMPLES) {
++    prv_forget(s);
++  }
++  if (s->num_heights >= 3) {
++    float share = MIN_HEIGHT;
++    const float late = (float)since / interval - 1.3f;
++    if (s->have_last && late > 0.0f) {
++      share -= (MIN_HEIGHT - MIN_HEIGHT_LATE) * (late < 1.5f ? late / 1.5f : 1.0f);
++    }
++    if (height < share * prv_median(s->heights, s->num_heights)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool ppg_beats_process(PPGBeats *state, const PPGBeatsChannel *channels, uint8_t num_channels,
++                       PPGBeat *beat) {
++  PPGBeats *s = state;
++  const uint32_t now = s->num_samples;
++  s->changes[now % PPG_BEATS_RING / 32] &= ~(1U << (now % PPG_BEATS_RING % 32));
++  s->input[now % PPG_BEATS_FIR_LEN] = prv_combine(s, channels, num_channels);
++  s->num_samples++;
++  if (now < PPG_BEATS_FIR_LEN) {
++    return false;
++  }
++
++  // Index of the newest slope: its filter needs as many samples after it as before
++  const uint32_t newest = now - PPG_BEATS_FIR_HALF;
++  float slope = 0.0f;
++  for (int i = 1; i <= PPG_BEATS_FIR_HALF; i++) {
++    slope += s_slope_filter[i - 1] * (s->input[(newest - i) % PPG_BEATS_FIR_LEN] -
++                                      s->input[(newest + i) % PPG_BEATS_FIR_LEN]);
++  }
++  s->slope[newest % PPG_BEATS_RING] = slope;
++  if (newest < 2 * PPG_BEATS_FIR_LEN + 2 * LOOK_AHEAD) {
++    return false;
++  }
++
++  const uint32_t at = newest - LOOK_AHEAD;
++  const float height = prv_slope_at(s, at);
++  if (height <= 0.0f || height <= prv_slope_at(s, at - 1) || height < prv_slope_at(s, at + 1) ||
++      !prv_is_beat(s, at, height)) {
++    return false;
++  }
++
++  float offset = prv_vertex(prv_slope_at(s, at - 1), height, prv_slope_at(s, at + 1));
++  float fit = 0.0f;
++  if (s->num_pulses > 0) {
++    float fits[2 * SEARCH + 1];
++    int best = 0;
++    for (int i = 0; i <= 2 * SEARCH; i++) {
++      fits[i] = prv_fit(s, at + i - SEARCH);
++      best = fits[i] > fits[best] ? i : best;
++    }
++    fit = fits[best];
++    if (fit > GOOD_FIT && best > 0 && best < 2 * SEARCH) {
++      offset = (float)(best - SEARCH) + prv_vertex(fits[best - 1], fits[best], fits[best + 1]);
++    }
++  }
++  prv_learn(s, at, s->num_pulses == 0 ? 1.0f : fit > GOOD_FIT ? LEARN : LEARN_BAD);
++
++  const uint32_t time =
++      at * PPG_BEATS_TIME_SCALE + (int32_t)lroundf(offset * (float)PPG_BEATS_TIME_SCALE);
++  *beat = (PPGBeat){
++    .time = time,
++    // The average is one only after a few pulses
++    .quality = (s->num_pulses < 5 || fit <= 0.0f) ? 0 : (uint8_t)(fit * 100.0f),
++    .disturbed = prv_is_disturbed(s, at),
++  };
++  s->num_pulses += s->num_pulses < UINT8_MAX;
++
++  s->heights[s->next_height] = height;
++  s->next_height = (s->next_height + 1) % PPG_BEATS_HISTORY;
++  s->num_heights += s->num_heights < PPG_BEATS_HISTORY;
++  const uint32_t interval = at - s->last_sample;
++  if (s->have_last && interval >= MIN_INTERVAL && interval <= MAX_INTERVAL) {
++    s->intervals[s->next_interval] = (uint16_t)interval;
++    s->next_interval = (s->next_interval + 1) % PPG_BEATS_HISTORY;
++    s->num_intervals += s->num_intervals < PPG_BEATS_HISTORY;
++  }
++  s->have_last = true;
++  s->last_sample = at;
++  s->last_time = time;
++  return true;
++}
+diff --git a/pebble/shell/normal/prefs.c b/pebble/shell/normal/prefs.c
+index c2d70bfae..ca7b2a9ec 100644
+--- a/pebble/shell/normal/prefs.c
++++ b/pebble/shell/normal/prefs.c
+@@ -327,6 +327,9 @@ static ActivityHRVSettings s_activity_hrv_preferences = ACTIVITY_HRV_DEFAULT_SET
+ 
+ #define PREF_KEY_ACTIVITY_HRV_REQUEST "hrvRequest"
+ static ActivityHRVRequest s_activity_hrv_request = {};
++
++#define PREF_KEY_ACTIVITY_HRV_RAW_REQUEST "hrvRawRequest"
++static ActivityHRVRequest s_activity_hrv_raw_request = {};
+ #endif
+ 
+ #define PREF_KEY_ACTIVITY_HEART_RATE_PREFERENCES "heartRatePreferences"
+@@ -903,7 +906,13 @@ static bool prv_set_s_activity_hrv_preferences(ActivityHRVSettings *new_settings
+ 
+ static bool prv_set_s_activity_hrv_request(ActivityHRVRequest *request) {
+   s_activity_hrv_request = *request;
+-  activity_hrv_request(request);
++  activity_hrv_request(request, false);
++  return true;
++}
++
++static bool prv_set_s_activity_hrv_raw_request(ActivityHRVRequest *request) {
++  s_activity_hrv_raw_request = *request;
++  activity_hrv_request(request, true);
+   return true;
+ }
+ #endif
+diff --git a/pebble/shell/normal/prefs_values.h.inc b/pebble/shell/normal/prefs_values.h.inc
+index 4443c3363..4dc10d82d 100644
+--- a/pebble/shell/normal/prefs_values.h.inc
++++ b/pebble/shell/normal/prefs_values.h.inc
+@@ -62,6 +62,7 @@
+ #ifdef CONFIG_SERVICE_ACTIVITY_HRV
+   PREFS_MACRO(PREF_KEY_ACTIVITY_HRV_PREFERENCES, s_activity_hrv_preferences)
+   PREFS_MACRO(PREF_KEY_ACTIVITY_HRV_REQUEST, s_activity_hrv_request)
++  PREFS_MACRO(PREF_KEY_ACTIVITY_HRV_RAW_REQUEST, s_activity_hrv_raw_request)
+ #endif
+   PREFS_MACRO(PREF_KEY_TIMELINE_SETTINGS_OPENED, s_timeline_settings_opened)
+   PREFS_MACRO(PREF_KEY_TIMELINE_PEEK_ENABLED, s_timeline_peek_enabled)
+diff --git a/tests/pebble/services/CMakeLists.txt b/tests/pebble/services/CMakeLists.txt
+index 3d7e78686..84c009c74 100644
+--- a/tests/pebble/services/CMakeLists.txt
++++ b/tests/pebble/services/CMakeLists.txt
+@@ -452,6 +452,14 @@ pbl_clar_test(test_touch_session
+     tests/fakes/fake_rtc.c
+ )
+ 
++pbl_clar_test(test_hrm_hrv
++  SOURCES
++    pebble/services/hrm/hrm_hrv.c
++    pebble/services/hrm/ppg_beats.c
++  DEFINES CONFIG_HRM CONFIG_HRM_HRV
++  OVERRIDES dummy_board
++)
++
+ pbl_clar_test(test_hrm_manager
+   SOURCES
+     pebble/services/hrm/hrm_manager.c
+diff --git a/tests/pebble/services/activity/test_activity_hrv.c b/tests/pebble/services/activity/test_activity_hrv.c
+index 1dc45e100..a67baf59d 100644
+--- a/tests/pebble/services/activity/test_activity_hrv.c
++++ b/tests/pebble/services/activity/test_activity_hrv.c
+@@ -6,6 +6,7 @@
+ #include <pbl/util/units.h>
+ 
+ #include <clar.h>
++#include <fake_pbl_malloc.h>
+ #include <fake_rtc.h>
+ #include <fake_sys_work.h>
+ #include <pebble/services/activity/activity.h>
+@@ -16,7 +17,8 @@
+ #include <pebble/services/data_logging/dls_list.h>
+ 
+ void prv_hrv_hrm_cb(PebbleHRMEvent *event, void *context);
+-void prv_hrv_sink(const HRMHRVReport *report);
++void prv_beat_sink(const HRMBeat *beat);
++void prv_ppg_sink(const HRMPPGSample *sample);
+ 
+ // 2015-01-01 23:30 UTC
+ #define NIGHT 1420155000
+@@ -31,6 +33,11 @@ static DataLoggingResult s_log_result;
+ static ActivityHRVRecord s_records[4096];
+ static int s_num_records;
+ static DataLoggingSession s_session;
++static ActivityHRVRawRecord s_raw[1024];
++static int s_num_raw;
++static int s_num_raw_finished;
++static DataLoggingSession s_raw_session;
++static uint32_t s_time;
+ static int s_num_flushes;
+ 
+ uint64_t pbl_uptime_ms(void) {
+@@ -58,7 +65,9 @@ HRMSessionRef hrm_manager_subscribe_with_callback(AppInstallId app_id, uint32_t
+   s_features = features;
+   return 7;
+ }
+-void hrm_manager_set_hrv_sink(HRMHRVSink sink) {
++void hrm_hrv_set_beat_sink(HRMBeatSink sink) {
++}
++void hrm_hrv_set_ppg_sink(HRMPPGSink sink) {
+ }
+ bool sys_hrm_manager_unsubscribe(HRMSessionRef session) {
+   s_features = 0;
+@@ -74,22 +83,39 @@ bool sys_hrm_manager_set_update_interval(HRMSessionRef session, uint32_t update_
+ }
+ DataLoggingSession *dls_create(uint32_t tag, DataLoggingItemType item_type, uint16_t item_size,
+                                bool buffered, bool resume, const Uuid *uuid) {
++  if (tag == DlsSystemTagHRVSamples) {
++    cl_assert_equal_i(item_size, 256);
++    cl_assert(!buffered);
++    s_raw_session.tag = tag;
++    return &s_raw_session;
++  }
+   cl_assert_equal_i(item_size, 64);
+   s_session.tag = tag;
+   return &s_session;
+ }
+ DataLoggingResult dls_log(DataLoggingSession *s, const void *data, uint32_t num_items) {
++  if (s == &s_raw_session) {
++    cl_assert(s_num_raw < 1024);
++    // More at once would never be sent, see dls_storage_read()
++    cl_assert_equal_i(num_items, 1);
++    memcpy(&s_raw[s_num_raw++], data, sizeof(s_raw[0]));
++    return DATA_LOGGING_SUCCESS;
++  }
+   if (s_log_result == DATA_LOGGING_SUCCESS) {
+     cl_assert(s_num_records < 4096);
+     s_records[s_num_records++] = *(const ActivityHRVRecord *)data;
+   }
+   return s_log_result;
+ }
++void dls_finish(DataLoggingSession *s) {
++  cl_assert(s == &s_raw_session);
++  s_num_raw_finished++;
++}
+ void dls_send_all_sessions(void) {
+   s_num_flushes++;
+ }
+ bool dls_list_for_each_session(DlsListCallback cb, void *data) {
+-  return cb(&s_session, data);
++  return cb(&s_session, data) && cb(&s_raw_session, data);
+ }
+ 
+ static void prv_minute(void) {
+@@ -101,10 +127,14 @@ static void prv_advance_ms(uint32_t ms) {
+   fake_rtc_increment_ticks((uint64_t)ms * PBL_TICK_HZ / 1000);
+ }
+ 
+-static void prv_beat(uint16_t rr_ms, uint8_t confidence) {
+-  const int32_t rr = rr_ms;
+-  prv_hrv_sink(&(
+-      HRMHRVReport){.intervals_ms = &rr, .num_intervals = 1, .confidence = confidence, .frame = 7});
++static void prv_beat_at(uint32_t time, HRMBeatGap gap) {
++  s_time = time;
++  prv_beat_sink(&(HRMBeat){.time = time, .quality = 90, .gap = gap});
++}
++
++static void prv_beat(uint16_t rr_ms, uint8_t quality) {
++  s_time += rr_ms * HRM_HRV_TIME_HZ / 1000;
++  prv_beat_sink(&(HRMBeat){.time = s_time, .quality = quality});
+ }
+ 
+ static void prv_bpm(bool off_wrist) {
+@@ -123,6 +153,7 @@ static void prv_run_minutes(int minutes) {
+       if (s_features & HRMFeature_HRV) {
+         prv_bpm(false);
+         prv_beat(1000, 90);
++        fake_sys_work_callbacks_invoke_pending();
+       }
+     }
+     prv_minute();
+@@ -142,17 +173,25 @@ static ActivityHRVEnd prv_last_end(void) {
+   return r->state >> 4;
+ }
+ 
+-static void prv_request(uint8_t minutes) {
++static void prv_send_request(uint8_t minutes, bool raw) {
+   // Requests are told apart by their second
+   prv_advance_ms(1000);
+   const ActivityHRVRequest request = {
+     .requested_utc = (uint32_t)pbl_realtime(),
+     .minutes = minutes
+   };
+-  activity_hrv_request(&request);
++  activity_hrv_request(&request, raw);
+   fake_sys_work_callbacks_invoke_pending();
+ }
+ 
++static void prv_request(uint8_t minutes) {
++  prv_send_request(minutes, false);
++}
++
++static void prv_request_raw(uint8_t minutes) {
++  prv_send_request(minutes, true);
++}
++
+ void test_activity_hrv__initialize(void) {
+   static uint32_t s_runs;
+   // Later in every test: the module keeps the last request and window
+@@ -166,11 +205,16 @@ void test_activity_hrv__initialize(void) {
+   s_num_records = 0;
+   s_num_flushes = 0;
+   s_session = (DataLoggingSession){};
++  s_raw_session = (DataLoggingSession){};
++  s_num_raw = s_num_raw_finished = 0;
++  s_time = 0;
+   activity_hrv_init();
+ }
+ 
+ void test_activity_hrv__cleanup(void) {
+   activity_hrv_deinit();
++  fake_sys_work_callbacks_invoke_pending();
++  fake_pbl_malloc_check_net_allocs();
+ }
+ 
+ void test_activity_hrv__off_by_default(void) {
+@@ -195,7 +239,7 @@ void test_activity_hrv__settings_are_checked(void) {
+   cl_assert(!activity_hrv_settings_valid(&s));
+ }
+ 
+-void test_activity_hrv__windows_repeat_and_keep_every_interval(void) {
++void test_activity_hrv__windows_repeat_and_keep_every_beat(void) {
+   prv_set_schedule(ActivityHRVMode_Range);
+   prv_minute();
+   cl_assert_equal_i(s_features, HRMFeature_BPM | HRMFeature_HRV);
+@@ -205,20 +249,19 @@ void test_activity_hrv__windows_repeat_and_keep_every_interval(void) {
+   cl_assert_equal_i(s_features, 0);
+   cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_Complete);
+ 
+-  int intervals = 0;
++  int beats = 0;
+   for (int i = 0; i < s_num_records; i++) {
+     cl_assert_equal_i(s_records[i].seq, i);
+     cl_assert_equal_i(s_records[i].window_utc, s_records[0].window_utc);
+     cl_assert_equal_i(s_records[i].flags & ACTIVITY_HRV_FLAG_REQUESTED, 0);
+     cl_assert_equal_b(s_records[i].flags & ACTIVITY_HRV_FLAG_DISCONTINUITY, i == 0);
+-    intervals += s_records[i].count;
++    beats += s_records[i].count;
+   }
+-  cl_assert_equal_i(intervals, 320);
++  cl_assert_equal_i(beats, 320);
+   cl_assert_equal_i(s_records[1].offset_ms, 12000);
+-  cl_assert_equal_i(s_records[1].frame, 7);
+-  cl_assert_equal_i(s_records[1].intervals[1].arrival_ds, 10);
+-  cl_assert_equal_i(s_records[1].intervals[1].rr_ms, 1000);
+-  cl_assert_equal_i(s_records[1].intervals[1].confidence, 90);
++  cl_assert_equal_i(s_records[1].time, 12 * HRM_HRV_TIME_HZ);
++  cl_assert_equal_i(s_records[1].beats[1].since_last, HRM_HRV_TIME_HZ);
++  cl_assert_equal_i(s_records[1].beats[1].quality, 90);
+ 
+   prv_run_minutes(8);
+   cl_assert_equal_i(s_features, 0);
+@@ -273,7 +316,7 @@ void test_activity_hrv__nothing_at_low_battery_charging_or_off_wrist(void) {
+   prv_run_minutes(2);
+   s_heart_rate_enabled = true;
+   s_session = (DataLoggingSession){
+-    .tag = DlsSystemTagHRVIntervals,
++    .tag = DlsSystemTagHRVBeats,
+     .storage.num_bytes = ACTIVITY_HRV_MAX_UNSENT_BYTES
+   };
+   prv_run_minutes(2);
+@@ -357,45 +400,149 @@ void test_activity_hrv__broken_off_night_goes_on(void) {
+   cl_assert(s_features & HRMFeature_HRV);
+ }
+ 
+-void test_activity_hrv__gap_markers(void) {
++void test_activity_hrv__gaps_and_times(void) {
+   prv_request(5);
+-  const HRMHRVReport restart = {.restarted = true};
+-  // The start itself is no gap
+-  prv_hrv_sink(&restart);
+-  prv_beat(900, 80);
+-  prv_hrv_sink(&restart);
+-  prv_beat(901, 80);
+-  prv_beat(0, 80);
+-  prv_beat(0, 80);
+-  prv_beat(902, 80);
+-  prv_bpm(true);
+-  prv_bpm(false);
+-  prv_beat(903, 80);
++  prv_beat_at(6400, HRMBeatGap_Restart);
++  prv_beat_at(6400 + 6000, HRMBeatGap_None);
++  prv_beat_at(6400 + 30000, HRMBeatGap_Lost);
++  prv_beat_at(6400 + 36001, HRMBeatGap_OffWrist);
++  // A new clock starts a record, and so does a time that does not fit
++  prv_beat_at(500, HRMBeatGap_Restart);
++  prv_beat_at(6500, HRMBeatGap_None);
++  prv_beat_at(6500 + 70000, HRMBeatGap_None);
+   prv_request(0);
+-  const ActivityHRVInterval *i = s_records[0].intervals;
+-  const uint16_t rr[] = {900, 0, 901, 0, 902, 0, 903};
+-  cl_assert_equal_i(s_records[0].count, 7);
+-  for (int k = 0; k < 7; k++) {
+-    cl_assert_equal_i(i[k].rr_ms, rr[k]);
++  cl_assert_equal_i(s_num_records, 3);
++  const ActivityHRVRecord *r = s_records;
++  cl_assert_equal_i(r[0].version, 2);
++  cl_assert_equal_i(r[0].count, 4);
++  cl_assert_equal_i(r[0].time, 6400);
++  const uint16_t since[] = {0, 6000, 24000, 6001};
++  const uint8_t gaps[] = {
++    HRMBeatGap_Restart, HRMBeatGap_None, HRMBeatGap_Lost, HRMBeatGap_OffWrist
++  };
++  for (int k = 0; k < 4; k++) {
++    cl_assert_equal_i(r[0].beats[k].since_last, since[k]);
++    cl_assert_equal_i(r[0].beats[k].flags & ACTIVITY_HRV_BEAT_GAP_MASK, gaps[k]);
+   }
+-  cl_assert_equal_i(i[1].confidence, ActivityHRVGap_Restart);
+-  cl_assert_equal_i(i[3].confidence, ActivityHRVGap_Implausible);
+-  cl_assert_equal_i(i[5].confidence, ActivityHRVGap_OffWrist);
++  cl_assert_equal_i(r[1].time, 500);
++  cl_assert_equal_i(r[1].count, 2);
++  cl_assert_equal_i(r[2].time, 76500);
++  cl_assert_equal_i(r[2].count, 1);
+ }
+ 
+-void test_activity_hrv__frames_backwards_are_a_restart(void) {
++void test_activity_hrv__disturbed_beats_are_marked(void) {
+   prv_request(5);
+-  const int32_t rr = 900;
+-  HRMHRVReport r = {.intervals_ms = &rr, .num_intervals = 1, .confidence = 90, .frame = 500};
+-  prv_hrv_sink(&r);
+-  r.frame = 590;
+-  prv_hrv_sink(&r);
+-  r.frame = 80;
+-  prv_hrv_sink(&r);
++  prv_beat_sink(&(HRMBeat){.time = 100, .quality = 97, .disturbed = true});
++  prv_request(0);
++  cl_assert_equal_i(s_records[0].beats[0].flags, ACTIVITY_HRV_BEAT_DISTURBED);
++  cl_assert_equal_i(s_records[0].beats[0].quality, 97);
++}
++
++static void prv_sample(uint32_t number, int32_t a, int32_t b, uint32_t settings) {
++  const HRMPPGSample sample = {
++    .number = number,
++    .num_channels = 2,
++    .channels = {{.value = a, .settings = settings}, {.value = b, .settings = 5}},
++  };
++  prv_ppg_sink(&sample);
++}
++
++// Adds up every raw record like the phone, against the samples of prv_wave()
++static int32_t prv_wave(uint32_t n, int channel) {
++  return 4000000 + (int32_t)(n * 7919 % 30011) - 60000 * channel;
++}
++
++static int prv_check_raw(void) {
++  int samples = 0;
++  for (int i = 0; i < s_num_raw; i++) {
++    const ActivityHRVRawRecord *r = &s_raw[i];
++    cl_assert_equal_i(r->version, ACTIVITY_HRV_RAW_RECORD_VERSION);
++    cl_assert_equal_i(r->seq, i);
++    cl_assert_equal_i(r->num_channels, 2);
++    int32_t value[2] = {r->first[0], r->first[1]};
++    for (int k = 0; k <= r->num_steps; k++) {
++      for (int c = 0; c < 2; c++) {
++        value[c] += k > 0 ? r->steps[2 * (k - 1) + c] : 0;
++        cl_assert_equal_i(value[c], prv_wave(r->number + k, c));
++      }
++      samples++;
++    }
++  }
++  return samples;
++}
++
++void test_activity_hrv__raw_samples_only_on_request(void) {
++  prv_request(1);
++  prv_sample(1, 5, 6, 1);
+   prv_request(0);
+-  cl_assert_equal_i(s_records[0].count, 4);
+-  cl_assert_equal_i(s_records[0].intervals[2].rr_ms, 0);
+-  cl_assert_equal_i(s_records[0].intervals[2].confidence, ActivityHRVGap_Restart);
++  cl_assert_equal_i(s_num_raw, 0);
++}
++
++void test_activity_hrv__raw_samples(void) {
++  prv_request_raw(1);
++  for (uint32_t n = 100; n < 1100; n++) {
++    // A hole in the numbers, a change of settings, and a step that is too large for 16 bits
++    if (n < 400 || n >= 420) {
++      prv_sample(n, prv_wave(n, 0), prv_wave(n, 1), n < 700 ? 1 : 2);
++    }
++    // A FIFO drain
++    if (n % 80 == 0) {
++      fake_sys_work_callbacks_invoke_pending();
++    }
++  }
++  prv_request(0);
++  cl_assert_equal_i(prv_check_raw(), 980);
++  cl_assert_equal_i(s_raw[0].window_utc, s_records[0].window_utc);
++  cl_assert_equal_i(s_raw[0].settings[1], 5);
++  cl_assert_equal_i(s_num_raw_finished, 1);
++  fake_sys_work_callbacks_invoke_pending();
++  // The next measurement has none
++  prv_request(1);
++  prv_sample(1, 5, 6, 1);
++  prv_request(0);
++  cl_assert_equal_i(prv_check_raw(), 980);
++}
++
++void test_activity_hrv__raw_samples_lost_in_the_queue_leave_a_hole(void) {
++  prv_request_raw(1);
++  for (uint32_t n = 0; n < 57 * 9; n++) {
++    prv_sample(n, 4000000, 4000000, 1);
++  }
++  fake_sys_work_callbacks_invoke_pending();
++  cl_assert_equal_i(s_num_raw, 6);
++  prv_request(0);
++  cl_assert(s_raw[s_num_raw - 1].seq > s_num_raw - 1);
++}
++
++void test_activity_hrv__raw_samples_stop_at_the_limits(void) {
++  prv_request_raw(60);
++  prv_run_minutes(11);
++  cl_assert_equal_i(s_features, 0);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_Complete);
++  cl_assert_equal_i(s_num_raw_finished, 1);
++
++  prv_request_raw(1);
++  s_raw_session.storage.num_bytes = ACTIVITY_HRV_RAW_MAX_UNSENT_BYTES;
++  for (uint32_t n = 0; n < 200; n++) {
++    prv_sample(n, 4000000, 4000000, 1);
++  }
++  prv_request(0);
++  cl_assert_equal_i(s_num_raw, 0);
++}
++
++// Flash writes need more stack than the driver leaves
++void test_activity_hrv__driver_calls_write_no_samples(void) {
++  prv_request_raw(1);
++  for (uint32_t n = 0; n < 200; n++) {
++    prv_sample(n, 4000000, 4000000, 1);
++  }
++  prv_advance_ms(90000);
++  prv_beat(1000, 90);
++  cl_assert_equal_i(s_num_raw, 0);
++  cl_assert(s_features & HRMFeature_HRV);
++  fake_sys_work_callbacks_invoke_pending();
++  cl_assert_equal_i(s_features, 0);
++  cl_assert_equal_i(s_num_raw, 4);
+ }
+ 
+ void test_activity_hrv__same_settings_again_change_nothing(void) {
+@@ -420,20 +567,65 @@ void test_activity_hrv__request(void) {
+ 
+ void test_activity_hrv__request_repeated_or_late_is_ignored(void) {
+   const ActivityHRVRequest request = {.requested_utc = (uint32_t)pbl_realtime(), .minutes = 1};
+-  activity_hrv_request(&request);
++  activity_hrv_request(&request, false);
+   fake_sys_work_callbacks_invoke_pending();
+   prv_run_minutes(2);
+   const int records = s_num_records;
+-  activity_hrv_request(&request);
++  activity_hrv_request(&request, false);
+   fake_sys_work_callbacks_invoke_pending();
+   cl_assert_equal_i(s_features, 0);
+   const ActivityHRVRequest late = {.requested_utc = (uint32_t)pbl_realtime() - 121, .minutes = 1};
+-  activity_hrv_request(&late);
++  activity_hrv_request(&late, false);
+   fake_sys_work_callbacks_invoke_pending();
+   cl_assert_equal_i(s_features, 0);
+   cl_assert_equal_i(s_num_records, records);
+ }
+ 
++void test_activity_hrv__older_request_does_not_end_a_newer_one(void) {
++  const uint32_t now = (uint32_t)pbl_realtime();
++  const ActivityHRVRequest plain = {.requested_utc = now, .minutes = 5};
++  const ActivityHRVRequest raw = {.requested_utc = now + 30, .minutes = 5};
++  activity_hrv_request(&plain, false);
++  prv_advance_ms(30000);
++  activity_hrv_request(&raw, true);
++  fake_sys_work_callbacks_invoke_pending();
++  activity_hrv_request(&plain, false);
++  fake_sys_work_callbacks_invoke_pending();
++  prv_sample(1, 5, 6, 1);
++  prv_request(0);
++  cl_assert_equal_i(s_num_raw, 1);
++}
++
++void test_activity_hrv__request_after_the_clock_was_set_back(void) {
++  prv_request(1);
++  prv_request(0);
++  fake_rtc_increment_time(-60);
++  prv_request(1);
++  cl_assert(s_features & HRMFeature_HRV);
++  prv_request(0);
++  cl_assert_equal_i(s_features, 0);
++  fake_rtc_increment_time(-PBL_SEC_PER_HOUR);
++  prv_request(1);
++  cl_assert(s_features & HRMFeature_HRV);
++  prv_request(0);
++  fake_rtc_increment_time(PBL_SEC_PER_HOUR + 60);
++}
++
++void test_activity_hrv__both_logs_share_the_space(void) {
++  s_session.tag = DlsSystemTagHRVBeats;
++  s_session.storage.num_bytes = 200 * 1024;
++  s_raw_session.tag = DlsSystemTagHRVSamples;
++  s_raw_session.storage.num_bytes = 120 * 1024;
++  prv_request_raw(1);
++  cl_assert(s_features & HRMFeature_HRV);
++  prv_sample(1, 5, 6, 1);
++  prv_request(0);
++  cl_assert_equal_i(s_num_raw, 0);
++  s_raw_session.storage.num_bytes = 200 * 1024;
++  prv_request(1);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_StoreFull);
++}
++
+ void test_activity_hrv__request_stopped_and_refused(void) {
+   prv_request(5);
+   prv_run_minutes(1);
+@@ -483,6 +675,26 @@ void test_activity_hrv__motion(void) {
+   cl_assert_equal_i(s_records[1].motion_mg, 100);
+ }
+ 
++void test_activity_hrv__refused_while_tracking_is_off(void) {
++  s_state.spo2.currently_sampling = true;
++  prv_request(3);
++  cl_assert_equal_i(s_num_records, 0);
++  s_battery.is_plugged = true;
++  activity_hrv_deinit();
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_Battery);
++  cl_assert_equal_i(s_num_records, 1);
++  prv_request_raw(5);
++  cl_assert_equal_i(s_num_records, 2);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_Battery);
++  cl_assert(s_records[1].flags & ACTIVITY_HRV_FLAG_REQUESTED);
++  s_battery.is_plugged = false;
++  prv_request(5);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_TrackingStopped);
++  prv_request(0);
++  cl_assert_equal_i(s_num_records, 3);
++  cl_assert_equal_i(s_features, 0);
++}
++
+ void test_activity_hrv__tracking_stops(void) {
+   prv_request(5);
+   prv_run_minutes(1);
+diff --git a/tests/pebble/services/test_hrm_hrv.c b/tests/pebble/services/test_hrm_hrv.c
+new file mode 100644
+index 000000000..ac5e03311
+--- /dev/null
++++ b/tests/pebble/services/test_hrm_hrv.c
+@@ -0,0 +1,400 @@
++/* SPDX-FileCopyrightText: 2026 Core Devices LLC */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <pbl/util/size.h>
++
++#include <clar.h>
++#include <pebble/services/hrm/hrm_hrv.h>
++#include <pebble/services/hrm/hrm_manager.h>
++
++// Pulses are made at known times, in samples; the detector has to give the same intervals back.
++
++#define MAX_BEATS 4096
++#define LEVEL     2000000.0
++#define DEPTH     30000.0
++
++static uint64_t s_uptime_ms;
++static HRMBeat s_beats[MAX_BEATS];
++static int s_num_beats;
++static int s_num_samples;
++static uint32_t s_app_sum_ms;
++static int s_app_intervals;
++static int s_app_off_wrist;
++
++static uint32_t s_number;
++static double s_truth[MAX_BEATS];
++static int s_num_truth;
++static double s_now;
++static double s_gain;
++static uint32_t s_settings;
++static bool s_off_wrist;
++static double s_noise;
++
++uint64_t pbl_uptime_ms(void) {
++  return s_uptime_ms;
++}
++
++void hrm_manager_new_data_cb(const HRMData *data) {
++  cl_assert_equal_i(data->features, HRMFeature_HRV);
++  if (data->off_wrist) {
++    s_app_off_wrist++;
++    return;
++  }
++  s_app_sum_ms += data->hrv_ppi_ms;
++  s_app_intervals++;
++}
++
++static void prv_beat_sink(const HRMBeat *beat) {
++  cl_assert(s_num_beats < MAX_BEATS);
++  s_beats[s_num_beats++] = *beat;
++}
++
++static void prv_ppg_sink(const HRMPPGSample *sample) {
++  s_num_samples++;
++}
++
++// A steep rise, and a slower fall with a small second wave
++static double prv_pulse(double t) {
++  if (t < -40 || t > 90) {
++    return 0;
++  }
++  return exp(-t * t / (2 * 64)) + 0.45 * exp(-(t - 26) * (t - 26) / (2 * 144));
++}
++
++static void prv_add_beats(int count, const double *intervals, int num_intervals) {
++  double last = s_num_truth ? s_truth[s_num_truth - 1] : s_now + 60;
++  for (int i = 0; i < count; i++) {
++    last += intervals[i % num_intervals];
++    s_truth[s_num_truth++] = last;
++  }
++}
++
++static double prv_volume(double at) {
++  double v = 0.6 * sin(at * 2 * 3.14159265 / 400);
++  for (int i = 0; i < s_num_truth; i++) {
++    v += prv_pulse(at - s_truth[i]);
++  }
++  return v + s_noise * ((double)rand() / RAND_MAX - 0.5);
++}
++
++static void prv_sample(void) {
++  const double light = (LEVEL - DEPTH * prv_volume(s_now)) * s_gain;
++  const HRMPPGSample sample = {
++    .number = s_number++,
++    .off_wrist = s_off_wrist,
++    .num_channels = 1,
++    .channels = {{
++      .value = (int32_t)light,
++      .sensitivity = (uint32_t)(1000 * s_gain),
++      .settings = s_settings,
++    }},
++  };
++  hrm_hrv_handle_sample(&sample);
++  s_now += 1;
++  s_uptime_ms += 10;
++}
++
++static void prv_run(int samples) {
++  while (samples--) {
++    prv_sample();
++  }
++}
++
++// To a second after the last pulse
++static void prv_run_all(void) {
++  prv_run((int)(s_truth[s_num_truth - 1] - s_now) + 100);
++}
++
++// Every beat from `first` on against the pulse it belongs to, in milliseconds
++static double prv_worst_interval_error(int first, double lag_samples) {
++  double worst = 0;
++  for (int i = first; i < s_num_beats; i++) {
++    if (s_beats[i].gap != HRMBeatGap_None) {
++      continue;
++    }
++    const double a = s_beats[i - 1].time / 64.0 + lag_samples;
++    const double b = s_beats[i].time / 64.0 + lag_samples;
++    double ta = 1e9;
++    double tb = 1e9;
++    for (int k = 0; k < s_num_truth; k++) {
++      ta = fabs(s_truth[k] - a) < fabs(ta - a) ? s_truth[k] : ta;
++      tb = fabs(s_truth[k] - b) < fabs(tb - b) ? s_truth[k] : tb;
++    }
++    worst = fmax(worst, fabs((b - a) - (tb - ta)) * 10);
++  }
++  return worst;
++}
++
++void test_hrm_hrv__initialize(void) {
++  s_uptime_ms = 5000;
++  s_num_beats = s_num_samples = s_app_intervals = s_app_off_wrist = 0;
++  s_app_sum_ms = 0;
++  s_number = 0;
++  s_num_truth = 0;
++  s_now = 0;
++  s_gain = 1;
++  s_settings = 1;
++  s_off_wrist = false;
++  s_noise = 0.02;
++  srand(1);
++  hrm_hrv_restart();
++  hrm_hrv_set_beat_sink(prv_beat_sink);
++  hrm_hrv_set_ppg_sink(prv_ppg_sink);
++}
++
++void test_hrm_hrv__cleanup(void) {
++  hrm_hrv_set_beat_sink(nullptr);
++  hrm_hrv_set_ppg_sink(nullptr);
++}
++
++// The fault this replaces: results once a second at any heart rate
++void test_hrm_hrv__one_beat_per_pulse_at_any_rate(void) {
++  const double rates[] = {30, 38, 45, 50, 60, 75, 100, 120, 150};
++  for (size_t r = 0; r < PBL_ARRAY_SIZE(rates); r++) {
++    test_hrm_hrv__initialize();
++    const double interval = 6000 / rates[r];
++    prv_add_beats(200, &interval, 1);
++    prv_run_all();
++    // Until it knows the pulse the detector may err, but not with confidence
++    int first = 0;
++    while (s_beats[first].quality < 90) {
++      first++;
++    }
++    cl_assert(first <= 12);
++    const int count = s_num_beats - first;
++    cl_assert(count >= 185 && count <= 200);
++    for (int i = first + 1; i < s_num_beats; i++) {
++      cl_assert_equal_i(s_beats[i].gap, HRMBeatGap_None);
++      cl_assert(s_beats[i].quality >= 90);
++    }
++    const double elapsed = (s_beats[s_num_beats - 1].time - s_beats[first].time) / 64.0;
++    cl_assert(fabs(elapsed - interval * (count - 1)) < 1);
++  }
++}
++
++void test_hrm_hrv__intervals_between_samples(void) {
++  // 1.4 to 60 ms from beat to beat
++  const double intervals[] = {120.13, 118.4, 121.77, 119.02, 125.03, 123.31, 117.5};
++  prv_add_beats(400, intervals, PBL_ARRAY_SIZE(intervals));
++  prv_run_all();
++  cl_assert(s_num_beats >= 395);
++  cl_assert(prv_worst_interval_error(12, 8) < 4);
++  for (int i = 12; i < s_num_beats; i++) {
++    cl_assert(s_beats[i].quality >= 95);
++    cl_assert(!s_beats[i].disturbed);
++  }
++}
++
++void test_hrm_hrv__intervals_add_up(void) {
++  const double intervals[] = {104.7, 98.2, 111.1};
++  prv_add_beats(600, intervals, 3);
++  prv_run_all();
++  const double elapsed_ms = (s_beats[s_num_beats - 1].time - s_beats[0].time) / 6.4;
++  cl_assert_equal_i(s_app_intervals, s_num_beats - 1);
++  cl_assert(fabs(s_app_sum_ms - elapsed_ms) < s_num_beats * 0.5 + 1);
++}
++
++void test_hrm_hrv__first_beat_after_a_restart(void) {
++  const double interval = 100;
++  prv_add_beats(30, &interval, 1);
++  prv_run(1500);
++  cl_assert_equal_i(s_beats[0].gap, HRMBeatGap_Restart);
++  const int before = s_num_beats;
++  // The driver's own recovery: only the numbers tell
++  s_number = 0;
++  prv_run(1500);
++  cl_assert(s_num_beats > before);
++  cl_assert_equal_i(s_beats[before].gap, HRMBeatGap_Restart);
++  cl_assert(s_beats[before].time < s_beats[before - 1].time);
++  for (int i = before + 1; i < s_num_beats; i++) {
++    cl_assert_equal_i(s_beats[i].gap, HRMBeatGap_None);
++  }
++}
++
++void test_hrm_hrv__missing_samples_are_a_gap(void) {
++  const double interval = 100;
++  prv_add_beats(60, &interval, 1);
++  prv_run(2000);
++  const int before = s_num_beats;
++  // The sensor counted on
++  s_number += 70;
++  s_now += 70;
++  s_uptime_ms += 700;
++  prv_run(2000);
++  cl_assert_equal_i(s_beats[before].gap, HRMBeatGap_Lost);
++  // Same clock: the time in between is known
++  cl_assert(s_beats[before].time > s_beats[before - 1].time);
++}
++
++void test_hrm_hrv__samples_lost_without_a_trace(void) {
++  const double interval = 100;
++  prv_add_beats(100, &interval, 1);
++  prv_run(4000);
++  const int before = s_num_beats;
++  // The numbers go on, the watch's clock tells
++  s_now += 60;
++  s_uptime_ms += 600;
++  prv_run(4000);
++  int gaps = 0;
++  for (int i = before; i < s_num_beats; i++) {
++    gaps += s_beats[i].gap == HRMBeatGap_Lost;
++  }
++  cl_assert_equal_i(gaps, 1);
++}
++
++void test_hrm_hrv__bursts_and_drift_are_no_loss(void) {
++  const double interval = 100;
++  prv_add_beats(1200, &interval, 1);
++  // Batches of 80 samples arrive at once, on a clock that is 200 ppm off
++  uint64_t start = s_uptime_ms;
++  for (int batch = 1; batch <= 1400; batch++) {
++    for (int i = 0; i < 80; i++) {
++      prv_sample();
++      s_uptime_ms = start + (uint64_t)(batch * 800 * 1.0002) + batch % 7 * 15;
++    }
++  }
++  for (int i = 1; i < s_num_beats; i++) {
++    cl_assert_equal_i(s_beats[i].gap, HRMBeatGap_None);
++  }
++  cl_assert(s_num_beats > 1100);
++}
++
++void test_hrm_hrv__off_wrist_does_not_hide_a_loss(void) {
++  const double interval = 100;
++  prv_add_beats(80, &interval, 1);
++  prv_run(2000);
++  const int before = s_num_beats;
++  s_number += 70;
++  prv_run(20);
++  s_off_wrist = true;
++  prv_run(300);
++  s_off_wrist = false;
++  prv_run(2000);
++  cl_assert_equal_i(s_beats[before].gap, HRMBeatGap_Lost);
++}
++
++void test_hrm_hrv__off_wrist_is_a_gap(void) {
++  const double interval = 100;
++  prv_add_beats(60, &interval, 1);
++  prv_run(2000);
++  s_off_wrist = true;
++  prv_run(300);
++  const int before = s_num_beats;
++  cl_assert_equal_i(s_app_off_wrist, 1);
++  s_off_wrist = false;
++  prv_run(2000);
++  cl_assert(s_num_beats > before);
++  cl_assert_equal_i(s_beats[before].gap, HRMBeatGap_OffWrist);
++  cl_assert_equal_i(s_num_samples, 4300);
++}
++
++void test_hrm_hrv__change_of_gain_is_no_beat(void) {
++  const double interval = 110;
++  prv_add_beats(100, &interval, 1);
++  prv_run(5000);
++  s_gain = 2;
++  s_settings = 2;
++  prv_run(5900);
++  int disturbed = 0;
++  for (int i = 1; i < s_num_beats; i++) {
++    cl_assert_equal_i(s_beats[i].gap, HRMBeatGap_None);
++    cl_assert(fabs((s_beats[i].time - s_beats[i - 1].time) / 64.0 - 110) < 6);
++    disturbed += s_beats[i].disturbed;
++  }
++  cl_assert(disturbed <= 2);
++}
++
++void test_hrm_hrv__every_change_near_a_beat_counts(void) {
++  const double interval = 110;
++  prv_add_beats(40, &interval, 1);
++  prv_run((int)s_truth[30]);
++  s_settings = 2;
++  prv_run(50);
++  s_settings = 3;
++  prv_run(400);
++  int marked = 0;
++  for (int i = 0; i < s_num_beats; i++) {
++    marked += s_beats[i].disturbed && fabs(s_beats[i].time / 64.0 + 8 - s_truth[30]) < 5;
++  }
++  cl_assert_equal_i(marked, 1);
++}
++
++void test_hrm_hrv__long_pause_gives_apps_no_interval(void) {
++  const double interval = 100;
++  s_noise = 0;
++  prv_add_beats(20, &interval, 1);
++  prv_run_all();
++  // Twelve minutes without any light change: a pause that wraps 32 bits when counted in ms
++  const int before = s_app_intervals;
++  const HRMPPGSample still = {.num_channels = 1};
++  for (int i = 0; i < 72000; i++) {
++    HRMPPGSample sample = still;
++    sample.number = s_number++;
++    hrm_hrv_handle_sample(&sample);
++    s_now += 1;
++    s_uptime_ms += 10;
++  }
++  const double again[] = {s_now - s_truth[s_num_truth - 1] + 60, 100, 100, 100, 100};
++  prv_add_beats(5, again, 5);
++  const uint32_t sum = s_app_sum_ms;
++  prv_run_all();
++  cl_assert(s_app_intervals > before);
++  cl_assert(s_app_sum_ms - sum < 7000);
++}
++
++void test_hrm_hrv__gain_changes_before_it_is_announced(void) {
++  const double interval = 110;
++  prv_add_beats(60, &interval, 1);
++  prv_run(3000);
++  // A level twice as high with the old settings
++  s_gain = 2;
++  for (int i = 0; i < 20; i++) {
++    const double light = (LEVEL - DEPTH * prv_volume(s_now)) * s_gain;
++    const HRMPPGSample sample = {
++      .number = s_number++,
++      .num_channels = 1,
++      .channels = {{.value = (int32_t)light, .sensitivity = 1000, .settings = 1}},
++    };
++    hrm_hrv_handle_sample(&sample);
++    s_now += 1;
++    s_uptime_ms += 10;
++  }
++  s_settings = 2;
++  prv_run(3000);
++  for (int i = 1; i < s_num_beats; i++) {
++    cl_assert(fabs((s_beats[i].time - s_beats[i - 1].time) / 64.0 - 110) < 12);
++  }
++}
++
++void test_hrm_hrv__no_signal_no_confident_beats(void) {
++  s_noise = 1;
++  prv_run(30000);
++  int good = 0;
++  for (int i = 0; i < s_num_beats; i++) {
++    good += s_beats[i].quality >= 90;
++  }
++  cl_assert(good * 20 < s_num_beats);
++}
++
++void test_hrm_hrv__awkward_input(void) {
++  const int32_t values[] = {INT32_MAX, INT32_MIN, 0, 1, -1};
++  for (int i = 0; i < 5000; i++) {
++    HRMPPGSample sample = {.number = s_number++, .num_channels = (uint8_t)(i % 7)};
++    for (int c = 0; c < PPG_BEATS_MAX_CHANNELS; c++) {
++      sample.channels[c] = (PPGBeatsChannel){
++        .value = values[(i + c) % 5],
++        .sensitivity = (uint32_t)(i % 3),
++        .settings = (uint32_t)(i / 50),
++      };
++    }
++    hrm_hrv_handle_sample(&sample);
++    s_uptime_ms += 10;
++  }
++  for (int i = 0; i < s_num_beats; i++) {
++    cl_assert(s_beats[i].quality <= 100);
++  }
++}
+diff --git a/tests/pebble/test_data_logging.c b/tests/pebble/test_data_logging.c
+index c39324d26..adb621298 100644
+--- a/tests/pebble/test_data_logging.c
++++ b/tests/pebble/test_data_logging.c
+@@ -18,6 +18,7 @@
+ 
+ #include <applib/data_logging.h>
+ #include <clar.h>
++#include <pebble/services/activity/activity_hrv.h>
+ #include <pebble/services/data_logging/data_logging_service.h>
+ #include <pebble/services/data_logging/dls_list.h>
+ #include <pebble/services/data_logging/dls_private.h>
+@@ -608,3 +609,66 @@ void test_data_logging__send_session_medium(void) {
+ void test_data_logging__send_session_small(void) {
+   prv_endpoint_test(true /*buffered*/, 19, 45);
+ }
++
++// ----------------------------------------------------------------------------------------
++// Test using the endpoint to empty a session of items that span several chunks
++void test_data_logging__send_session_several_chunks(void) {
++  prv_endpoint_test(false /*buffered*/, 256, 20);
++}
++
++// ----------------------------------------------------------------------------------------
++static DataLoggingSession *prv_create_unbuffered(uint32_t tag, int item_size) {
++  Uuid system_uuid = UUID_SYSTEM;
++  DataLoggingSession *session =
++      dls_create(tag, DATA_LOGGING_BYTE_ARRAY, item_size, false, false, &system_uuid);
++  cl_assert(session);
++  fake_sys_work_callbacks_invoke_pending();
++  return session;
++}
++
++static void prv_log_items(DataLoggingSession *session, int count) {
++  uint8_t item[256] = {1};
++  while (count--) {
++    cl_assert_equal_i(dls_log(session, item, 1), DATA_LOGGING_SUCCESS);
++    pbl_task_wdt_feed_self();
++  }
++}
++
++// ----------------------------------------------------------------------------------------
++// Data dropped for lack of space ends with an item, or items of several chunks get stuck
++void test_data_logging__drops_whole_items(void) {
++  DataLoggingSession *other = prv_create_unbuffered(1, 64);
++  prv_log_items(other, 230 * 1024 / 64);
++  DataLoggingSession *session = prv_create_unbuffered(2, 256);
++  uint8_t buffer[512];
++  int logged = 0;
++  int drops = 0;
++  while (drops < 5) {
++    const uint32_t before = session->storage.num_bytes;
++    prv_log_items(session, 1);
++    cl_assert(++logged < 5000);
++    if (session->storage.num_bytes > before) {
++      continue;
++    }
++    drops++;
++    cl_assert_equal_i(session->storage.num_bytes % 256, 0);
++    uint32_t new_offset;
++    cl_assert(dls_storage_read(session, buffer, sizeof(buffer), &new_offset) >= 256);
++  }
++}
++
++// ----------------------------------------------------------------------------------------
++// Beats and samples of the watch's HRV log at their limits leave room for other health data
++void test_data_logging__hrv_limits_fit_the_quota(void) {
++  DataLoggingSession *other = prv_create_unbuffered(1, 64);
++  prv_log_items(other, 20 * 1024 / 64);
++  DataLoggingSession *samples = prv_create_unbuffered(DlsSystemTagHRVSamples, 256);
++  prv_log_items(samples, ACTIVITY_HRV_RAW_MAX_UNSENT_BYTES / 256);
++  DataLoggingSession *beats = prv_create_unbuffered(DlsSystemTagHRVBeats, 64);
++  const int beat_bytes = ACTIVITY_HRV_TOTAL_MAX_UNSENT_BYTES - ACTIVITY_HRV_RAW_MAX_UNSENT_BYTES;
++  prv_log_items(beats, beat_bytes / 64);
++  prv_log_items(other, 20 * 1024 / 64);
++  cl_assert_equal_i(samples->storage.num_bytes, ACTIVITY_HRV_RAW_MAX_UNSENT_BYTES);
++  cl_assert_equal_i(beats->storage.num_bytes, beat_bytes);
++  cl_assert_equal_i(other->storage.num_bytes, 40 * 1024);
++}
+diff --git a/third_party/nonfree/CMakeLists.txt b/third_party/nonfree/CMakeLists.txt
+index 228b30a41..2b6971bc0 100644
+--- a/third_party/nonfree/CMakeLists.txt
++++ b/third_party/nonfree/CMakeLists.txt
+@@ -68,6 +68,8 @@ if(CONFIG_GH3X2X_ALGO)
+     ${gh3x2x}/algo_lib/*.c
+     ${gh3x2x}/demo_code/*.c
+   )
++  # drivers/hrm/gh3x2x.c takes the HRV function's samples itself
++  list(FILTER sources EXCLUDE REGEX "/gh3x2x_demo_algo_call_hrv\\.c$")
+   pbl_library_named(gh3x2x)
+   pbl_library_sources(${sources})
+   pbl_library_compile_options(-Wno-sign-compare -Wno-type-limits)
+-- 
+2.56.1
+

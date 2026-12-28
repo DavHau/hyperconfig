@@ -189,6 +189,15 @@ clan vars and the certificates are not in it; sessions, signing keys and
 Wi-Fi passwords in the database are, so it is a secret. Restore: the tar
 into `agave-import --replace`.
 
+## Watch workshop
+
+His agents build faces, apps and firmware for his Pebble Time 2 with
+`pebble-workshop` inside the container, try them on an emulated watch and put
+them on the real one, without a deploy here (`modules/nixos/spaces/README.md`,
+"A Pebble watch"). His project is `~/fleet/pebble` in his own repository. The
+skill `pebble-watch` is a link in `~/.omp/agent/skills` and follows this
+repository; a directory of that name there is his and stays.
+
 ## Accepted limits
 
 - Both instances and Dave's other services share the site `davhau.com`. A
@@ -198,7 +207,8 @@ into `agave-import --replace`.
   domain of its own would end that.
 - Let's Encrypt allows 50 certificates a week for `davhau.com`, and every
   published app takes one.
-- No disk quota: the container can fill som's pool, as every space can.
+- No disk quota: the container can fill som's pool, as every space can. Only
+  `/var/lib/pebble-firmware` has one (12 GB).
 
 ## Status
 

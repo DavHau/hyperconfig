@@ -1,0 +1,1885 @@
+From b0735bad168dd98a6249c276d24621c58c67fdbd Mon Sep 17 00:00:00 2001
+From: "infra-space (som)" <infra-space@som.d>
+Date: Sat, 26 Dec 2026 20:02:46 +0700
+Subject: [PATCH 2/4] services/activity: log every beat interval to the phone
+
+The HRV algorithm of the GH3X2X reports up to four intervals per result.
+Apps see only the last one, nothing reaches the phone, and an app cannot
+measure during sleep without taking the worker slot.
+
+Record the intervals of scheduled or requested windows with confidence,
+arrival time, sensor frame count, motion and sleep state, and send them
+through data logging. The driver hands complete results straight to the
+log: the event queue in between drops the oldest of a FIFO drain. Gaps are
+marked, so that the phone never joins intervals across one.
+
+Nothing is measured until the phone writes hrvPreferences or hrvRequest,
+nor off the wrist, on the charger, at low battery or with heart rate
+monitoring switched off. SpO2 has its turn between the windows. Unsent
+intervals have a cap below the data logging quota, so a phone that stays
+away does not cost steps and sleep their space.
+
+QEMU protocol 200 injects intervals into the emulator.
+
+Assisted-by: LLM
+Signed-off-by: infra-space (som) <infra-space@som.d>
+---
+ drivers/hrm/Kconfig                           |   2 +-
+ drivers/hrm/gh3x2x.c                          |   7 +
+ pebble/boards/qemu_emery.conf                 |   1 +
+ pebble/debug/qemu/serial.c                    |  65 +++
+ pebble/debug/qemu/serial.h                    |  10 +
+ .../pebble/services/activity/activity_hrv.h   | 232 +++++++++
+ .../services/activity/workout_service.h       |  10 +
+ .../data_logging/data_logging_service.h       |   2 +
+ .../include/pebble/services/hrm/hrm_manager.h |  35 ++
+ .../pebble/services/hrm/hrm_manager_private.h |   6 +-
+ pebble/services/activity/CMakeLists.txt       |   3 +
+ pebble/services/activity/Kconfig              |   8 +
+ pebble/services/activity/activity.c           |  29 +-
+ pebble/services/activity/activity_hrv.c       | 463 ++++++++++++++++
+ pebble/services/activity/activity_metrics.c   |   7 +-
+ pebble/services/activity/workout_service.c    |   4 +
+ pebble/services/blob_db/settings_blob_db.c    |   4 +
+ pebble/services/hrm/hrm_manager.c             |  29 +-
+ pebble/shell/normal/prefs.c                   |  35 ++
+ pebble/shell/normal/prefs_values.h.inc        |   4 +
+ pebble/shell/sdk/prefs.c                      |   7 +
+ tests/pebble/services/activity/CMakeLists.txt |   9 +
+ .../services/activity/test_activity_hrv.c     | 492 ++++++++++++++++++
+ tests/stubs/default/workout_service.c         |   4 +
+ 24 files changed, 1457 insertions(+), 11 deletions(-)
+ create mode 100644 pebble/include/pebble/services/activity/activity_hrv.h
+ create mode 100644 pebble/services/activity/activity_hrv.c
+ create mode 100644 tests/pebble/services/activity/test_activity_hrv.c
+
+diff --git a/drivers/hrm/Kconfig b/drivers/hrm/Kconfig
+index 609ea4007..5953eb272 100644
+--- a/drivers/hrm/Kconfig
++++ b/drivers/hrm/Kconfig
+@@ -12,7 +12,7 @@ rsource "Kconfig.gh3x2x"
+ 
+ config HRM_HRV
+     bool "HRV (RR interval) support"
+-    depends on HRM_GH3X2X
++    depends on HRM_GH3X2X || HRM_QEMU
+     help
+       Expose heart-rate-variability (RR/inter-beat interval) data from the
+       HRM sensor. Enables the Goodix HRV algorithm and links the nonfree
+diff --git a/drivers/hrm/gh3x2x.c b/drivers/hrm/gh3x2x.c
+index e2b601058..d4d16d09a 100644
+--- a/drivers/hrm/gh3x2x.c
++++ b/drivers/hrm/gh3x2x.c
+@@ -195,6 +195,13 @@ void gh3x2x_spo2_result_report(uint8_t pct, uint8_t confidence, uint8_t valid_le
+ void gh3x2x_hrv_result_report(const int32_t *rri, int32_t confidence, int32_t valid_num) {
+   PBL_LOG_DBG("GH3X2X HRV n=%" PRId32 " (conf=%" PRId32 ", wear=%u)", valid_num, confidence,
+               HRM->state->is_wear);
++  hrm_manager_hrv_report(&(HRMHRVReport){
++    .intervals_ms = rri,
++    .num_intervals = (uint8_t)PBL_CLAMP(valid_num, 0, GH3X2X_HRV_MAX_RRI_PER_RESULT),
++    .off_wrist = !HRM->state->is_wear,
++    .confidence = (uint8_t)PBL_CLAMP(confidence, 0, 100),
++    .frame = *g_pstGh3x2xFrameInfo[GH3X2X_FUNC_OFFSET_HRV]->punFrameCnt,
++  });
+   if (!HRM->state->is_wear) {
+     HRMData hrm_data = {};
+     hrm_data.features = HRMFeature_HRV;
+diff --git a/pebble/boards/qemu_emery.conf b/pebble/boards/qemu_emery.conf
+index 0c5f19cd4..174b147e5 100644
+--- a/pebble/boards/qemu_emery.conf
++++ b/pebble/boards/qemu_emery.conf
+@@ -14,5 +14,6 @@ CONFIG_ORIENTATION_MANAGER=y
+ CONFIG_SERVICE_ACCEL_MANAGER_DEFAULT_SENSITIVITY=85
+ 
+ CONFIG_HRM=y
++CONFIG_HRM_HRV=y
+ 
+ CONFIG_SERVICE_BLUETOOTH_VENDOR_NAME="QEMU"
+diff --git a/pebble/debug/qemu/serial.c b/pebble/debug/qemu/serial.c
+index cdd3a5cfc..e056d33d8 100644
+--- a/pebble/debug/qemu/serial.c
++++ b/pebble/debug/qemu/serial.c
+@@ -21,8 +21,10 @@
+ #endif
+ 
+ #include <pbl/board.h>
++#include <pbl/drivers/hrm.h>
+ #include <pbl/drivers/uart.h>
+ #include <pbl/kernel/assert.h>
++#include <pbl/kernel/malloc.h>
+ #include <pbl/kernel/time.h>
+ #include <pbl/kernel/work.h>
+ #include <pbl/logging/logging.h>
+@@ -305,6 +307,68 @@ static void prv_heart_rate_msg_callback(const uint8_t *data, uint32_t len) {
+ #endif
+ }
+ 
++// -----------------------------------------------------------------------------------------
++// Handle incoming beat intervals (QemuProtocol_HRV), one algorithm result per message
++#ifdef CONFIG_HRM_HRV
++typedef struct {
++  int8_t confidence;
++  uint8_t count;
++  int32_t rr_ms[4];
++} QemuHRVResult;
++
++// On SysWorkq, where the GH3X2X driver reports from
++static void prv_hrv_sys_work_cb(void *data) {
++  QemuHRVResult *result = data;
++  static uint32_t s_frame;
++  const bool off_wrist = result->confidence < 0;
++  const uint8_t confidence = off_wrist ? 0 : (uint8_t)result->confidence;
++  for (uint8_t i = 0; i < result->count; i++) {
++    s_frame += result->rr_ms[i] / 10;
++  }
++  hrm_manager_hrv_report(&(HRMHRVReport){
++    .intervals_ms = result->rr_ms,
++    .num_intervals = result->count,
++    .off_wrist = off_wrist,
++    .confidence = confidence,
++    .frame = s_frame,
++  });
++  if (off_wrist) {
++    hrm_manager_new_data_cb(&(HRMData){.features = HRMFeature_HRV, .off_wrist = true});
++  }
++  for (uint8_t i = 0; i < result->count && !off_wrist; i++) {
++    hrm_manager_new_data_cb(&(HRMData){
++      .features = HRMFeature_HRV,
++      .hrv_ppi_ms = (uint16_t)result->rr_ms[i],
++      .hrv_confidence = confidence,
++    });
++  }
++  pbl_free(result);
++}
++#endif
++
++static void prv_hrv_msg_callback(const uint8_t *data, uint32_t len) {
++  const QemuProtocolHRVHeader *hdr = (const QemuProtocolHRVHeader *)data;
++  if (len < sizeof(*hdr) || (len - sizeof(*hdr)) % sizeof(hdr->rr_ms[0]) != 0 ||
++      (len - sizeof(*hdr)) / sizeof(hdr->rr_ms[0]) > 4) {
++    PBL_LOG_ERR("Invalid packet length");
++    return;
++  }
++#ifdef CONFIG_HRM_HRV
++  if (!hrm_is_enabled(HRM)) {
++    return;
++  }
++  QemuHRVResult *result = pbl_malloc_check(sizeof(*result));
++  *result = (QemuHRVResult){
++    .confidence = hdr->confidence,
++    .count = (len - sizeof(*hdr)) / sizeof(hdr->rr_ms[0])
++  };
++  for (uint8_t i = 0; i < result->count; i++) {
++    result->rr_ms[i] = pbl_be16_to_cpu(hdr->rr_ms[i]);
++  }
++  pbl_sys_work_call(prv_hrv_sys_work_cb, result);
++#endif
++}
++
+ #ifdef CONFIG_AUDIO_SIM_MIC
+ // -----------------------------------------------------------------------------------------
+ // Handle incoming microphone audio (QemuProtocol_MicAudio)
+@@ -337,6 +401,7 @@ static const QemuMessageHandler s_qemu_endpoints[] = {
+ #ifdef CONFIG_AUDIO_SIM_MIC
+   {QemuProtocol_MicAudio, prv_mic_msg_callback},
+ #endif
++  {QemuProtocol_HRV, prv_hrv_msg_callback},
+   // Button messages are handled by QEMU directly
+ };
+ 
+diff --git a/pebble/debug/qemu/serial.h b/pebble/debug/qemu/serial.h
+index 6083466ee..45c40a455 100644
+--- a/pebble/debug/qemu/serial.h
++++ b/pebble/debug/qemu/serial.h
+@@ -57,6 +57,8 @@ typedef enum {
+   QemuProtocol_HeartRate = 13,
+   /** Microphone audio from the host: 16 kHz mono signed 16-bit little-endian PCM. */
+   QemuProtocol_MicAudio = 14,
++  /** Beat intervals, @ref QemuProtocolHRVHeader. Far from the values upstream hands out. */
++  QemuProtocol_HRV = 200,
+ } QemuProtocol;
+ 
+ /** @brief @ref QemuProtocol_Tap payload. */
+@@ -182,6 +184,14 @@ typedef struct PBL_PACKED {
+   int8_t quality;
+ } QemuProtocolHeartRateHeader;
+ 
++/** @brief @ref QemuProtocol_HRV payload. */
++typedef struct PBL_PACKED {
++  /** Algorithm confidence, 0 to 100, or -1 for off wrist. */
++  int8_t confidence;
++  /** Up to 4 intervals in milliseconds, big endian; as many as the length says. */
++  uint16_t rr_ms[];
++} QemuProtocolHRVHeader;
++
+ /**
+  * @brief Initialize the QEMU channel.
+  *
+diff --git a/pebble/include/pebble/services/activity/activity_hrv.h b/pebble/include/pebble/services/activity/activity_hrv.h
+new file mode 100644
+index 000000000..8fb488348
+--- /dev/null
++++ b/pebble/include/pebble/services/activity/activity_hrv.h
+@@ -0,0 +1,232 @@
++/* SPDX-FileCopyrightText: 2026 Core Devices LLC */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <time.h>
++
++#include <pbl/kernel/compiler.h>
++
++#include <applib/accel_service.h>
++#include <pebble/services/hrm/hrm_manager_private.h>
++
++/**
++ * @defgroup services_activity_hrv Heart rate variability log
++ * @ingroup services_activity
++ * @brief Records every beat interval of scheduled or requested windows and logs it to the phone.
++ *
++ * No metric is computed on the watch. The log is off by default. All functions but
++ * activity_hrv_prefs_changed() must be called from SysWorkq.
++ * @{
++ */
++
++/** @brief When windows open by themselves. */
++typedef enum {
++  /** Never; only requested windows run. */
++  ActivityHRVMode_Off = 0,
++  /** Within the time range. */
++  ActivityHRVMode_Range,
++  /** Within the time range, while the sleep algorithm says asleep (it notices late). */
++  ActivityHRVMode_Asleep,
++  /** Number of modes. */
++  ActivityHRVModeCount,
++} ActivityHRVMode;
++
++/** @brief Schedule, as stored in prefs and written by the phone (little endian). */
++typedef struct PBL_PACKED ActivityHRVSettings {
++  /** @ref ActivityHRVMode value. */
++  uint8_t mode;
++  /** First local minute of the day. */
++  uint16_t start_minute;
++  /** Local minute of the day the range ends; before the start it is on the next day. */
++  uint16_t end_minute;
++  /**
++   * Length of a window, in minutes. The sensor stays on throughout, so one window as long as the
++   * range records continuously; the phone cuts it up.
++   */
++  uint16_t window_min;
++  /** Time from one window's start to the next, in minutes. SpO2 measures only in the pauses. */
++  uint16_t period_min;
++  /** Battery percentage below which nothing is measured. */
++  uint8_t min_battery_pct;
++} ActivityHRVSettings;
++
++/** @brief Request for one window now, as written by the phone (little endian). */
++typedef struct PBL_PACKED ActivityHRVRequest {
++  /** UTC time of the request; also tells repeated deliveries apart. */
++  uint32_t requested_utc;
++  /** Length in minutes, 0 to stop a requested window. */
++  uint8_t minutes;
++} ActivityHRVRequest;
++
++/** @brief Initializer for the default @ref ActivityHRVSettings. */
++#define ACTIVITY_HRV_DEFAULT_SETTINGS \
++  {                                   \
++    .mode = ActivityHRVMode_Off,      \
++    .start_minute = 23 * 60,          \
++    .end_minute = 7 * 60,             \
++    .window_min = 5,                  \
++    .period_min = 15,                 \
++    .min_battery_pct = 20,            \
++  }
++
++/** @brief A request older than this when it arrives is ignored, in seconds. */
++#define ACTIVITY_HRV_REQUEST_MAX_AGE_SEC 120
++/** @brief Longest requested window, in minutes. */
++#define ACTIVITY_HRV_REQUEST_MAX_MIN 60
++/** @brief The sensor starts this long before the window counts, in seconds. */
++#define ACTIVITY_HRV_WARM_UP_SEC HRM_SENSOR_SPIN_UP_SEC
++/** @brief Wait after a scheduled window broke off, in seconds. */
++#define ACTIVITY_HRV_RETRY_SEC (5 * 60)
++/** @brief A scheduled window without any interval ends after this time, in seconds. */
++#define ACTIVITY_HRV_NO_SIGNAL_SEC 120
++/** @brief A window ends after this long off the wrist, in seconds. */
++#define ACTIVITY_HRV_OFF_WRIST_SEC 10
++/**
++ * @brief Unsent bytes at which measuring stops.
++ *
++ * Data logging has one quota for all sessions; a phone that stays away must not cost steps and
++ * sleep their share. Holds 45000 intervals: 10 hours at 75 bpm.
++ */
++#define ACTIVITY_HRV_MAX_UNSENT_BYTES (256 * 1024)
++
++/** @brief @ref ActivityHRVRecord version. */
++#define ACTIVITY_HRV_RECORD_VERSION 1
++/** @brief Intervals per record. */
++#define ACTIVITY_HRV_RECORD_INTERVALS 11
++
++/** @brief Record flag: first record of a window, or a record before this one was lost. */
++#define ACTIVITY_HRV_FLAG_DISCONTINUITY 0x01
++/** @brief Record flag: the window was requested, not scheduled. */
++#define ACTIVITY_HRV_FLAG_REQUESTED 0x02
++/** @brief Record flag: last record of the window; the end reason is valid. */
++#define ACTIVITY_HRV_FLAG_LAST 0x04
++
++/** @brief Why a window ended. Values are logged to the phone. */
++typedef enum {
++  /** Not ended. */
++  ActivityHRVEnd_None = 0,
++  /** Ran its full length. */
++  ActivityHRVEnd_Complete,
++  /** Watch taken off, or not worn at the start. */
++  ActivityHRVEnd_OffWrist,
++  /** Battery too low. */
++  ActivityHRVEnd_Battery,
++  /** No interval came. */
++  ActivityHRVEnd_NoSignal,
++  /** Settings changed, or the request was withdrawn or replaced. */
++  ActivityHRVEnd_Stopped,
++  /** Out of the time range. */
++  ActivityHRVEnd_OutOfRange,
++  /** Activity tracking stopped (charger, health switched off, shutdown). */
++  ActivityHRVEnd_TrackingStopped,
++  /** Too much unsent data. */
++  ActivityHRVEnd_StoreFull,
++  /** Heart rate monitoring is switched off. */
++  ActivityHRVEnd_HeartRateOff,
++  /** Awake, in @ref ActivityHRVMode_Asleep. Also at midnight, when the sleep state is reset. */
++  ActivityHRVEnd_Awake,
++} ActivityHRVEnd;
++
++/** @brief Why intervals are missing at a gap marker. Values are logged to the phone. */
++typedef enum {
++  /** The sensor was started again. */
++  ActivityHRVGap_Restart = 1,
++  /** The algorithm reported an interval that is none. */
++  ActivityHRVGap_Implausible,
++  /** The watch was off the wrist for a moment. */
++  ActivityHRVGap_OffWrist,
++} ActivityHRVGap;
++
++/** @brief One interval, or a gap marker. */
++typedef struct PBL_PACKED {
++  /** Interval in milliseconds, 0 for a gap marker. */
++  uint16_t rr_ms;
++  /** Algorithm confidence, 0-100; @ref ActivityHRVGap for a gap marker. */
++  uint8_t confidence;
++  /** Arrival after the record's offset, in 100 ms. The algorithm reports in bursts. */
++  uint8_t arrival_ds;
++} ActivityHRVInterval;
++
++/** @brief Data logging record, tag @c DlsSystemTagHRVIntervals (little endian). */
++typedef struct PBL_PACKED {
++  /** @ref ACTIVITY_HRV_RECORD_VERSION. */
++  uint8_t version;
++  /** ACTIVITY_HRV_FLAG_* flags. */
++  uint8_t flags;
++  /** Record number within the window. */
++  uint16_t seq;
++  /** UTC start of the window, its identity. */
++  uint32_t window_utc;
++  /** Uptime from the window start to the record's first interval, in milliseconds. */
++  uint32_t offset_ms;
++  /** Frame count of the sensor (100 Hz) at the first interval; restarts with the sensor. */
++  uint32_t frame;
++  /** Mean change between accelerometer samples since the last record, summed over axes, in mG. */
++  uint16_t motion_mg;
++  /** @ref ActivitySleepState in the low nibble, @ref ActivityHRVEnd in the high one. */
++  uint8_t state;
++  /** Valid entries in @ref intervals. */
++  uint8_t count;
++  /** Intervals, oldest first. */
++  ActivityHRVInterval intervals[ACTIVITY_HRV_RECORD_INTERVALS];
++} ActivityHRVRecord;
++static_assert(sizeof(ActivityHRVRecord) == 64, "The phone parses this layout");
++
++/**
++ * @brief Check settings from the phone.
++ *
++ * @param settings Settings.
++ * @return true if usable.
++ */
++bool activity_hrv_settings_valid(const ActivityHRVSettings *settings);
++
++/** @brief Start with activity tracking. */
++void activity_hrv_init(void);
++
++/** @brief Stop with activity tracking; ends a running window. */
++void activity_hrv_deinit(void);
++
++/**
++ * @brief Open or end windows. Call every minute, after SpO2 was scheduled.
++ *
++ * @param now_utc Current time.
++ */
++void activity_hrv_update(time_t now_utc);
++
++/**
++ * @brief Check whether a window holds the sensor.
++ *
++ * @return true if so.
++ */
++bool activity_hrv_is_measuring(void);
++
++/**
++ * @brief Take accelerometer samples for the motion measure.
++ *
++ * @param data Samples.
++ * @param num_samples Number of samples.
++ */
++void activity_hrv_handle_accel(const AccelRawData *data, uint32_t num_samples);
++
++/** @brief Re-read the settings. Callable from any task. */
++void activity_hrv_prefs_changed(void);
++
++/**
++ * @brief Handle a request from the phone. Callable from any task.
++ *
++ * @param request Request.
++ */
++void activity_hrv_request(const ActivityHRVRequest *request);
++
++/**
++ * @brief Get the schedule (shell/normal/prefs.c).
++ *
++ * @return Settings.
++ */
++ActivityHRVSettings activity_prefs_get_hrv_settings(void);
++
++/** @} */
+diff --git a/pebble/include/pebble/services/activity/workout_service.h b/pebble/include/pebble/services/activity/workout_service.h
+index ceff016af..5344303a6 100644
+--- a/pebble/include/pebble/services/activity/workout_service.h
++++ b/pebble/include/pebble/services/activity/workout_service.h
+@@ -82,6 +82,16 @@ void workout_service_workout_event_handler(PebbleWorkoutEvent *event);
+  */
+ bool workout_service_is_workout_ongoing(void);
+ 
++/**
++ * @brief Check whether a workout is ongoing, without locking.
++ *
++ * For HRM callbacks: they run with the HRM manager locked, and the workout service calls the HRM
++ * manager with its own mutex held.
++ *
++ * @return true if a workout is ongoing, paused or not.
++ */
++bool workout_service_peek_workout_ongoing(void);
++
+ /**
+  * @brief Check whether a session type can be a workout.
+  *
+diff --git a/pebble/include/pebble/services/data_logging/data_logging_service.h b/pebble/include/pebble/services/data_logging/data_logging_service.h
+index 2a44a274f..3b29f6508 100644
+--- a/pebble/include/pebble/services/data_logging/data_logging_service.h
++++ b/pebble/include/pebble/services/data_logging/data_logging_service.h
+@@ -62,6 +62,8 @@ typedef enum {
+   // Tag 86 is retired; do not reuse.
+   /** Native analytics heartbeat. */
+   DlsSystemTagAnalyticsNativeHeartbeat = 87,
++  /** Beat intervals, see @ref services_activity_hrv. Not from the shared range above. */
++  DlsSystemTagHRVIntervals = 0x485256,
+ } DlsSystemTag;
+ 
+ /**
+diff --git a/pebble/include/pebble/services/hrm/hrm_manager.h b/pebble/include/pebble/services/hrm/hrm_manager.h
+index 95758b542..49ecfdf7d 100644
+--- a/pebble/include/pebble/services/hrm/hrm_manager.h
++++ b/pebble/include/pebble/services/hrm/hrm_manager.h
+@@ -278,6 +278,41 @@ typedef struct {
+ #endif
+ } HRMData;
+ 
++/** @brief One result of the HRV algorithm. */
++typedef struct {
++  /** Peak-to-peak intervals as reported, in milliseconds, oldest first. */
++  const int32_t *intervals_ms;
++  /** Number of intervals; 0 when the sensor was just started. */
++  uint8_t num_intervals;
++  /** The sensor was just started: intervals before and after do not join. */
++  bool restarted;
++  /** The watch is off the wrist. */
++  bool off_wrist;
++  /** Algorithm confidence, 0-100. */
++  uint8_t confidence;
++  /** Frame count of the sensor. */
++  uint32_t frame;
++} HRMHRVReport;
++
++/** @brief Receives every HRV result directly, on SysWorkq. Must not call the HRM manager. */
++typedef void (*HRMHRVSink)(const HRMHRVReport *report);
++
++/**
++ * @brief Set the one receiver of complete HRV results.
++ *
++ * Events carry single intervals through queues that can overflow; this does not.
++ *
++ * @param sink Receiver, NULL for none.
++ */
++void hrm_manager_set_hrv_sink(HRMHRVSink sink);
++
++/**
++ * @brief Report a complete HRV result from the HRM driver, before hrm_manager_new_data_cb().
++ *
++ * @param report Result.
++ */
++void hrm_manager_hrv_report(const HRMHRVReport *report);
++
+ /**
+  * @brief Report new data from the HRM driver.
+  *
+diff --git a/pebble/include/pebble/services/hrm/hrm_manager_private.h b/pebble/include/pebble/services/hrm/hrm_manager_private.h
+index d0348303a..8489ba4a8 100644
+--- a/pebble/include/pebble/services/hrm/hrm_manager_private.h
++++ b/pebble/include/pebble/services/hrm/hrm_manager_private.h
+@@ -98,10 +98,10 @@ typedef struct HRMSubscriberState {
+ /**
+  * @brief Number of events queued for SysWorkq subscribers.
+  *
+- * Updates come at about 1 Hz, with up to 2 events per second: 8 events allow a 4 s stall when
+- * subscribed to both BPM and another feature.
++ * The driver reports from SysWorkq itself, so everything of one FIFO drain (a few seconds of BPM
++ * and one event per beat interval) queues up before the handler runs.
+  */
+-#define NUM_EVENTS_TO_QUEUE (8)
++#define NUM_EVENTS_TO_QUEUE (32)
+ /** @brief Size of the SysWorkq event storage, in bytes. */
+ #define EVENT_STORAGE_SIZE (sizeof(PebbleHRMEvent) * NUM_EVENTS_TO_QUEUE)
+ 
+diff --git a/pebble/services/activity/CMakeLists.txt b/pebble/services/activity/CMakeLists.txt
+index 7e9262c12..7f48de133 100644
+--- a/pebble/services/activity/CMakeLists.txt
++++ b/pebble/services/activity/CMakeLists.txt
+@@ -14,5 +14,8 @@ set(sources
+   kraepelin/activity_algorithm_kraepelin.c
+   workout_service.c
+ )
++if(CONFIG_SERVICE_ACTIVITY_HRV)
++  list(APPEND sources activity_hrv.c)
++endif()
+ pbl_library()
+ pbl_library_sources(${sources})
+diff --git a/pebble/services/activity/Kconfig b/pebble/services/activity/Kconfig
+index 645d13254..21dc17993 100644
+--- a/pebble/services/activity/Kconfig
++++ b/pebble/services/activity/Kconfig
+@@ -53,6 +53,14 @@ config SERVICE_ACTIVITY_NOT_WORN_MAX_LOW_VMC_RUN_M
+       A run of possibly not-worn minutes at least this long means the watch
+       was not worn. Stillness during deep sleep must not reach it.
+ 
++config SERVICE_ACTIVITY_HRV
++    bool "Heart rate variability log"
++    default y
++    depends on HRM_HRV
++    help
++      Log every beat interval of scheduled or requested windows to the
++      phone. Measures nothing until the phone sets a schedule or asks.
++
+ module = SERVICE_ACTIVITY
+ module-str = Activity
+ source "subsys/logging/Kconfig.template.log_level"
+diff --git a/pebble/services/activity/activity.c b/pebble/services/activity/activity.c
+index f1959c76c..2f71f32fa 100644
+--- a/pebble/services/activity/activity.c
++++ b/pebble/services/activity/activity.c
+@@ -25,9 +25,11 @@
+ #include <pebble/services/activity/activity.h>
+ #include <pebble/services/activity/activity_algorithm.h>
+ #include <pebble/services/activity/activity_calculators.h>
++#include <pebble/services/activity/activity_hrv.h>
+ #include <pebble/services/activity/activity_insights.h>
+ #include <pebble/services/activity/activity_private.h>
+ #include <pebble/services/activity/health_permission.h>
++#include <pebble/services/activity/workout_service.h>
+ #include <pebble/services/alarms/alarm.h>
+ #include <pebble/services/battery/battery_charger.h>
+ #include <pebble/services/blob_db/health_db.h>
+@@ -202,9 +204,18 @@ PBL_T_STATIC void prv_hrm_subscription_cb(PebbleHRMEvent *hrm_event, void *conte
+       // Update the heart rate metrics
+       activity_metrics_prv_add_median_hr_sample(hrm_event, now_utc, now_uptime_ts);
+ 
++      bool log_sample = true;
++#ifdef CONFIG_SERVICE_ACTIVITY_HRV
++      // An HRV window reports heart rate every second for minutes. The minute median above keeps
++      // it; the per-sample log would fill the data logging store.
++      log_sample = s_activity_state.hr.currently_sampling || !activity_hrv_is_measuring() ||
++                   workout_service_peek_workout_ongoing();
++#endif
+       // Log it to the mobile
+-      protobuf_log_hr_add_sample(s_activity_state.hr.log_session, now_utc, hrm_event->bpm.bpm,
+-                                 hrm_event->bpm.confidence, hrm_event->bpm.off_wrist);
++      if (log_sample) {
++        protobuf_log_hr_add_sample(s_activity_state.hr.log_session, now_utc, hrm_event->bpm.bpm,
++                                   hrm_event->bpm.confidence, hrm_event->bpm.off_wrist);
++      }
+     }
+ 
+     if (valid_hr_reading || hrm_event->bpm.off_wrist) {
+@@ -702,6 +713,10 @@ static void PBL_NOINLINE prv_process_minute_data_tail(time_t utc_sec) {
+ 
+     // Update the SpO2 sampling period if necessary
+     prv_spo2_subscription_update(time_get_uptime_seconds());
++
++#ifdef CONFIG_SERVICE_ACTIVITY_HRV
++    activity_hrv_update(utc_sec);
++#endif
+   }
+   pbl_mutex_unlock(&s_activity_state.mutex);
+ 
+@@ -913,6 +928,9 @@ static void prv_accel_cb(AccelRawData *data, uint32_t num_samples, uint64_t time
+   if (vibes_get_vibe_strength() != VIBE_STRENGTH_OFF) {
+     memset(data, 0, num_samples * sizeof(AccelRawData));
+   }
++#ifdef CONFIG_SERVICE_ACTIVITY_HRV
++  activity_hrv_handle_accel(data, num_samples);
++#endif
+   // Have the algorithm process the samples from SysWorkq
+   activity_algorithm_handle_accel(data, num_samples, timestamp);
+ 
+@@ -1022,6 +1040,9 @@ static void prv_start_tracking_cb(void *context) {
+       // session if an hrm is present
+       prv_heart_rate_init();
+       prv_spo2_init();
++#ifdef CONFIG_SERVICE_ACTIVITY_HRV
++      activity_hrv_init();
++#endif
+     }
+ 
+     // Set the user data
+@@ -1062,6 +1083,10 @@ static void prv_stop_tracking_cb(void *context) {
+     s_activity_state.accel_session = nullptr;
+   }
+ 
++#ifdef CONFIG_SERVICE_ACTIVITY_HRV
++  activity_hrv_deinit();
++#endif
++
+   // Close down heart rate support
+   prv_heart_rate_deinit();
+   prv_spo2_deinit();
+diff --git a/pebble/services/activity/activity_hrv.c b/pebble/services/activity/activity_hrv.c
+new file mode 100644
+index 000000000..eb824090d
+--- /dev/null
++++ b/pebble/services/activity/activity_hrv.c
+@@ -0,0 +1,463 @@
++/* SPDX-FileCopyrightText: 2026 Core Devices LLC */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include <pbl/kernel/assert.h>
++#include <pbl/kernel/time.h>
++#include <pbl/kernel/work.h>
++#include <pbl/logging/logging.h>
++#include <pbl/util/math.h>
++#include <pbl/util/testing.h>
++#include <pbl/util/units.h>
++#include <pbl/util/uuid.h>
++
++#include <pebble/services/activity/activity.h>
++#include <pebble/services/activity/activity_hrv.h>
++#include <pebble/services/activity/activity_private.h>
++#include <pebble/services/battery/battery_state.h>
++#include <pebble/services/data_logging/data_logging_service.h>
++#include <pebble/services/data_logging/dls_list.h>
++#include <pebble/services/data_logging/dls_private.h>
++#include <pebble/services/hrm/hrm_manager_private.h>
++#include <pebble/services/time.h>
++
++PBL_LOG_MODULE_DECLARE(service_activity, CONFIG_SERVICE_ACTIVITY_LOG_LEVEL);
++
++// Steps in the last minute above which no scheduled window opens
++#define MAX_STEPS_PER_MIN 10
++#define MAX_ARRIVAL_DS    UINT8_MAX
++
++typedef struct {
++  bool started;
++  HRMSessionRef hrm_session;
++  DataLoggingSession *dls_session;
++
++  ActivityHRVSettings settings;
++
++  bool open;
++  bool requested;
++  uint32_t window_utc;
++  uint64_t start_ms;
++  uint32_t length_ms;
++  uint16_t seq;
++  uint32_t num_intervals;
++  // First off-wrist report in a row, 0 if worn
++  uint64_t off_wrist_since_ms;
++  // The sensor started again since the last result
++  bool restarted;
++  bool last_was_gap;
++  uint32_t last_frame;
++
++  // Uptime from which the next scheduled window may open
++  uint64_t next_scheduled_ms;
++
++  // Requested window waiting for SpO2 to finish; 0 minutes for none
++  uint8_t pending_minutes;
++
++  ActivityHRVRecord record;
++  bool discontinuity;
++
++  AccelRawData last_accel;
++  bool have_accel;
++  uint32_t motion_sum;
++  uint32_t motion_samples;
++} HRVState;
++
++// Only touched from SysWorkq
++static HRVState s_hrv;
++
++// Only touched where settings arrive
++static uint32_t s_last_request_utc;
++
++bool activity_hrv_settings_valid(const ActivityHRVSettings *s) {
++  return s->mode < ActivityHRVModeCount && s->start_minute < PBL_MIN_PER_DAY &&
++         s->end_minute < PBL_MIN_PER_DAY && s->window_min >= 1 &&
++         s->window_min <= PBL_MIN_PER_DAY && s->period_min >= s->window_min &&
++         s->period_min <= PBL_MIN_PER_DAY && s->min_battery_pct <= 100;
++}
++
++static void prv_set_sampling(bool on) {
++  // Without features the manager ignores the session. BPM comes with the green path anyway; asking
++  // for it counts the session as served and brings the wear state.
++  sys_hrm_manager_set_features(s_hrv.hrm_session,
++                               on ? (HRMFeature_BPM | HRMFeature_HRV) : (HRMFeature)0);
++  sys_hrm_manager_set_update_interval(
++      s_hrv.hrm_session,
++      on ? ACTIVITY_HRM_SUBSCRIPTION_ON_PERIOD_SEC : ACTIVITY_HRM_SUBSCRIPTION_OFF_PERIOD_SEC, 0);
++}
++
++static DataLoggingSession *prv_dls_session(void) {
++  if (!s_hrv.dls_session) {
++    // Created with the first window: a watch that never measures keeps the slot free
++    s_hrv.dls_session = dls_create(DlsSystemTagHRVIntervals, DATA_LOGGING_BYTE_ARRAY,
++                                   sizeof(ActivityHRVRecord), true, false, &(Uuid)UUID_SYSTEM);
++  }
++  return s_hrv.dls_session;
++}
++
++static bool prv_add_unsent_cb(DataLoggingSession *session, void *data) {
++  if (session->tag == DlsSystemTagHRVIntervals) {
++    *(uint32_t *)data += session->storage.num_bytes;
++  }
++  return true;
++}
++
++// Sessions from before a reboot count too
++static bool prv_store_full(void) {
++  uint32_t unsent = 0;
++  dls_list_for_each_session(prv_add_unsent_cb, &unsent);
++  return unsent >= ACTIVITY_HRV_MAX_UNSENT_BYTES;
++}
++
++static void prv_log_record(uint8_t extra_flags, ActivityHRVEnd end) {
++  ActivityHRVRecord *r = &s_hrv.record;
++  if (r->count == 0) {
++    r->offset_ms = (uint32_t)(pbl_uptime_ms() - s_hrv.start_ms);
++  }
++  r->version = ACTIVITY_HRV_RECORD_VERSION;
++  r->flags = extra_flags | (s_hrv.requested ? ACTIVITY_HRV_FLAG_REQUESTED : 0) |
++             (s_hrv.discontinuity ? ACTIVITY_HRV_FLAG_DISCONTINUITY : 0);
++  r->seq = s_hrv.seq++;
++  r->window_utc = s_hrv.window_utc;
++  r->motion_mg = s_hrv.motion_samples
++                     ? (uint16_t)PBL_MIN(s_hrv.motion_sum / s_hrv.motion_samples, UINT16_MAX)
++                     : 0;
++  const ActivityState *activity = activity_private_state();
++  const uint8_t sleep = activity ? (uint8_t)activity->sleep_data.cur_state : 0;
++  r->state = (uint8_t)((sleep & 0x0f) | (end << 4));
++
++  DataLoggingSession *session = prv_dls_session();
++  const bool logged = session && dls_log(session, r, 1) == DATA_LOGGING_SUCCESS;
++  if (!logged) {
++    PBL_LOG_WRN("HRV record %" PRIu16 " lost", r->seq);
++  }
++  memset(r, 0, sizeof(*r));
++  // The phone must not join intervals across a lost record
++  s_hrv.discontinuity = !logged;
++  s_hrv.motion_sum = 0;
++  s_hrv.motion_samples = 0;
++}
++
++static void prv_end_window(ActivityHRVEnd end) {
++  if (!s_hrv.open) {
++    return;
++  }
++  prv_set_sampling(false);
++  prv_log_record(ACTIVITY_HRV_FLAG_LAST, end);
++  s_hrv.open = false;
++  if (!s_hrv.requested && end != ActivityHRVEnd_Complete && end != ActivityHRVEnd_OutOfRange) {
++    // Broken off: a window can be the whole night, so do not wait for the next period
++    s_hrv.next_scheduled_ms = pbl_uptime_ms() + ACTIVITY_HRV_RETRY_SEC * PBL_MSEC_PER_SEC;
++  }
++  PBL_LOG_INFO("HRV window ended: %d, %" PRIu32 " intervals", (int)end, s_hrv.num_intervals);
++  if (s_hrv.requested) {
++    // Someone is waiting for it
++    dls_send_all_sessions();
++  }
++}
++
++static void prv_open_window(uint32_t minutes, bool requested, time_t now_utc) {
++  s_hrv.open = true;
++  s_hrv.requested = requested;
++  // The start is the window's identity
++  s_hrv.window_utc = (uint32_t)now_utc + ((uint32_t)now_utc == s_hrv.window_utc ? 1 : 0);
++  s_hrv.start_ms = pbl_uptime_ms();
++  s_hrv.length_ms = (minutes * PBL_SEC_PER_MIN + ACTIVITY_HRV_WARM_UP_SEC) * PBL_MSEC_PER_SEC;
++  s_hrv.seq = 0;
++  s_hrv.num_intervals = 0;
++  s_hrv.off_wrist_since_ms = 0;
++  s_hrv.restarted = false;
++  s_hrv.last_was_gap = false;
++  s_hrv.last_frame = 0;
++  s_hrv.discontinuity = true;
++  s_hrv.have_accel = false;
++  s_hrv.motion_sum = 0;
++  s_hrv.motion_samples = 0;
++  memset(&s_hrv.record, 0, sizeof(s_hrv.record));
++  // Not with the first record: that comes from the driver, and this can wait for the phone
++  prv_dls_session();
++  PBL_LOG_INFO("HRV window: %" PRIu32 " min%s", minutes, requested ? ", requested" : "");
++}
++
++// What forbids measuring now, for scheduled and requested windows alike
++static ActivityHRVEnd prv_blocked(const ActivityHRVSettings *settings, time_t now_utc) {
++  if (!activity_prefs_heart_rate_is_enabled()) {
++    return ActivityHRVEnd_HeartRateOff;
++  }
++  const BatteryChargeState battery = battery_get_charge_state();
++  if (battery.is_plugged || battery.charge_percent < settings->min_battery_pct) {
++    return ActivityHRVEnd_Battery;
++  }
++  if (prv_store_full()) {
++    return ActivityHRVEnd_StoreFull;
++  }
++  // While a window runs its own reports tell, see prv_hrm_cb()
++  if (!s_hrv.open && activity_metrics_prv_is_hrm_offwrist(now_utc)) {
++    const uint8_t z_axis = activity_private_state()->last_orientation >> 4;
++    // Like the heart rate schedule: an old off-wrist report counts only if the watch lies flat
++    if (z_axis == 0 || z_axis == 8) {
++      return ActivityHRVEnd_OffWrist;
++    }
++  }
++  return ActivityHRVEnd_None;
++}
++
++// What keeps scheduled windows from running
++static ActivityHRVEnd prv_off_schedule(const ActivityHRVSettings *settings, time_t now_utc) {
++  if (settings->mode == ActivityHRVMode_Off) {
++    return ActivityHRVEnd_OutOfRange;
++  }
++  const int minute = time_util_get_minute_of_day(now_utc);
++  const int start = settings->start_minute;
++  const int end = settings->end_minute;
++  // Equal ends: all day
++  const bool in_range = (start < end)   ? (minute >= start && minute < end)
++                        : (start > end) ? (minute >= start || minute < end)
++                                        : true;
++  if (!in_range) {
++    return ActivityHRVEnd_OutOfRange;
++  }
++  if (settings->mode == ActivityHRVMode_Asleep) {
++    const ActivityScalarStore sleep = activity_private_state()->sleep_data.cur_state;
++    if (sleep != ActivitySleepStateRestfulSleep && sleep != ActivitySleepStateLightSleep) {
++      return ActivityHRVEnd_Awake;
++    }
++  }
++  return ActivityHRVEnd_None;
++}
++
++static void prv_add(uint16_t rr_ms, uint8_t confidence, uint32_t frame, uint64_t now_ms) {
++  ActivityHRVRecord *r = &s_hrv.record;
++  const uint32_t offset_ms = (uint32_t)(now_ms - s_hrv.start_ms);
++  if (r->count > 0 && (offset_ms - r->offset_ms) / 100 > MAX_ARRIVAL_DS) {
++    prv_log_record(0, ActivityHRVEnd_None);
++  }
++  if (r->count == 0) {
++    r->offset_ms = offset_ms;
++    r->frame = frame;
++  }
++  r->intervals[r->count++] = (ActivityHRVInterval){
++    .rr_ms = rr_ms,
++    .confidence = confidence,
++    .arrival_ds = (uint8_t)((offset_ms - r->offset_ms) / 100),
++  };
++  s_hrv.last_was_gap = (rr_ms == 0);
++  if (r->count == ACTIVITY_HRV_RECORD_INTERVALS) {
++    prv_log_record(0, ActivityHRVEnd_None);
++  }
++}
++
++static void prv_add_gap(ActivityHRVGap gap, uint32_t frame, uint64_t now_ms) {
++  // One marker per gap, and none before the first interval
++  if (s_hrv.num_intervals > 0 && !s_hrv.last_was_gap) {
++    prv_add(0, gap, frame, now_ms);
++  }
++}
++
++// Returns false if the window ended
++static bool prv_check_worn(bool off_wrist, uint32_t frame, uint64_t now_ms) {
++  if (!off_wrist) {
++    s_hrv.off_wrist_since_ms = 0;
++    return true;
++  }
++  if (s_hrv.off_wrist_since_ms == 0) {
++    s_hrv.off_wrist_since_ms = now_ms;
++    prv_add_gap(ActivityHRVGap_OffWrist, frame, now_ms);
++  } else if (now_ms - s_hrv.off_wrist_since_ms >= ACTIVITY_HRV_OFF_WRIST_SEC * PBL_MSEC_PER_SEC) {
++    prv_end_window(ActivityHRVEnd_OffWrist);
++    return false;
++  }
++  return true;
++}
++
++// Called straight from the driver, or with the HRM manager locked for a restart
++PBL_T_STATIC void prv_hrv_sink(const HRMHRVReport *report) {
++  if (!s_hrv.open) {
++    return;
++  }
++  if (report->restarted) {
++    s_hrv.restarted = true;
++    return;
++  }
++  const uint64_t now_ms = pbl_uptime_ms();
++  // The sensor's own recovery restarts it without the HRM manager
++  if (s_hrv.restarted || report->frame < s_hrv.last_frame) {
++    s_hrv.restarted = false;
++    prv_add_gap(ActivityHRVGap_Restart, report->frame, now_ms);
++  }
++  s_hrv.last_frame = report->frame;
++  // Ending a window calls the HRM manager, which the driver does not hold here
++  if (!prv_check_worn(report->off_wrist, report->frame, now_ms) || report->off_wrist) {
++    return;
++  }
++  for (uint8_t i = 0; i < report->num_intervals; i++) {
++    const int32_t rr_ms = report->intervals_ms[i];
++    if (rr_ms <= 0 || rr_ms > UINT16_MAX) {
++      prv_add_gap(ActivityHRVGap_Implausible, report->frame, now_ms);
++      continue;
++    }
++    s_hrv.num_intervals++;
++    prv_add((uint16_t)rr_ms, report->confidence, report->frame, now_ms);
++  }
++  if (now_ms - s_hrv.start_ms >= s_hrv.length_ms) {
++    prv_end_window(ActivityHRVEnd_Complete);
++  }
++}
++
++// Intervals come through the sink; the subscription keeps the sensor on and brings the wear state
++PBL_T_STATIC void prv_hrv_hrm_cb(PebbleHRMEvent *event, void *context) {
++  if (s_hrv.open && event->event_type == HRMEvent_BPM) {
++    (void)prv_check_worn(event->bpm.off_wrist, 0, pbl_uptime_ms());
++  }
++}
++
++static void prv_start_or_refuse(uint32_t minutes, bool requested, ActivityHRVEnd blocked,
++                                time_t now_utc) {
++  prv_open_window(minutes, requested, now_utc);
++  if (blocked != ActivityHRVEnd_None) {
++    // An empty window tells the phone why
++    prv_end_window(blocked);
++    return;
++  }
++  prv_set_sampling(true);
++}
++
++void activity_hrv_update(time_t now_utc) {
++  if (!s_hrv.started) {
++    return;
++  }
++  const uint64_t now_ms = pbl_uptime_ms();
++  const ActivityState *activity = activity_private_state();
++  const ActivityHRVEnd blocked = prv_blocked(&s_hrv.settings, now_utc);
++  const ActivityHRVEnd off_schedule = prv_off_schedule(&s_hrv.settings, now_utc);
++
++  if (s_hrv.open) {
++    const uint64_t elapsed_ms = now_ms - s_hrv.start_ms;
++    if (blocked != ActivityHRVEnd_None) {
++      prv_end_window(blocked);
++    } else if (elapsed_ms >= s_hrv.length_ms) {
++      prv_end_window(ActivityHRVEnd_Complete);
++    } else if (!s_hrv.requested && off_schedule != ActivityHRVEnd_None) {
++      prv_end_window(off_schedule);
++    } else if (!s_hrv.requested && s_hrv.num_intervals == 0 &&
++               elapsed_ms >= ACTIVITY_HRV_NO_SIGNAL_SEC * PBL_MSEC_PER_SEC) {
++      prv_end_window(ActivityHRVEnd_NoSignal);
++    }
++  }
++
++  // The other optical path; it is done within a minute
++  if (activity->spo2.currently_sampling) {
++    return;
++  }
++
++  if (s_hrv.pending_minutes > 0) {
++    const uint8_t minutes = s_hrv.pending_minutes;
++    s_hrv.pending_minutes = 0;
++    prv_end_window(ActivityHRVEnd_Stopped);
++    prv_start_or_refuse(minutes, true, blocked, now_utc);
++    return;
++  }
++
++  // Half a minute of slack: the calls come once a minute, not exactly
++  if (s_hrv.open || blocked != ActivityHRVEnd_None || off_schedule != ActivityHRVEnd_None ||
++      activity->last_minute_steps > MAX_STEPS_PER_MIN ||
++      now_ms + 30 * PBL_MSEC_PER_SEC < s_hrv.next_scheduled_ms) {
++    return;
++  }
++  s_hrv.next_scheduled_ms =
++      now_ms + (uint64_t)s_hrv.settings.period_min * PBL_SEC_PER_MIN * PBL_MSEC_PER_SEC;
++  prv_start_or_refuse(s_hrv.settings.window_min, false, ActivityHRVEnd_None, now_utc);
++}
++
++bool activity_hrv_is_measuring(void) {
++  return s_hrv.open;
++}
++
++void activity_hrv_handle_accel(const AccelRawData *data, uint32_t num_samples) {
++  if (!s_hrv.open) {
++    return;
++  }
++  for (uint32_t i = 0; i < num_samples; i++) {
++    if (s_hrv.have_accel) {
++      s_hrv.motion_sum += abs(data[i].x - s_hrv.last_accel.x) +
++                          abs(data[i].y - s_hrv.last_accel.y) + abs(data[i].z - s_hrv.last_accel.z);
++      s_hrv.motion_samples++;
++    }
++    s_hrv.last_accel = data[i];
++    s_hrv.have_accel = true;
++  }
++}
++
++static void prv_prefs_changed_sys_work_cb(void *unused) {
++  if (!s_hrv.started) {
++    return;
++  }
++  // The phone may write the same value again
++  const ActivityHRVSettings settings = activity_prefs_get_hrv_settings();
++  if (memcmp(&settings, &s_hrv.settings, sizeof(settings)) == 0) {
++    return;
++  }
++  s_hrv.settings = settings;
++  // A requested window has its own length
++  if (s_hrv.open && !s_hrv.requested) {
++    prv_end_window(ActivityHRVEnd_Stopped);
++  }
++  s_hrv.next_scheduled_ms = 0;
++}
++
++void activity_hrv_prefs_changed(void) {
++  pbl_sys_work_call(prv_prefs_changed_sys_work_cb, nullptr);
++}
++
++static void prv_request_sys_work_cb(void *data) {
++  const uint32_t packed = (uint32_t)(uintptr_t)data;
++  if (!s_hrv.started) {
++    return;
++  }
++  if (packed == 0) {
++    s_hrv.pending_minutes = 0;
++    if (s_hrv.open && s_hrv.requested) {
++      prv_end_window(ActivityHRVEnd_Stopped);
++    }
++    return;
++  }
++  s_hrv.pending_minutes = (uint8_t)PBL_MIN(packed, ACTIVITY_HRV_REQUEST_MAX_MIN);
++  activity_hrv_update(pbl_realtime());
++}
++
++void activity_hrv_request(const ActivityHRVRequest *request) {
++  // The value is a stored setting: the phone may deliver it again, or late
++  const int64_t age = (int64_t)pbl_realtime() - request->requested_utc;
++  if (request->requested_utc == s_last_request_utc ||
++      llabs(age) > ACTIVITY_HRV_REQUEST_MAX_AGE_SEC) {
++    PBL_LOG_DBG("HRV request ignored, age %d s", (int)age);
++    return;
++  }
++  s_last_request_utc = request->requested_utc;
++  pbl_sys_work_call(prv_request_sys_work_cb, (void *)(uintptr_t)request->minutes);
++}
++
++void activity_hrv_init(void) {
++  s_hrv.hrm_session = hrm_manager_subscribe_with_callback(
++      INSTALL_ID_INVALID, ACTIVITY_HRM_SUBSCRIPTION_OFF_PERIOD_SEC, 0, (HRMFeature)0, false,
++      prv_hrv_hrm_cb, nullptr);
++  PBL_ASSERTN(s_hrv.hrm_session != HRM_INVALID_SESSION_REF);
++  hrm_manager_set_hrv_sink(prv_hrv_sink);
++  s_hrv.settings = activity_prefs_get_hrv_settings();
++  s_hrv.next_scheduled_ms = 0;
++  s_hrv.pending_minutes = 0;
++  s_hrv.started = true;
++}
++
++void activity_hrv_deinit(void) {
++  if (!s_hrv.started) {
++    return;
++  }
++  prv_end_window(ActivityHRVEnd_TrackingStopped);
++  s_hrv.started = false;
++  hrm_manager_set_hrv_sink(nullptr);
++  sys_hrm_manager_unsubscribe(s_hrv.hrm_session);
++  s_hrv.hrm_session = HRM_INVALID_SESSION_REF;
++}
+diff --git a/pebble/services/activity/activity_metrics.c b/pebble/services/activity/activity_metrics.c
+index 57f1835e6..10f4e6eec 100644
+--- a/pebble/services/activity/activity_metrics.c
++++ b/pebble/services/activity/activity_metrics.c
+@@ -630,10 +630,9 @@ void activity_metrics_prv_add_median_hr_sample(PebbleHRMEvent *hrm_event, time_t
+   pbl_mutex_lock(&state->mutex, PBL_FOREVER);
+   {
+     // Update stats used for computing the average
+-    if (hrm_event->bpm.bpm > 0) {
+-      // This should get reset about once a minute, so X minutes worth of samples means something
+-      // is terribly wrong.
+-      PBL_ASSERT(state->hr.num_samples <= ACTIVITY_MAX_HR_SAMPLES, "Too many samples");
++    // This should get reset about once a minute. Beyond that, a sensor that reports too fast must
++    // not reboot the watch: the median has plenty.
++    if (hrm_event->bpm.bpm > 0 && state->hr.num_samples < ACTIVITY_MAX_HR_SAMPLES) {
+       state->hr.samples[state->hr.num_samples] = hrm_event->bpm.bpm;
+       state->hr.weights[state->hr.num_samples] = prv_get_hr_confidence_weight(hrm_event->bpm);
+       if (hrm_event->bpm.confidence >= HRM_CONFIDENCE_HIGH) {
+diff --git a/pebble/services/activity/workout_service.c b/pebble/services/activity/workout_service.c
+index 8275dc793..6c7ff1644 100644
+--- a/pebble/services/activity/workout_service.c
++++ b/pebble/services/activity/workout_service.c
+@@ -625,6 +625,10 @@ bool workout_service_stop_workout(void) {
+ }
+ 
+ // ---------------------------------------------------------------------------------------
++bool workout_service_peek_workout_ongoing(void) {
++  return __atomic_load_n(&s_workout_data.current_workout, __ATOMIC_RELAXED) != nullptr;
++}
++
+ bool workout_service_is_workout_ongoing(void) {
+   prv_lock();
+   bool rv = (s_workout_data.current_workout != nullptr);
+diff --git a/pebble/services/blob_db/settings_blob_db.c b/pebble/services/blob_db/settings_blob_db.c
+index 28a25f706..85688236c 100644
+--- a/pebble/services/blob_db/settings_blob_db.c
++++ b/pebble/services/blob_db/settings_blob_db.c
+@@ -126,6 +126,10 @@ static const char *s_syncable_settings[] = {
+   "hrmPreferences",
+   "heartRatePreferences",
+   "spo2Preferences",
++#ifdef CONFIG_SERVICE_ACTIVITY_HRV
++  "hrvPreferences",
++  "hrvRequest",
++#endif
+ 
+   // Menu wrap around preferences
+   "menuScrollWrapAround",
+diff --git a/pebble/services/hrm/hrm_manager.c b/pebble/services/hrm/hrm_manager.c
+index 7217a20e4..fa2d43259 100644
+--- a/pebble/services/hrm/hrm_manager.c
++++ b/pebble/services/hrm/hrm_manager.c
+@@ -50,6 +50,7 @@ PBL_LOG_MODULE_DEFINE(service_hrm, CONFIG_SERVICE_HRM_LOG_LEVEL);
+ #endif
+ 
+ static struct HRMManagerState s_manager_state;
++static HRMHRVSink s_hrv_sink;
+ 
+ // Forward declarations
+ static void prv_update_enable_timer_cb(struct pbl_work *work);
+@@ -319,6 +320,8 @@ static bool prv_sensor_enable(HRMFeature features, bool low_latency) {
+     return false;
+   }
+ 
++  hrm_manager_hrv_report(&(HRMHRVReport){.restarted = true});
++
+   // Success - reset failure counter and track what we're sampling
+   s_manager_state.enable_failure_count = 0;
+   s_manager_state.active_features = features;
+@@ -683,6 +686,30 @@ PBL_T_STATIC void prv_charger_event_cb(PebbleEvent *e, void *context) {
+   pbl_sys_work_call(prv_update_hrm_enable_system_cb, nullptr);
+ }
+ 
++void hrm_manager_set_hrv_sink(HRMHRVSink sink) {
++  s_hrv_sink = sink;
++}
++
++void hrm_manager_hrv_report(const HRMHRVReport *report) {
++  const HRMHRVSink sink = s_hrv_sink;
++  if (sink) {
++    sink(report);
++  }
++}
++
++#ifdef CONFIG_HRM_HRV
++// The background log alone must not wake KernelMain on every beat
++static bool prv_process_wants_hrv(void) {
++  HRMSubscriberState *state = (HRMSubscriberState *)s_manager_state.subscribers;
++  for (; state != nullptr; state = (HRMSubscriberState *)state->list_node.next) {
++    if (!state->callback_handler && (state->features & HRMFeature_HRV)) {
++      return true;
++    }
++  }
++  return false;
++}
++#endif
++
+ // Accept new data from the HR device driver.
+ void hrm_manager_new_data_cb(const HRMData *data) {
+   bool update = false;
+@@ -705,7 +732,7 @@ void hrm_manager_new_data_cb(const HRMData *data) {
+   }
+ 
+ #ifdef CONFIG_HRM_HRV
+-  if (data->features & HRMFeature_HRV) {
++  if ((data->features & HRMFeature_HRV) && prv_process_wants_hrv()) {
+     // Broadcast HRV updates as a health service event so apps subscribed through health_service
+     // receive them without needing to consume raw HRM events.
+     PebbleEvent health_event = {
+diff --git a/pebble/shell/normal/prefs.c b/pebble/shell/normal/prefs.c
+index 4b4352a40..c2d70bfae 100644
+--- a/pebble/shell/normal/prefs.c
++++ b/pebble/shell/normal/prefs.c
+@@ -46,6 +46,7 @@
+ #include <kernel/event_loop.h>
+ #include <kernel/events.h>
+ #include <pebble/services/activity/activity.h>
++#include <pebble/services/activity/activity_hrv.h>
+ #include <pebble/services/activity/activity_insights.h>
+ #include <pebble/services/stationary.h>
+ #include <pebble/services/timeline/peek.h>
+@@ -320,6 +321,14 @@ static_assert(sizeof(ActivitySpO2Settings) == 3,
+               "the 1 byte interval-only record!");
+ #endif
+ 
++#ifdef CONFIG_SERVICE_ACTIVITY_HRV
++#define PREF_KEY_ACTIVITY_HRV_PREFERENCES "hrvPreferences"
++static ActivityHRVSettings s_activity_hrv_preferences = ACTIVITY_HRV_DEFAULT_SETTINGS;
++
++#define PREF_KEY_ACTIVITY_HRV_REQUEST "hrvRequest"
++static ActivityHRVRequest s_activity_hrv_request = {};
++#endif
++
+ #define PREF_KEY_ACTIVITY_HEART_RATE_PREFERENCES "heartRatePreferences"
+ static HeartRatePreferences s_activity_hr_preferences = ACTIVITY_HEART_RATE_DEFAULT_PREFERENCES;
+ 
+@@ -883,6 +892,22 @@ static bool prv_set_s_activity_spo2_preferences(ActivitySpO2Settings *new_settin
+   return true;
+ }
+ 
++#ifdef CONFIG_SERVICE_ACTIVITY_HRV
++static bool prv_set_s_activity_hrv_preferences(ActivityHRVSettings *new_settings) {
++  const bool valid = activity_hrv_settings_valid(new_settings);
++  s_activity_hrv_preferences =
++      valid ? *new_settings : (ActivityHRVSettings)ACTIVITY_HRV_DEFAULT_SETTINGS;
++  activity_hrv_prefs_changed();
++  return valid;
++}
++
++static bool prv_set_s_activity_hrv_request(ActivityHRVRequest *request) {
++  s_activity_hrv_request = *request;
++  activity_hrv_request(request);
++  return true;
++}
++#endif
++
+ static uint8_t prv_set_s_timeline_settings_opened(uint8_t *version) {
+   s_timeline_settings_opened = *version;
+   return true;
+@@ -2349,6 +2374,16 @@ void activity_prefs_set_hrm_activity_tracking_enabled(bool enabled) {
+   }
+ }
+ 
++#ifdef CONFIG_SERVICE_ACTIVITY_HRV
++ActivityHRVSettings activity_prefs_get_hrv_settings(void) {
++  const ActivityHRVSettings settings = s_activity_hrv_preferences;
++  // The boot load bypasses the setter
++  return activity_hrv_settings_valid(&settings)
++             ? settings
++             : (ActivityHRVSettings)ACTIVITY_HRV_DEFAULT_SETTINGS;
++}
++#endif
++
+ bool activity_prefs_spo2_is_enabled(void) {
+   return s_activity_spo2_preferences.enabled;
+ }
+diff --git a/pebble/shell/normal/prefs_values.h.inc b/pebble/shell/normal/prefs_values.h.inc
+index 8d431adf7..4443c3363 100644
+--- a/pebble/shell/normal/prefs_values.h.inc
++++ b/pebble/shell/normal/prefs_values.h.inc
+@@ -59,6 +59,10 @@
+   PREFS_MACRO(PREF_KEY_ACTIVITY_HRM_PREFERENCES, s_activity_hrm_preferences)
+   PREFS_MACRO(PREF_KEY_ACTIVITY_SPO2_PREFERENCES, s_activity_spo2_preferences)
+   PREFS_MACRO(PREF_KEY_ACTIVITY_HEART_RATE_PREFERENCES, s_activity_hr_preferences)
++#ifdef CONFIG_SERVICE_ACTIVITY_HRV
++  PREFS_MACRO(PREF_KEY_ACTIVITY_HRV_PREFERENCES, s_activity_hrv_preferences)
++  PREFS_MACRO(PREF_KEY_ACTIVITY_HRV_REQUEST, s_activity_hrv_request)
++#endif
+   PREFS_MACRO(PREF_KEY_TIMELINE_SETTINGS_OPENED, s_timeline_settings_opened)
+   PREFS_MACRO(PREF_KEY_TIMELINE_PEEK_ENABLED, s_timeline_peek_enabled)
+   PREFS_MACRO(PREF_KEY_TIMELINE_PEEK_BEFORE_TIME_M, s_timeline_peek_before_time_m)
+diff --git a/pebble/shell/sdk/prefs.c b/pebble/shell/sdk/prefs.c
+index 7397937a1..5bfc8ad86 100644
+--- a/pebble/shell/sdk/prefs.c
++++ b/pebble/shell/sdk/prefs.c
+@@ -7,6 +7,7 @@
+ #include <applib/preferred_content_size.h>
+ #include <apps/system_app_ids.h>
+ #include <pebble/services/activity/activity.h>
++#include <pebble/services/activity/activity_hrv.h>
+ #include <pebble/services/activity/activity_insights.h>
+ #include <pebble/services/activity/insights_settings.h>
+ #include <process_management/app_install_manager.h>
+@@ -283,6 +284,12 @@ HRMonitoringInterval activity_prefs_get_spo2_measurement_interval(void) {
+ 
+ void activity_prefs_set_spo2_measurement_interval(HRMonitoringInterval interval) {
+ }
++
++#ifdef CONFIG_SERVICE_ACTIVITY_HRV
++ActivityHRVSettings activity_prefs_get_hrv_settings(void) {
++  return (ActivityHRVSettings)ACTIVITY_HRV_DEFAULT_SETTINGS;
++}
++#endif
+ #endif
+ 
+ ActivityInsightSettings *activity_prefs_get_sleep_reward_settings(void) {
+diff --git a/tests/pebble/services/activity/CMakeLists.txt b/tests/pebble/services/activity/CMakeLists.txt
+index cc9f9181c..631525d34 100644
+--- a/tests/pebble/services/activity/CMakeLists.txt
++++ b/tests/pebble/services/activity/CMakeLists.txt
+@@ -28,6 +28,15 @@ pbl_clar_test(test_activity
+   OVERRIDES dummy_board
+ )
+ 
++pbl_clar_test(test_activity_hrv
++  MODULES time
++  SOURCES
++    pebble/services/activity/activity_hrv.c
++    tests/fakes/fake_rtc.c
++  DEFINES CONFIG_HRM CONFIG_HRM_HRV
++  OVERRIDES dummy_board
++)
++
+ pbl_clar_test(test_activity_insights
+   MODULES time rand
+   SOURCES
+diff --git a/tests/pebble/services/activity/test_activity_hrv.c b/tests/pebble/services/activity/test_activity_hrv.c
+new file mode 100644
+index 000000000..1dc45e100
+--- /dev/null
++++ b/tests/pebble/services/activity/test_activity_hrv.c
+@@ -0,0 +1,492 @@
++/* SPDX-FileCopyrightText: 2026 Core Devices LLC */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#include <string.h>
++
++#include <pbl/util/units.h>
++
++#include <clar.h>
++#include <fake_rtc.h>
++#include <fake_sys_work.h>
++#include <pebble/services/activity/activity.h>
++#include <pebble/services/activity/activity_hrv.h>
++#include <pebble/services/activity/activity_private.h>
++#include <pebble/services/battery/battery_state.h>
++#include <pebble/services/data_logging/data_logging_service.h>
++#include <pebble/services/data_logging/dls_list.h>
++
++void prv_hrv_hrm_cb(PebbleHRMEvent *event, void *context);
++void prv_hrv_sink(const HRMHRVReport *report);
++
++// 2015-01-01 23:30 UTC
++#define NIGHT 1420155000
++
++static ActivityState s_state;
++static ActivityHRVSettings s_settings;
++static HRMFeature s_features;
++static bool s_heart_rate_enabled;
++static BatteryChargeState s_battery;
++static bool s_offwrist;
++static DataLoggingResult s_log_result;
++static ActivityHRVRecord s_records[4096];
++static int s_num_records;
++static DataLoggingSession s_session;
++static int s_num_flushes;
++
++uint64_t pbl_uptime_ms(void) {
++  return pbl_uptime_ticks() * 1000 / PBL_TICK_HZ;
++}
++ActivityState *activity_private_state(void) {
++  return &s_state;
++}
++ActivityHRVSettings activity_prefs_get_hrv_settings(void) {
++  return s_settings;
++}
++bool activity_prefs_heart_rate_is_enabled(void) {
++  return s_heart_rate_enabled;
++}
++bool activity_metrics_prv_is_hrm_offwrist(time_t now_utc) {
++  return s_offwrist;
++}
++BatteryChargeState battery_get_charge_state(void) {
++  return s_battery;
++}
++HRMSessionRef hrm_manager_subscribe_with_callback(AppInstallId app_id, uint32_t update_interval_s,
++                                                  uint16_t expire_s, HRMFeature features,
++                                                  bool low_latency, HRMSubscriberCallback callback,
++                                                  void *context) {
++  s_features = features;
++  return 7;
++}
++void hrm_manager_set_hrv_sink(HRMHRVSink sink) {
++}
++bool sys_hrm_manager_unsubscribe(HRMSessionRef session) {
++  s_features = 0;
++  return true;
++}
++bool sys_hrm_manager_set_features(HRMSessionRef session, HRMFeature features) {
++  s_features = features;
++  return true;
++}
++bool sys_hrm_manager_set_update_interval(HRMSessionRef session, uint32_t update_interval_s,
++                                         uint16_t expire_s) {
++  return true;
++}
++DataLoggingSession *dls_create(uint32_t tag, DataLoggingItemType item_type, uint16_t item_size,
++                               bool buffered, bool resume, const Uuid *uuid) {
++  cl_assert_equal_i(item_size, 64);
++  s_session.tag = tag;
++  return &s_session;
++}
++DataLoggingResult dls_log(DataLoggingSession *s, const void *data, uint32_t num_items) {
++  if (s_log_result == DATA_LOGGING_SUCCESS) {
++    cl_assert(s_num_records < 4096);
++    s_records[s_num_records++] = *(const ActivityHRVRecord *)data;
++  }
++  return s_log_result;
++}
++void dls_send_all_sessions(void) {
++  s_num_flushes++;
++}
++bool dls_list_for_each_session(DlsListCallback cb, void *data) {
++  return cb(&s_session, data);
++}
++
++static void prv_minute(void) {
++  activity_hrv_update(pbl_realtime());
++}
++
++static void prv_advance_ms(uint32_t ms) {
++  fake_rtc_increment_time_ms(ms);
++  fake_rtc_increment_ticks((uint64_t)ms * PBL_TICK_HZ / 1000);
++}
++
++static void prv_beat(uint16_t rr_ms, uint8_t confidence) {
++  const int32_t rr = rr_ms;
++  prv_hrv_sink(&(
++      HRMHRVReport){.intervals_ms = &rr, .num_intervals = 1, .confidence = confidence, .frame = 7});
++}
++
++static void prv_bpm(bool off_wrist) {
++  PebbleHRMEvent e = {
++    .event_type = HRMEvent_BPM,
++    .bpm = {.bpm = 60, .confidence = 90, .off_wrist = off_wrist},
++  };
++  prv_hrv_hrm_cb(&e, nullptr);
++}
++
++// Beats of one second, with the minute work in between
++static void prv_run_minutes(int minutes) {
++  for (int i = 0; i < minutes; i++) {
++    for (int s = 0; s < 60; s++) {
++      prv_advance_ms(1000);
++      if (s_features & HRMFeature_HRV) {
++        prv_bpm(false);
++        prv_beat(1000, 90);
++      }
++    }
++    prv_minute();
++  }
++}
++
++static void prv_set_schedule(ActivityHRVMode mode) {
++  s_settings.mode = mode;
++  activity_hrv_prefs_changed();
++  fake_sys_work_callbacks_invoke_pending();
++}
++
++static ActivityHRVEnd prv_last_end(void) {
++  cl_assert(s_num_records > 0);
++  const ActivityHRVRecord *r = &s_records[s_num_records - 1];
++  cl_assert(r->flags & ACTIVITY_HRV_FLAG_LAST);
++  return r->state >> 4;
++}
++
++static void prv_request(uint8_t minutes) {
++  // Requests are told apart by their second
++  prv_advance_ms(1000);
++  const ActivityHRVRequest request = {
++    .requested_utc = (uint32_t)pbl_realtime(),
++    .minutes = minutes
++  };
++  activity_hrv_request(&request);
++  fake_sys_work_callbacks_invoke_pending();
++}
++
++void test_activity_hrv__initialize(void) {
++  static uint32_t s_runs;
++  // Later in every test: the module keeps the last request and window
++  fake_rtc_init(1000, NIGHT + PBL_SEC_PER_DAY * s_runs++);
++  s_state = (ActivityState){.last_orientation = 0x40};
++  s_settings = (ActivityHRVSettings)ACTIVITY_HRV_DEFAULT_SETTINGS;
++  s_heart_rate_enabled = true;
++  s_battery = (BatteryChargeState){.charge_percent = 80};
++  s_offwrist = false;
++  s_log_result = DATA_LOGGING_SUCCESS;
++  s_num_records = 0;
++  s_num_flushes = 0;
++  s_session = (DataLoggingSession){};
++  activity_hrv_init();
++}
++
++void test_activity_hrv__cleanup(void) {
++  activity_hrv_deinit();
++}
++
++void test_activity_hrv__off_by_default(void) {
++  prv_run_minutes(60);
++  cl_assert_equal_i(s_features, 0);
++  cl_assert_equal_i(s_num_records, 0);
++}
++
++void test_activity_hrv__settings_are_checked(void) {
++  ActivityHRVSettings s = ACTIVITY_HRV_DEFAULT_SETTINGS;
++  cl_assert(activity_hrv_settings_valid(&s));
++  s.mode = ActivityHRVModeCount;
++  cl_assert(!activity_hrv_settings_valid(&s));
++  s = (ActivityHRVSettings)ACTIVITY_HRV_DEFAULT_SETTINGS;
++  s.start_minute = PBL_MIN_PER_DAY;
++  cl_assert(!activity_hrv_settings_valid(&s));
++  s = (ActivityHRVSettings)ACTIVITY_HRV_DEFAULT_SETTINGS;
++  s.window_min = 0;
++  cl_assert(!activity_hrv_settings_valid(&s));
++  s = (ActivityHRVSettings)ACTIVITY_HRV_DEFAULT_SETTINGS;
++  s.period_min = s.window_min - 1;
++  cl_assert(!activity_hrv_settings_valid(&s));
++}
++
++void test_activity_hrv__windows_repeat_and_keep_every_interval(void) {
++  prv_set_schedule(ActivityHRVMode_Range);
++  prv_minute();
++  cl_assert_equal_i(s_features, HRMFeature_BPM | HRMFeature_HRV);
++  prv_run_minutes(5);
++  cl_assert(s_features & HRMFeature_HRV);
++  prv_run_minutes(1);
++  cl_assert_equal_i(s_features, 0);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_Complete);
++
++  int intervals = 0;
++  for (int i = 0; i < s_num_records; i++) {
++    cl_assert_equal_i(s_records[i].seq, i);
++    cl_assert_equal_i(s_records[i].window_utc, s_records[0].window_utc);
++    cl_assert_equal_i(s_records[i].flags & ACTIVITY_HRV_FLAG_REQUESTED, 0);
++    cl_assert_equal_b(s_records[i].flags & ACTIVITY_HRV_FLAG_DISCONTINUITY, i == 0);
++    intervals += s_records[i].count;
++  }
++  cl_assert_equal_i(intervals, 320);
++  cl_assert_equal_i(s_records[1].offset_ms, 12000);
++  cl_assert_equal_i(s_records[1].frame, 7);
++  cl_assert_equal_i(s_records[1].intervals[1].arrival_ds, 10);
++  cl_assert_equal_i(s_records[1].intervals[1].rr_ms, 1000);
++  cl_assert_equal_i(s_records[1].intervals[1].confidence, 90);
++
++  prv_run_minutes(8);
++  cl_assert_equal_i(s_features, 0);
++  prv_run_minutes(1);
++  cl_assert(s_features & HRMFeature_HRV);
++}
++
++void test_activity_hrv__stops_at_the_end_of_the_range(void) {
++  s_settings.end_minute = 23 * 60 + 33;
++  prv_set_schedule(ActivityHRVMode_Range);
++  prv_minute();
++  prv_run_minutes(5);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_OutOfRange);
++  prv_run_minutes(60);
++  cl_assert_equal_i(s_features, 0);
++}
++
++void test_activity_hrv__asleep_only(void) {
++  s_settings.window_min = 450;
++  s_settings.period_min = 450;
++  prv_set_schedule(ActivityHRVMode_Asleep);
++  prv_run_minutes(3);
++  cl_assert_equal_i(s_features, 0);
++  s_state.sleep_data.cur_state = ActivitySleepStateLightSleep;
++  prv_run_minutes(1);
++  cl_assert(s_features & HRMFeature_HRV);
++  prv_run_minutes(1);
++  cl_assert_equal_i(s_records[0].state & 0xf, ActivitySleepStateLightSleep);
++  // A moment awake, or the reset of the sleep state at midnight, does not cost the night
++  s_state.sleep_data.cur_state = ActivitySleepStateAwake;
++  prv_run_minutes(1);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_Awake);
++  s_state.sleep_data.cur_state = ActivitySleepStateRestfulSleep;
++  prv_run_minutes(4);
++  cl_assert_equal_i(s_features, 0);
++  prv_run_minutes(1);
++  cl_assert(s_features & HRMFeature_HRV);
++}
++
++void test_activity_hrv__nothing_at_low_battery_charging_or_off_wrist(void) {
++  prv_set_schedule(ActivityHRVMode_Range);
++  s_battery.charge_percent = 19;
++  prv_run_minutes(2);
++  s_battery = (BatteryChargeState){.charge_percent = 80, .is_plugged = true};
++  prv_run_minutes(2);
++  s_battery.is_plugged = false;
++  s_offwrist = true;
++  s_state.last_orientation = 0x80;
++  prv_run_minutes(2);
++  s_offwrist = false;
++  s_heart_rate_enabled = false;
++  prv_run_minutes(2);
++  s_heart_rate_enabled = true;
++  s_session = (DataLoggingSession){
++    .tag = DlsSystemTagHRVIntervals,
++    .storage.num_bytes = ACTIVITY_HRV_MAX_UNSENT_BYTES
++  };
++  prv_run_minutes(2);
++  cl_assert_equal_i(s_features, 0);
++  cl_assert_equal_i(s_num_records, 0);
++
++  s_session.storage.num_bytes = 0;
++  prv_minute();
++  cl_assert(s_features & HRMFeature_HRV);
++  s_battery.charge_percent = 10;
++  prv_run_minutes(1);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_Battery);
++}
++
++void test_activity_hrv__taken_off(void) {
++  prv_set_schedule(ActivityHRVMode_Range);
++  prv_minute();
++  prv_run_minutes(1);
++  prv_bpm(true);
++  prv_advance_ms(5000);
++  prv_bpm(false);
++  prv_bpm(true);
++  prv_advance_ms(5000);
++  prv_bpm(true);
++  cl_assert(s_features & HRMFeature_HRV);
++  prv_advance_ms(5000);
++  prv_bpm(true);
++  cl_assert_equal_i(s_features, 0);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_OffWrist);
++}
++
++void test_activity_hrv__no_signal(void) {
++  prv_set_schedule(ActivityHRVMode_Range);
++  prv_minute();
++  for (int i = 0; i < 2; i++) {
++    prv_advance_ms(60000);
++    prv_minute();
++  }
++  cl_assert_equal_i(s_features, 0);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_NoSignal);
++}
++
++void test_activity_hrv__waits_for_spo2(void) {
++  s_state.spo2.currently_sampling = true;
++  prv_set_schedule(ActivityHRVMode_Range);
++  prv_run_minutes(1);
++  prv_request(5);
++  cl_assert_equal_i(s_features, 0);
++  s_state.spo2.currently_sampling = false;
++  prv_minute();
++  cl_assert(s_features & HRMFeature_HRV);
++  prv_beat(900, 80);
++  prv_request(0);
++  cl_assert(s_records[0].flags & ACTIVITY_HRV_FLAG_REQUESTED);
++}
++
++void test_activity_hrv__whole_night_in_one_window(void) {
++  s_settings.window_min = 450;
++  s_settings.period_min = 450;
++  prv_set_schedule(ActivityHRVMode_Range);
++  prv_run_minutes(8 * 60);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_OutOfRange);
++  // From the first minute after 23:30 to 07:00
++  cl_assert(s_num_records > 449 * 60 / 11 && s_num_records < 451 * 60 / 11);
++  cl_assert_equal_i(s_records[s_num_records - 1].window_utc, s_records[0].window_utc);
++  cl_assert(s_num_records * 64 < ACTIVITY_HRV_MAX_UNSENT_BYTES);
++}
++
++void test_activity_hrv__broken_off_night_goes_on(void) {
++  s_settings.window_min = 450;
++  s_settings.period_min = 450;
++  prv_set_schedule(ActivityHRVMode_Range);
++  prv_run_minutes(2);
++  prv_bpm(true);
++  prv_advance_ms(11000);
++  prv_bpm(true);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_OffWrist);
++  prv_run_minutes(4);
++  cl_assert_equal_i(s_features, 0);
++  prv_run_minutes(1);
++  cl_assert(s_features & HRMFeature_HRV);
++}
++
++void test_activity_hrv__gap_markers(void) {
++  prv_request(5);
++  const HRMHRVReport restart = {.restarted = true};
++  // The start itself is no gap
++  prv_hrv_sink(&restart);
++  prv_beat(900, 80);
++  prv_hrv_sink(&restart);
++  prv_beat(901, 80);
++  prv_beat(0, 80);
++  prv_beat(0, 80);
++  prv_beat(902, 80);
++  prv_bpm(true);
++  prv_bpm(false);
++  prv_beat(903, 80);
++  prv_request(0);
++  const ActivityHRVInterval *i = s_records[0].intervals;
++  const uint16_t rr[] = {900, 0, 901, 0, 902, 0, 903};
++  cl_assert_equal_i(s_records[0].count, 7);
++  for (int k = 0; k < 7; k++) {
++    cl_assert_equal_i(i[k].rr_ms, rr[k]);
++  }
++  cl_assert_equal_i(i[1].confidence, ActivityHRVGap_Restart);
++  cl_assert_equal_i(i[3].confidence, ActivityHRVGap_Implausible);
++  cl_assert_equal_i(i[5].confidence, ActivityHRVGap_OffWrist);
++}
++
++void test_activity_hrv__frames_backwards_are_a_restart(void) {
++  prv_request(5);
++  const int32_t rr = 900;
++  HRMHRVReport r = {.intervals_ms = &rr, .num_intervals = 1, .confidence = 90, .frame = 500};
++  prv_hrv_sink(&r);
++  r.frame = 590;
++  prv_hrv_sink(&r);
++  r.frame = 80;
++  prv_hrv_sink(&r);
++  prv_request(0);
++  cl_assert_equal_i(s_records[0].count, 4);
++  cl_assert_equal_i(s_records[0].intervals[2].rr_ms, 0);
++  cl_assert_equal_i(s_records[0].intervals[2].confidence, ActivityHRVGap_Restart);
++}
++
++void test_activity_hrv__same_settings_again_change_nothing(void) {
++  prv_set_schedule(ActivityHRVMode_Range);
++  prv_minute();
++  prv_set_schedule(ActivityHRVMode_Range);
++  cl_assert(s_features & HRMFeature_HRV);
++  prv_set_schedule(ActivityHRVMode_Off);
++  cl_assert_equal_i(s_features, 0);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_Stopped);
++}
++
++void test_activity_hrv__request(void) {
++  prv_request(3);
++  cl_assert(s_features & HRMFeature_HRV);
++  prv_run_minutes(4);
++  cl_assert_equal_i(s_features, 0);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_Complete);
++  cl_assert(s_records[0].flags & ACTIVITY_HRV_FLAG_REQUESTED);
++  cl_assert_equal_i(s_num_flushes, 1);
++}
++
++void test_activity_hrv__request_repeated_or_late_is_ignored(void) {
++  const ActivityHRVRequest request = {.requested_utc = (uint32_t)pbl_realtime(), .minutes = 1};
++  activity_hrv_request(&request);
++  fake_sys_work_callbacks_invoke_pending();
++  prv_run_minutes(2);
++  const int records = s_num_records;
++  activity_hrv_request(&request);
++  fake_sys_work_callbacks_invoke_pending();
++  cl_assert_equal_i(s_features, 0);
++  const ActivityHRVRequest late = {.requested_utc = (uint32_t)pbl_realtime() - 121, .minutes = 1};
++  activity_hrv_request(&late);
++  fake_sys_work_callbacks_invoke_pending();
++  cl_assert_equal_i(s_features, 0);
++  cl_assert_equal_i(s_num_records, records);
++}
++
++void test_activity_hrv__request_stopped_and_refused(void) {
++  prv_request(5);
++  prv_run_minutes(1);
++  prv_advance_ms(1000);
++  prv_request(0);
++  cl_assert_equal_i(s_features, 0);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_Stopped);
++
++  s_battery.charge_percent = 5;
++  prv_advance_ms(1000);
++  prv_request(5);
++  cl_assert_equal_i(s_features, 0);
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_Battery);
++}
++
++void test_activity_hrv__lost_record_is_marked(void) {
++  prv_request(5);
++  for (int i = 0; i < 11; i++) {
++    prv_beat(900, 80);
++  }
++  s_log_result = DATA_LOGGING_BUSY;
++  for (int i = 0; i < 11; i++) {
++    prv_beat(900, 80);
++  }
++  s_log_result = DATA_LOGGING_SUCCESS;
++  for (int i = 0; i < 11; i++) {
++    prv_beat(900, 80);
++  }
++  cl_assert_equal_i(s_num_records, 2);
++  cl_assert_equal_i(s_records[1].seq, 2);
++  cl_assert(s_records[1].flags & ACTIVITY_HRV_FLAG_DISCONTINUITY);
++}
++
++void test_activity_hrv__motion(void) {
++  prv_request(5);
++  const AccelRawData still[] = {{0, 0, 1000}, {0, 0, 1000}, {0, 0, 1000}};
++  activity_hrv_handle_accel(still, 3);
++  for (int i = 0; i < 11; i++) {
++    prv_beat(900, 80);
++  }
++  cl_assert_equal_i(s_records[0].motion_mg, 0);
++  const AccelRawData moving[] = {{100, 0, 1000}, {0, -50, 1000}, {0, 0, 1000}};
++  activity_hrv_handle_accel(moving, 3);
++  for (int i = 0; i < 11; i++) {
++    prv_beat(900, 80);
++  }
++  cl_assert_equal_i(s_records[1].motion_mg, 100);
++}
++
++void test_activity_hrv__tracking_stops(void) {
++  prv_request(5);
++  prv_run_minutes(1);
++  activity_hrv_deinit();
++  cl_assert_equal_i(prv_last_end(), ActivityHRVEnd_TrackingStopped);
++  cl_assert_equal_i(s_features, 0);
++}
+diff --git a/tests/stubs/default/workout_service.c b/tests/stubs/default/workout_service.c
+index 2ba2bdee4..a6a2d4dbf 100644
+--- a/tests/stubs/default/workout_service.c
++++ b/tests/stubs/default/workout_service.c
+@@ -19,6 +19,10 @@ PBL_WEAK void workout_service_frontend_closed(void) {
+ PBL_WEAK void workout_service_health_event_handler(PebbleHealthEvent *event) {
+ }
+ 
++PBL_WEAK bool workout_service_peek_workout_ongoing(void) {
++  return false;
++}
++
+ PBL_WEAK bool workout_service_is_workout_ongoing(void) {
+   return false;
+ }
+-- 
+2.56.1
+

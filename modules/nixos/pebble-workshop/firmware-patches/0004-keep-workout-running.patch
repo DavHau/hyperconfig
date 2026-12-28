@@ -1,0 +1,2240 @@
+From a32a899e74ddc6e6b8338e416783988f2de11620 Mon Sep 17 00:00:00 2001
+From: "infra-space (som)" <infra-space@som.d>
+Date: Sun, 27 Dec 2026 18:22:56 +0700
+Subject: [PATCH 4/4] services/activity: keep a workout running when its app is
+ closed
+
+A workout was ended 60 minutes after its app was left, in the middle of a
+ride. Now the service looks once a minute whether the workout goes on: a
+minute counts with an elevated heart rate or enough movement, and 20 of the
+last 30 have to count, or 5 of the last 10 while the last one is less than
+45 minutes ago. After 45 minutes without, a reminder; after 3 hours
+(8 with the app open) the workout is ended. It is then saved up to the last
+exercise, as with "End Workout" in the reminder. Off the wrist is no
+counter-evidence, a loose strap reads the same. A day is the hard limit,
+the most a session can hold.
+
+- Heart rate: the app's subscription expired an hour after the app was
+  closed. The service has its own while the app is closed, renewed every
+  minute.
+- Charging and firmware updates stop the tracking and paused the workout for
+  good. It resumes with the tracking. Low power mode ends and saves it.
+- A checkpoint in flash every 5 minutes and at each pause: a reboot resumes
+  the workout, and after more than 15 minutes off it is saved. Without 20
+  stable minutes in between, the next reboot saves it and the third drops
+  it, before the bootloader falls back to recovery.
+- The session record gets version 5: elapsed_sec is the time from start to
+  the real end, and the pauses follow at the end of the record. Phones
+  that know version 3 read on, since bit 0 is set.
+- The finished workout is logged and written to flash at once, not with the
+  next minute.
+
+Assisted-by: LLM
+Signed-off-by: infra-space (som) <infra-space@som.d>
+---
+ pebble/apps/system/workout/utils.c            |   4 +-
+ pebble/apps/system/workout/workout.c          |   3 +-
+ .../services/activity/activity_private.h      |  49 +-
+ .../services/activity/workout_service.h       |  29 +-
+ pebble/services/activity/Kconfig              |   8 +
+ pebble/services/activity/activity_sessions.c  |  48 +-
+ pebble/services/activity/workout_service.c    | 671 +++++++++++++----
+ pebble/services/services_normal/service.c     |   2 +
+ tests/pebble/services/activity/CMakeLists.txt |   3 +-
+ .../pebble/services/activity/test_activity.c  |  68 ++
+ .../services/activity/test_workout_service.c  | 673 +++++++++++++++++-
+ 11 files changed, 1385 insertions(+), 173 deletions(-)
+
+diff --git a/pebble/apps/system/workout/utils.c b/pebble/apps/system/workout/utils.c
+index c05862cf1..3b758a185 100644
+--- a/pebble/apps/system/workout/utils.c
++++ b/pebble/apps/system/workout/utils.c
+@@ -17,8 +17,8 @@
+ 
+ static TimelineItem *prv_create_abandoned_workout_notification(void) {
+   const char *msg = pbl_i18n_noop(
+-      "Still sweating? Your workout is active and will be ended soon. "
+-      "Open the workout to keep it going.");
++      "Still sweating? Your workout keeps running. "
++      "Without exercise it ends after 3 hours, saved up to the last exercise.");
+ 
+   AttributeList notif_attr_list = {};
+   attribute_list_add_uint32(&notif_attr_list, AttributeIdIconTiny, TIMELINE_RESOURCE_ACTIVITY);
+diff --git a/pebble/apps/system/workout/workout.c b/pebble/apps/system/workout/workout.c
+index 415f329d7..f0e5fe0cb 100644
+--- a/pebble/apps/system/workout/workout.c
++++ b/pebble/apps/system/workout/workout.c
+@@ -230,7 +230,8 @@ static void prv_init(void) {
+ 
+   if (workout_service_is_workout_ongoing()) {
+     if (app_launch_get_args() == WorkoutLaunchArg_EndWorkout) {
+-      workout_service_stop_workout();
++      // Only the reminder launches the app like this
++      workout_service_stop_forgotten_workout();
+       prv_show_workout_ended_dialog(data);
+     } else {
+       ActivitySessionType existing_workout_type;
+diff --git a/pebble/include/pebble/services/activity/activity_private.h b/pebble/include/pebble/services/activity/activity_private.h
+index 1cc7a1340..d4d3c65df 100644
+--- a/pebble/include/pebble/services/activity/activity_private.h
++++ b/pebble/include/pebble/services/activity/activity_private.h
+@@ -388,7 +388,18 @@ typedef struct PBL_PACKED {
+  * Treated as a bitfield by the mobile app: while bit 0 is set, fields may be appended to
+  * @ref ActivitySessionDataLoggingRecord; clearing it marks the record unparseable.
+  */
+-#define ACTIVITY_SESSION_LOGGING_VERSION 3
++#define ACTIVITY_SESSION_LOGGING_VERSION 5
++
++/** @brief Pauses a session record can hold. With 8 it still fits one data logging chunk. */
++#define ACTIVITY_SESSION_MAX_PAUSES 8
++
++/** @brief Pause within a workout, part of the data logging format. */
++typedef struct PBL_PACKED {
++  /** Start time, UTC. */
++  uint32_t start_utc;
++  /** Length, in seconds. */
++  uint32_t length_sec;
++} ActivityPause;
+ 
+ /**
+  * @brief Data logging record of an activity session.
+@@ -406,7 +417,10 @@ typedef struct PBL_PACKED {
+   int32_t utc_to_local;
+   /** Start time, UTC. */
+   uint32_t start_utc;
+-  /** Duration, in seconds. */
++  /**
++   * Time from start to end, in seconds. Includes pauses since version 5; before, they were left
++   * out and the end was unknown.
++   */
+   uint32_t elapsed_sec;
+ 
+   // New fields add in version 3
+@@ -417,8 +431,30 @@ typedef struct PBL_PACKED {
+     /** Data of sleep sessions. */
+     ActivitySessionDataSleeping sleep_data;
+   };
++
++  // New fields added in version 5
++  /** Sum of all pauses, in seconds (version 5). */
++  uint32_t paused_sec;
++  /** Number of entries in @ref pauses (version 5). */
++  uint8_t num_pauses;
++  /** Pauses in order; only the longest ones if there were more (version 5). */
++  ActivityPause pauses[ACTIVITY_SESSION_MAX_PAUSES];
+ } ActivitySessionDataLoggingRecord;
+ 
++/** @brief Finished workout. */
++typedef struct {
++  /** Session as kept on the watch: its length leaves out the pauses. */
++  ActivitySession session;
++  /** End time, UTC. */
++  time_t end_utc;
++  /** Sum of all pauses, in seconds. */
++  uint32_t paused_sec;
++  /** Number of entries in @ref pauses. */
++  uint8_t num_pauses;
++  /** Pauses in order. */
++  ActivityPause pauses[ACTIVITY_SESSION_MAX_PAUSES];
++} ActivityWorkout;
++
+ /** @brief Raw accelerometer sample collection state. */
+ typedef struct {
+   /** Data logging session of the collection session. */
+@@ -745,6 +781,15 @@ void activity_sessions_prv_minute_handler(time_t utc_sec);
+  */
+ void activity_sessions_prv_send_activity_session_to_data_logging(ActivitySession *session);
+ 
++/**
++ * @brief Register a finished workout, log it to the phone and write it to flash, all at once.
++ *
++ * Works while tracking is stopped, too. Must be called from SysWorkq.
++ *
++ * @param workout Workout.
++ */
++void activity_sessions_prv_save_workout(const ActivityWorkout *workout);
++
+ /**
+  * @brief Initialize all metrics from the settings file.
+  *
+diff --git a/pebble/include/pebble/services/activity/workout_service.h b/pebble/include/pebble/services/activity/workout_service.h
+index 5344303a6..cb05d7d4f 100644
+--- a/pebble/include/pebble/services/activity/workout_service.h
++++ b/pebble/include/pebble/services/activity/workout_service.h
+@@ -18,6 +18,10 @@
+  * disabled while it runs. Workouts of at least a minute are saved as manual
+  * @ref ActivitySession entries when stopped.
+  *
++ * A workout runs on when its app is closed. The service ends one by itself only after 3 hours
++ * without exercise (saved up to the last exercise), after a day, or when the battery is nearly
++ * empty. A reboot doesn't end it: a checkpoint in flash is picked up again.
++ *
+  * @code{.c}
+  * if (workout_service_start_workout(ActivitySessionType_Run)) {
+  *   int32_t steps, duration_s, distance_m, bpm;
+@@ -31,20 +35,20 @@
+  * @{
+  */
+ 
+-/** @brief Initialize the workout service. */
++/** @brief Initialize the workout service, and resume a workout interrupted by a reboot. */
+ void workout_service_init(void);
+ 
+ /**
+  * @brief Signal that the workout app was opened.
+  *
+- * Cancels the abandoned workout reminder. Must be called from the app task.
++ * Counts as a sign that the workout goes on. Must be called from the app task.
+  */
+ void workout_service_frontend_opened(void);
+ 
+ /**
+  * @brief Signal that the workout app was closed.
+  *
+- * Arms a reminder notification for a workout left running. Must be called from the app task.
++ * From now on a workout without exercise causes a reminder. Must be called from the app task.
+  */
+ void workout_service_frontend_closed(void);
+ 
+@@ -60,7 +64,8 @@ void workout_service_health_event_handler(PebbleHealthEvent *event);
+ /**
+  * @brief Handle an activity event.
+  *
+- * Pauses the workout when activity tracking stops. Called from the KernelMain event loop.
++ * Pauses the workout while activity tracking is stopped, or ends it if the battery is the reason.
++ * Called from the KernelMain event loop.
+  *
+  * @param event Event.
+  */
+@@ -131,6 +136,22 @@ bool workout_service_pause_workout(bool should_be_paused);
+  */
+ bool workout_service_stop_workout(void);
+ 
++/**
++ * @brief Stop a workout its wearer forgot: like @ref workout_service_stop_workout, but saved up to
++ *        the last exercise, if there was any.
++ *
++ * @return Whether a workout was ongoing.
++ */
++bool workout_service_stop_forgotten_workout(void);
++
++/**
++ * @brief Resume or save the workout a reboot interrupted.
++ *
++ * @ref workout_service_init does it unless the clock wasn't set yet. Must be called from
++ * KernelMain, with the activity service initialized.
++ */
++void workout_service_restore(void);
++
+ /**
+  * @brief Turn a detected activity session into a workout.
+  *
+diff --git a/pebble/services/activity/Kconfig b/pebble/services/activity/Kconfig
+index 0a783e588..6f8fdfddd 100644
+--- a/pebble/services/activity/Kconfig
++++ b/pebble/services/activity/Kconfig
+@@ -53,6 +53,14 @@ config SERVICE_ACTIVITY_NOT_WORN_MAX_LOW_VMC_RUN_M
+       A run of possibly not-worn minutes at least this long means the watch
+       was not worn. Stillness during deep sleep must not reach it.
+ 
++config SERVICE_ACTIVITY_WORKOUT_MINUTE_MS
++    int "Minute of the forgotten workout check (ms)"
++    default 60000
++    range 100 60000
++    help
++      How often a running workout is checked for signs of exercise. All its
++      limits count these checks. Only tests lower it, to pass hours quickly.
++
+ config SERVICE_ACTIVITY_HRV
+     bool "Heart rate variability log"
+     default y
+diff --git a/pebble/services/activity/activity_sessions.c b/pebble/services/activity/activity_sessions.c
+index 8dc47008c..cd2fb9382 100644
+--- a/pebble/services/activity/activity_sessions.c
++++ b/pebble/services/activity/activity_sessions.c
+@@ -236,8 +236,13 @@ unlock:
+ }
+ 
+ // --------------------------------------------------------------------------------------------
++// A larger item would be cut into chunks, see DLS_MAX_CHUNK_SIZE_BYTES
++static_assert(sizeof(ActivitySessionDataLoggingRecord) <= 100);
++
+ // Send an activity session (including sleep sessions) to data logging
+-void activity_sessions_prv_send_activity_session_to_data_logging(ActivitySession *session) {
++// @param[in] workout end and pauses, NULL if the session has none
++static void prv_send_to_data_logging(const ActivitySession *session,
++                                     const ActivityWorkout *workout) {
+   ActivityState *state = activity_private_state();
+   time_t start_local = time_utc_to_local(session->start_utc);
+   ActivitySessionDataLoggingRecord dls_record = {
+@@ -253,6 +258,12 @@ void activity_sessions_prv_send_activity_session_to_data_logging(ActivitySession
+   } else {
+     dls_record.step_data = session->step_data;
+   }
++  if (workout) {
++    dls_record.elapsed_sec = (uint32_t)(workout->end_utc - session->start_utc);
++    dls_record.paused_sec = workout->paused_sec;
++    dls_record.num_pauses = workout->num_pauses;
++    memcpy(dls_record.pauses, workout->pauses, sizeof(dls_record.pauses));
++  }
+ 
+   if (state->activity_dls_session == nullptr) {
+     // We don't need to be buffered since we are logging from the background work queue and this
+@@ -277,7 +288,11 @@ void activity_sessions_prv_send_activity_session_to_data_logging(ActivitySession
+                ", "
+                "elapsed_min: %" PRIu16 ", end_time: %" PRIu32 " ",
+                (int)session->type, (uint32_t)session->start_utc, session->length_min,
+-               (uint32_t)session->start_utc + (session->length_min * PBL_SEC_PER_MIN));
++               dls_record.start_utc + dls_record.elapsed_sec);
++}
++
++void activity_sessions_prv_send_activity_session_to_data_logging(ActivitySession *session) {
++  prv_send_to_data_logging(session, nullptr);
+ }
+ 
+ // This structure holds stats we collected from going through a list of sleep sessions. It is
+@@ -601,6 +616,35 @@ static void prv_log_activities(time_t now_utc) {
+   }
+ }
+ 
++// ------------------------------------------------------------------------------------------------
++void activity_sessions_prv_save_workout(const ActivityWorkout *workout) {
++  ActivityState *state = activity_private_state();
++  ActivitySession session = workout->session;
++  pbl_mutex_lock(&state->mutex, PBL_FOREVER);
++  {
++    // Sessions from before the workout first: what ends before the last logged one counts as sent
++    prv_log_activities(pbl_realtime());
++    prv_send_to_data_logging(&session, workout);
++    state->logged_step_activity_exit_at_utc =
++        PBL_MAX(state->logged_step_activity_exit_at_utc, (uint32_t)workout->end_utc);
++    activity_sessions_prv_add_activity_session(&session);
++
++    struct pbl_settings_file *file = activity_private_settings_open();
++    if (file) {
++      ActivitySettingsKey key = ActivitySettingsKeyLastStepActivityUTC;
++      pbl_settings_set(file, &key, sizeof(key), &state->logged_step_activity_exit_at_utc,
++                       sizeof(state->logged_step_activity_exit_at_utc));
++      key = ActivitySettingsKeyStoredActivities;
++      if (pbl_settings_set(file, &key, sizeof(key), state->activity_sessions,
++                           sizeof(state->activity_sessions)) == 0) {
++        state->need_activities_saved = false;
++      }
++      activity_private_settings_close(file);
++    }
++  }
++  pbl_mutex_unlock(&state->mutex);
++}
++
+ // ------------------------------------------------------------------------------------------------
+ // Load in the stored activities from our settings file
+ void activity_sessions_prv_init(struct pbl_settings_file *file, time_t utc_now) {
+diff --git a/pebble/services/activity/workout_service.c b/pebble/services/activity/workout_service.c
+index 6c7ff1644..b833e44bf 100644
+--- a/pebble/services/activity/workout_service.c
++++ b/pebble/services/activity/workout_service.c
+@@ -1,11 +1,15 @@
+ /* SPDX-FileCopyrightText: 2024 Google LLC */
+ /* SPDX-License-Identifier: Apache-2.0 */
+ 
++#include <string.h>
++
+ #include <pbl/kernel/malloc.h>
+ #include <pbl/kernel/mutex.h>
+ #include <pbl/kernel/time.h>
+ #include <pbl/kernel/work.h>
+ #include <pbl/logging/logging.h>
++#include <pbl/settings/settings.h>
++#include <pbl/util/math.h>
+ #include <pbl/util/testing.h>
+ #include <pbl/util/units.h>
+ 
+@@ -13,6 +17,7 @@
+ #include <applib/health_service.h>
+ #include <apps/system/workout/utils.h>
+ #include <kernel/events.h>
++#include <kernel/low_power.h>
+ #include <kernel/pebble_tasks.h>
+ #include <pebble/services/activity/activity_algorithm.h>
+ #include <pebble/services/activity/activity_calculators.h>
+@@ -23,14 +28,41 @@
+ #include <pebble/services/evented_timer.h>
+ #include <pebble/services/hrm/hrm_manager_private.h>
+ #include <pebble/services/time.h>
++#include <process_management/app_manager.h>
+ 
+ PBL_LOG_MODULE_DECLARE(service_activity, CONFIG_SERVICE_ACTIVITY_LOG_LEVEL);
+ 
+-#define WORKOUT_HR_READING_TS_EXPIRE              (PBL_SEC_PER_MIN)
+-#define WORKOUT_ENDED_HR_SUBSCRIPTION_TS_EXPIRE   (10 * PBL_SEC_PER_MIN)
+-#define WORKOUT_ACTIVE_HR_SUBSCRIPTION_TS_EXPIRE  (PBL_SEC_PER_HOUR)
+-#define WORKOUT_ABANDONED_NOTIFICATION_TIMEOUT_MS (55 * PBL_MSEC_PER_MIN)
+-#define WORKOUT_ABANDON_WORKOUT_TIMEOUT_MS        (5 * PBL_MSEC_PER_MIN)
++#define WORKOUT_HR_READING_TS_EXPIRE            (PBL_SEC_PER_MIN)
++#define WORKOUT_ENDED_HR_SUBSCRIPTION_TS_EXPIRE (10 * PBL_SEC_PER_MIN)
++// Renewed every minute while the workout runs
++#define WORKOUT_ACTIVE_HR_SUBSCRIPTION_TS_EXPIRE (PBL_SEC_PER_HOUR)
++
++// A minute counts as exercise with an elevated heart rate or this much movement. Cycling has a
++// median VMC around 3000 with hardly a step; a desk stays in the hundreds.
++#define WORKOUT_EXERCISE_MIN_VMC 1500
++// Exercise goes on while this many of the last 30 minutes count. Single minutes happen all day.
++#define WORKOUT_EXERCISE_WINDOW_MASK 0x3fffffffU
++#define WORKOUT_EXERCISE_MIN_MINUTES 20
++// Someone who got going again after a long break must not lose the workout before the above holds
++#define WORKOUT_RECENT_WINDOW_MASK 0x3ffU
++#define WORKOUT_RECENT_MIN_MINUTES 5
++// Minutes without exercise until the reminder, and until the workout counts as forgotten
++#define WORKOUT_REMIND_MINUTES    45
++#define WORKOUT_FORGOTTEN_MINUTES (3 * PBL_MIN_PER_HOUR)
++// The same with the app open: whoever sees the workout running hardly forgot it
++#define WORKOUT_FORGOTTEN_OPEN_MINUTES (8 * PBL_MIN_PER_HOUR)
++
++#define WORKOUT_CHECKPOINT_FILE     "/workout"
++#define WORKOUT_CHECKPOINT_FILE_LEN 2048
++#define WORKOUT_CHECKPOINT_VERSION  1
++#define WORKOUT_CHECKPOINT_MINUTES  5
++// A reboot takes seconds. After more than this the watch was off, and the workout is over.
++#define WORKOUT_CHECKPOINT_MAX_AGE_S (15 * PBL_SEC_PER_MIN)
++// In case the workout is what crashes: the first boot resumes it, the next one saves it, the third
++// drops it. Counted until the watch ran for longer than the 15 minutes after which the bootloader
++// forgets failed boots, or it would end up in recovery.
++#define WORKOUT_CHECKPOINT_STABLE_S     (20 * PBL_SEC_PER_MIN)
++#define WORKOUT_CHECKPOINT_MAX_RESTORES 1
+ 
+ // Number of recent raw BPM samples used to reject motion-driven spikes in the live workout HR.
+ // Small so it tracks real rapid changes (intervals) while still discarding single-sample outliers.
+@@ -70,10 +102,33 @@ typedef struct CurrentWorkoutData {
+ 
+   // Whether or not the current workout is paused
+   bool paused;
+-
+-  EventedTimerID workout_abandoned_timer;
++  // Paused because tracking stopped (charger, firmware update), and resumed with it
++  bool auto_paused;
++
++  uint8_t num_pauses;
++  ActivityPause pauses[ACTIVITY_SESSION_MAX_PAUSES];
++
++  // One bit per minute, the last one lowest: did it count as exercise?
++  uint32_t exercise_minutes;
++  // It was exercise as the watch measures it, at least for a while. Yoga may never be.
++  bool exercised;
++  // Minutes since the last sign that the workout goes on, be it only a look at the app
++  uint16_t idle_minutes;
++  // Minutes since the last exercise, where a forgotten workout ended
++  uint16_t minutes_since_exercise;
++
++  // Time of this state, only set in copies
++  time_t as_of_utc;
+ } CurrentWorkoutData;
+ 
++//! Flash copy of a running workout
++typedef struct WorkoutCheckpoint {
++  uint16_t version;
++  uint16_t restores;
++  CurrentWorkoutData workout;
++  CurrentWorkoutData last_exercise;
++} WorkoutCheckpoint;
++
+ //! Persisted statically in RAM
+ typedef struct WorkoutServiceData {
+   struct pbl_mutex s_workout_mutex;
+@@ -81,8 +136,20 @@ typedef struct WorkoutServiceData {
+   time_t last_workout_end_ts;
+   time_t frontend_last_opened_ts;
+   HRMSessionRef hrm_session;
++  // The subscription is the service's, not the app's
++  bool hrm_session_is_own;
++  bool frontend_open;
++  AppInstallId frontend_app_id;
++  // Boots that restored this workout, see WORKOUT_CHECKPOINT_MAX_RESTORES
++  uint16_t restores;
+ 
+   CurrentWorkoutData *current_workout;
++  // The workout when it last went on for sure: how a forgotten one is saved
++  CurrentWorkoutData last_exercise;
++
++  // Only touched from KernelMain
++  EventedTimerID minute_timer;
++  uint8_t minutes_to_checkpoint;
+ } WorkoutServiceData;
+ 
+ static WorkoutServiceData s_workout_data;
+@@ -105,13 +172,12 @@ static void prv_put_event(PebbleWorkoutEventType e_type) {
+   event_put(&event);
+ }
+ 
+-static int32_t prv_get_avg_hr(void) {
+-  if (!s_workout_data.current_workout->hr_samples_count) {
++static int32_t prv_get_avg_hr(const CurrentWorkoutData *wrkt) {
++  if (!wrkt->hr_samples_count) {
+     return 0;
+   }
+ 
+-  return PBL_DIV_ROUND_CLOSEST(s_workout_data.current_workout->hr_samples_sum,
+-                               s_workout_data.current_workout->hr_samples_count);
++  return PBL_DIV_ROUND_CLOSEST(wrkt->hr_samples_sum, wrkt->hr_samples_count);
+ }
+ 
+ static int32_t prv_get_active_calories(const CurrentWorkoutData *wrkt) {
+@@ -128,6 +194,10 @@ static void prv_update_duration(void) {
+   }
+ 
+   time_t now_utc = pbl_realtime();
++  if (now_utc < s_workout_data.current_workout->start_utc) {
++    // The clock was set back. What was counted so far stays.
++    return;
++  }
+ 
+   time_t total_paused_time_s = s_workout_data.current_workout->duration_completed_pauses_s;
+   if (workout_service_is_paused()) {
+@@ -139,6 +209,90 @@ static void prv_update_duration(void) {
+       now_utc - s_workout_data.current_workout->start_utc - total_paused_time_s;
+ }
+ 
++// ---------------------------------------------------------------------------------------
++// Flash writes happen on SysWorkq: in order, and without the workout mutex.
++
++// @param checkpoint NULL to remove it
++static void prv_write_checkpoint(const WorkoutCheckpoint *checkpoint) {
++  struct pbl_settings_file file;
++  if (pbl_settings_open(&file, WORKOUT_CHECKPOINT_FILE, WORKOUT_CHECKPOINT_FILE_LEN) != 0) {
++    return;
++  }
++  const uint8_t key = 0;
++  const int rv = checkpoint
++                     ? pbl_settings_set(&file, &key, sizeof(key), checkpoint, sizeof(*checkpoint))
++                     : pbl_settings_delete(&file, &key, sizeof(key));
++  if (rv != 0) {
++    PBL_LOG_WRN("Workout checkpoint not written");
++  }
++  pbl_settings_close(&file);
++}
++
++static void prv_write_checkpoint_sys_work_cb(void *data) {
++  prv_write_checkpoint(data);
++  pbl_free(data);
++}
++
++static void prv_save_workout_sys_work_cb(void *data) {
++  if (data) {
++    activity_sessions_prv_save_workout(data);
++    pbl_free(data);
++  }
++  // Last, so that a reboot in between doesn't lose the workout
++  prv_write_checkpoint(nullptr);
++}
++
++// Must be called with the lock held
++static void prv_checkpoint(void) {
++  WorkoutCheckpoint *checkpoint = pbl_zalloc(sizeof(WorkoutCheckpoint));
++  if (!checkpoint) {
++    return;
++  }
++  prv_update_duration();
++  checkpoint->version = WORKOUT_CHECKPOINT_VERSION;
++  checkpoint->restores = s_workout_data.restores;
++  checkpoint->workout = *s_workout_data.current_workout;
++  checkpoint->workout.as_of_utc = pbl_realtime();
++  checkpoint->last_exercise = s_workout_data.last_exercise;
++  if (!pbl_sys_work_call(prv_write_checkpoint_sys_work_cb, checkpoint)) {
++    pbl_free(checkpoint);
++  }
++}
++
++// If the workout turns out forgotten, it ended here or later. Must be called with the lock held.
++static void prv_mark_exercise(void) {
++  prv_update_duration();
++  s_workout_data.current_workout->minutes_since_exercise = 0;
++  s_workout_data.last_exercise = *s_workout_data.current_workout;
++  s_workout_data.last_exercise.as_of_utc = pbl_realtime();
++}
++
++static void prv_add_pause(CurrentWorkoutData *wrkt, time_t start_utc, time_t end_utc) {
++  if (end_utc <= start_utc) {
++    return;
++  }
++  const ActivityPause pause = {
++    .start_utc = (uint32_t)start_utc,
++    .length_sec = (uint32_t)(end_utc - start_utc),
++  };
++  if (wrkt->num_pauses == ACTIVITY_SESSION_MAX_PAUSES) {
++    // Full: the shortest one goes. The sum of the pauses stays right.
++    uint8_t shortest = 0;
++    for (uint8_t i = 1; i < wrkt->num_pauses; i++) {
++      if (wrkt->pauses[i].length_sec < wrkt->pauses[shortest].length_sec) {
++        shortest = i;
++      }
++    }
++    if (pause.length_sec <= wrkt->pauses[shortest].length_sec) {
++      return;
++    }
++    wrkt->num_pauses--;
++    memmove(&wrkt->pauses[shortest], &wrkt->pauses[shortest + 1],
++            (wrkt->num_pauses - shortest) * sizeof(wrkt->pauses[0]));
++  }
++  wrkt->pauses[wrkt->num_pauses++] = pause;
++}
++
+ static void prv_reset_hr_data(void) {
+   const time_t now_ts = time_get_uptime_seconds();
+   s_workout_data.current_workout->current_bpm = 0;
+@@ -281,17 +435,109 @@ bool workout_service_is_workout_type_supported(ActivitySessionType type) {
+          type == ActivitySessionType_Open;
+ }
+ 
+-// ---------------------------------------------------------------------------------------
+-PBL_T_STATIC void prv_abandon_workout_timer_callback(void *unused) {
+-  workout_service_stop_workout();
++#ifdef CONFIG_HRM
++// Keeps heart rate coming for as long as the workout runs. The app's subscription would expire an
++// hour after the app was closed, and send every reading to whatever app runs then. So the service
++// has its own while the app is closed. Must be called from KernelMain with the lock held.
++static void prv_keep_hr_on(void) {
++  if ((s_workout_data.frontend_open || s_workout_data.hrm_session_is_own) &&
++      s_workout_data.hrm_session != HRM_INVALID_SESSION_REF &&
++      sys_hrm_manager_set_update_interval(s_workout_data.hrm_session, 1,
++                                          WORKOUT_ACTIVE_HR_SUBSCRIPTION_TS_EXPIRE)) {
++    return;
++  }
++  // It is there to keep the sensor on, the readings come as health events. No callback: the manager
++  // sends one event for all subscribers that have one, and it would go to KernelMain instead of
++  // SysWorkq. A sensor that runs keeps the quick cadence it was started with for the app.
++  const HRMSessionRef old_session = s_workout_data.hrm_session;
++  s_workout_data.hrm_session = hrm_manager_subscribe_with_callback(
++      INSTALL_ID_INVALID, 1, WORKOUT_ACTIVE_HR_SUBSCRIPTION_TS_EXPIRE, HRMFeature_BPM,
++      false /*low_latency*/, nullptr, nullptr);
++  s_workout_data.hrm_session_is_own = true;
++  if (old_session != HRM_INVALID_SESSION_REF && old_session != s_workout_data.hrm_session) {
++    sys_hrm_manager_unsubscribe(old_session);
++  }
++}
++#endif // CONFIG_HRM
++
++static bool prv_is_exercise_minute(void) {
++  if (hr_util_is_elevated(s_workout_data.current_workout->current_bpm)) {
++    return true;
++  }
++  // Off the wrist is no counter-evidence: a loose strap on a rough road reads like that, too
++  int32_t vmc = 0;
++  return activity_tracking_on() && activity_get_metric(ActivityMetricLastVMC, 1, &vmc) &&
++         vmc >= WORKOUT_EXERCISE_MIN_VMC;
+ }
+ 
++static bool prv_stop_workout(bool forgotten);
++static bool prv_pause_workout(bool should_be_paused, bool automatic);
++
+ // ---------------------------------------------------------------------------------------
+-PBL_T_STATIC void prv_abandoned_notification_timer_callback(void *unused) {
+-  workout_utils_send_abandoned_workout_notification();
++// Once a minute on KernelMain, for as long as a workout runs
++PBL_T_STATIC void prv_minute_timer_callback(void *unused) {
++  bool remind = false;
++  bool forgotten = false;
++  bool too_long = false;
+ 
+-  s_workout_data.current_workout->workout_abandoned_timer = evented_timer_register(
+-      WORKOUT_ABANDON_WORKOUT_TIMEOUT_MS, false, prv_abandon_workout_timer_callback, nullptr);
++  prv_lock();
++  CurrentWorkoutData *wrkt = s_workout_data.current_workout;
++  if (wrkt) {
++    if (s_workout_data.frontend_open &&
++        app_manager_get_current_app_id() != s_workout_data.frontend_app_id) {
++      // It crashed or was killed
++      s_workout_data.frontend_open = false;
++    }
++    const bool exercise = prv_is_exercise_minute();
++    wrkt->exercise_minutes =
++        ((wrkt->exercise_minutes << 1) | (exercise ? 1U : 0U)) & WORKOUT_EXERCISE_WINDOW_MASK;
++    wrkt->idle_minutes++;
++    const bool recent = __builtin_popcount(wrkt->exercise_minutes & WORKOUT_RECENT_WINDOW_MASK) >=
++                        WORKOUT_RECENT_MIN_MINUTES;
++    const bool goes_on = __builtin_popcount(wrkt->exercise_minutes) >= WORKOUT_EXERCISE_MIN_MINUTES;
++    if (goes_on) {
++      wrkt->idle_minutes = 0;
++    }
++    // Intervals, a short workout or a short last leg don't fill the long window but are part of it.
++    // A walk an hour after a forgotten one isn't.
++    wrkt->minutes_since_exercise++;
++    if (exercise &&
++        (goes_on || (recent && wrkt->minutes_since_exercise < WORKOUT_REMIND_MINUTES))) {
++      wrkt->exercised = true;
++      wrkt->idle_minutes = 0;
++      prv_mark_exercise();
++    }
++    const bool open = s_workout_data.frontend_open;
++    remind = (wrkt->idle_minutes == WORKOUT_REMIND_MINUTES) && !open;
++    forgotten =
++        wrkt->idle_minutes >= (open ? WORKOUT_FORGOTTEN_OPEN_MINUTES : WORKOUT_FORGOTTEN_MINUTES) &&
++        !recent;
++    // A session can't be longer
++    too_long = (pbl_realtime() - wrkt->start_utc >=
++                (time_t)ACTIVITY_SESSION_MAX_LENGTH_MIN * PBL_SEC_PER_MIN);
++
++#ifdef CONFIG_HRM
++    prv_keep_hr_on();
++#endif
++    if (time_get_uptime_seconds() >= WORKOUT_CHECKPOINT_STABLE_S) {
++      s_workout_data.restores = 0;
++    }
++    if (s_workout_data.minutes_to_checkpoint > 0) {
++      s_workout_data.minutes_to_checkpoint--;
++    }
++    if (s_workout_data.minutes_to_checkpoint == 0 && !forgotten && !too_long) {
++      s_workout_data.minutes_to_checkpoint = WORKOUT_CHECKPOINT_MINUTES;
++      prv_checkpoint();
++    }
++  }
++  prv_unlock();
++
++  if (forgotten || too_long) {
++    PBL_LOG_INFO("Ending the workout: %s", forgotten ? "no exercise for hours" : "a day long");
++    prv_stop_workout(forgotten);
++  } else if (remind) {
++    workout_utils_send_abandoned_workout_notification();
++  }
+ }
+ 
+ // ---------------------------------------------------------------------------------------
+@@ -339,37 +585,137 @@ unlock:
+ 
+ // ---------------------------------------------------------------------------------------
+ void workout_service_activity_event_handler(PebbleActivityEvent *event) {
+-  // workout_service_pause_workout is a no-op when no workout is ongoing,
+-  // so let it do the check under the lock rather than racing it here.
++  // Stopping and pausing are no-ops when no workout is ongoing,
++  // so let them do the check under the lock rather than racing it here.
+   if (event->type == PebbleActivityEvent_TrackingStopped) {
+-    workout_service_pause_workout(true);
++    if (low_power_is_active()) {
++      // The battery is about to run out: save while it's still possible
++      prv_stop_workout(false /*forgotten*/);
++      return;
++    }
++    prv_lock();
++    if (s_workout_data.current_workout && !s_workout_data.current_workout->paused) {
++      prv_pause_workout(true, true /*automatic*/);
++    }
++    prv_unlock();
++  } else if (event->type == PebbleActivityEvent_TrackingStarted) {
++    prv_lock();
++    if (s_workout_data.current_workout) {
++      // The algorithm started anew and would detect activities next to the workout
++      activity_algorithm_enable_activity_tracking(false /* disable */);
++      if (s_workout_data.current_workout->auto_paused) {
++        prv_pause_workout(false, true /*automatic*/);
++      }
++    }
++    prv_unlock();
+   }
+ }
+ 
+ // ---------------------------------------------------------------------------------------
+ void workout_service_workout_event_handler(PebbleWorkoutEvent *event) {
+   prv_lock();
+-  {
+-    if (!s_workout_data.current_workout) {
+-      goto unlock;
+-    }
+-    // Handling this with an event because the timer needs to be called from KernelMain
+-    if (event->type == PebbleWorkoutEvent_FrontendOpened) {
+-      evented_timer_cancel(s_workout_data.current_workout->workout_abandoned_timer);
+-    } else if (event->type == PebbleWorkoutEvent_FrontendClosed) {
+-      s_workout_data.current_workout->workout_abandoned_timer =
+-          evented_timer_register(WORKOUT_ABANDONED_NOTIFICATION_TIMEOUT_MS, false,
+-                                 prv_abandoned_notification_timer_callback, nullptr);
+-    }
++  // Handling this with an event because the timer needs to be called from KernelMain
++  const bool ongoing = (s_workout_data.current_workout != nullptr);
++  if (ongoing && s_workout_data.minute_timer == EVENTED_TIMER_INVALID_ID) {
++    s_workout_data.minute_timer =
++        evented_timer_register(CONFIG_SERVICE_ACTIVITY_WORKOUT_MINUTE_MS, true /*repeating*/,
++                               prv_minute_timer_callback, nullptr);
++  } else if (!ongoing && s_workout_data.minute_timer != EVENTED_TIMER_INVALID_ID) {
++    evented_timer_cancel(s_workout_data.minute_timer);
++    s_workout_data.minute_timer = EVENTED_TIMER_INVALID_ID;
++  }
++  if (ongoing && (event->type == PebbleWorkoutEvent_FrontendOpened ||
++                  event->type == PebbleWorkoutEvent_FrontendClosed)) {
++    // Not forgotten. But looking at it is no exercise.
++    s_workout_data.current_workout->idle_minutes = 0;
++#ifdef CONFIG_HRM
++    prv_keep_hr_on();
++#endif
+   }
+-unlock:
+   prv_unlock();
+ }
+ 
+ // ---------------------------------------------------------------------------------------
++static bool prv_is_valid_copy(const CurrentWorkoutData *wrkt) {
++  return workout_service_is_workout_type_supported(wrkt->type) && wrkt->start_utc >= 0 &&
++         wrkt->as_of_utc >= wrkt->start_utc &&
++         wrkt->as_of_utc - wrkt->start_utc <=
++             (time_t)ACTIVITY_SESSION_MAX_LENGTH_MIN * PBL_SEC_PER_MIN &&
++         wrkt->num_pauses <= ACTIVITY_SESSION_MAX_PAUSES &&
++         wrkt->bpm_ring_count <= WORKOUT_HR_SMOOTH_N && wrkt->bpm_ring_head < WORKOUT_HR_SMOOTH_N;
++}
++
++static bool prv_is_valid_checkpoint(const WorkoutCheckpoint *checkpoint) {
++  return checkpoint->version == WORKOUT_CHECKPOINT_VERSION &&
++         checkpoint->restores <= WORKOUT_CHECKPOINT_MAX_RESTORES &&
++         prv_is_valid_copy(&checkpoint->workout) && prv_is_valid_copy(&checkpoint->last_exercise);
++}
++
++static void prv_begin_tracking(CurrentWorkoutData *wrkt);
++static void prv_save(const CurrentWorkoutData *wrkt, time_t now_utc);
++
++// Picks up the workout a reboot interrupted, or saves it if the watch was off for longer.
++static void prv_restore_checkpoint(void) {
++  WorkoutCheckpoint *checkpoint = pbl_zalloc_check(sizeof(WorkoutCheckpoint));
++  struct pbl_settings_file file;
++  const uint8_t key = 0;
++  size_t len = 0;
++  bool valid = false;
++  if (pbl_settings_open(&file, WORKOUT_CHECKPOINT_FILE, WORKOUT_CHECKPOINT_FILE_LEN) == 0) {
++    len = pbl_settings_get_len(&file, &key, sizeof(key));
++    valid = len == sizeof(*checkpoint) &&
++            pbl_settings_get(&file, &key, sizeof(key), checkpoint, sizeof(*checkpoint)) == 0 &&
++            prv_is_valid_checkpoint(checkpoint);
++    pbl_settings_close(&file);
++  }
++  if (!valid) {
++    if (len > 0) {
++      PBL_LOG_WRN("Dropping an unusable workout checkpoint");
++      prv_write_checkpoint(nullptr);
++    }
++    pbl_free(checkpoint);
++    return;
++  }
++
++  // Counted first, so that a restore that crashes doesn't repeat forever
++  const bool resume = checkpoint->restores < WORKOUT_CHECKPOINT_MAX_RESTORES;
++  checkpoint->restores++;
++  prv_write_checkpoint(checkpoint);
++
++  const time_t age_s = pbl_realtime() - checkpoint->workout.as_of_utc;
++  if (!resume || age_s < 0 || age_s > WORKOUT_CHECKPOINT_MAX_AGE_S) {
++    PBL_LOG_INFO("Saving the interrupted workout");
++    prv_save(&checkpoint->workout, checkpoint->workout.as_of_utc);
++  } else {
++    PBL_LOG_INFO("Resuming the workout from before the reboot");
++    CurrentWorkoutData *wrkt = pbl_malloc_check(sizeof(CurrentWorkoutData));
++    *wrkt = checkpoint->workout;
++    s_workout_data.current_workout = wrkt;
++    s_workout_data.last_exercise = checkpoint->last_exercise;
++    s_workout_data.restores = checkpoint->restores;
++    prv_begin_tracking(wrkt);
++    prv_reset_hr_data();
++#ifdef CONFIG_HRM
++    prv_keep_hr_on();
++#endif
++  }
++  pbl_free(checkpoint);
++}
++
+ void workout_service_init(void) {
+   pbl_mutex_init(&s_workout_data.s_workout_mutex);
+   pbl_wallclock_work_init(&s_workout_data.second_timer, prv_workout_timer_cb);
++  if (activity_is_initialized()) {
++    workout_service_restore();
++  }
++}
++
++void workout_service_restore(void) {
++  prv_lock();
++  if (!s_workout_data.current_workout) {
++    prv_restore_checkpoint();
++  }
++  prv_unlock();
+ }
+ 
+ // FIXME: We should probably handle this on SysWorkq and not use the official app subscription
+@@ -377,9 +723,16 @@ void workout_service_frontend_opened(void) {
+   PBL_ASSERT_TASK(PebbleTask_App);
+   prv_lock();
+   {
++    s_workout_data.frontend_open = true;
++    s_workout_data.frontend_app_id = app_get_app_id();
+ #ifdef CONFIG_HRM
++    const HRMSessionRef old_session = s_workout_data.hrm_session;
+     s_workout_data.hrm_session =
+         sys_hrm_manager_app_subscribe(app_get_app_id(), 1, 0, HRMFeature_BPM);
++    s_workout_data.hrm_session_is_own = false;
++    if (old_session != HRM_INVALID_SESSION_REF && old_session != s_workout_data.hrm_session) {
++      sys_hrm_manager_unsubscribe(old_session);
++    }
+ #endif // CONFIG_HRM
+     s_workout_data.frontend_last_opened_ts = time_get_uptime_seconds();
+     prv_put_event(PebbleWorkoutEvent_FrontendOpened);
+@@ -393,13 +746,13 @@ void workout_service_frontend_closed(void) {
+   PBL_ASSERT_TASK(PebbleTask_App);
+   prv_lock();
+   {
++    s_workout_data.frontend_open = false;
+ #ifdef CONFIG_HRM
+     int32_t hr_time_left;
+ 
+     if (workout_service_is_workout_ongoing()) {
+-      // The workout app can be closed without stopping the workout. In this scenario keep
+-      // collecting HR data until so much time has passed that it is assumed the user has forgotten
+-      // about the workout
++      // The workout app can be closed without stopping the workout. The service takes over as soon
++      // as KernelMain handles the event below.
+       hr_time_left = WORKOUT_ACTIVE_HR_SUBSCRIPTION_TS_EXPIRE;
+     } else if (s_workout_data.frontend_last_opened_ts >= s_workout_data.last_workout_end_ts) {
+       // If the app was opened and closed without starting a workout, turn the HR sensor off
+@@ -421,8 +774,13 @@ void workout_service_frontend_closed(void) {
+ 
+     if (hr_time_left > 0) {
+       // Still some time left. Set a subscription with an expiration
++      const HRMSessionRef old_session = s_workout_data.hrm_session;
+       s_workout_data.hrm_session =
+           sys_hrm_manager_app_subscribe(app_get_app_id(), 1, hr_time_left, HRMFeature_BPM);
++      s_workout_data.hrm_session_is_own = false;
++      if (old_session != HRM_INVALID_SESSION_REF && old_session != s_workout_data.hrm_session) {
++        sys_hrm_manager_unsubscribe(old_session);
++      }
+     } else if (s_workout_data.hrm_session != HRM_INVALID_SESSION_REF) {
+       // No time left. Kill the subscription
+       sys_hrm_manager_unsubscribe(s_workout_data.hrm_session);
+@@ -435,6 +793,31 @@ void workout_service_frontend_closed(void) {
+   prv_unlock();
+ }
+ 
++// ---------------------------------------------------------------------------------------
++// What a new workout and one from before a reboot have in common
++static void prv_begin_tracking(CurrentWorkoutData *wrkt) {
++  const time_t now_ts = time_get_uptime_seconds();
++  wrkt->current_bpm_timestamp_ts = now_ts;
++  wrkt->last_movement_event_time_ts = now_ts;
++  activity_get_metric(ActivityMetricStepCount, 1, &wrkt->last_event_step_count);
++  s_workout_data.minutes_to_checkpoint = WORKOUT_CHECKPOINT_MINUTES;
++
++  // FIXME: This probably doesn't need to be on a timer. We can just flush out a new time on each
++  // API function call
++  pbl_wallclock_work_start(&pbl_sys_workq_high, &s_workout_data.second_timer, 1, 1);
++
++  // Tell our algorithm it should stop automatically tracking activities
++  activity_algorithm_enable_activity_tracking(false /* disable */);
++
++#ifdef CONFIG_HRM
++  // Switch the HR algorithm to a motion-tuned model for this workout type. Auto activity tracking
++  // is disabled above, so there's no competing scene source while the workout runs.
++  hrm_manager_set_activity_scene(prv_scene_for_workout_type(wrkt->type));
++#endif
++
++  prv_put_event(PebbleWorkoutEvent_Started);
++}
++
+ // ---------------------------------------------------------------------------------------
+ bool workout_service_start_workout(ActivitySessionType type) {
+   bool rv = true;
+@@ -468,18 +851,11 @@ bool workout_service_start_workout(ActivitySessionType type) {
+     s_workout_data.current_workout = pbl_zalloc_check(sizeof(CurrentWorkoutData));
+     s_workout_data.current_workout->type = type;
+     s_workout_data.current_workout->start_utc = pbl_realtime();
+-    s_workout_data.current_workout->current_bpm_timestamp_ts = time_get_uptime_seconds();
+-    // Initialize all of our initial values for keeping track of metrics
+-    activity_get_metric(ActivityMetricStepCount, 1,
+-                        &s_workout_data.current_workout->last_event_step_count);
+-    s_workout_data.current_workout->last_movement_event_time_ts = time_get_uptime_seconds();
+-
+-    // FIXME: This probably doesn't need to be on a timer. We can just flush out a new time on each
+-    // API function call
+-    pbl_wallclock_work_start(&pbl_sys_workq_high, &s_workout_data.second_timer, 1, 1);
+-
+-    // Finally tell our algorithm it should stop automatically tracking activities
+-    activity_algorithm_enable_activity_tracking(false /* disable */);
++    // Soon after boot this may already be a series of crashes
++    s_workout_data.restores = (time_get_uptime_seconds() < WORKOUT_CHECKPOINT_STABLE_S) ? 1 : 0;
++    prv_begin_tracking(s_workout_data.current_workout);
++    prv_mark_exercise();
++    prv_checkpoint();
+ 
+ #ifdef CONFIG_HRM
+     // Ensure an unbounded 1-second subscription: a previous workout in the same app session may
+@@ -488,14 +864,11 @@ bool workout_service_start_workout(ActivitySessionType type) {
+         !sys_hrm_manager_set_update_interval(s_workout_data.hrm_session, 1, 0)) {
+       s_workout_data.hrm_session =
+           sys_hrm_manager_app_subscribe(app_get_app_id(), 1, 0, HRMFeature_BPM);
++      s_workout_data.hrm_session_is_own = false;
+     }
+-    // Switch the HR algorithm to a motion-tuned model for this workout type. Auto activity tracking
+-    // is disabled above, so there's no competing scene source while the workout runs.
+-    hrm_manager_set_activity_scene(prv_scene_for_workout_type(type));
+ #endif
+ 
+     PBL_LOG_INFO("Starting a workout with type: %d", type);
+-    prv_put_event(PebbleWorkoutEvent_Started);
+   }
+ unlock:
+   prv_unlock();
+@@ -503,7 +876,8 @@ unlock:
+ }
+ 
+ // ---------------------------------------------------------------------------------------
+-bool workout_service_pause_workout(bool should_be_paused) {
++// @param automatic Not by the user, so no sign that the workout goes on
++static bool prv_pause_workout(bool should_be_paused, bool automatic) {
+   bool rv = false;
+   prv_lock();
+   {
+@@ -522,16 +896,24 @@ bool workout_service_pause_workout(bool should_be_paused) {
+ 
+     if (wrkt_data->paused) {
+       // We are paused and want to unpause. Add the in progress pause time to the total
+-      wrkt_data->duration_completed_pauses_s += (pbl_realtime() - wrkt_data->last_paused_utc);
++      const time_t now_utc = pbl_realtime();
++      wrkt_data->duration_completed_pauses_s += (now_utc - wrkt_data->last_paused_utc);
++      prv_add_pause(wrkt_data, wrkt_data->last_paused_utc, now_utc);
+     } else {
+       // We are unpaused and want to pause. Set the last_paused_utc timestamp
+       wrkt_data->last_paused_utc = pbl_realtime();
+     }
+ 
+     wrkt_data->paused = should_be_paused;
++    wrkt_data->auto_paused = automatic && should_be_paused;
+ 
+     // Update the global duration since we have changed the pause state
+     prv_update_duration();
++    if (!automatic) {
++      wrkt_data->idle_minutes = 0;
++      prv_mark_exercise();
++    }
++    prv_checkpoint();
+     PBL_LOG_INFO("Paused a workout with type: %d", wrkt_data->type);
+     prv_put_event(PebbleWorkoutEvent_Paused);
+     rv = true;
+@@ -541,89 +923,122 @@ unlock:
+   return rv;
+ }
+ 
++bool workout_service_pause_workout(bool should_be_paused) {
++  return prv_pause_workout(should_be_paused, false /*automatic*/);
++}
++
+ // ---------------------------------------------------------------------------------------
+-bool workout_service_stop_workout(void) {
+-  bool save_session = false;
+-  ActivitySession session_to_save;
+-  int32_t avg_hr_to_save = 0;
+-  int32_t hr_zone_time_s_to_save[HRZoneCount];
++// Saves a workout as it was at now_utc, or drops it if it's too short. Must not be called with the
++// lock held except during init: pushing the notification writes to flash and takes long.
++static void prv_save(const CurrentWorkoutData *wrkt, time_t now_utc) {
++  ActivityWorkout *workout = nullptr;
++  if (wrkt->duration_s >= PBL_SEC_PER_MIN) {
++    const time_t len_min =
++        PBL_MIN(ACTIVITY_SESSION_MAX_LENGTH_MIN, wrkt->duration_s / PBL_SEC_PER_MIN);
++    workout = pbl_zalloc_check(sizeof(ActivityWorkout));
++    workout->session = (ActivitySession){
++      .type = wrkt->type,
++      .start_utc = wrkt->start_utc,
++      .length_min = len_min,
++      .ongoing = false,
++      .manual = true,
++      .step_data.steps = wrkt->steps,
++      .step_data.distance_meters = wrkt->distance_m,
++      .step_data.active_kcalories =
++          PBL_DIV_ROUND_CLOSEST(prv_get_active_calories(wrkt), ACTIVITY_CALORIES_PER_KCAL),
++      .step_data.resting_kcalories = PBL_DIV_ROUND_CLOSEST(
++          activity_private_compute_resting_calories(len_min), ACTIVITY_CALORIES_PER_KCAL),
++    };
++    // Finishing takes a pause first, so a pause at the end is not part of the workout
++    workout->end_utc = wrkt->paused ? wrkt->last_paused_utc : now_utc;
++    // In case the clock was set in between
++    const time_t max_end_utc =
++        wrkt->start_utc + (time_t)ACTIVITY_SESSION_MAX_LENGTH_MIN * PBL_SEC_PER_MIN;
++    workout->end_utc = PBL_MAX(workout->end_utc, wrkt->start_utc + wrkt->duration_s);
++    workout->end_utc = PBL_MIN(workout->end_utc, max_end_utc);
++    workout->paused_sec = (uint32_t)PBL_MAX(wrkt->duration_completed_pauses_s, 0);
++    workout->num_pauses = wrkt->num_pauses;
++    memcpy(workout->pauses, wrkt->pauses, sizeof(workout->pauses));
++
++    ActivitySession session = workout->session;
++    int32_t hr_zone_time_s[HRZoneCount];
++    memcpy(hr_zone_time_s, wrkt->hr_zone_time_s, sizeof(hr_zone_time_s));
++    if (!pbl_sys_work_call(prv_save_workout_sys_work_cb, workout)) {
++      // Shutting down: the checkpoint is still there
++      pbl_free(workout);
++    }
++    activity_insights_push_activity_session_notification(pbl_realtime(), &session,
++                                                         prv_get_avg_hr(wrkt), hr_zone_time_s);
++  } else {
++    pbl_sys_work_call(prv_save_workout_sys_work_cb, nullptr);
++  }
++}
+ 
++// ---------------------------------------------------------------------------------------
++// @param forgotten Save the workout only up to the last exercise
++static bool prv_stop_workout(bool forgotten) {
+   prv_lock();
+-  {
+-    if (!workout_service_is_workout_ongoing()) {
+-      PBL_LOG_WRN("No workout in progress");
+-      prv_unlock();
+-      return false;
+-    }
+-
+-    CurrentWorkoutData *wrkt = s_workout_data.current_workout;
+-
+-    // Snapshot the session data so we can persist it after dropping the
+-    // workout mutex. activity_insights_push_activity_session_notification
+-    // creates a notification (blob_db flash write) that can take long enough
+-    if (wrkt->duration_s >= PBL_SEC_PER_MIN) {
+-      const time_t len_min =
+-          PBL_MIN(ACTIVITY_SESSION_MAX_LENGTH_MIN, wrkt->duration_s / PBL_SEC_PER_MIN);
+-      session_to_save = (ActivitySession){
+-        .type = wrkt->type,
+-        .start_utc = wrkt->start_utc,
+-        .length_min = len_min,
+-        .ongoing = false,
+-        .manual = true,
+-        .step_data.steps = wrkt->steps,
+-        .step_data.distance_meters = wrkt->distance_m,
+-        .step_data.active_kcalories =
+-            PBL_DIV_ROUND_CLOSEST(prv_get_active_calories(wrkt), ACTIVITY_CALORIES_PER_KCAL),
+-        .step_data.resting_kcalories = PBL_DIV_ROUND_CLOSEST(
+-            activity_private_compute_resting_calories(len_min), ACTIVITY_CALORIES_PER_KCAL),
+-      };
+-      avg_hr_to_save = prv_get_avg_hr();
+-      memcpy(hr_zone_time_s_to_save, wrkt->hr_zone_time_s, sizeof(hr_zone_time_s_to_save));
+-      s_workout_data.last_workout_end_ts = time_get_uptime_seconds();
+-      save_session = true;
+-    }
+-
+-    pbl_wallclock_work_stop(&s_workout_data.second_timer);
+-
+-    // Re-enable automatic activity tracking
+-    activity_algorithm_enable_activity_tracking(true /* enable */);
++  CurrentWorkoutData *wrkt = s_workout_data.current_workout;
++  if (!wrkt) {
++    PBL_LOG_WRN("No workout in progress");
++    prv_unlock();
++    return false;
++  }
++
++  prv_update_duration();
++  time_t end_utc = pbl_realtime();
++  // Without any measured exercise nobody knows when it ended: rather too long than lost
++  if (forgotten && wrkt->exercised) {
++    *wrkt = s_workout_data.last_exercise;
++    end_utc = wrkt->as_of_utc;
++  }
++  const bool save_session = (wrkt->duration_s >= PBL_SEC_PER_MIN);
++  if (save_session) {
++    s_workout_data.last_workout_end_ts = time_get_uptime_seconds();
++  }
++
++  pbl_wallclock_work_stop(&s_workout_data.second_timer);
++
++  // Re-enable automatic activity tracking
++  activity_algorithm_enable_activity_tracking(true /* enable */);
+ 
+ #ifdef CONFIG_HRM
+-    if (s_workout_data.hrm_session != HRM_INVALID_SESSION_REF) {
+-      if (save_session &&
+-          activity_prefs_get_hrm_measurement_interval() != HRMonitoringInterval_Disabled) {
+-        // The workout app holds an unbounded 1-second HR subscription while open. Now that the
+-        // workout has ended, start the post-workout recovery countdown immediately so HR sampling
+-        // drops back to the user's preferred rate within a bounded window, regardless of when the
+-        // app actually exits.
+-        sys_hrm_manager_set_update_interval(s_workout_data.hrm_session, 1,
+-                                            WORKOUT_ENDED_HR_SUBSCRIPTION_TS_EXPIRE);
+-      } else {
+-        sys_hrm_manager_unsubscribe(s_workout_data.hrm_session);
+-        s_workout_data.hrm_session = HRM_INVALID_SESSION_REF;
+-      }
++  if (s_workout_data.hrm_session != HRM_INVALID_SESSION_REF) {
++    if (save_session && !forgotten &&
++        activity_prefs_get_hrm_measurement_interval() != HRMonitoringInterval_Disabled) {
++      // The workout app holds an unbounded 1-second HR subscription while open. Now that the
++      // workout has ended, start the post-workout recovery countdown immediately so HR sampling
++      // drops back to the user's preferred rate within a bounded window, regardless of when the
++      // app actually exits.
++      sys_hrm_manager_set_update_interval(s_workout_data.hrm_session, 1,
++                                          WORKOUT_ENDED_HR_SUBSCRIPTION_TS_EXPIRE);
++    } else {
++      sys_hrm_manager_unsubscribe(s_workout_data.hrm_session);
++      s_workout_data.hrm_session = HRM_INVALID_SESSION_REF;
+     }
+-    // Back to the general-purpose HR model now that the workout is over.
+-    hrm_manager_set_activity_scene(HRMActivityScene_Default);
++  }
++  // Back to the general-purpose HR model now that the workout is over.
++  hrm_manager_set_activity_scene(HRMActivityScene_Default);
+ #endif // CONFIG_HRM
+ 
+-    PBL_LOG_INFO("Stopping a workout with type: %d", wrkt->type);
+-    prv_put_event(PebbleWorkoutEvent_Stopped);
+-
+-    pbl_free(s_workout_data.current_workout);
+-    s_workout_data.current_workout = nullptr;
+-  }
++  PBL_LOG_INFO("Stopping a workout with type: %d", wrkt->type);
++  s_workout_data.current_workout = nullptr;
++  prv_put_event(PebbleWorkoutEvent_Stopped);
+   prv_unlock();
+ 
+-  if (save_session) {
+-    activity_sessions_prv_add_activity_session(&session_to_save);
+-    activity_insights_push_activity_session_notification(pbl_realtime(), &session_to_save,
+-                                                         avg_hr_to_save, hr_zone_time_s_to_save);
+-  }
+-
++  prv_save(wrkt, end_utc);
++  pbl_free(wrkt);
+   return true;
+ }
+ 
++bool workout_service_stop_workout(void) {
++  return prv_stop_workout(false /*forgotten*/);
++}
++
++bool workout_service_stop_forgotten_workout(void) {
++  return prv_stop_workout(true /*forgotten*/);
++}
++
+ // ---------------------------------------------------------------------------------------
+ bool workout_service_peek_workout_ongoing(void) {
+   return __atomic_load_n(&s_workout_data.current_workout, __ATOMIC_RELAXED) != nullptr;
+@@ -666,6 +1081,8 @@ bool workout_service_takeover_activity_session(ActivitySession *session) {
+         session_copy.step_data.active_kcalories * ACTIVITY_CALORIES_PER_KCAL;
+     s_workout_data.current_workout->hr_active_calories =
+         s_workout_data.current_workout->active_calories;
++    prv_mark_exercise();
++    prv_checkpoint();
+   }
+ unlock:
+   prv_unlock();
+@@ -741,7 +1158,7 @@ bool workout_service_get_current_workout_metrics(WorkoutServiceMetrics *metrics_
+       .current_bpm = wrkt->current_bpm,
+       .current_hr_zone = wrkt->current_hr_zone,
+       .hr_samples = wrkt->hr_samples_count,
+-      .avg_bpm = prv_get_avg_hr(),
++      .avg_bpm = prv_get_avg_hr(wrkt),
+       .active_kcal =
+           PBL_DIV_ROUND_CLOSEST(prv_get_active_calories(wrkt), ACTIVITY_CALORIES_PER_KCAL),
+     };
+@@ -757,7 +1174,7 @@ bool workout_service_get_avg_hr(int32_t *avg_hr_out) {
+     return false;
+   }
+ 
+-  *avg_hr_out = prv_get_avg_hr();
++  *avg_hr_out = prv_get_avg_hr(s_workout_data.current_workout);
+   return true;
+ }
+ 
+diff --git a/pebble/services/services_normal/service.c b/pebble/services/services_normal/service.c
+index f01b949bb..6eaf515ab 100644
+--- a/pebble/services/services_normal/service.c
++++ b/pebble/services/services_normal/service.c
+@@ -11,6 +11,7 @@
+ #include <applib/event_service_client.h>
+ #include <kernel/events.h>
+ #include <pebble/services/activity/activity.h>
++#include <pebble/services/activity/workout_service.h>
+ #include <pebble/services/alarms/alarm.h>
+ #include <pebble/services/app_cache.h>
+ #include <pebble/services/app_glances/app_glance_service.h>
+@@ -74,6 +75,7 @@ static void prv_time_set_event_handler(PebbleEvent *e, void *context) {
+       activity_set_enabled(true);
+       activity_start_tracking(false /* test_mode */);
+     }
++    workout_service_restore();
+   }
+ }
+ 
+diff --git a/tests/pebble/services/activity/CMakeLists.txt b/tests/pebble/services/activity/CMakeLists.txt
+index 631525d34..8ac1be8c9 100644
+--- a/tests/pebble/services/activity/CMakeLists.txt
++++ b/tests/pebble/services/activity/CMakeLists.txt
+@@ -111,7 +111,8 @@ pbl_clar_test(test_workout_service
+     pebble/services/activity/workout_service.c
+     tests/fakes/fake_events.c
+     tests/fakes/fake_rtc.c
+-  DEFINES CONFIG_HRM
++    tests/fakes/fake_settings.c
++  DEFINES CONFIG_HRM CONFIG_SERVICE_ACTIVITY_WORKOUT_MINUTE_MS=60000
+   OVERRIDES dummy_board
+ )
+ 
+diff --git a/tests/pebble/services/activity/test_activity.c b/tests/pebble/services/activity/test_activity.c
+index c15ffdd49..1b157cefd 100644
+--- a/tests/pebble/services/activity/test_activity.c
++++ b/tests/pebble/services/activity/test_activity.c
+@@ -3271,6 +3271,74 @@ void test_activity__activity_sessions_logged_after_future_clock(void) {
+   cl_assert_equal_i(state->logged_restful_sleep_activity_exit_at_utc, 0);
+ }
+ 
++// ---------------------------------------------------------------------------------------
++// A workout is logged with its real end and its pauses, once, and is in flash right away
++void test_activity__save_workout(void) {
++  activity_start_tracking(false /*test_mode*/);
++  fake_sys_work_callbacks_invoke_pending();
++  const time_t now = pbl_realtime();
++  ActivityState *state = activity_private_state();
++  state->sleep_data.cur_state = ActivitySleepStateAwake;
++  prv_reset_captured_dls_data();
++
++  // Detected just before the workout and not logged yet: must not get lost
++  ActivitySession walk = {
++    .start_utc = now - 5 * PBL_SEC_PER_HOUR,
++    .length_min = 12,
++    .type = ActivitySessionType_Walk,
++  };
++  activity_sessions_prv_add_activity_session(&walk);
++
++  const ActivityWorkout workout = {
++    .session =
++        {
++          .start_utc = now - 4 * PBL_SEC_PER_HOUR,
++          .length_min = 200,
++          .type = ActivitySessionType_Open,
++          .manual = true,
++          .step_data = {.steps = 7, .active_kcalories = 900},
++        },
++    .end_utc = now - 5,
++    .paused_sec = 2395,
++    .num_pauses = 1,
++    .pauses = {{.start_utc = now - 2 * PBL_SEC_PER_HOUR, .length_sec = 2395}},
++  };
++  activity_sessions_prv_save_workout(&workout);
++  for (int i = 0; i < 3; i++) {
++    fake_rtc_increment_time(PBL_SEC_PER_MIN);
++    prv_minute_sys_work_cb(nullptr);
++  }
++
++  cl_assert_equal_i(s_num_dls_activity_records, 2);
++  cl_assert_equal_i(s_dls_activity_records[0].activity, ActivitySessionType_Walk);
++  cl_assert_equal_i(s_dls_activity_records[0].elapsed_sec, 12 * PBL_SEC_PER_MIN);
++  cl_assert_equal_i(s_dls_activity_records[0].num_pauses, 0);
++  const ActivitySessionDataLoggingRecord *r = &s_dls_activity_records[1];
++  // Bit 0 set: phones that know version 3 read on
++  cl_assert_equal_i(r->version, 5);
++  cl_assert_equal_i(r->size, 95);
++  cl_assert_equal_i(offsetof(ActivitySessionDataLoggingRecord, paused_sec), 26);
++  cl_assert_equal_i(r->activity, ActivitySessionType_Open);
++  cl_assert_equal_i(r->start_utc, workout.session.start_utc);
++  cl_assert_equal_i(r->start_utc + r->elapsed_sec, workout.end_utc);
++  cl_assert_equal_i(r->step_data.active_kcalories, 900);
++  cl_assert_equal_i(r->paused_sec, 2395);
++  cl_assert_equal_i(r->num_pauses, 1);
++  cl_assert_equal_i(r->pauses[0].start_utc, workout.pauses[0].start_utc);
++  cl_assert_equal_i(r->pauses[0].length_sec, 2395);
++
++  // A crash now loses nothing and sends nothing twice
++  prv_activity_init_and_set_enabled(true);
++  fake_sys_work_callbacks_invoke_pending();
++  prv_minute_sys_work_cb(nullptr);
++  uint32_t num = ACTIVITY_MAX_ACTIVITY_SESSIONS_COUNT;
++  ActivitySession sessions[ACTIVITY_MAX_ACTIVITY_SESSIONS_COUNT];
++  cl_assert(activity_get_sessions(&num, sessions));
++  cl_assert_equal_i(num, 2);
++  cl_assert_equal_i(sessions[1].length_min, 200);
++  cl_assert_equal_i(s_num_dls_activity_records, 2);
++}
++
+ // ---------------------------------------------------------------------------------------
+ // Rebooting on the day DST ends, after the change, must keep today's metrics in today's slot.
+ void test_activity__reboot_after_dst_end_keeps_today(void) {
+diff --git a/tests/pebble/services/activity/test_workout_service.c b/tests/pebble/services/activity/test_workout_service.c
+index e7cf924ad..57e9035cf 100644
+--- a/tests/pebble/services/activity/test_workout_service.c
++++ b/tests/pebble/services/activity/test_workout_service.c
+@@ -9,17 +9,21 @@
+ #include <fff.h>
+ #include <pebble/services/activity/activity.h>
+ #include <pebble/services/activity/activity_calculators.h>
++#include <pebble/services/activity/activity_private.h>
+ #include <pebble/services/activity/workout_service.h>
++#include <pebble/services/evented_timer.h>
+ #include <pebble/services/hrm/hrm_manager.h>
++#include <pebble/services/hrm/hrm_manager_private.h>
+ #include <pebble/services/time.h>
+ #include <process_management/app_install_types.h>
+ 
+ // ---------------------------------------------------------------------------------------
+ #include <fake_mutex.h>
+ #include <fake_rtc.h>
++#include <fake_settings.h>
++#include <fake_sys_work.h>
+ 
+-extern void prv_abandon_workout_timer_callback(void *data);
+-extern void prv_abandoned_notification_timer_callback(void *data);
++extern void prv_minute_timer_callback(void *data);
+ extern void prv_workout_timer_cb(struct pbl_work *work);
+ extern bool workout_service_get_avg_hr(int32_t *avg_hr_out);
+ extern bool workout_service_get_current_workout_hr_zone_time(int32_t *hr_zone_time_s_out);
+@@ -29,13 +33,53 @@ extern void workout_service_reset(void);
+ // Stubs
+ ///////////////////////////////////////////////////////////
+ 
+-static ActivitySession s_saved_session;
++static ActivityWorkout s_saved;
++static int s_num_saved;
++void activity_sessions_prv_save_workout(const ActivityWorkout *workout) {
++  s_saved = *workout;
++  s_num_saved++;
++}
+ void activity_sessions_prv_add_activity_session(ActivitySession *session) {
+-  s_saved_session = *session;
+ }
+ void activity_sessions_prv_delete_activity_session(ActivitySession *session) {
+ }
++static bool s_auto_tracking;
+ void activity_algorithm_enable_activity_tracking(bool enable) {
++  s_auto_tracking = enable;
++}
++
++static AppInstallId s_running_app;
++AppInstallId app_manager_get_current_app_id(void) {
++  return s_running_app;
++}
++
++static bool s_low_power;
++bool low_power_is_active(void) {
++  return s_low_power;
++}
++
++static bool s_activity_initialized;
++bool activity_is_initialized(void) {
++  return s_activity_initialized;
++}
++
++bool activity_tracking_on(void) {
++  return true;
++}
++
++// One timer: once a minute while a workout runs
++static EventedTimerCallback s_minute_cb;
++EventedTimerID evented_timer_register(uint32_t timeout_ms, bool repeating,
++                                      EventedTimerCallback callback, void *callback_data) {
++  cl_assert(repeating);
++  cl_assert_equal_i(timeout_ms, 60000);
++  cl_assert(!s_minute_cb);
++  s_minute_cb = callback;
++  return 1;
++}
++void evented_timer_cancel(EventedTimerID timer) {
++  cl_assert_equal_i(timer, 1);
++  s_minute_cb = nullptr;
+ }
+ 
+ bool activity_get_sessions(uint32_t *session_entries, ActivitySession *sessions) {
+@@ -80,26 +124,48 @@ HRMonitoringInterval activity_prefs_get_hrm_measurement_interval(void) {
+ }
+ 
+ AppInstallId app_get_app_id(void) {
+-  return 0;
++  return 7;
+ }
+ 
+ // ---------------------------------------------------------------------------------------
+ 
++// Sessions: the app's is 1, the service's own 2
++static uint32_t s_hrm_sessions;
+ static bool s_hrm_subscribed;
+ static uint32_t s_hrm_expiration;
++static time_t s_hrm_expire_at;
+ static HRMFeature s_hrm_features;
+ HRMSessionRef sys_hrm_manager_app_subscribe(AppInstallId app_id, uint32_t update_interval_s,
+                                             uint16_t expire_s, HRMFeature features) {
+   s_hrm_subscribed = true;
+   s_hrm_expiration = expire_s;
++  s_hrm_expire_at = expire_s ? pbl_realtime() + expire_s : 0;
+   s_hrm_features = features;
++  s_hrm_sessions |= 1U << 1;
+   return 1;
+ }
+ 
++HRMSessionRef hrm_manager_subscribe_with_callback(AppInstallId app_id, uint32_t update_interval_s,
++                                                  uint16_t expire_s, HRMFeature features,
++                                                  bool low_latency, HRMSubscriberCallback callback,
++                                                  void *context) {
++  // With one the manager would starve the activity service
++  cl_assert(!callback);
++  cl_assert_equal_i(update_interval_s, 1);
++  const uint32_t others = s_hrm_sessions;
++  sys_hrm_manager_app_subscribe(app_id, update_interval_s, expire_s, features);
++  s_hrm_sessions = others | (1U << 2);
++  return 2;
++}
++
+ bool sys_hrm_manager_unsubscribe(HRMSessionRef ref) {
+-  if (!s_hrm_subscribed || ref == HRM_INVALID_SESSION_REF) {
++  if (!s_hrm_subscribed || ref == HRM_INVALID_SESSION_REF || !(s_hrm_sessions & (1U << ref))) {
+     return false;
+   }
++  s_hrm_sessions &= ~(1U << ref);
++  if (s_hrm_sessions) {
++    return true;
++  }
+   s_hrm_subscribed = false;
+   s_hrm_expiration = 0;
+   return true;
+@@ -107,10 +173,12 @@ bool sys_hrm_manager_unsubscribe(HRMSessionRef ref) {
+ 
+ bool sys_hrm_manager_set_update_interval(HRMSessionRef session, uint32_t update_interval_s,
+                                          uint16_t expire_s) {
+-  if (!s_hrm_subscribed || session == HRM_INVALID_SESSION_REF) {
++  if (!s_hrm_subscribed || session == HRM_INVALID_SESSION_REF ||
++      !(s_hrm_sessions & (1U << session))) {
+     return false;
+   }
+   s_hrm_expiration = expire_s;
++  s_hrm_expire_at = expire_s ? pbl_realtime() + expire_s : 0;
+   return true;
+ }
+ 
+@@ -124,12 +192,18 @@ bool sys_hrm_manager_set_features(HRMSessionRef session, HRMFeature features) {
+   return true;
+ }
+ 
++static time_t s_boot_at;
+ uint32_t time_get_uptime_seconds(void) {
+-  return PBL_SEC_PER_DAY + pbl_realtime();
++  return PBL_SEC_PER_DAY + pbl_realtime() - s_boot_at;
+ }
+ 
+ static uint32_t s_total_step_count;
++static int32_t s_vmc;
+ bool activity_get_metric(ActivityMetric metric, uint32_t history_len, int32_t *history) {
++  if (metric == ActivityMetricLastVMC) {
++    *history = s_vmc;
++    return true;
++  }
+   if (metric != ActivityMetricStepCount) {
+     return false;
+   }
+@@ -202,6 +276,15 @@ void test_workout_service__initialize(void) {
+   fake_rtc_init(0, 0);
+ 
+   workout_service_reset();
++  fake_settings_reset();
++  s_minute_cb = nullptr;
++  s_num_saved = 0;
++  s_vmc = 0;
++  s_low_power = false;
++  s_running_app = app_get_app_id();
++  s_activity_initialized = true;
++  s_auto_tracking = true;
++  s_boot_at = 0;
+ 
+   // Start the step value for the day at X
+   s_total_step_count = 5000;
+@@ -218,6 +301,7 @@ void test_workout_service__initialize(void) {
+ 
+ void test_workout_service__cleanup(void) {
+   workout_service_stop_workout();
++  fake_sys_work_callbacks_invoke_pending();
+ 
+   const bool assert_all_unlocked = true;
+   fake_mutex_reset(assert_all_unlocked);
+@@ -277,6 +361,7 @@ void test_workout_service__basic(void) {
+   cl_assert_equal_i(duration_s, 10 * PBL_SEC_PER_MIN + 10);
+ 
+   cl_assert(workout_service_stop_workout());
++  fake_sys_work_callbacks_invoke_pending();
+   cl_assert(
+       !workout_service_get_current_workout_info(&steps, &duration_s, &distance_m, &bpm, &hr_zone));
+ }
+@@ -341,9 +426,10 @@ void test_workout_service__takeover_activity_session(void) {
+   cl_assert_equal_i(calculated_active_kcalories, new_active_kcalories - active_kcalories);
+ 
+   workout_service_stop_workout();
++  fake_sys_work_callbacks_invoke_pending();
+ 
+   // Pull out the saved session and make sure it matches our numbers
+-  ActivitySession *stored_session = &s_saved_session;
++  ActivitySession *stored_session = &s_saved.session;
+   cl_assert_equal_i(stored_session->start_utc, session.start_utc);
+   cl_assert_equal_i(stored_session->length_min, 20);
+   cl_assert_equal_i(stored_session->step_data.steps, 3800);
+@@ -437,6 +523,7 @@ void test_workout_service__pause_resume(void) {
+   cl_assert_equal_i(bpm, 113);
+ 
+   cl_assert(workout_service_stop_workout());
++  fake_sys_work_callbacks_invoke_pending();
+ }
+ 
+ // ---------------------------------------------------------------------------------------
+@@ -467,6 +554,7 @@ void test_workout_service__expire_hr_reading(void) {
+   cl_assert_equal_i(bpm, 0);
+ 
+   cl_assert(workout_service_stop_workout());
++  fake_sys_work_callbacks_invoke_pending();
+ }
+ 
+ // ---------------------------------------------------------------------------------------
+@@ -496,6 +584,7 @@ void test_workout_service__receive_offwrist_reading(void) {
+   cl_assert_equal_i(bpm, 100);
+ 
+   cl_assert(workout_service_stop_workout());
++  fake_sys_work_callbacks_invoke_pending();
+ }
+ 
+ // ---------------------------------------------------------------------------------------
+@@ -705,6 +794,7 @@ void test_workout_service__app_open_close_ended_invalid_workout(void) {
+   // Workout of 30 seconds duration. Should be invalid, not keep HR on after leaving
+   prv_inc_time(30);
+   cl_assert(workout_service_stop_workout());
++  fake_sys_work_callbacks_invoke_pending();
+ 
+   workout_service_frontend_closed();
+   cl_assert_equal_b(s_hrm_subscribed, false);
+@@ -728,6 +818,7 @@ void test_workout_service__app_open_close_valid_workout(void) {
+   // Workout of 120 seconds duration. Should be valid
+   prv_inc_time(2 * PBL_SEC_PER_MIN);
+   cl_assert(workout_service_stop_workout());
++  fake_sys_work_callbacks_invoke_pending();
+ 
+   prv_inc_time(2 * PBL_SEC_PER_MIN);
+ 
+@@ -756,6 +847,7 @@ void test_workout_service__app_open_close_valid_workout_hrm_disabled(void) {
+   // Workout of 120 seconds duration. Should be valid
+   prv_inc_time(2 * PBL_SEC_PER_MIN);
+   cl_assert(workout_service_stop_workout());
++  fake_sys_work_callbacks_invoke_pending();
+ 
+   prv_inc_time(2 * PBL_SEC_PER_MIN);
+ 
+@@ -801,6 +893,7 @@ void test_workout_service__app_open_wait_close_valid_workout(void) {
+   // Workout of 120 seconds duration. Should be valid
+   prv_inc_time(2 * PBL_SEC_PER_MIN);
+   cl_assert(workout_service_stop_workout());
++  fake_sys_work_callbacks_invoke_pending();
+ 
+   // Wait 20 minutes. By this time, as soon as we leave the app, we should turn off the HR device.
+   prv_inc_time(20 * PBL_SEC_PER_MIN);
+@@ -824,6 +917,7 @@ void test_workout_service__stop_workout_starts_recovery_timer(void) {
+   cl_assert(workout_service_start_workout(ActivitySessionType_Run));
+   prv_inc_time(2 * PBL_SEC_PER_MIN);
+   cl_assert(workout_service_stop_workout());
++  fake_sys_work_callbacks_invoke_pending();
+ 
+   // The 1-second subscription should now have a 10-minute expiration so it doesn't run forever.
+   cl_assert_equal_b(s_hrm_subscribed, true);
+@@ -843,6 +937,7 @@ void test_workout_service__back_to_back_workout_clears_recovery_expiration(void)
+   cl_assert(workout_service_start_workout(ActivitySessionType_Run));
+   prv_inc_time(2 * PBL_SEC_PER_MIN);
+   cl_assert(workout_service_stop_workout());
++  fake_sys_work_callbacks_invoke_pending();
+   cl_assert_equal_b(s_hrm_subscribed, true);
+   cl_assert_equal_i(s_hrm_expiration, 10 * PBL_SEC_PER_MIN);
+ 
+@@ -862,6 +957,7 @@ void test_workout_service__back_to_back_workout_resubscribes_after_recovery_expi
+   cl_assert(workout_service_start_workout(ActivitySessionType_Run));
+   prv_inc_time(2 * PBL_SEC_PER_MIN);
+   cl_assert(workout_service_stop_workout());
++  fake_sys_work_callbacks_invoke_pending();
+   cl_assert_equal_b(s_hrm_subscribed, true);
+   cl_assert_equal_i(s_hrm_expiration, 10 * PBL_SEC_PER_MIN);
+ 
+@@ -886,6 +982,7 @@ void test_workout_service__stop_workout_unsubscribes_when_hrm_disabled(void) {
+   cl_assert(workout_service_start_workout(ActivitySessionType_Run));
+   prv_inc_time(2 * PBL_SEC_PER_MIN);
+   cl_assert(workout_service_stop_workout());
++  fake_sys_work_callbacks_invoke_pending();
+   cl_assert_equal_b(s_hrm_subscribed, false);
+   cl_assert_equal_i(s_hrm_expiration, 0);
+ 
+@@ -904,6 +1001,7 @@ void test_workout_service__stop_invalid_workout_unsubscribes(void) {
+   cl_assert(workout_service_start_workout(ActivitySessionType_Run));
+   prv_inc_time(30);
+   cl_assert(workout_service_stop_workout());
++  fake_sys_work_callbacks_invoke_pending();
+   cl_assert_equal_b(s_hrm_subscribed, false);
+   cl_assert_equal_i(s_hrm_expiration, 0);
+ 
+@@ -1008,6 +1106,7 @@ void test_workout_service__heart_rate_zone_time(void) {
+ 
+   cl_assert(!workout_service_get_current_workout_hr_zone_time(nullptr));
+   cl_assert(workout_service_stop_workout());
++  fake_sys_work_callbacks_invoke_pending();
+   cl_assert(!workout_service_get_current_workout_hr_zone_time(hr_zone_time_s));
+ }
+ 
+@@ -1044,38 +1143,543 @@ void test_workout_service__avg_hr(void) {
+ }
+ 
+ // ---------------------------------------------------------------------------------------
+-// Open the app, start a workout, close app.
+-// 55 min - Make sure the notification was sent.
+-// 60 min - Make sure the workout was ended.
+-void test_workout_service__abandon_workout(void) {
+-  // Put some time into the clock
+-  prv_inc_time(1 * PBL_SEC_PER_MIN);
++// Workouts over hours
++
++static void prv_event(PebbleWorkoutEventType type) {
++  workout_service_workout_event_handler(&(PebbleWorkoutEvent){.type = type});
++}
+ 
+-  // Open the app and wait a minute
++// Starts a workout and closes the app, as KernelMain sees it
++static void prv_start_and_close(ActivitySessionType type) {
+   workout_service_frontend_opened();
+-  prv_inc_time(1 * PBL_SEC_PER_MIN);
++  prv_event(PebbleWorkoutEvent_FrontendOpened);
++  cl_assert(workout_service_start_workout(type));
++  prv_event(PebbleWorkoutEvent_Started);
++  prv_inc_time(10);
++  workout_service_frontend_closed();
++  prv_event(PebbleWorkoutEvent_FrontendClosed);
++}
+ 
+-  // Start workout and workout for 5 minutes
+-  cl_assert(workout_service_start_workout(ActivitySessionType_Run));
+-  prv_inc_time(5 * PBL_SEC_PER_MIN);
++// Minutes with this heart rate (0: no reading, -1: off the wrist) and movement
++static void prv_minutes(int minutes, int bpm, int vmc) {
++  for (int i = 0; i < minutes; i++) {
++    s_vmc = vmc;
++    for (int j = 0; j < 2; j++) {
++      prv_inc_time(30);
++      if (bpm > 0) {
++        prv_put_bpm_event(bpm, CONF_HIGH);
++      } else if (bpm < 0) {
++        prv_put_offwrist_event();
++      }
++    }
++    if (s_hrm_expire_at && pbl_realtime() >= s_hrm_expire_at) {
++      s_hrm_sessions = 0;
++      s_hrm_subscribed = false;
++    }
++    if (s_minute_cb) {
++      s_minute_cb(nullptr);
++    }
++    fake_sys_work_callbacks_invoke_pending();
++    if (!workout_service_is_workout_ongoing()) {
++      prv_event(PebbleWorkoutEvent_Stopped);
++    }
++  }
++}
++
++static void prv_pause(bool pause) {
++  cl_assert(workout_service_pause_workout(pause));
++  prv_event(PebbleWorkoutEvent_Paused);
++  fake_sys_work_callbacks_invoke_pending();
++}
++
++static void prv_stop(void) {
++  cl_assert(workout_service_stop_workout());
++  prv_event(PebbleWorkoutEvent_Stopped);
++  fake_sys_work_callbacks_invoke_pending();
++}
++
++static int prv_reminders(void) {
++  return workout_utils_send_abandoned_workout_notification_fake.call_count;
++}
++
++static void prv_reboot(int off_s) {
++  // Everything in RAM is gone, only the settings file stays
++  fake_sys_work_callbacks_invoke_pending();
++  workout_service_reset();
++  s_minute_cb = nullptr;
++  s_hrm_sessions = 0;
++  s_hrm_subscribed = false;
++  s_auto_tracking = true;
++  s_running_app = 0;
++  fake_rtc_increment_time(off_s);
++  s_boot_at = pbl_realtime() + PBL_SEC_PER_DAY;
++  workout_service_init();
++  prv_event(PebbleWorkoutEvent_Started);
++  fake_sys_work_callbacks_invoke_pending();
++}
++
++// A day on the bike with the app closed: never ended, no reminder, heart rate all the time
++void test_workout_service__long_workout_app_closed(void) {
++  const time_t start = pbl_realtime();
++  prv_start_and_close(ActivitySessionType_Open);
++  for (int i = 0; i < 10 * 60; i++) {
++    prv_minutes(1, 150, 3000);
++    // The service's own one, and only that
++    cl_assert(s_hrm_subscribed);
++    cl_assert_equal_i(s_hrm_sessions, 1U << 2);
++  }
++  cl_assert(workout_service_is_workout_ongoing());
++  cl_assert_equal_i(prv_reminders(), 0);
++
++  prv_stop();
++  cl_assert_equal_i(s_num_saved, 1);
++  cl_assert_equal_i(s_saved.session.length_min, 600);
++  cl_assert_equal_i(s_saved.end_utc, start + 10 + 600 * 60);
++  cl_assert_equal_i(s_saved.paused_sec, 0);
++  cl_assert_equal_i(s_saved.num_pauses, 0);
++  cl_assert(!s_minute_cb);
++}
++
++// Two hours, a long pause, another hour, the app closed all the time
++void test_workout_service__ride_with_coffee_break(void) {
++  const time_t start = pbl_realtime();
++  prv_start_and_close(ActivitySessionType_Open);
++  prv_minutes(120, 150, 3000);
++  prv_pause(true);
++  const time_t pause = pbl_realtime();
++  prv_minutes(45, 90, 400);
++  prv_pause(false);
++  prv_minutes(60, 150, 3000);
++  prv_pause(true);
++  const time_t end = pbl_realtime();
++  // Finishing takes a pause first; reading the summary is not riding
++  prv_minutes(2, 120, 0);
++  prv_stop();
++
++  cl_assert_equal_i(s_saved.session.start_utc, start);
++  cl_assert_equal_i(s_saved.session.length_min, 180);
++  cl_assert_equal_i(s_saved.end_utc, end);
++  cl_assert_equal_i(s_saved.paused_sec, 45 * 60);
++  cl_assert_equal_i(s_saved.num_pauses, 1);
++  cl_assert_equal_i(s_saved.pauses[0].start_utc, pause);
++  cl_assert_equal_i(s_saved.pauses[0].length_sec, 45 * 60);
++}
++
++// Forgetting to pause for lunch costs a reminder, not the workout
++void test_workout_service__long_break_without_pause(void) {
++  prv_start_and_close(ActivitySessionType_Open);
++  prv_minutes(120, 150, 3000);
++  prv_minutes(150, 80, 300);
++  cl_assert_equal_i(prv_reminders(), 1);
++  cl_assert(workout_service_is_workout_ongoing());
++  // Going again shortly before the limit: 3 h pass before 20 minutes of exercise are there
++  prv_minutes(22, 80, 300);
++  prv_minutes(120, 150, 3000);
++  cl_assert(workout_service_is_workout_ongoing());
++  cl_assert_equal_i(prv_reminders(), 1);
++}
++
++// Neither signal alone is needed
++void test_workout_service__one_signal_is_enough(void) {
++  prv_start_and_close(ActivitySessionType_Open);
++  prv_minutes(5 * 60, 150, 0);
++  prv_minutes(5 * 60, -1, 3000);
++  cl_assert(workout_service_is_workout_ongoing());
++  cl_assert_equal_i(prv_reminders(), 0);
++}
++
++// Forgotten after the ride: ended after 3 h, saved as of the last exercise
++void test_workout_service__forgotten(void) {
++  prv_start_and_close(ActivitySessionType_Run);
++  prv_minutes(60, 150, 3000);
++  const time_t last = pbl_realtime();
++  prv_minutes(12, 70, 200);
++  // Stairs and a walk to the kitchen don't look like a workout
++  for (int i = 0; i < 16; i++) {
++    prv_minutes(8, 70, 200);
++    prv_minutes(2, 105, 1800);
++  }
++  cl_assert(workout_service_is_workout_ongoing());
++  cl_assert_equal_i(prv_reminders(), 1);
++  prv_minutes(30, 70, 200);
++  cl_assert(!workout_service_is_workout_ongoing());
++  cl_assert_equal_i(s_num_saved, 1);
++  cl_assert_equal_i(s_saved.end_utc, last);
++  cl_assert_equal_i(s_saved.session.length_min, 60);
++  cl_assert(!s_minute_cb);
++  cl_assert(!s_hrm_subscribed);
++  cl_assert(s_auto_tracking);
++}
++
++// Forgotten in a pause: ends where the pause began, and the pause is not part of it
++void test_workout_service__forgotten_while_paused(void) {
++  prv_start_and_close(ActivitySessionType_Open);
++  prv_minutes(60, 150, 3000);
++  const time_t pause = pbl_realtime();
++  prv_pause(true);
++  prv_minutes(4 * 60, 60, 0);
++  cl_assert(!workout_service_is_workout_ongoing());
++  cl_assert_equal_i(s_num_saved, 1);
++  cl_assert_equal_i(s_saved.end_utc, pause);
++  cl_assert_equal_i(s_saved.num_pauses, 0);
++  cl_assert_equal_i(s_saved.session.length_min, 60);
++}
++
++// Yoga: never looks like exercise. Kept much longer with the app open, and saved in full.
++void test_workout_service__calm_workout(void) {
++  workout_service_frontend_opened();
++  prv_event(PebbleWorkoutEvent_FrontendOpened);
++  cl_assert(workout_service_start_workout(ActivitySessionType_Open));
++  prv_event(PebbleWorkoutEvent_Started);
++  prv_minutes(5 * 60, 70, 300);
++  cl_assert(workout_service_is_workout_ongoing());
++  cl_assert_equal_i(prv_reminders(), 0);
+ 
+-  // Close app and wait 30 minutes
+   workout_service_frontend_closed();
+-  prv_inc_time(30 * PBL_SEC_PER_MIN);
++  prv_event(PebbleWorkoutEvent_FrontendClosed);
++  prv_minutes(179, 70, 300);
++  cl_assert(workout_service_is_workout_ongoing());
++  prv_minutes(1, 70, 300);
++  cl_assert(!workout_service_is_workout_ongoing());
++  cl_assert_equal_i(s_saved.session.length_min, 8 * 60);
++}
+ 
+-  // Make sure notification is not sent yet and the workout is still ongoing
+-  cl_assert_equal_i(workout_utils_send_abandoned_workout_notification_fake.call_count, 0);
+-  cl_assert_equal_b(workout_service_is_workout_ongoing(), true);
++void test_workout_service__a_day_is_the_limit(void) {
++  prv_start_and_close(ActivitySessionType_Open);
++  prv_minutes(24 * 60 - 1, 150, 3000);
++  cl_assert(workout_service_is_workout_ongoing());
++  prv_minutes(1, 150, 3000);
++  cl_assert(!workout_service_is_workout_ongoing());
++  cl_assert_equal_i(s_num_saved, 1);
++}
+ 
+-  // Wait 25 minutes, call evented timer callback and make sure the notification is sent
+-  prv_inc_time(25 * PBL_SEC_PER_MIN);
+-  prv_abandoned_notification_timer_callback(nullptr);
+-  cl_assert_equal_i(workout_utils_send_abandoned_workout_notification_fake.call_count, 1);
++static void prv_tracking(PebbleActivityEventType type) {
++  workout_service_activity_event_handler(&(PebbleActivityEvent){.type = type});
++  prv_event(PebbleWorkoutEvent_Paused);
++  fake_sys_work_callbacks_invoke_pending();
++}
+ 
+-  // Wait 5 minutes, call evented timer callback and make sure the workout was ended
+-  prv_inc_time(5 * PBL_SEC_PER_MIN);
+-  prv_abandon_workout_timer_callback(nullptr);
+-  cl_assert_equal_b(workout_service_is_workout_ongoing(), false);
++// Low power mode stops the tracking: the workout is saved before the battery is empty
++void test_workout_service__low_battery(void) {
++  prv_start_and_close(ActivitySessionType_Open);
++  prv_minutes(90, 150, 3000);
++  s_low_power = true;
++  prv_tracking(PebbleActivityEvent_TrackingStopped);
++  cl_assert(!workout_service_is_workout_ongoing());
++  cl_assert_equal_i(s_num_saved, 1);
++  cl_assert_equal_i(s_saved.end_utc, pbl_realtime());
++  cl_assert_equal_i(s_saved.session.length_min, 90);
++}
++
++// A power bank in the break: a pause, not the end
++void test_workout_service__charging(void) {
++  prv_start_and_close(ActivitySessionType_Open);
++  prv_minutes(60, 150, 3000);
++  prv_tracking(PebbleActivityEvent_TrackingStopped);
++  cl_assert(workout_service_is_paused());
++  prv_minutes(20, 0, 0);
++  s_auto_tracking = true;
++  prv_tracking(PebbleActivityEvent_TrackingStarted);
++  cl_assert(!workout_service_is_paused());
++  // Or the watch would detect a second activity next to the workout
++  cl_assert(!s_auto_tracking);
++
++  // Paused by hand stays paused
++  prv_pause(true);
++  prv_tracking(PebbleActivityEvent_TrackingStopped);
++  prv_tracking(PebbleActivityEvent_TrackingStarted);
++  cl_assert(workout_service_is_paused());
++  prv_pause(false);
++  prv_minutes(10, 150, 3000);
++  prv_stop();
++  cl_assert_equal_i(s_saved.num_pauses, 1);
++  cl_assert_equal_i(s_saved.paused_sec, 20 * 60);
++  cl_assert_equal_i(s_saved.session.length_min, 70);
++}
++
++// More pauses than the record holds: the longest stay, the sum is right
++void test_workout_service__many_pauses(void) {
++  prv_start_and_close(ActivitySessionType_Open);
++  for (int i = 1; i <= 12; i++) {
++    prv_minutes(5, 150, 3000);
++    prv_pause(true);
++    prv_minutes(i == 3 ? 30 : i, 100, 1000);
++    prv_pause(false);
++  }
++  prv_minutes(5, 150, 3000);
++  prv_stop();
++  cl_assert_equal_i(s_saved.num_pauses, ACTIVITY_SESSION_MAX_PAUSES);
++  cl_assert_equal_i(s_saved.paused_sec, (12 * 13 / 2 - 3 + 30) * 60);
++  cl_assert_equal_i(s_saved.pauses[0].length_sec, 30 * 60);
++  for (int i = 1; i < ACTIVITY_SESSION_MAX_PAUSES; i++) {
++    cl_assert_equal_i(s_saved.pauses[i].length_sec, (5 + i) * 60);
++    cl_assert(s_saved.pauses[i].start_utc >
++              s_saved.pauses[i - 1].start_utc + s_saved.pauses[i - 1].length_sec);
++  }
++}
++
++// ---------------------------------------------------------------------------------------
++// Checkpoint
++
++void test_workout_service__reboot(void) {
++  const time_t start = pbl_realtime();
++  prv_start_and_close(ActivitySessionType_Run);
++  prv_minutes(30, 150, 3000);
++  prv_pause(true);
++  prv_minutes(10, 100, 0);
++  prv_pause(false);
++  prv_minutes(33, 150, 3000);
++  prv_reboot(20);
++
++  ActivitySessionType type;
++  cl_assert(workout_service_get_current_workout_type(&type));
++  cl_assert_equal_i(type, ActivitySessionType_Run);
++  cl_assert(!s_auto_tracking);
++  cl_assert(s_hrm_subscribed);
++  cl_assert(s_minute_cb);
++  prv_minutes(90, 150, 3000);
++  cl_assert(s_hrm_subscribed);
++  prv_stop();
++  cl_assert_equal_i(s_num_saved, 1);
++  cl_assert_equal_i(s_saved.session.start_utc, start);
++  cl_assert_equal_i(s_saved.end_utc, pbl_realtime());
++  cl_assert_equal_i(s_saved.session.length_min, 30 + 33 + 90);
++  cl_assert_equal_i(s_saved.paused_sec, 600);
++  cl_assert_equal_i(s_saved.num_pauses, 1);
++
++  // Over and done: the next boot finds nothing
++  prv_reboot(20);
++  cl_assert(!workout_service_is_workout_ongoing());
++  cl_assert_equal_i(s_num_saved, 1);
++}
++
++// The watch was off for hours: saved as of the last checkpoint
++void test_workout_service__off_for_long(void) {
++  prv_start_and_close(ActivitySessionType_Open);
++  prv_minutes(62, 150, 3000);
++  const time_t off = pbl_realtime();
++  prv_reboot(5 * 60 * 60);
++  cl_assert(!workout_service_is_workout_ongoing());
++  cl_assert_equal_i(s_num_saved, 1);
++  cl_assert(s_saved.end_utc <= off && s_saved.end_utc >= off - 5 * 60);
++  prv_reboot(20);
++  cl_assert_equal_i(s_num_saved, 1);
++}
++
++// If the workout is what crashes, it ends, before the bootloader gives up after three failed boots.
++// Those count until the watch ran for 15 minutes.
++void test_workout_service__crash_loop(void) {
++  prv_start_and_close(ActivitySessionType_Open);
++  prv_minutes(62, 150, 3000);
++  prv_reboot(20);
++  prv_minutes(14, 150, 3000);
++  cl_assert(workout_service_is_workout_ongoing());
++  prv_reboot(20);
++  cl_assert(!workout_service_is_workout_ongoing());
++  cl_assert_equal_i(s_num_saved, 1);
++}
++
++// Unrelated reboots hours apart are no loop
++void test_workout_service__reboots_far_apart(void) {
++  prv_start_and_close(ActivitySessionType_Open);
++  for (int i = 0; i < 4; i++) {
++    prv_minutes(62, 150, 3000);
++    prv_reboot(20);
++    cl_assert(workout_service_is_workout_ongoing());
++  }
++}
++
++// If even saving crashes, the third boot drops it
++void test_workout_service__crash_while_saving(void) {
++  prv_start_and_close(ActivitySessionType_Open);
++  prv_minutes(62, 150, 3000);
++  prv_reboot(20);
++  for (int i = 0; i < 2; i++) {
++    // Without running the queued save
++    workout_service_reset();
++    s_minute_cb = nullptr;
++    s_running_app = 0;
++    s_boot_at = pbl_realtime() + PBL_SEC_PER_DAY;
++    workout_service_init();
++    cl_assert(!workout_service_is_workout_ongoing());
++    fake_sys_work_callbacks_cleanup();
++  }
++  cl_assert_equal_i(s_num_saved, 0);
++  struct pbl_settings_file file;
++  const uint8_t key = 0;
++  cl_assert_equal_i(pbl_settings_open(&file, "/workout", 2048), 0);
++  cl_assert_equal_i(pbl_settings_get_len(&file, &key, sizeof(key)), 0);
++  pbl_settings_close(&file);
++}
++
++// Another version's or a damaged checkpoint is dropped
++void test_workout_service__bad_checkpoint(void) {
++  for (int bad = 0; bad < 3; bad++) {
++    prv_start_and_close(ActivitySessionType_Open);
++    prv_minutes(10, 150, 3000);
++    struct pbl_settings_file file;
++    const uint8_t key = 0;
++    cl_assert_equal_i(pbl_settings_open(&file, "/workout", 2048), 0);
++    const size_t len = pbl_settings_get_len(&file, &key, sizeof(key));
++    cl_assert(len > 100);
++    uint8_t data[len];
++    cl_assert_equal_i(pbl_settings_get(&file, &key, sizeof(key), data, len), 0);
++    if (bad == 0) {
++      data[0]++;
++    } else if (bad == 1) {
++      memset(data + 4, 0xff, len - 4);
++    }
++    pbl_settings_set(&file, &key, sizeof(key), data, bad == 2 ? len - 1 : len);
++    pbl_settings_close(&file);
++    prv_reboot(20);
++    cl_assert(!workout_service_is_workout_ongoing());
++    cl_assert_equal_i(s_num_saved, 0);
++  }
++}
++
++// ---------------------------------------------------------------------------------------
++// The end of a forgotten workout
++
++// "End Workout" in the reminder, an hour and a half after the ride
++void test_workout_service__end_from_reminder(void) {
++  prv_start_and_close(ActivitySessionType_Open);
++  prv_minutes(60, 150, 3000);
++  const time_t last = pbl_realtime();
++  prv_minutes(90, 70, 200);
++  cl_assert_equal_i(prv_reminders(), 1);
++  workout_service_frontend_opened();
++  prv_event(PebbleWorkoutEvent_FrontendOpened);
++  cl_assert(workout_service_stop_forgotten_workout());
++  prv_event(PebbleWorkoutEvent_Stopped);
++  fake_sys_work_callbacks_invoke_pending();
++  cl_assert_equal_i(s_saved.end_utc, last);
++  cl_assert_equal_i(s_saved.session.length_min, 60);
++}
++
++// Too short for the long window
++void test_workout_service__short_workout_forgotten(void) {
++  prv_start_and_close(ActivitySessionType_Run);
++  prv_minutes(15, 150, 3000);
++  const time_t last = pbl_realtime();
++  prv_minutes(4 * 60, 70, 200);
++  cl_assert(!workout_service_is_workout_ongoing());
++  cl_assert_equal_i(s_saved.end_utc, last);
++  cl_assert_equal_i(s_saved.session.length_min, 15);
++}
++
++// Intervals and strength training never fill the long window. Nothing of them may get lost.
++void test_workout_service__intervals(void) {
++  for (int forgotten = 0; forgotten < 2; forgotten++) {
++    prv_start_and_close(ActivitySessionType_Open);
++    for (int i = 0; i < 75; i++) {
++      prv_minutes(1, 90, 500);
++      prv_minutes(1, 130, 2000);
++    }
++    const time_t last = pbl_realtime();
++    cl_assert_equal_i(prv_reminders(), forgotten);
++    prv_minutes(60, 70, 200);
++    cl_assert_equal_i(prv_reminders(), forgotten + 1);
++    if (forgotten) {
++      prv_minutes(3 * 60, 70, 200);
++    } else {
++      cl_assert(workout_service_stop_forgotten_workout());
++      prv_event(PebbleWorkoutEvent_Stopped);
++      fake_sys_work_callbacks_invoke_pending();
++    }
++    cl_assert(!workout_service_is_workout_ongoing());
++    cl_assert_equal_i(s_num_saved, forgotten + 1);
++    cl_assert_equal_i(s_saved.end_utc, last);
++    cl_assert_equal_i(s_saved.session.length_min, 150);
++  }
++}
++
++// A look at the app hours later doesn't make the walk after it part of the workout
++void test_workout_service__look_then_walk(void) {
++  prv_start_and_close(ActivitySessionType_Open);
++  prv_minutes(60, 150, 3000);
++  const time_t last = pbl_realtime();
++  prv_minutes(100, 70, 200);
++  workout_service_frontend_opened();
++  prv_event(PebbleWorkoutEvent_FrontendOpened);
++  workout_service_frontend_closed();
++  prv_event(PebbleWorkoutEvent_FrontendClosed);
++  prv_minutes(20, 70, 200);
++  prv_minutes(12, 110, 2000);
++  prv_minutes(4 * 60, 70, 200);
++  cl_assert(!workout_service_is_workout_ongoing());
++  cl_assert_equal_i(s_saved.end_utc, last);
++  cl_assert_equal_i(s_saved.session.length_min, 60);
++}
++
++// A short way home after the pause belongs to it, a look at the app and a walk later do not
++void test_workout_service__short_last_leg(void) {
++  prv_start_and_close(ActivitySessionType_Open);
++  prv_minutes(90, 150, 3000);
++  prv_pause(true);
++  prv_minutes(60, 80, 200);
++  prv_pause(false);
++  prv_minutes(15, 150, 3000);
++  const time_t last = pbl_realtime();
++  prv_minutes(50, 70, 200);
++  prv_minutes(12, 110, 2000);
++  workout_service_frontend_opened();
++  prv_event(PebbleWorkoutEvent_FrontendOpened);
++  prv_inc_time(10);
++  workout_service_frontend_closed();
++  prv_event(PebbleWorkoutEvent_FrontendClosed);
++  prv_minutes(4 * 60, 70, 200);
++  cl_assert(!workout_service_is_workout_ongoing());
++  cl_assert_equal_i(s_saved.end_utc, last);
++  cl_assert_equal_i(s_saved.session.length_min, 105);
++  cl_assert_equal_i(s_saved.paused_sec, 3600);
++}
++
++// A crashed app doesn't say that it closed: the heart rate goes on, and the reminder comes
++void test_workout_service__app_crashed(void) {
++  workout_service_frontend_opened();
++  prv_event(PebbleWorkoutEvent_FrontendOpened);
++  cl_assert(workout_service_start_workout(ActivitySessionType_Open));
++  prv_event(PebbleWorkoutEvent_Started);
++  prv_minutes(30, 150, 3000);
++  s_running_app = 0;
++  for (int i = 0; i < 120; i++) {
++    prv_minutes(1, 150, 3000);
++    // The service's own one
++    cl_assert_equal_i(s_hrm_sessions, 1U << 2);
++  }
++  prv_minutes(3 * 60 + 15, 70, 200);
++  cl_assert_equal_i(prv_reminders(), 1);
++  cl_assert(!workout_service_is_workout_ongoing());
++}
++
++// The clock set back to before the start costs nothing that was counted
++void test_workout_service__clock_set_back(void) {
++  pbl_realtime_set(100000);
++  prv_start_and_close(ActivitySessionType_Open);
++  const time_t start = pbl_realtime() - 10;
++  prv_minutes(60, 150, 3000);
++  const time_t back = pbl_realtime() - (start - 2 * 60 * 60);
++  pbl_realtime_set(pbl_realtime() - back);
++  s_boot_at -= back; // Uptime knows nothing of it
++  prv_minutes(5, 150, 3000);
++  prv_stop();
++  cl_assert_equal_i(s_num_saved, 1);
++  cl_assert_equal_i(s_saved.session.length_min, 60);
++  cl_assert(s_saved.end_utc >= start + 60 * 60);
++}
++
++// Without a set clock nothing can be judged or saved: done once it is set
++void test_workout_service__reboot_without_clock(void) {
++  prv_start_and_close(ActivitySessionType_Open);
++  prv_minutes(62, 150, 3000);
++  s_activity_initialized = false;
++  prv_reboot(20);
++  cl_assert(!workout_service_is_workout_ongoing());
++  cl_assert_equal_i(s_num_saved, 0);
++  s_activity_initialized = true;
++  workout_service_restore();
++  prv_event(PebbleWorkoutEvent_Started);
++  cl_assert(workout_service_is_workout_ongoing());
+ }
+ 
+ void test_workout_service__metrics(void) {
+@@ -1148,7 +1752,8 @@ void test_workout_service__hr_active_calories(void) {
+   cl_assert_equal_i(kcal, gap_kcal);
+ 
+   cl_assert(workout_service_stop_workout());
+-  cl_assert_equal_i(s_saved_session.step_data.active_kcalories, kcal);
++  fake_sys_work_callbacks_invoke_pending();
++  cl_assert_equal_i(s_saved.session.step_data.active_kcalories, kcal);
+ }
+ 
+ // ---------------------------------------------------------------------------------------
+-- 
+2.56.1
+

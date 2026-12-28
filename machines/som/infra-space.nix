@@ -19,7 +19,18 @@
   # geninf-space's keys are the gi-infra and agave spaces' (renamed, not
   # regenerated); agave-fleet is Dave's Agave at https://agave.davhau.com;
   # modules/nixos/spaces/README.md has which public keys go where.
-  hyper.spaces = lib.genAttrs [ "geninf-space" "agave-fleet" "agave-roman" ] (_: { enable = true; });
+  hyper.spaces = lib.mkMerge [
+    (lib.genAttrs [ "geninf-space" "agave-fleet" "agave-roman" ] (_: { enable = true; }))
+    {
+      # his agents build for his watch (modules/nixos/spaces/pebble-workshop.nix)
+      agave-roman.pebbleWorkshop = {
+        enable = true;
+        dataset = "zroot/root/nobackup/pebble-firmware";
+        # 4 of the 16 cores, with their second threads
+        cpus = "12-15,28-31";
+      };
+    }
+  ];
   # The infra-space agent's dashboard at https://infra-space.davhau.fyi/,
   # Dave only: its pocket-id client from the inventory
   # (../../modules/nixos/infra-space/dashboard-account.nix), TLS and the

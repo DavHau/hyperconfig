@@ -2,7 +2,8 @@
 # script needs a firmware checkout's .venv. bin/pebble-emu is a headless
 # Pebble Time 2 (platform emery) on upstream's QEMU, with the official
 # firmware unless `run --images` names another; bin/python3 has libpebble2 and
-# upstream's `pbl` and `pblconsole`, which speak the Pebble protocol to it.
+# upstream's `pbl` and `pblconsole`, which speak the Pebble protocol to it;
+# bin/pebble-phone and bin/pebble-face-shot do the phone's part with them.
 # Keep it in infra-space, once per version:
 #   infra-space-gcroot pin pebble-emulator $(nix build --no-link --print-out-paths .#pebble-emulator)
 {
@@ -91,7 +92,7 @@ let
     ];
     hash = "sha256-Vn26E6uc08yLHRwovj+PTW2hFDUV1sVfUdRAwx4wQks=";
   };
-  python = python3.withPackages (
+  libraries =
     p:
     let
       pebbleosLib =
@@ -130,23 +131,40 @@ let
         libpebble2
       ])
       p.pillow
-    ]
-  );
+    ];
+  python = python3.withPackages libraries;
 in
 runCommand "pebble-emulator-${tag}"
   {
     nativeBuildInputs = [ makeWrapper ];
-    passthru = { inherit qemu images python; };
+    passthru = {
+      inherit qemu images python;
+      # for ../../pebble-workshop/rig_phone.py
+      phonePython = python3.withPackages (
+        p:
+        libraries p
+        ++ [
+          p.aiohttp
+          p.cryptography
+        ]
+      );
+    };
     meta.platforms = [ "x86_64-linux" ];
   }
   ''
-    install -Dm644 ${./pebble-emu.py} $out/libexec/pebble-emu.py
+    install -Dm644 -t $out/libexec ${./pebble-emu.py} ${./phone.py} ${./face-shot.py} ${./pkjs-host.js} ${./sample-weather.json}
+    cd $out/libexec
+    for f in *-*.*; do mv $f ''${f#*-}; done # without the hash of a store path
+    cd - > /dev/null
     makeWrapper ${python}/bin/python3 $out/bin/pebble-emu \
       --add-flags $out/libexec/pebble-emu.py \
       --set-default PEBBLE_QEMU ${qemu}/bin/qemu-pebble \
       --set-default PEBBLE_EMU_IMAGES ${images}
     ln -s ${python}/bin/python3 $out/bin/python3
     ln -s python3 $out/bin/python
+    # the phone's part, for tests without one: install, settings, a picture with sample data
+    makeWrapper ${python}/bin/python3 $out/bin/pebble-phone --add-flags $out/libexec/phone.py
+    makeWrapper ${python}/bin/python3 $out/bin/pebble-face-shot --add-flags $out/libexec/face-shot.py
     # runs a face's phone-side JavaScript
     ln -s ${nodejs-slim}/bin/node $out/bin/node
     $out/bin/python3 -c 'from pbl.emulator import connect_watch; import pblconsole.protocol, libpebble2.services.install'

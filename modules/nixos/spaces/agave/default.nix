@@ -409,8 +409,11 @@ in
                   lib.hasInfix "/space-${name}-" flag
                   || (i.inference && lib.hasSuffix ":${vars.inference-api-key.files.token.path}" flag)
                 else if lib.hasPrefix "--bind" flag then
-                  # its own login user's home
-                  lib.hasPrefix "--bind=/var/lib/spaces/${name}/home:" flag
+                  # its own login user's home, its own firmware directory (../pebble-workshop.nix)
+                  lib.any (d: lib.hasPrefix "--bind=/var/lib/spaces/${name}/${d}:" flag) [
+                    "home"
+                    "pebble-firmware"
+                  ]
                 else
                   flag == "--private-users-ownership=map"
               ) config.containers.${name}.extraFlags

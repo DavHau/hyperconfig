@@ -747,6 +747,12 @@
             pkgs = checkPkgs;
             inherit inputs;
           };
+          # Watch faces built, tried and applied by Roman's Agave user in its
+          # container, on emulated watches.
+          pebble-workshop = import ./modules/nixos/pebble-workshop/test.nix {
+            pkgs = checkPkgs;
+            inherit inputs;
+          };
           # The search canary's verdict on a recorded junk and good SearXNG
           # answer (no network).
           searxng-canary = import ./modules/nixos/searxng-canary/test.nix {
