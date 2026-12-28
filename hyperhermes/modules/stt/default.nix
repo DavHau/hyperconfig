@@ -174,6 +174,7 @@ in
       serviceConfig = {
         ExecStart = lib.escapeShellArgs [
           "${core.package.hermesVenv}/bin/python3"
+          "-P"
           "${./stt-server.py}"
           "--model-dir"
           "${model}"

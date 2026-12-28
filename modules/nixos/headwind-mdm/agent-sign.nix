@@ -66,7 +66,7 @@ let
     trap 'rm -rf "$tmp"' EXIT
     cp ${apk}/${apk.apk} "$tmp/unsigned.apk"
     chmod u+w "$tmp/unsigned.apk"
-    python3 ${addSecrets} "$tmp/unsigned.apk" "$C/hash-secret" "$C/library-api-key"
+    python3 -P ${addSecrets} "$tmp/unsigned.apk" "$C/hash-secret" "$C/library-api-key"
     ANDROID_KS_PASS=$(cat "$C/password")
     export ANDROID_KS_PASS
     apksigner sign --min-sdk-version 26 \

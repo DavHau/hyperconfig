@@ -342,7 +342,7 @@ def running_invocation(space):
 def again_if_restarted(space, inv):
     """Run this replay anew if the container was restarted during it: that start joined it."""
     if running_invocation(space) not in ("", inv):
-        os.execv(sys.executable, [sys.executable, *sys.argv])
+        os.execv(sys.executable, [sys.executable, "-P", *sys.argv])
 
 
 def main():

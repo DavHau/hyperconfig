@@ -59,7 +59,7 @@ in
           self'.packages.clan-system # ./clan-system.nix
         ];
         text = ''
-          exec python3 ${../../home-networks/apply.py} \
+          exec python3 -P ${../../home-networks/apply.py} \
             --state ${pkgs.writeText "site-routers.json" (builtins.toJSON states)} "$@"
         '';
       };

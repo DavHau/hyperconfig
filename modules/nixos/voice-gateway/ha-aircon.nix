@@ -140,6 +140,6 @@ in
   systemd.services.home-assistant.serviceConfig.ExecStartPre = lib.mkAfter [
     "-${pkgs.coreutils}/bin/mkdir -p ${configDir}/packages"
     "-${pkgs.coreutils}/bin/ln -sfn ${packageFile} ${configDir}/packages/aircon.yaml"
-    "-${pkgs.python3.interpreter} ${../tv-remote/ha_seed.py} ${configDir} ${entities}"
+    "-${pkgs.python3.interpreter} -P ${../tv-remote/ha_seed.py} ${configDir} ${entities}"
   ];
 }

@@ -54,7 +54,7 @@ let
       export HA_CLIMATE_URL=${lib.escapeShellArg url}
       export HA_CLIMATE_ENTITY=${lib.escapeShellArg entity}
       export HA_CLIMATE_TOKEN_FILE=${lib.escapeShellArg token}
-      exec ${python.interpreter} ${./ha_climate.py} "$@"
+      exec ${python.interpreter} -P ${./ha_climate.py} "$@"
     '';
   };
 in

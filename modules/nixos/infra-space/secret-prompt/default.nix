@@ -66,7 +66,7 @@ let
       export CLAN_SECRET_PROMPT_SYNC=${lib.getExe config.infraSpace.secretsSync}
       export CLAN_SECRET_PROMPT_STORE=${home}/clan-secrets
       export CLAN_SECRET_PROMPT_FLAKE=${home}/hyperconfig
-      exec ${python.interpreter} ${./clan-secret-prompt.py} "$@"
+      exec ${python.interpreter} -P ${./clan-secret-prompt.py} "$@"
     '';
   };
 in
@@ -120,7 +120,7 @@ in
       serviceConfig = {
         User = "infra";
         Group = "infra";
-        ExecStart = "${python.interpreter} ${./clan-secret-prompt.py} --serve ${cfg.listenAddress}:${toString cfg.port}";
+        ExecStart = "${python.interpreter} -P ${./clan-secret-prompt.py} --serve ${cfg.listenAddress}:${toString cfg.port}";
         Restart = "always";
         UMask = "0077";
         # no core dump of a process holding a value

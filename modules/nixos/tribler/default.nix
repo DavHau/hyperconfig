@@ -329,7 +329,7 @@ in
       };
       # Tribler keeps its config in <TSTATEDIR>/8.0 (upgrade_script.TO).
       preStart = ''
-        ${pythonEnv}/bin/python3 ${mergeConfig} ${cfg.dataDir}/8.0/configuration.json ${settingsJson}
+        ${pythonEnv}/bin/python3 -P ${mergeConfig} ${cfg.dataDir}/8.0/configuration.json ${settingsJson}
       '';
       script = ''
         CORE_API_KEY=$(cat "$CREDENTIALS_DIRECTORY/api-key")

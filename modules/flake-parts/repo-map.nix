@@ -33,12 +33,12 @@ in
         ];
         text = ''
           root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-          exec python3 ${../../tools/repo-map/repo-map.py} --root "$root" "$@"
+          exec python3 -P ${../../tools/repo-map/repo-map.py} --root "$root" "$@"
         '';
       };
 
       checks.repo-map = pkgs.runCommand "repo-map-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-        python3 ${../../tools/repo-map/repo-map.py} --root ${src} --check
+        python3 -P ${../../tools/repo-map/repo-map.py} --root ${src} --check
         touch $out
       '';
     };

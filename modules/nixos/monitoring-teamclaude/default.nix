@@ -268,7 +268,7 @@ in
       SystemCallArchitectures = "native";
     };
     script = ''
-      ${lib.getExe pkgs.python3} ${./ledger.py} --mimir ${mimir} --out ${ledgerState}
+      ${lib.getExe pkgs.python3} -P ${./ledger.py} --mimir ${mimir} --out ${ledgerState}
       cp ${ledgerState} ${publicDir}/data.json.tmp
       mv ${publicDir}/data.json.tmp ${publicDir}/data.json
     '';

@@ -68,7 +68,7 @@ let
     ln -s ${client}/bin/webcam-snap $out/bin/vit-screen
   '';
 
-  server = mode: "${lib.getExe pkgs.python3} ${./server.py} ${conf} ${mode}";
+  server = mode: "${lib.getExe pkgs.python3} -P ${./server.py} ${conf} ${mode}";
 
   socket = description: path: max: {
     inherit description;

@@ -151,7 +151,7 @@ let
       }) spaces
     )
   );
-  attach = "${pkgs.python3.interpreter} ${./usb-ports.py} ${spaceConfig}";
+  attach = "${pkgs.python3.interpreter} -P ${./usb-ports.py} ${spaceConfig}";
   path = [
     pkgs.systemd
   ];

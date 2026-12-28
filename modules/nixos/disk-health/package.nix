@@ -21,6 +21,6 @@ writeShellApplication {
   ++ lib.optional (zfs != null) zfs;
   text = ''
     ${lib.optionalString (zfs != null) "export DISK_HEALTH_ZFS=1"}
-    exec ${python3.interpreter} ${./disk-health.py} "$@"
+    exec ${python3.interpreter} -P ${./disk-health.py} "$@"
   '';
 }

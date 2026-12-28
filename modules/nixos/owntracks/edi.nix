@@ -64,7 +64,7 @@ in
       pkgs.openssl
     ];
     script = ''
-      python3 ${./phone-config.py} "$out" "$in/owntracks-secrets/encryption-key" \
+      python3 -P ${./phone-config.py} "$out" "$in/owntracks-secrets/encryption-key" \
         https://${cfg.publicHost}/pub dave pixel dh
       printf 'proxy_pass http://cm-pi.d:8123/api/webhook/%s;\n' \
         "$(cat "$in/owntracks-secrets/webhook-id")" > "$out"/proxy-pass

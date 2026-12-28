@@ -33,6 +33,9 @@ of today's debt: new violations fail, old ones are paid down.
 - Paths in comments are real paths relative to the file (or
   repo-root paths like `modules/nixos/x.nix`); update them when moving
   files. The hygiene check flags dangling ones.
+- Run a single-file script as `python3 -P ${./x.py}`: without -P python
+  lists its directory, all of /nix/store. Not for `${src}/x.py`, which may
+  import siblings; `writers.writePython3` needs nothing (own bin dir).
 - Deleting is fine; git keeps history. Don't leave commented-out imports.
 
 ## Names

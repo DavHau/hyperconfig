@@ -357,7 +357,7 @@ in
     systemd.services."scan-ocr@" = {
       description = "OCR of one scanned document (no network)";
       serviceConfig = sandbox // {
-        ExecStart = "${python.interpreter} ${./scan_ocr.py} ${conf}";
+        ExecStart = "${python.interpreter} -P ${./scan_ocr.py} ${conf}";
         StandardInput = "socket";
         StandardOutput = "socket";
         StandardError = "journal";
@@ -405,7 +405,7 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" ];
       serviceConfig = hardening // {
-        ExecStart = "${python.interpreter} ${./scan_trigger.py} ${conf}";
+        ExecStart = "${python.interpreter} -P ${./scan_trigger.py} ${conf}";
         User = "scan-trigger";
         Group = "scan-trigger";
         StateDirectory = "scan-trigger";
@@ -445,7 +445,7 @@ in
         "remote-fs.target"
       ];
       serviceConfig = hardening // {
-        ExecStart = "${python.interpreter} ${./scan_deliver.py} ${conf}";
+        ExecStart = "${python.interpreter} -P ${./scan_deliver.py} ${conf}";
         User = cfg.owner;
         SupplementaryGroups = [ "scan-outbox" ];
         # budget.json: bytes filed today.

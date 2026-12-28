@@ -121,7 +121,7 @@ in
       serviceConfig = {
         User = cfg.user;
         Group = cfg.user;
-        ExecStart = "${pkgs.python3}/bin/python3 ${./gateway.py}";
+        ExecStart = "${pkgs.python3}/bin/python3 -P ${./gateway.py}";
         LoadCredential = [
           "user:${cfg.userFile}"
           "password:${cfg.passwordFile}"

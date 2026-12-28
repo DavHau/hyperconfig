@@ -82,7 +82,7 @@ in
       description = "Record which executables get exec'd (for infra-unused)";
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {
-        ExecStart = "${python.interpreter} -u ${./tracer.py} ${lib.getExe pkgs.bpftrace} /var/lib/exec-usage/usage.json";
+        ExecStart = "${python.interpreter} -P -u ${./tracer.py} ${lib.getExe pkgs.bpftrace} /var/lib/exec-usage/usage.json";
         StateDirectory = "exec-usage";
         StateDirectoryMode = "0755";
         Restart = "on-failure";

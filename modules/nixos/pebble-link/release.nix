@@ -82,7 +82,7 @@ let
         pkgs.gnused
       ]
     }
-    exec ${pkgs.python3}/bin/python3 ${./release/inspect_apk.py} "$@"
+    exec ${pkgs.python3}/bin/python3 -P ${./release/inspect_apk.py} "$@"
   '';
 
   scheme = lib.optionalString (!lib.hasPrefix "git:" guard.remote) "git+";

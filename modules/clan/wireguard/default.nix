@@ -235,7 +235,7 @@ in
               validation.hostname = machine.name;
 
               script = ''
-                ${pkgs.python3}/bin/python3 ${./ipv6_allocator.py} "$out" "${instanceName}" peer "${machine.name}"
+                ${pkgs.python3}/bin/python3 -P ${./ipv6_allocator.py} "$out" "${instanceName}" peer "${machine.name}"
               '';
             };
 
@@ -465,7 +465,7 @@ in
                 validation.hostname = machine.name;
 
                 script = ''
-                  ${pkgs.python3}/bin/python3 ${./ipv6_allocator.py} "$out" "${instanceName}" controller "${machine.name}"
+                  ${pkgs.python3}/bin/python3 -P ${./ipv6_allocator.py} "$out" "${instanceName}" controller "${machine.name}"
                 '';
               };
             }
@@ -492,7 +492,7 @@ in
                 validation.hostname = peer;
 
                 script = ''
-                  ${pkgs.python3}/bin/python3 ${./ipv6_allocator.py} "$out" "${instanceName}" peer "${peer}"
+                  ${pkgs.python3}/bin/python3 -P ${./ipv6_allocator.py} "$out" "${instanceName}" peer "${peer}"
                   wg genkey > $out/privatekey
                   wg pubkey < $out/privatekey > $out/publickey
                 '';

@@ -19,7 +19,7 @@ pkgs.runCommand "patch-watch"
     cp ${./replay.json} replay.json
     python3 -m unittest -v test_patch_watch
     makeWrapper ${pkgs.python3}/bin/python3 $out/bin/patch-watch \
-      --add-flags ${./patch_watch.py} \
+      --add-flags "-P ${./patch_watch.py}" \
       ${pkgs.lib.optionalString (config != null) "--set-default PATCH_WATCH_CONFIG ${config}"} \
       --prefix PATH : ${
         pkgs.lib.makeBinPath [

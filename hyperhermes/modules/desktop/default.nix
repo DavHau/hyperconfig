@@ -41,7 +41,7 @@ let
   # passthru.spec: what ./connections.py merges, for checks to inspect.
   hermesDesktop =
     (pkgs.writeShellScriptBin "hermes-desktop" ''
-      ${pkgs.python3}/bin/python3 ${./connections.py} ${spec}
+      ${pkgs.python3}/bin/python3 -P ${./connections.py} ${spec}
       exec ${cfg.package}/bin/hermes-desktop "$@"
     '').overrideAttrs
       { passthru = { inherit spec; }; };

@@ -47,7 +47,7 @@ pkgs.writeShellScript appId ''
   export HERMES_HOME="''${XDG_DATA_HOME:-$HOME/.local/share}/hermes-one"
   export HERMES_DESKTOP_USER_DATA_DIR="''${XDG_CONFIG_HOME:-$HOME/.config}/hermes-one"
   mkdir -p -m 700 "$HERMES_HOME" "$HERMES_DESKTOP_USER_DATA_DIR"
-  ${pkgs.python3}/bin/python3 ${./hermes-one-connections.py} ${spec}
+  ${pkgs.python3}/bin/python3 -P ${./hermes-one-connections.py} ${spec}
   export NODE_ENV=production ELECTRON_IS_DEV=0
   unset ELECTRON_RENDERER_URL MAIN_VITE_HERMES_API_URL HERMES_API_KEY MAIN_VITE_HERMES_API_KEY ENABLE_CDP
   # The Hermes One account (device login, cloud agent sync) defaults to

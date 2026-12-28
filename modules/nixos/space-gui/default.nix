@@ -111,7 +111,7 @@ let
   # The light/dark preference (./color-scheme.py): `host-watch` as the host
   # user on their session bus, `portal` in the container on the run's bus.
   colorScheme = pkgs.writeShellScript "space-gui-color-scheme" ''
-    exec ${pkgs.python3.withPackages (p: [ p.dbus-fast ])}/bin/python3 ${./color-scheme.py} "$@"
+    exec ${pkgs.python3.withPackages (p: [ p.dbus-fast ])}/bin/python3 -P ${./color-scheme.py} "$@"
   '';
 
   helperConfig = pkgs.writeText "space-gui.json" (
@@ -146,7 +146,7 @@ let
       ]
     }
     export SPACE_GUI_CONFIG=${helperConfig}
-    exec ${pkgs.python3.withPackages (p: [ p.pywayland ])}/bin/python3 ${./helper.py} "$@"
+    exec ${pkgs.python3.withPackages (p: [ p.pywayland ])}/bin/python3 -P ${./helper.py} "$@"
   '';
 
   launcher = pkgs.writeShellScriptBin "space-gui" ''

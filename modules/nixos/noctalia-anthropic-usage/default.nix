@@ -30,7 +30,7 @@ let
   poller = pkgs.writeShellApplication {
     name = "anthropic-usage-poll";
     text = ''
-      exec ${pkgs.python3}/bin/python3 ${./poller.py} "$@"
+      exec ${pkgs.python3}/bin/python3 -P ${./poller.py} "$@"
     '';
   };
 in

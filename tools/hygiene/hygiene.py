@@ -13,6 +13,11 @@ Finds the drift CONVENTIONS.md describes:
   sshkey       an ssh public key literal outside modules/admin-ssh-keys.nix
                (always a violation when it repeats one of the admin keys)
   machine-loc  a machines/*/configuration.nix over the line budget
+  py-path      python run on a `${./x.py}` without -P (or -I) in a non-test
+               .nix file under modules/, machines/ or hyperhermes/modules/:
+               the script's directory is then /nix/store itself, which
+               python lists whole at its first import (seconds of CPU)
+               (not seen: a script behind a variable, `python3 ${script}`)
 
 Default (the flake check `hygiene`): fail only on violations that are
 neither in tools/hygiene/baseline.txt nor allowed by
@@ -48,6 +53,17 @@ ROOT_RE = re.compile(rf"(?<![\w/.$}}@:-])((?:{ROOT_DIRS})/[A-Za-z0-9_.+/-]+)")
 GEN_RE = re.compile(r"(?<![\w-])generators\.(\"[^\"]+\"|[A-Za-z0-9_-]+)\s*=")
 GEN_OK = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)+$")
 KEY_RE = re.compile(r"(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp\d+|sk-ssh-ed25519@openssh\.com) (AAAA[0-9A-Za-z+/=]{20,})")
+
+# python, its options, then a script that is a store path of its own. \s and
+# the quotes also cover an argument list with one element per line; WRAP_RE
+# is makeWrapper's form. Scripts in a directory (`${src}/x.py`) don't match:
+# they may import their siblings.
+PY_DIRS = ("modules/", "machines/", "hyperhermes/modules/")
+PY_TEST_RE = re.compile(r"(?:^|/)(?:(?:[^/]*-)?tests?(?:[-.][^/]*)?|check\.nix)(?:/|$)")
+PY_SCRIPT = r"\"?\$\{(\.\.?/[^}\s]+\.py)\}"
+PY_RE = re.compile(rf"python[\w.]*\)?\}}?\"?((?:[\s\\]+\"?-(?:[XW]\"?\s+(?!-))?[^\s\"]+\"?)*)[\s\\]+{PY_SCRIPT}")
+WRAP_RE = re.compile(rf"python[\w.]*\}}?\s+\$out/\S+[\s\\]+--add-flags\s+[\"']?((?:-\S+\s+)*){PY_SCRIPT}")
+PY_SAFE = re.compile(r"(?:^|[\s\"])-[A-Za-z]*[PI]")
 
 
 def walk(root):
@@ -158,6 +174,16 @@ def collect(root):
             n = t.count("\n")
             if n > LOC_BUDGET:
                 out.append(("machine-loc", r, str(n), f"budget {LOC_BUDGET}"))
+
+    # --- python on a script directly in the store
+    for r, t in texts.items():
+        if not r.startswith(PY_DIRS) or PY_TEST_RE.search(r):
+            continue
+        code = "\n".join(code_part(line) for line in t.splitlines())
+        for rx in (PY_RE, WRAP_RE):
+            for m in rx.finditer(code):
+                if not PY_SAFE.search(m.group(1)):
+                    out.append(("py-path", r, m.group(2), f"line {code.count(chr(10), 0, m.start(2)) + 1}, needs python -P"))
 
     # dedupe, stable order
     seen, res = set(), []

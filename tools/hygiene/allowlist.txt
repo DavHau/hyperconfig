@@ -60,3 +60,8 @@ dangling modules/nixos/niri-spaces/niri.nix ./spaces-commands.nix  # provenance:
 dangling machines/vit/agent-root-key.nix modules/nixos/default.nix  # the spaces input's tree
 # The VM test makes this relative link in its test user's home, not in the repo.
 dangling hyperhermes/checks/software/default.nix ../../own.sh
+
+# py-path: build steps only; a build sandbox's /nix/store holds just the inputs.
+py-path modules/nixos/niri-spaces/niri.nix ./niri-render-binds.py
+py-path modules/nixos/cooler-lcd/default.nix ./render.py
+py-path modules/nixos/pebble-link/apps/buildPebbleApp.nix ./normalize.py

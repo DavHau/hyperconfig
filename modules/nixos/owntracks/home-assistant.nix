@@ -105,7 +105,7 @@ in
     # Both integrations are set up by config entry only; HA reads them at
     # start, so this runs right before it (as hass, HA's own sandbox).
     systemd.services.home-assistant.serviceConfig.ExecStartPre = lib.mkAfter [
-      "${pkgs.python3.interpreter} ${./seed.py} ${config.services.home-assistant.configDir} ${entries}"
+      "${pkgs.python3.interpreter} -P ${./seed.py} ${config.services.home-assistant.configDir} ${entries}"
     ];
   };
 }

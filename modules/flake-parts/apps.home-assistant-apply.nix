@@ -18,7 +18,7 @@ in
           self'.packages.clan-system # ./clan-system.nix
         ];
         text = ''
-          exec python3 ${../../home-assistant/apply.py} \
+          exec python3 -P ${../../home-assistant/apply.py} \
             --state ${pkgs.writeText "home-assistant-hosts.json" (builtins.toJSON hosts)} \
             --remote ${../../home-assistant/remote.py} "$@"
         '';

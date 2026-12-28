@@ -92,6 +92,7 @@ in
         Type = "notify";
         ExecStart = lib.escapeShellArgs [
           pkgs.python3.interpreter
+          "-P"
           "${./postgres-collation.py}"
           "--state"
           "/var/lib/postgres-collation"

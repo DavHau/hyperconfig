@@ -445,7 +445,7 @@ in
           if ${pkgs.gnugrep}/bin/grep -q "^ *[0-9]*: 0100007F:${lib.fixedWidthString 4 "0" (lib.toHexString cfg.port)} [0-9A-F:]* 0A " /proc/net/tcp; then
             {
               cat ${guard}
-              ${lib.optionalString (cfg.ai.keyFile != null) "${aiPython}/bin/python3 ${./ai-default.py} ${
+              ${lib.optionalString (cfg.ai.keyFile != null) "${aiPython}/bin/python3 -P ${./ai-default.py} ${
                 lib.escapeShellArgs (
                   [ cfg.ai.provider cfg.ai.model aiBaseUrl ]
                   ++ lib.optionals images [ cfg.ai.image.provider cfg.ai.image.model "${aiBaseUrl}/image" ]

@@ -611,7 +611,7 @@ in
       # alert see it, and the gateway's turns then fail ("agent
       # unreachable") rather than run unguarded.
       serviceConfig.ExecStartPost = [
-        "${pkgs.coreutils}/bin/timeout 60 ${pkgs.coreutils}/bin/env HERMES_HOME=${hlib.stateDir "voice"}/.hermes ${config.services.hyperhermes.package.hermesVenv}/bin/python3 ${./guard_check.py}"
+        "${pkgs.coreutils}/bin/timeout 60 ${pkgs.coreutils}/bin/env HERMES_HOME=${hlib.stateDir "voice"}/.hermes ${config.services.hyperhermes.package.hermesVenv}/bin/python3 -P ${./guard_check.py}"
       ];
     };
     systemd.services.hermes-firewall.script = lib.mkAfter ''

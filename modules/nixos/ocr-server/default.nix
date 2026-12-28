@@ -172,7 +172,7 @@ in
       OCR_SLOTS = toString slots;
     };
     serviceConfig = hardening // {
-      ExecStart = "${lib.getExe pkgs.python3} ${./parse.py}";
+      ExecStart = "${lib.getExe pkgs.python3} -P ${./parse.py}";
       ExecStartPost = waitHealthy parseUrl;
       Restart = "on-failure";
       RestartSec = 5;

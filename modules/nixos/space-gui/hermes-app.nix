@@ -53,7 +53,7 @@ in
 # (bin/hermes-desktop), only the app directory differs.
 pkgs.writeShellScript appId ''
   set -e
-  ${pkgs.python3}/bin/python3 ${../../../hyperhermes/modules/desktop/connections.py} ${spec}
+  ${pkgs.python3}/bin/python3 -P ${../../../hyperhermes/modules/desktop/connections.py} ${spec}
   wrapper=${desktop.package}/bin/hermes-desktop
   eval "$(${pkgs.gnugrep}/bin/grep '^export ' "$wrapper")"
   export HERMES_DESKTOP_DISABLE_GPU=${if gpu then "0" else "1"}

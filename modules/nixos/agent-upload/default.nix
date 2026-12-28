@@ -166,7 +166,7 @@ in
           unitConfig.StartLimitIntervalSec = 0;
           serviceConfig = {
             Type = "exec";
-            ExecStart = "${pkgs.python3}/bin/python3 ${uploadPy} ${aliasOf agent} ${stateRoot}/${agent} %f";
+            ExecStart = "${pkgs.python3}/bin/python3 -P ${uploadPy} ${aliasOf agent} ${stateRoot}/${agent} %f";
             Restart = "on-failure";
             RestartSec = 15;
             StateDirectory = "agent-upload/${agent}";

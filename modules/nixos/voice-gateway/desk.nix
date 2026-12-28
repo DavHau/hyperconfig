@@ -48,7 +48,7 @@ in
           VOICE_DESK_TOKEN_FILE = config.clan.core.vars.generators.voice-desk-token.files.token.path;
         };
         serviceConfig = {
-          ExecStart = "${pkgs.python3}/bin/python3 ${./desk.py}";
+          ExecStart = "${pkgs.python3}/bin/python3 -P ${./desk.py}";
           Restart = "always";
           RestartSec = 5;
         };

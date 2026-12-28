@@ -34,7 +34,7 @@ let
       pkgs.python3
       pkgs.framework-tool
     ];
-    text = "exec python3 ${./laptop-health.py}";
+    text = "exec python3 -P ${./laptop-health.py}";
   };
 in
 {

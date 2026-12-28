@@ -94,7 +94,7 @@ in
       after = [ "zerotierone.service" ];
       wants = [ "zerotierone.service" ];
       serviceConfig = {
-        ExecStart = "${pkgs.python3}/bin/python3 ${./server.py} ${apiConfig}";
+        ExecStart = "${pkgs.python3}/bin/python3 -P ${./server.py} ${apiConfig}";
         DynamicUser = true;
         StateDirectory = "zt-member-api";
         StateDirectoryMode = "0700";

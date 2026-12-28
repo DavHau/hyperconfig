@@ -344,7 +344,7 @@ in
                 ++ map (id: "client-${id}:${config.clan.core.vars.generators."oidc-client-${id}".files.secret.path}") (
                   confidential clients
                 );
-                ExecStart = "${pkgs.python3.interpreter} ${./pocket-id-reconcile.py}";
+                ExecStart = "${pkgs.python3.interpreter} -P ${./pocket-id-reconcile.py}";
                 CapabilityBoundingSet = "";
                 LockPersonality = true;
                 NoNewPrivileges = true;
