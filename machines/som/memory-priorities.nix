@@ -63,7 +63,7 @@
     - ManagedOOMPreference=avoid: oomd's host-wide swap kill (-.slice,
       below) takes them last; nothing in system.slice is watched by
       pressure except services that declare it for themselves;
-    - alloy also MemoryLow 512M and CPU/IO weight 1000,
+    - alloy also MemoryLow 512M and CPU weight 1000,
       so its sends don't stall under pressure; nginx and postgresql
       MemoryLow (`reserved`), webtor 1G (its module), the gateways 256M
       each (hyperhermes memoryLow). system.slice gets a MemoryLow covering them:
@@ -75,6 +75,16 @@
   and swap are both 90 % full (ManagedOOMSwap on -.slice; the T0 units
   are `avoid`). In system.slice it kills by pressure only the services
   that declare it for themselves (the guarded media services).
+
+  The disk has no such order. IOWeight does nothing here: the NVMe disks
+  run without an I/O scheduler that knows weights (`none`; io.cost is off),
+  and ZFS writes from its own threads, so no cgroup is charged for them
+  (measured 2026-12-28: 2.7 GB written in 20 s, 0 of it charged; reads are).
+  What holds instead: services that must answer fast don't need the disk
+  (MemoryMin, no swap, below), and the number of heavy nix runs at once is
+  limited (modules/nixos/infra-space/nix-slots.sh). CPU weights do work:
+  builds and infra-space rank below the rest of their slice (weights
+  count only between siblings: machine.slice and system.slice stay equal).
 
   Verify: `systemctl show <u> -p ManagedOOMPreference -p MemoryLow`,
   `cat /proc/$(systemctl show <u> -p MainPID --value)/oom_score_adj`,
@@ -94,7 +104,6 @@ let
       "MemoryMax=2G"
       "MemoryLow=512M"
       "CPUWeight=1000"
-      "IOWeight=1000"
     ];
     "systemd-journald.service" = [ ];
     "systemd-networkd.service" = [ ];
@@ -141,11 +150,15 @@ let
       # its nix wrapper keeps the agents' runs below it
       "MemoryMax=${toString config.hyper.infraSpace.memoryLimitGiB}G"
       "MemorySwapMax=8G"
+      # agents' evals, VMs and emulators; among the containers only (header)
+      "CPUWeight=50"
     ];
     "nix-daemon.service" = [
       "MemoryHigh=infinity"
       "MemoryMax=36G"
       "MemorySwapMax=16G"
+      # builds, after the services people wait for (voice, web, gateways)
+      "CPUWeight=20"
     ];
   };
   # Units whose processes keep their own oom_score_adj (see header).
@@ -165,7 +178,7 @@ let
   # On the way of every voice request (the watch comes in through nginx,
   # Home Assistant is reached over yggdrasil): unit -> MiB never swapped out.
   waitedFor = {
-    "nginx.service" = 256;
+    "nginx.service" = 512;
     "yggdrasil.service" = 96;
   };
 
