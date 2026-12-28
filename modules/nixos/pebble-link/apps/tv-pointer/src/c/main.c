@@ -14,6 +14,10 @@
 #define ANSWER_MS 12000     // the TV's end needs a few seconds to start
 #define SILENT_MS 1200      // nothing gets through to the phone
 #define QUEUE 6
+#define STIRS (10 * 32)         // 10 degrees a second: somebody wears it
+#define NOBODY_MS (5 * 60000)   // the light is held and nothing moves: close
+#define NOWHERE_MS (15 * 60000) // it moves, but nothing comes of it: started by accident
+#define READ_MS 4000            // the first text after connecting
 #define PERSIST_RIGHT_WRIST 1
 #define PERSIST_PRACTISED 2
 
@@ -42,6 +46,9 @@ static uint32_t s_gyro_next, s_dialled, s_last_sent, s_through, s_vibrated_at, s
 static uint16_t s_sent_x, s_sent_y;
 static uint32_t s_ms, s_ready_at, s_no_gyro;  // s_ms counts samples: the clock may be set at any time
 static bool s_gyro_lost;
+static bool s_lit;
+static uint32_t s_lit_at, s_progress, s_stirred;
+static AppTimer *s_nobody_timer;
 
 // Never runs backwards, also when the clock is set back: the TV's end would take what follows for late
 static uint32_t now_ms(void) {
@@ -246,16 +253,59 @@ static void received(DictionaryIterator *it, void *context) {
 }
 
 static void gone(void *context) { window_stack_pop_all(true); }
+static void light(bool news);
 
 // Says goodbye first; without an answer the phone and the TV's end notice the silence
 static void leave(void) {
   if (s_leaving) return;
   s_leaving = true;
+  light(false);
   app_timer_register(400, gone, NULL);
   if (s_in_flight_queued) s_queued = 1;  // that one is on its way
   else s_queued = 0;
   const uint8_t m[] = {STOP, s_session};
   if (s_link != OFF) queue(m, sizeof(m));
+}
+
+// ---- the light: on as long as there is something to read. While pointing he looks at the TV, so there only a new text
+// lights it, as the watch's settings say. If the app crashes, the firmware takes the light back.
+
+static void nobody(void *context) {
+  s_nobody_timer = NULL;
+  leave();
+}
+
+static bool stirs(int16_t v) { return v > STIRS || v < -STIRS; }
+
+// A timer, not a count of samples: they may stop coming
+static void somebody(void) {
+  if (s_nobody_timer) app_timer_cancel(s_nobody_timer);
+  s_nobody_timer = s_lit ? app_timer_register(NOBODY_MS, nobody, NULL) : NULL;
+  s_stirred = s_ms;
+}
+
+static void light(bool news) {
+  static bool waiting;
+  const bool hold = !s_leaving && (s_practising || !s_gyro || s_link != READY_TV || s_ms - s_ready_at < READ_MS);
+  if (hold != s_lit) {
+    s_lit = hold;
+    waiting = false;
+    s_progress = s_ms;
+    somebody();
+  } else if (!hold) {
+    // The firmware measures the room's light first and stops the app for up to 200 ms: never amid a movement, it would lose a flick
+    waiting |= news;
+    const Remote *r = &s_remote;
+    if (waiting && r->gesture.turn == FLAT && r->gesture.state == READY && r->n - r->rest_since >= POINTER_RATE * 3 / 10) {
+      waiting = false;
+      light_enable_interaction();
+    }
+    return;
+  } else if (s_ms - s_lit_at < 2000) {
+    return;
+  }
+  s_lit_at = s_ms;
+  light_enable(hold);  // again now and then: a palm on the glass switches it off
 }
 
 // ---- samples
@@ -295,6 +345,10 @@ static void gyro_lost(void) {
 static void moved(AccelData *acc, uint32_t n) {
   if (s_leaving) return;
   s_ms += n * 1000 / POINTER_RATE;
+  if (s_lit && s_ms - s_progress > NOWHERE_MS) {
+    leave();
+    return;
+  }
   if (!s_gyro) {  // long enough to read it
     if (s_ms - s_no_gyro > 30000) leave();
     return;
@@ -311,6 +365,9 @@ static void moved(AccelData *acc, uint32_t n) {
     return;
   }
   s_no_gyro = s_ms;
+  for (uint32_t i = 0; s_lit && i < got; i++) {
+    if (s_ms - s_stirred >= 1000 && (stirs(gyro[i].x) || stirs(gyro[i].y) || stirs(gyro[i].z))) somebody();
+  }
   const uint32_t now = now_ms();
   for (uint32_t i = 0; i < n; i++) {
     const int16_t a[3] = {acc[i].x, acc[i].y, acc[i].z};
@@ -330,7 +387,10 @@ static void moved(AccelData *acc, uint32_t n) {
     else remote_sample(&s_remote, a, g, blind);
   }
   if (s_practising) {
-    if (s_practice.tick) vibrate(1, 35);
+    if (s_practice.tick) {
+      vibrate(1, 35);
+      s_progress = s_ms;
+    }
     s_practice.tick = false;
     if (practice_over(&s_practice)) learned();
     show();
@@ -467,6 +527,9 @@ static void show(void) {
     done = 100 + mode;
   }
   const bool changed = word != shown_word || hint != shown_hint || done != shown_done;
+  // No news: the two hints that take turns while paused, and the arrow that hides and comes back, in a film every few seconds
+  const bool arrow = (word == s_words[POINTING] || word == s_words[IDLE]) && (shown_word == s_words[POINTING] || shown_word == s_words[IDLE]);
+  light(!arrow && (word != shown_word || (hint != shown_hint && s_remote.mode != PAUSED)));
   if (word != shown_word) text_layer_set_text(s_word, word);
   if (hint != shown_hint) text_layer_set_text(s_hint, hint);
   shown_word = word;
@@ -482,6 +545,7 @@ static void practise(void) {
   s_tries = 0;
   practice_init(&s_practice, !persist_read_bool(PERSIST_RIGHT_WRIST));
   s_practising = true;
+  s_progress = s_ms;
   show();
 }
 
@@ -489,6 +553,8 @@ static void select(ClickRecognizerRef recognizer, void *context) {
   if (s_practising) {  // skip a lesson
     s_practice.taken = true;
     practice_skip(&s_practice);
+    s_progress = s_ms;
+    somebody();
     show();
     return;
   }
@@ -550,6 +616,7 @@ int main(void) {
   show();
   app_event_loop();
 
+  if (s_lit) light_enable(false);
   gyro_service_enable(false);
   accel_data_service_unsubscribe();
   connection_service_unsubscribe();

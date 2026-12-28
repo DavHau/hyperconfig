@@ -39,6 +39,7 @@ typedef struct { uint8_t data[16]; uint8_t size; } Sent;
 extern uint64_t f_ms;
 extern bool f_stored[8], f_popped, f_no_gyro, f_no_phone;
 extern Sent f_out[4096];
+extern int f_light, f_lights;  // held on; short ones, as a button gives
 extern int f_outs, f_vibes[512], f_nvibes;
 extern AppTimer f_timers[8];
 extern TextLayer f_texts[2];
@@ -60,6 +61,8 @@ static inline AppTimer *app_timer_register(uint32_t ms, void (*f)(void *), void 
 static inline void app_timer_cancel(AppTimer *t) { t->f = NULL; }
 static inline bool persist_read_bool(uint32_t k) { return f_stored[k]; }
 static inline int persist_write_bool(uint32_t k, bool v) { f_stored[k] = v; return 0; }
+static inline void light_enable(bool on) { f_light = on; }
+static inline void light_enable_interaction(void) { f_lights++; }
 static inline void window_stack_pop_all(bool a) { (void)a; f_popped = true; }
 static inline Window *window_create(void) { static Window w; return &w; }
 static inline void window_destroy(Window *w) { (void)w; }

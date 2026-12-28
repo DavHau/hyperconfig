@@ -684,18 +684,16 @@ class Practice(unittest.TestCase):
         for _ in range(3): a.burst().go(1)
         self.assertEqual(LIB.t_lesson(a.lessons), 30)
 
-    def test_nobody_is_trapped(self):
-        """W8: bursts too weak to be seen bring the hint after 8 s and the next lesson after 30."""
+    def test_a_lesson_never_ends_by_time_and_the_tip_comes_and_goes(self):
         a = self.aimed(self.learner())
-        a.go(7)
+        a.go(10)
         self.assertFalse(LIB.t_hint(a.lessons))
-        a.go(1.5)
+        a.go(4)
         self.assertTrue(LIB.t_hint(a.lessons))
-        a.go(22)
-        self.assertEqual(LIB.t_lesson(a.lessons), 30)
-        a.go(30)
-        self.assertEqual((LIB.t_lesson(a.lessons), LIB.t_over(a.lessons)), (40, 0))
-        self.assertTrue(LIB.t_over(a.go(3.1).lessons))
+        a.go(12)
+        self.assertFalse(LIB.t_hint(a.lessons))
+        a.go(300)
+        self.assertEqual(LIB.t_lesson(a.lessons), 20)
 
 
 class Gestures(unittest.TestCase):

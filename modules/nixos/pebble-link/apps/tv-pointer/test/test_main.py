@@ -7,7 +7,7 @@ import test_pointer as tp
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHIM = r"""
 #include <pebble.h>
-uint64_t f_ms; bool f_stored[8], f_popped, f_no_gyro, f_no_phone; Sent f_out[4096]; int f_outs, f_vibes[512], f_nvibes; AppTimer f_timers[8]; TextLayer f_texts[2];
+uint64_t f_ms; bool f_stored[8], f_popped, f_no_gyro, f_no_phone; Sent f_out[4096]; int f_light, f_lights, f_outs, f_vibes[512], f_nvibes; AppTimer f_timers[8]; TextLayer f_texts[2];
 __typeof__(f_on) f_on;
 #include "gyro.h"
 static GyroRawData f_ring[4]; static uint32_t f_count;
@@ -19,7 +19,7 @@ uint32_t gyro_service_read(uint32_t from, GyroRawData *b, uint32_t max, uint32_t
 #define main app_main
 #include "main.c"
 #undef main
-void t_start(uint64_t ms, bool practised, bool right) { f_ms = ms; f_stored[PERSIST_PRACTISED] = practised; f_stored[PERSIST_RIGHT_WRIST] = right; app_main(); }
+void t_start(uint64_t ms, bool practised, bool right) { f_ms = ms; f_stored[PERSIST_PRACTISED] = practised; f_stored[PERSIST_RIGHT_WRIST] = right; app_main(); f_light = s_lit; }  // the made-up event loop ends at once, the app goes on
 void t_two(const int16_t *v) {  // two samples: acc, gyro, acc, gyro
   AccelData a[2]; memset(a, 0, sizeof a);
   for (int i = 0; i < 2; i++) { a[i].x = v[6 * i]; a[i].y = v[6 * i + 1]; a[i].z = v[6 * i + 2]; memcpy(&f_ring[i], v + 6 * i + 3, 6); }
@@ -38,6 +38,10 @@ void t_press(int b) { f_on.button[b]((void *)(intptr_t)b, NULL); }
 void t_hold(void) { f_on.held(NULL, NULL); }
 void t_shift(int ms) { f_ms += ms; for (int i = 0; i < 8; i++) f_timers[i].at += ms; }
 void t_gyro(bool on) { f_no_gyro = !on; }
+int t_light(void) { return f_light; }
+int t_lights(void) { return f_lights; }
+void t_palm(void) { f_light = 0; }
+void t_no_samples(int ms) { for (; ms > 0; ms -= 20) { f_ms += 20; for (int i = 0; i < 8; i++) if (f_timers[i].f && f_timers[i].at <= f_ms) { AppTimer t = f_timers[i]; f_timers[i].f = NULL; t.f(t.c); } } }
 bool t_popped(void) { return f_popped; }
 bool t_stored(int k) { return f_stored[k]; }
 const char *t_text(int i) { return f_texts[i].text; }
@@ -257,9 +261,92 @@ class Main(unittest.TestCase):
     def test_started_by_accident_it_closes_and_practice_comes_again(self):
         for pitch in (0, -90):
             with self.subTest(pitch=pitch):
-                a = App(practised=False, pitch=pitch).go(130)
+                a = App(practised=False, pitch=pitch).go(290)
+                self.assertFalse(a.lib.t_popped())
+                a.go(20)
                 self.assertTrue(a.lib.t_popped())
                 self.assertEqual((a.said, a.lib.t_stored(2)), ([], False))
+
+    def test_a_lesson_waits_with_the_light_on(self):
+        for skip in range(4):
+            with self.subTest(lesson=skip + 1):
+                a = App(practised=False)
+                for _ in range(skip): a.lib.t_press(2)
+                a.go(4)
+                word, hints = a.word, set()
+                for _ in range(240):  # 4 minutes
+                    a.go(1)
+                    hints.add(a.hint)
+                    self.assertEqual((a.word, a.lib.t_light()), (word, 1))
+                self.assertEqual(word, f"Practice {skip + 1}/4")
+                self.assertEqual(len(hints), 2)
+                a.lib.t_press(0)
+                self.assertEqual(a.lib.t_light(), 0)
+
+    def test_whoever_moves_keeps_the_practice_but_not_for_ever(self):
+        a = App(practised=False)
+        for _ in range(14 * 6): a.go(0.5, yaw=30).go(0.5, yaw=-30).go(9)
+        self.assertFalse(a.lib.t_popped())
+        self.assertEqual(a.lib.t_light(), 1)
+        for _ in range(2 * 6): a.go(0.5, yaw=30).go(0.5, yaw=-30).go(9)
+        self.assertEqual((a.lib.t_popped(), a.lib.t_light(), a.lib.t_stored(2)), (True, 0, False))
+
+    def test_the_light_goes_back_even_without_samples(self):
+        a = App(practised=False).go(1)
+        a.lib.t_no_samples(290_000)
+        self.assertEqual((a.lib.t_popped(), a.lib.t_light()), (False, 1))
+        a.lib.t_no_samples(15_000)
+        self.assertEqual((a.lib.t_popped(), a.lib.t_light()), (True, 0))
+
+    def test_a_palm_on_the_glass_does_not_leave_the_lesson_dark(self):
+        a = App(practised=False).go(1)
+        a.lib.t_palm()
+        a.go(2.1)
+        self.assertEqual(a.lib.t_light(), 1)
+
+    def test_the_light_stays_on_while_a_message_is_shown(self):
+        a = App(tv=False).go(0.5)
+        for _ in range(150):
+            a.go(1)
+            self.assertEqual(a.lib.t_light(), 1, a.word)
+        while not a.lib.t_popped(): a.go(1)
+        self.assertEqual(a.lib.t_light(), 0)
+
+    def test_while_pointing_only_a_new_text_lights_it(self):
+        a = App()
+        a.go(1)
+        self.assertEqual(a.lib.t_light(), 1)
+        a.pointing().go(2)
+        self.assertEqual((a.word, a.lib.t_light()), ("Pointing", 0))
+        n = a.lib.t_lights()
+        a.go(0.4, yaw=20).go(1)
+        self.assertEqual(a.lib.t_lights(), n)
+        a.go(0.25, pitch=-140).go(1)
+        self.assertEqual((a.word, a.lib.t_lights()), ("Pointer paused", n + 1))
+        a.go(30)
+        self.assertEqual((a.lib.t_lights(), a.lib.t_light()), (n + 1, 0))
+        a.reach = False
+        a.go(1.5)
+        self.assertEqual((a.word, a.lib.t_light()), ("No phone", 1))
+
+    def test_the_light_waits_until_the_arm_rests(self):
+        """Lighting stops the app for a moment, and with it the samples: a flick would be lost."""
+        a = App().pointing().go(0.3, yaw=20).go(3)
+        n = a.lib.t_lights()
+        a.go(0.25, pitch=-140).go(0.8, yaw=30)
+        self.assertEqual((a.word, a.lib.t_lights()), ("Pointer paused", n))
+        a.go(0.6)
+        self.assertEqual(a.lib.t_lights(), n + 1)
+
+    def test_the_arrow_coming_and_going_in_a_film_lights_nothing(self):
+        a = App().pointing().go(2)
+        a.answer(0x83, 1)
+        a.go(4)
+        n, words = a.lib.t_lights(), set()
+        for i in range(10):
+            words.add(a.go(4).word)
+            words.add(a.go(0.3, yaw=20 if i % 2 else -20).word)
+        self.assertEqual((words, a.lib.t_lights()), ({"Pointing", "Arrow hidden"}, n))
 
     def test_paused_always_says_how_to_go_on(self):
         a = App().pointing().go(0.25, pitch=-140).go(1)

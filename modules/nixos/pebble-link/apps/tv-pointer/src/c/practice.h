@@ -30,6 +30,7 @@ void practice_skip(Practice *p);
 bool practice_over(const Practice *p);
 // The circle to hit now
 void practice_circle(const Practice *p, int *x, int *y);
-// Three misses in a row, or 8 s without a hit: a gesture too weak to be seen is no miss
+// Three misses in a row; without a hit (one too weak to be seen is no miss) text and tip take turns every 12 s.
+// No lesson ever ends by time: he reads as long as he likes.
 bool practice_needs_hint(const Practice *p);
 bool practice_says_skipped(const Practice *p);

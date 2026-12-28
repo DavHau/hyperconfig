@@ -24,7 +24,7 @@ void practice_circle(const Practice *p, int *x, int *y) {
   *y = p->done ? SCREEN_H / 4 : SCREEN_H * 3 / 4;
 }
 
-bool practice_needs_hint(const Practice *p) { return p->lesson != LEARNED && (p->misses >= 3 || p->n - p->since >= S(8)); }
+bool practice_needs_hint(const Practice *p) { return p->lesson != LEARNED && (p->misses >= 3 || (p->n - p->since) / S(12) % 2); }
 bool practice_says_skipped(const Practice *p) { return p->n < p->skipped; }
 bool practice_over(const Practice *p) { return p->lesson == LEARNED && !practice_says_skipped(p); }
 
@@ -45,10 +45,6 @@ static void hit(Practice *p, int wanted) {
 void practice_sample(Practice *p, const int16_t acc[3], const int16_t gyro[3], bool blind) {
   p->n++;
   if (p->lesson == LEARNED) return;
-  if (p->n - p->since >= S(30)) {
-    practice_skip(p);
-    return;
-  }
   if (p->lesson == LEARN_WRIST) {
     // Hanging down, gravity pulls towards the fingers; the watch's x axis points to them on the left wrist only
     const bool left = acc[0] > 0;
