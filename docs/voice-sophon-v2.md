@@ -673,6 +673,17 @@ The message format is in `watch.py`'s header.
   all of it from `loudNoise` on.
   `loud` is the most it may do (0 = never), `loudNoise` 0 = always all of it.
   Each conversation's `watch:` line in the journal says how much it was.
+- **The reply as text:** the watch and the phone show the words as they are
+  spoken (`Caption` in watch.py). The listener sends a word when its turn to
+  be said comes, so what was not said is never shown. The words go when the
+  reply is interrupted, when the next answer begins and with the
+  conversation; nobody stores or logs them on the way (a crash of the watch in
+  a conversation leaves them in its core dump, like all of its memory). On the watch: over the
+  watchface only, light on until 10 s after the last word if the settings
+  allow it. Its fonts have no Thai: the watch then says that the words are on
+  the phone. On the phone: one notification without sound that changes in place;
+  with sensitive content hidden, the lock screen shows it without the words.
+  Older firmware and app versions ignore the messages.
 - **Not recorded:** no audio is stored on phone or server. The listener's
   journal holds what the Voice PE's holds: tool calls, their results, reply
   texts and, if Sophon sends them, transcripts of what the user said.

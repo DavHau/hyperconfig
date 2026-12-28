@@ -53,12 +53,14 @@ class SimWatch:
         self.heard: list = []  # what came out of the speaker
         self.silent = False  # out of range
         self.over = False
+        self.text = ""  # on the display
+        self.ever = ""  # everything that was ever shown
 
     async def send(self, kind, body=b""):
         await self.out(bytes([kind, self.session]) + body)
 
     async def start(self, version=1):
-        await self.send(w.START, bytes([version, 3 if self.duplex else 1, 80]))
+        await self.send(w.START, bytes([version, 7 if self.duplex else 5, 80]))
 
     def report(self):
         return self.send(w.PLAYED, struct.pack("<BHHHHH", self.stream, self.played, len(self.queue), self.seq & 0xFFFF, 0, 0))
@@ -98,6 +100,8 @@ class SimWatch:
         assert session == self.session
         if kind == w.STATE:
             self.log("state", tuple(body))
+            if body[0] == w.ENDED:
+                self.text = ""
             self.over = self.over or body[0] == w.ENDED and body[1] != w.GOODBYE
         elif kind == w.DOWN_AUDIO:
             stream, seq, count = struct.unpack_from("<BHB", body)
@@ -115,8 +119,14 @@ class SimWatch:
             self.got_frames += count
             self.max_queue = max(self.max_queue, len(self.queue))
             self.log("audio", count)
+        elif kind == w.TEXT:
+            piece = body[1:].decode()
+            self.text = piece if body[0] & w.ANEW else self.text + piece
+            self.ever += piece
+            self.log("text", (self.stream, self.played, piece))
         elif kind == w.FLUSH:
             self.queue, self.playing = [], False
+            self.text = ""
             self.log("flush", body[0])
         elif kind == w.END:
             self.total = struct.unpack("<BH", body)[1]

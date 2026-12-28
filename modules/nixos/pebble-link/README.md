@@ -196,7 +196,8 @@ Needs our PebbleOS build with the beat detector (`ppg_beats.c`, `activity_hrv.c`
 ## Voice
 
 A double tap on a watch with our firmware talks to the voice assistant (`docs/voice-sophon-v2.md`, "The Pebble watch on
-Sophon"). The app passes messages between the watch and `/v1/voice` and keeps nothing; the daemon passes them to
+Sophon"). The app passes messages between the watch and `/v1/voice` and keeps nothing; the words of the reply it shows in a
+notification of its own while the conversation runs (`Caption.kt`; channel "Reply on the watch as text"). The daemon passes them to
 `voiceSocket`. A second connection next to the link, open only during a conversation, so commands go on meanwhile. The app
 holds a wake lock for that time and needs no permission it does not have already; the phone's microphone is not used.
 

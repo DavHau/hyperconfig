@@ -38,7 +38,7 @@ interface VoiceEvents {
 /**
  * The watch's conversation with the voice assistant: passes messages between the watch and the server and
  * keeps nothing. The messages are those of modules/nixos/voice-sophon/watch.py; here only START, STATE and
- * the session number matter. It speaks to the watch itself when the server cannot.
+ * the session number matter, and TEXT, which the phone shows too. It speaks to the watch itself when the server cannot.
  */
 class VoiceRelay(
     private val scope: CoroutineScope,
@@ -48,6 +48,7 @@ class VoiceRelay(
     private val tickMs: Long = 250,
     private val lostMs: Long = 5_000,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val caption: Caption = Caption {},
 ) {
     private var current: Session? = null
 
@@ -94,6 +95,7 @@ class VoiceRelay(
             lastServer = clock()
             // A full queue to the watch means Bluetooth stands still; the watch notices the silence itself.
             answer(data)
+            if (data[0] == TEXT) caption.add(data) else if (data[0] == FLUSH) caption.clear()
             if (data[0] == STATE && data[2] == ENDED) end(null)
         }
 
@@ -126,6 +128,7 @@ class VoiceRelay(
             if (ended) return
             ended = true
             if (current === this) current = null
+            caption.clear()
             if (reason != null) state(ENDED, reason)
             wire?.close()
             busy(false)
@@ -136,6 +139,8 @@ class VoiceRelay(
         const val START: Byte = 0x01
         const val STOP: Byte = 0x03
         const val STATE: Byte = 0x81.toByte()
+        const val FLUSH: Byte = 0x83.toByte()
+        const val TEXT: Byte = 0x85.toByte()
         const val CONNECTING: Byte = 1
         const val ENDED: Byte = 5
         const val UNREACHABLE: Byte = 5
@@ -157,11 +162,15 @@ object Voice {
         val lock = ctx.getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pebble-link:voice")
         val connectivity = ctx.getSystemService(ConnectivityManager::class.java)
+        val notification = CaptionNotification(ctx)
+        // Of a process that died in a conversation
+        notification.show(null)
         val relay = VoiceRelay(
             scope,
             dial = { events -> open(client, server, events) },
             online = { connectivity.activeNetwork != null },
             busy = { if (it) lock.acquire(20 * 60_000) else if (lock.isHeld) lock.release() },
+            caption = Caption(notification::show),
         )
         talkSink = { message, send ->
             if (message.firstOrNull() == VoiceRelay.START) Link.wake()

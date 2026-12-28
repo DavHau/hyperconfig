@@ -23,6 +23,15 @@ ENDPOINT = 0xDA1E
 START, END = b"\x1b_", b"\x1b\\"
 
 
+def words(e):
+    """What the app's live text notification shows, None without one."""
+    text = e.shell("dumpsys notification --noredact")
+    for x in text.split("NotificationRecord(")[1:]:
+        if "channel=voice-text" in x and "android.bigText=" in x:
+            return x.split("android.bigText=", 1)[1].splitlines()[0]
+    return None
+
+
 def run(e, until, sdk, emu_port, watch_port, commands):
     proxy_port = watch_port + 2
     p = subprocess.Popen([os.environ["VOICE_PYTHON"], __file__, str(e.dir / "voice.sock"), str(watch_port + 1), str(proxy_port)],
@@ -130,6 +139,8 @@ def run_firmware(e, until, watch_port):
             e.watch("screenshot", str(e.dir / f"talk-{name}-listening.png"))
             talk.mic(talk.read_wav(str(wavs / "en1.wav")) + bytes(32000))
             until(f"{name}: answered", 20, lambda: lines(" done: ") > done)
+            if not (end is None and k == turns - 1):
+                until(f"{name}: the words on the phone", 10, lambda: "31 degrees" in (words(e) or ""))
             e.watch("screenshot", str(e.dir / f"talk-{name}-speaking.png"))
             if k < turns - 1 or end:
                 until(f"{name}: played", 20, lambda: lines("(played out)") > played)
@@ -139,6 +150,7 @@ def run_firmware(e, until, watch_port):
         until(f"{name}: closed", 10, lambda: ask("seen")["open"] == 0)
         text = log.read_text(errors="replace")
         assert f"conversation over ({ended}" in text[text.rindex("conversation over"):], text[-1500:]
+        until(f"{name}: the words are gone from the phone", 5, lambda: words(e) is None)
         e.watch("screenshot", str(e.dir / f"talk-{name}-after.png"))
         until(f"{name}: summary", 5, lambda: lines("watch: ") > opened)
         return [x for x in log.read_text(errors="replace").splitlines() if "watch: " in x][-1].split("watch: ")[1]
@@ -149,6 +161,7 @@ def run_firmware(e, until, watch_port):
     out["silence"] = conversation("silence", [weather], 1, lambda t: None, "no speech")
     asked = ask("seen")["ask"]
     assert asked >= 4, asked
+    assert "31 degrees" not in e.shell("logcat -d"), "words in logcat"
     return json.dumps(out)
 
 

@@ -13,7 +13,7 @@ nothing the watch does can slow down or stop the Voice PE's listener.
 One connection is one conversation. Messages are binary, little endian, byte
 0 the type, byte 1 the session number the watch chose; the phone passes them
 on unchanged (Pebble endpoint 0xda1e, PebbleOS voice_link):
-  up:   01 START   version flags battery   (flags: 1 audible, 2 full duplex)
+  up:   01 START   version flags battery   (flags: 1 audible, 2 full duplex, 4 shows text)
         02 AUDIO   seq:u16 count {len bytes}    20 ms Speex wideband frames
         03 STOP    reason
         04 PLAYED  stream frames:u16 queued:u16 up_seq:u16
@@ -22,6 +22,7 @@ on unchanged (Pebble endpoint 0xda1e, PebbleOS voice_link):
         82 AUDIO   stream seq:u16 count {len bytes}
         83 FLUSH   stream
         84 END     stream frames:u16
+        85 TEXT    flags UTF-8       (flags: 1 begins anew; what a FLUSH stops goes from the display too)
 
 What the hardware changes:
   - No wake word: the double tap is the wake. It is on its owner's wrist, so
@@ -41,6 +42,9 @@ What the hardware changes:
     noise at the microphone (boost): in a quiet room nothing, in a street
     all of `loud`. More echo makes a soft voice over the reply harder to
     hear, and at night louder is worse.
+  - It has a display: the reply is shown as it is spoken (Caption), there
+    and on the phone. A word goes out when its turn to be said comes, so
+    what was not said is never shown, and the displays only add to the end.
 """
 
 from __future__ import annotations
@@ -53,6 +57,7 @@ import os
 import re
 import struct
 import time
+import unicodedata
 from collections import deque
 from typing import Optional
 
@@ -66,7 +71,8 @@ import loud
 log = logging.getLogger("voice-sophon.watch")
 
 START, AUDIO, STOP, PLAYED = 1, 2, 3, 4
-STATE, DOWN_AUDIO, FLUSH, END = 0x81, 0x82, 0x83, 0x84
+STATE, DOWN_AUDIO, FLUSH, END, TEXT = 0x81, 0x82, 0x83, 0x84, 0x85
+ANEW = 1  # flag of TEXT
 CONNECTING, LISTENING, THINKING, SPEAKING, ENDED = 1, 2, 3, 4, 5
 GOODBYE, SILENCE, TIME_CAP, BUSY, UNREACHABLE, ENGINE, NO_ANSWER, LOST, VERSION, STOPPED = range(1, 11)
 NOT_ALLOWED = 12
@@ -369,6 +375,111 @@ class Stream:
         return len(self.frames) - self.played
 
 
+class Said:
+    """The text of one response of Sophon, and the reply frames that speak it."""
+
+    PER_S = 15.0  # weight spoken in a second, until this one is complete
+
+    def __init__(self, turn: int, response: Optional[str]):
+        self.turn, self.response = turn, response
+        self.text = ""
+        self.start: Optional[int] = None  # the first frame, counted over all streams
+        self.frames = 0
+        self.complete = False
+        self.shown = 0  # characters sent
+        self.begun = False  # words were sent
+        self.part = 0  # where the transcript that is coming in begins
+
+    def whole(self, transcript: str) -> None:
+        """A transcript is complete; a response can have several."""
+        text = self.text[:self.part] + transcript
+        if transcript and text.startswith(self.text[:self.shown]):
+            self.text = text
+        self.part = len(self.text)
+
+    @staticmethod
+    def weight(c: str) -> float:
+        """How long a character takes to say, in letters."""
+        return 8.0 if c in ".!?:" else 4.0 if c in ",;" else 4.0 if c.isdigit() else 0.0 if unicodedata.combining(c) else 1.0
+
+    def due(self, frame: float) -> int:
+        """How many characters are spoken when `frame` is at the speaker: whole words."""
+        if self.start is None or frame <= self.start:
+            return 0
+        weights = np.cumsum([self.weight(c) for c in self.text])
+        if not weights.size:
+            return 0
+        frames = self.frames if self.complete else max(self.frames, weights[-1] / self.PER_S * FPS)
+        n = int(np.searchsorted(weights, weights[-1] * (frame - self.start) / max(frames, 1), side="right"))
+        end = self.text.find(" ", n) + 1 or (len(self.text) if self.complete else 0)
+        if 0 < end <= n + 30:
+            return end  # with the word being said
+        begin = self.text.rfind(" ", 0, n) + 1
+        if not end and n - begin <= 30:
+            return begin  # more of this word may come
+        while 0 < n < len(self.text) and unicodedata.category(self.text[n])[0] == "M":
+            n += 1  # no spaces (Thai): not between a letter and its marks
+        return n
+
+
+class Caption:
+    """What the watch and the phone show of the reply."""
+
+    LEAD = 0.4  # s a word is sent before it is spoken: the way to the display
+    EVERY = 0.25  # s between messages
+    MOST = 150  # bytes in one
+
+    def __init__(self):
+        self.said: deque[Said] = deque(maxlen=20)
+        self.now: Optional[Said] = None  # whose audio comes in
+        self.over: deque[str] = deque(maxlen=20)  # ids of dropped responses, whose last events may still come
+        self.turn = 0  # whose text is on the display
+        self.at = 0.0
+
+    def begin(self, turn: int, response: Optional[str]) -> None:
+        self.said.append(Said(turn, response))
+
+    def of(self, response: Optional[str]) -> Optional[Said]:
+        """Sophon may begin a response before the last words of another one."""
+        newest = self.said[-1] if self.said else None
+        if newest is not None and newest.response is None and response not in self.over:
+            newest.response = response  # its beginning did not say
+        return newest if response is None else next((s for s in self.said if s.response == response), None)
+
+    def spoken(self, first: int, frames: int) -> None:
+        """Reply frames are on their way to the speaker."""
+        s = self.now
+        if s is not None:
+            s.start = first if s.start is None else s.start
+            s.frames = first + frames - s.start
+
+    def drop(self, everything: bool = True) -> None:
+        """Not everything: a response none of whose audio came yet stays, it is still going to be spoken."""
+        keep = [s for s in self.said if s.start is None and not everything]
+        self.over.extend(s.response for s in self.said if s.response and s not in keep)
+        self.said = deque(keep, maxlen=self.said.maxlen)
+        self.now = self.now if self.now in self.said else None
+
+    def pieces(self, frame: float) -> list[bytes]:
+        """TEXT payloads that are due with `frame` at the speaker."""
+        out = []
+        for s in self.said:
+            n = s.due(frame)
+            text, s.shown = "".join(c if c.isprintable() else " " for c in s.text[s.shown:n]), max(s.shown, n)
+            if not text.strip():
+                continue
+            anew, self.turn = s.turn != self.turn, s.turn
+            if not s.begun:
+                s.begun, text = True, ("" if anew else " ") + text.lstrip()  # after the last response of the same turn
+            while text:
+                part = text.encode()[: self.MOST].decode(errors="ignore")
+                out.append(bytes([ANEW if anew else 0]) + part.encode())
+                text, anew = text[len(part):], False
+        while self.said and self.said[0].complete and self.said[0].shown >= len(self.said[0].text) and len(self.said) > 1:
+            self.said.popleft()
+        return out
+
+
 class WatchSocket:
     """What device.Device takes for the Voice PE's WebSocket."""
 
@@ -388,6 +499,9 @@ class WatchSocket:
         self.starts: list[float] = []  # s from a stream's first frame sent to its first PLAYED
         self.starved = 0
         self.boosts: list[float] = []
+        self.caption = Caption()
+        self.total = 0  # reply frames of all streams so far
+        self.done = 0  # of these, in streams that are over
 
     @property
     def closed(self) -> bool:
@@ -419,7 +533,11 @@ class WatchSocket:
             self.number = self.number % 255 + 1
             self.streams.append(Stream(self.number, self.d.boost()))
             self.boosts.append(self.streams[-1].boost)
-        self.streams[-1].add(pcm24)
+        s = self.streams[-1]
+        before = len(s.frames)
+        s.add(pcm24)
+        self.caption.spoken(self.total, len(s.frames) - before)
+        self.total += len(s.frames) - before
         self.wakeup.set()
 
     # the watch's side
@@ -429,6 +547,8 @@ class WatchSocket:
             if self.streams and self.streams[0].sent:
                 await self.send(FLUSH, bytes([self.streams[0].number]))
             self.streams.clear()
+            self.done = self.total
+            self.caption.drop(everything=False)  # an interruption is cancel_response()
 
     def state(self) -> tuple[int, int]:
         if self.streams:
@@ -451,6 +571,7 @@ class WatchSocket:
             self.final = reason
             if reason != GOODBYE:
                 self.streams.clear()
+                self.caption.drop()
             self.wakeup.set()
 
     def left_s(self) -> float:
@@ -462,11 +583,13 @@ class WatchSocket:
         while not self.ws.closed:
             async with self.lock:
                 await self.pump()
+                await self.say()
             if self.final is None:
                 await self.show()
             else:
                 end_by = end_by or time.monotonic() + 15
                 if not any(s.sent < len(s.frames) or not s.end_sent for s in self.streams) or time.monotonic() > end_by:
+                    await self.say(everything=True)  # the watch plays the goodbye alone
                     await self.send(STATE, bytes([ENDED, self.final]))
                     return
             self.wakeup.clear()
@@ -475,10 +598,31 @@ class WatchSocket:
             except asyncio.TimeoutError:
                 pass
 
+    async def say(self, everything: bool = False) -> None:
+        """The words that are being spoken go to the displays."""
+        now = time.monotonic()
+        if not everything and now - self.caption.at < Caption.EVERY:
+            return
+        frame = float(self.done)
+        if everything:
+            frame = float("inf")
+        elif self.streams:
+            s = self.streams[0]
+            if s.started is not None:
+                frame += min(s.played + (now - s.report + Caption.LEAD) * FPS, s.sent)
+        elif not self.d.replying:
+            frame = float("inf")  # all of it was played
+        for m in self.caption.pieces(frame):
+            self.caption.at = now
+            await self.send(TEXT, m)
+
     async def pump(self) -> None:
         now = time.monotonic()
         if self.streams and (now - self.streams[-1].at > CLOSE_AFTER or self.final is not None):
-            self.streams[-1].close()
+            s = self.streams[-1]
+            before = len(s.frames)
+            s.close()
+            self.total += len(s.frames) - before
         while self.streams:
             s = self.streams[0]
             # Not in the middle of a message: a few frames now are worth less than full messages later.
@@ -499,6 +643,7 @@ class WatchSocket:
                     return
                 log.warning("%s the watch reports nothing about its speaker: %d of %d frames", self.d.peer, s.played, s.sent)
             self.streams.popleft()
+            self.done += len(s.frames)
 
     def on_played(self, number: int, frames: int, queued: int, mic_frame: Optional[int],
                   offset: int = 0) -> None:
@@ -648,12 +793,34 @@ class WatchDevice(device.Device):
         await super().quiet_over()
 
     async def on_upstream(self, ev: dict) -> None:
-        if ev.get("type") == "response.function_call_arguments.done":
+        t = ev.get("type", "")
+        if t == "response.function_call_arguments.done":
             self.tasks[str(ev.get("call_id") or "")] = str(ev.get("arguments") or "")[:300]
             self.serves()
-        elif ev.get("type") == "input_audio_buffer.speech_stopped":
+        elif t == "input_audio_buffer.speech_stopped":
             self.spoke_at = time.monotonic()
+        caption, dropped = self.sock.caption, self.dropping
+        if t.endswith("audio.delta"):
+            caption.now = caption.of(ev.get("response_id"))
         await super().on_upstream(ev)
+        if t == "response.created":
+            if not self.dropping:
+                caption.begin(self.turn_id, (ev.get("response") or {}).get("id"))
+            return
+        s = caption.of(ev.get("response_id") or (ev.get("response") or {}).get("id"))
+        if dropped or self.dropping or s is None or s.complete:
+            pass
+        elif t.endswith("audio_transcript.delta"):
+            s.text += str(ev.get("delta") or "")
+        elif t.endswith("audio_transcript.done"):
+            s.whole(str(ev.get("transcript") or ""))
+        elif t == "response.done":
+            s.complete = True
+
+    async def cancel_response(self) -> None:
+        """What was not said yet never is."""
+        self.sock.caption.drop()
+        await super().cancel_response()
 
     async def up_send(self, ev: dict) -> None:
         """Sophon rewords a result before it speaks it and loses the language on the way, and it asks again for what it

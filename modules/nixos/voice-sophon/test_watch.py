@@ -4,6 +4,7 @@ Run: VOICE_SOPHON_SPEEX=<libspeex.so> python -m pytest test_watch.py"""
 
 import asyncio
 import base64
+import types
 import contextlib
 import os
 import struct
@@ -289,6 +290,290 @@ def test_the_reply_does_not_count_as_noise(tmp_path, noise):
         m.setattr(w.WatchDevice, "start_conversation", start)
         case(tmp_path, [{"kind": "direct", "say": "One."}, {"kind": "direct", "say": "Two."}], body,
              {"conversationIdle": 6.0}, echo=0.3)
+
+
+# --- the reply as text ------------------------------------------------------------
+
+
+STORY = "Größere Wörter kommen später, sagt der Bär. Und dann noch mehr. "  # 4 s
+
+
+def test_text_goes_out_as_it_is_spoken(tmp_path):
+    async def body(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        await x.say()
+        i = await x.until("text", timeout=8)
+        await x.until("state", (w.LISTENING, 0), 8, i)
+        assert x.text == STORY.strip() or x.text == STORY, x.text
+        texts = [(t, d) for t, k, d in x.events if k == "text"]
+        start = next(t for t, k, _ in x.events if k == "play")
+        end = next(t for t, k, _ in x.events if k == "quiet" and t > start)
+        assert len(texts) >= 5 and texts[0][0] < start + 0.7
+        n = 0
+        for t, (_, _, piece) in texts:  # neither far ahead of the voice nor far behind it
+            n += len(piece)
+            assert abs(n / len(STORY) - (t - start) / (end - start)) < 0.3, (n / len(STORY), t - start, end - start)
+        assert all(len(p[2].encode()) <= w.Caption.MOST for _, p in texts)
+
+    case(tmp_path, [{"kind": "long", "say": STORY}], body, {"conversationIdle": 6.0})
+
+
+def test_text_of_an_interrupted_reply_goes_and_the_rest_never_comes(tmp_path):
+    async def body(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        await x.say()
+        await x.until("play", timeout=8)
+        await asyncio.sleep(1.2)
+        assert x.text and "END" not in x.text
+        await x.say(0.5)
+        i = await x.until("flush")
+        assert x.text == ""
+        await x.until("text", start=i)
+        await asyncio.sleep(0.8)
+        assert x.text.strip() == "It is 3 pm." and "END" not in x.ever
+
+    case(tmp_path, [{"kind": "long", "say": STORY + "END"}, {"kind": "direct", "say": "It is 3 pm."}], body,
+         {"conversationIdle": 6.0}, echo=0.1)
+
+
+def test_the_next_answer_replaces_the_last_and_the_end_clears_it(tmp_path):
+    async def body(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        i = 0
+        for want in ("Let me check. Sunny, 31 degrees.", "Yes."):
+            await x.say()
+            i = await x.until("state", (w.SPEAKING, 0), start=i)
+            await wait(lambda: x.text.split() == want.split(), 6)
+            i = await x.until("state", (w.LISTENING, 0), start=i, timeout=8)
+            assert x.text.split() == want.split()  # stays after the last word
+        await x.say()
+        await x.until("state", (w.ENDED, w.GOODBYE), start=i)
+        assert x.text == "" and "Tschüss!" in x.ever
+
+    case(tmp_path, [{"kind": "tool", "task": "weather today"}, {"kind": "direct", "say": "Yes."},
+                    {"kind": "direct", "say": "Tschüss!"}], body, {"conversationIdle": 6.0})
+
+
+def said(text, frames=100, complete=True):
+    s = w.Said(1, "r")
+    s.text, s.start, s.frames, s.complete = text, 0, frames, complete
+    return s
+
+
+def test_words_and_characters_stay_whole():
+    s = said("One two three four.")
+    assert s.due(0) == 0 and s.due(100) == 19 and s.due(1e9) == 19 and s.due(float("inf")) == 19
+    assert all(s.text[s.due(f) - 1] in " ." for f in range(1, 100) if s.due(f))
+    assert [s.due(f) for f in range(100)] == sorted(s.due(f) for f in range(100))
+    assert said("One two thr", complete=False).due(1e9) == 8  # the word is not complete yet
+    thai = said("ไม่ต้องกังวลครับ พรุ่งนี้อากาศดีมากเหมาะกับการเดินเล่นริมแม่น้ำ")
+    for f in range(100):
+        n = thai.due(f)
+        assert n == len(thai.text) or w.unicodedata.category(thai.text[n])[0] != "M"
+    c = w.Caption()
+    c.begin(1, "r")
+    c.said[0].text, c.said[0].complete, c.said[0].start, c.said[0].frames = "ä€ก\n\x07" * 200, True, 0, 10
+    out = c.pieces(1e9)
+    assert out[0][0] == w.ANEW and not any(p[0] for p in out[1:]) and all(len(p) <= w.Caption.MOST + 1 for p in out)
+    assert "".join(p[1:].decode() for p in out) == "ä€ก  " * 200
+
+
+def grab(monkeypatch):
+    """The devices the server makes."""
+    got, init = [], w.WatchDevice.__init__
+    monkeypatch.setattr(w.WatchDevice, "__init__", lambda self, *a, **k: (init(self, *a, **k), got.append(self))[0])
+    return got
+
+
+async def respond(d, text, rid, seconds=0.5):
+    """A response as the real engine sends it, with ids."""
+    kind = "response.output_audio"
+    await d.on_upstream({"type": "response.created", "response": {"id": rid}})
+    await d.on_upstream({"type": kind + "_transcript.delta", "response_id": rid, "delta": text})
+    await d.on_upstream({"type": kind + ".delta", "response_id": rid,
+                         "delta": base64.b64encode(td.noise(int(seconds * 24000), 3000)).decode()})
+    await d.on_upstream({"type": kind + "_transcript.done", "response_id": rid, "transcript": text})
+    await d.on_upstream({"type": "response.done", "response": {"id": rid}})
+
+
+@pytest.mark.parametrize("gap", [0.05, 1.0])
+def test_a_response_that_comes_late_is_shown_too(tmp_path, monkeypatch, gap):
+    """In the same turn, or after it was over (idleGrace is 0.2 s here). Its words come while it is spoken."""
+    got = grab(monkeypatch)
+
+    async def body(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        await x.say()
+        await wait(lambda: "One" in x.ever, 6)
+        await wait(lambda: got[0].open_resp == 0, 3)
+        await asyncio.sleep(gap)
+        await respond(got[0], STORY, "late", 4.0)
+        await asyncio.sleep(2.5)
+        assert x.playing and "Größere" in x.text and "mehr" not in x.text, x.text
+
+    case(tmp_path, [{"kind": "direct", "say": "One."}], body, {"conversationIdle": 6.0})
+
+
+def test_a_long_goodbye_is_shown_to_its_end(tmp_path):
+    async def body(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        await x.say()
+        await x.until("state", (w.ENDED, w.GOODBYE), timeout=12)
+        assert "Bear" in x.ever and x.ever.rstrip().endswith("bye!"), x.ever
+
+    case(tmp_path, [{"kind": "direct", "say": "Bear up, bye!"}], body, {"conversationIdle": 6.0})
+
+
+def test_transcripts_of_a_response():
+    s = said("Hel", complete=False)
+    s.whole("")
+    assert s.text == "Hel"
+    s = said("Hello thr", complete=False)
+    s.shown = 6
+    s.whole("Hello there.")
+    s.text += " Second prt"
+    s.whole(" Second part.")
+    assert s.text == "Hello there. Second part."
+    s = said("Shown words", complete=False)
+    s.shown = 11
+    s.whole("Other words")
+    assert s.text == "Shown words"
+
+
+def test_what_is_dropped_is_not_shown():
+    async def run():
+        x = w.WatchDevice(b.Bridge({"tokenFile": "/nonexistent", "upstream": "", "askSocket": ""}), w.WatchSocket(None, 1), "t", FAST)
+        c = x.sock.caption
+        c.begin(1, "a")
+        x.dropping = True
+        await x.on_upstream({"type": "response.output_audio_transcript.delta", "response_id": "a", "delta": "never"})
+        assert c.of("a").text == ""
+        c.of("a").start = 0
+        c.begin(1, "b")
+        c.drop(everything=False)
+        assert [s.response for s in c.said] == ["b"]
+        c.drop()
+        assert not c.said and c.now is None
+
+    asyncio.run(run())
+
+
+def test_words_follow_the_second_stream_and_go_with_a_flush():
+    async def run():
+        d = w.WatchDevice(b.Bridge({"tokenFile": "/nonexistent", "upstream": "", "askSocket": ""}), w.WatchSocket(None, 1), "t", FAST)
+        x, sent = d.sock, []
+
+        async def send(kind, body=b""):
+            if kind == w.TEXT:
+                sent.append(body[1:].decode())
+        x.send = send
+        d.replying = True
+        x.total = x.done = 100  # a first stream was played
+        x.streams.append(w.Stream(2))
+        x.streams[0].frames = [b""] * 200
+        x.streams[0].started = x.streams[0].report = asyncio.get_running_loop().time()
+        x.streams[0].played, x.streams[0].sent = 100, 150
+        x.caption.begin(1, "a")
+        s = x.caption.now = x.caption.of("a")
+        s.text, s.complete = "One two three four five six seven eight.", True
+        x.caption.spoken(100, 200)
+        x.total += 200
+        await x.say()
+        assert "four" in sent[0] and "eight" not in sent[0], sent
+        await x.flush()
+        assert x.done == x.total == 300
+        x.caption.at = 0
+        d.replying = False
+        await x.say()
+        assert len(sent) == 1, sent
+        x.caption.begin(2, "b")
+        await d.on_upstream({"type": "response.output_audio_transcript.done", "response_id": "b", "transcript": "No deltas."})
+        assert x.caption.of("b").text == "No deltas."
+
+    asyncio.run(run())
+
+
+def test_the_next_stream_counts_from_the_end_of_the_last():
+    async def run():
+        d = w.WatchDevice(b.Bridge({"tokenFile": "/nonexistent", "upstream": "", "askSocket": ""}), w.WatchSocket(None, 1), "t", FAST)
+        x = d.sock
+
+        async def send(kind, body=b""):
+            pass
+        x.send = send
+        s = w.Stream(1)
+        s.add(td.noise(4800, 3000))
+        s.close()
+        s.sent = s.played = len(s.frames)
+        s.end_sent = True
+        x.streams.append(s)
+        x.total = len(s.frames)
+        await x.pump()
+        assert not x.streams and x.done == x.total > 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("how", ["cancelled", "silence", "goodbye"])
+def test_the_words_left_at_an_end(how):
+    async def run():
+        d = w.WatchDevice(b.Bridge({"tokenFile": "/nonexistent", "upstream": "", "askSocket": ""}), w.WatchSocket(None, 1), "t", FAST)
+        x, sent = d.sock, []
+
+        async def send(kind, body=b""):
+            sent.append((kind, body))
+
+        async def up(ev):
+            pass
+        x.send, d.up_send = send, up
+        for rid in ("a", "b"):
+            x.caption.begin(1, rid)
+            x.caption.of(rid).text = rid + " words."
+        x.caption.of("a").start, x.caption.of("a").frames, x.caption.of("a").complete = 0, 100, True
+        if how == "cancelled":
+            await d.cancel_response()
+        else:
+            x.finish(w.SILENCE if how == "silence" else w.GOODBYE)
+        if how == "goodbye":  # the sender's last round, long before the pace would bring the words
+            x.ready = True
+            x.ws, x.caption.at = types.SimpleNamespace(closed=False, close=lambda: asyncio.sleep(0)), float("inf")
+            await asyncio.wait_for(x.run(), 3)
+            assert [k for k, _ in sent[-2:]] == [w.TEXT, w.STATE] and sent[-2][1].endswith(b"a words.")
+        else:
+            assert not x.caption.said and x.caption.pieces(float("inf")) == []
+
+    asyncio.run(run())
+
+
+def test_ids_of_a_dropped_response_are_not_taken():
+    c = w.Caption()
+    c.begin(1, "old")
+    c.drop()
+    c.begin(2, None)
+    assert c.of("old") is None and c.of("new") is c.said[0]
+
+
+def test_ids_and_spaces():
+    c = w.Caption()
+    c.begin(1, None)
+    assert c.of("a") is c.said[0] and c.of("b") is None and c.of(None) is c.said[0]
+    c.begin(1, "b")
+    for s, text in zip(c.said, ("Let me check.", " It rains.")):
+        s.text, s.start, s.frames, s.complete = text, 0, 10, True
+    assert b"".join(p[1:] for p in c.pieces(1e9)) == b"Let me check. It rains."
+
+
+def test_audio_before_its_text_belongs_to_its_own_response():
+    c = w.Caption()
+    c.begin(1, "a")
+    c.said[0].text, c.now, c.said[0].complete = "Let me check.", c.of("a"), True
+    c.spoken(0, 50)
+    c.begin(1, "b")
+    c.now = c.of("b")
+    c.spoken(50, 100)
+    c.of("b").text, c.of("b").complete = "It rains.", True
+    assert b"".join(p[1:] for p in c.pieces(50)) == b"Let me check."
+    assert b"".join(p[1:] for p in c.pieces(150)) == b" It rains."
 
 
 def test_reasons_cover_what_device_says():

@@ -23,8 +23,10 @@ class VoiceTest {
     private val watch = CopyOnWriteArrayList<ByteArray>()
     private var online = true
     private var held = 0
+    private val shown = CopyOnWriteArrayList<String?>()
     private val relay = VoiceRelay(
         scope, { e -> Wire(e).also { wires += it } }, { online }, { held += if (it) 1 else -1 }, tickMs = 10, lostMs = 300,
+        caption = Caption { shown += it },
     )
 
     private fun up(vararg b: Int) = relay.fromWatch(bytes(*b)) { watch.add(it) }
@@ -61,6 +63,90 @@ class VoiceTest {
         val n = watch.size
         wires[0].events.over(false)
         assertEquals(n, watch.size, "nothing after the end")
+    }
+
+    private fun text(flags: Int, words: String) =
+        wires.last().events.message(byteArrayOf(0x85.toByte(), 7, flags.toByte()) + words.encodeToByteArray())
+
+    @Test
+    fun showsTheWordsUntilTheConversationEnds() {
+        up(1, 7, 1, 7)
+        text(1, "Größe ")
+        assertEquals("Größe", shown.last())
+        assertEquals(0x85, last()[0], "the watch gets them too")
+        text(0, "50 €. ")
+        text(0, "สวัสดี")
+        assertEquals("Größe 50 €. สวัสดี", shown.last())
+        text(1, "Next")
+        assertEquals("Next", shown.last())
+        wires[0].events.message(bytes(0x83, 7, 1)) // interrupted
+        assertEquals(null, shown.last())
+        text(1, "Bye")
+        wires[0].events.message(bytes(0x81, 7, 5, 1))
+        assertEquals(null, shown.last())
+        val n = shown.size
+        text(1, "late")
+        assertEquals(n, shown.size)
+    }
+
+    @Test
+    fun theWordsGoHoweverTheConversationEnds() {
+        val ends = listOf<() -> Unit>({ wires.last().events.over(false) }, { up(1, 8, 1, 7) }, { waitFor { shown.last() == null } })
+        for (end in ends) {
+            up(1, 7, 1, 7)
+            text(1, "private")
+            assertEquals("private", shown.last())
+            end()
+            assertEquals(null, shown.last())
+        }
+    }
+
+    @Test
+    fun aLongReplyKeepsItsEnd() {
+        up(1, 7, 1, 7)
+        text(1, "")
+        assertTrue(shown.isEmpty())
+        repeat(200) { text(0, "word$it ") }
+        val last = shown.last()!!
+        assertTrue(last.length <= 260 && last.endsWith("word198 word199") && last.startsWith("word"), last)
+        repeat(300) { text(0, "กข") }
+        assertTrue(shown.last()!!.length <= 260)
+    }
+
+    @Test
+    fun onlyTheNewestValueIsPostedAndTheLastOneAlways() {
+        val posted = CopyOnWriteArrayList<String?>()
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val newest = Newest<String?>(30) { gate.await(); posted += it }
+        newest.set("first")
+        Thread.sleep(20)
+        repeat(50) { newest.set("word$it") } // does not wait for the slow one
+        newest.set(null)
+        gate.countDown()
+        waitFor { posted.size == 2 }
+        Thread.sleep(80)
+        assertEquals(listOf("first", null), posted.toList())
+        newest.set("again")
+        waitFor { posted.last() == "again" }
+    }
+
+    @Test
+    fun theEndDoesNotWait() {
+        val posted = CopyOnWriteArrayList<String?>()
+        val newest = Newest<String?>(60_000) { posted += it }
+        newest.set("first")
+        waitFor { posted.size == 1 }
+        newest.set("second") // in a minute
+        newest.set(null)
+        waitFor { posted.toList() == listOf("first", null) }
+    }
+
+    @Test
+    fun aFoldedNotificationShowsTheNewestWords() {
+        assertEquals("Sunny, 31 degrees.", newest("Sunny, 31 degrees."))
+        val line = newest("Tomorrow it will be mostly sunny with some showers in the afternoon.")
+        assertTrue(line.startsWith("…") && line.endsWith("showers in the afternoon.") && line.length <= 39, line)
+        assertEquals(39, newest("ก".repeat(100)).length)
     }
 
     @Test
