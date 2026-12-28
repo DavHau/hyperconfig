@@ -176,6 +176,8 @@ in
     ./pebble-workshop.nix
     # the mesh ssh forwards of ./slots.nix's container slots
     ./slot-forwards.nix
+    # single sockets of this host's services for a space (`hostSockets`)
+    ./host-sockets.nix
   ];
   # The host's front of the published apps (nginx, login, TLS) is
   # ./publish.nix, imported where hyperhermes' publish runs (som).

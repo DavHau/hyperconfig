@@ -29,6 +29,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - domain: modules/clan/wireguard/default.nix
 - encGuard: machines/nas/automount/enc-guard.nix
 - files: modules/clan/oidc/test.nix, modules/nixos/atproto-pds/test-parts.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/nuvio-addon/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
+- hostSockets: modules/nixos/spaces/host-sockets.nix
 - hyper: machines/bam/nextcloud-test.nix
 - hyper.afk.defaultModel: modules/nixos/afk.nix
 - hyper.afk.extraSkills: modules/nixos/afk.nix
@@ -94,8 +95,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.ollama.allowedUsers: modules/nixos/ollama.nix
 - hyper.ompResume: modules/nixos/herdr-omp-resume/default.nix
 - hyper.owntracks: modules/nixos/owntracks/default.nix, modules/nixos/owntracks/home-assistant.nix
-- hyper.pebbleLink: modules/nixos/pebble-link/default.nix
-- hyper.pebbleLink.release.signer: modules/nixos/pebble-link/release.nix
+- hyper.pebbleLink.instances: modules/nixos/pebble-link/default.nix, modules/nixos/pebble-link/release.nix
 - hyper.perUserTmp: modules/nixos/per-user-tmp/default.nix
 - hyper.porkbunRecords: modules/nixos/porkbun-records/default.nix
 - hyper.postgresCollation: modules/nixos/postgres-collation/default.nix
@@ -120,7 +120,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.selfHeal.watchdog: modules/nixos/self-heal/watchdog.nix
 - hyper.slotApiClients: modules/nixos/slot-api-clients/default.nix
 - hyper.spaceGui: modules/nixos/space-gui/default.nix
-- hyper.spaces: modules/nixos/spaces/default.nix, modules/nixos/spaces/pebble-workshop.nix, modules/nixos/spaces/usb-ports.nix
+- hyper.spaces: modules/nixos/spaces/default.nix, modules/nixos/spaces/host-sockets.nix, modules/nixos/spaces/pebble-workshop.nix, modules/nixos/spaces/usb-ports.nix
 - hyper.spacesClient: modules/nixos/spaces/client.nix
 - hyper.spacesHomeDataset: modules/nixos/spaces/default.nix
 - hyper.subtitleAi: modules/nixos/subtitle-ai/default.nix
@@ -180,6 +180,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - port: modules/clan/wireguard/default.nix
 - publish.enable: hyperhermes/modules/publish/default.nix
 - rea.enable: hyperhermes/modules/rea/default.nix
+- release: modules/nixos/pebble-link/release.nix
 - remotes: hyperhermes/modules/core/remotes.nix
 - restartUnits: modules/nixos/webtor/test-stub-options.nix
 - secretFile: hyperhermes/modules/sso.nix
@@ -234,6 +235,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 
 ## Clan vars generators declared (generator -> file)
 
+- ${cfg.id}-tls: modules/nixos/pebble-link/default.nix
 - agent-ssh: modules/nixos/agent-user.nix
 - bitmagnet-tmdb: modules/nixos/bitmagnet/default.nix
 - cctl-${instanceName}: modules/clan/cctl/default.nix
@@ -275,7 +277,6 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - owntracks-phone: modules/nixos/owntracks/edi.nix
 - owntracks-secrets: modules/nixos/owntracks/vars.nix
 - pebble-home-assistant: machines/som/pebble-link.nix
-- pebble-link-tls: modules/nixos/pebble-link/default.nix
 - porkbun-api: modules/nixos/dyndns-porkbun.nix, modules/nixos/porkbun-records/default.nix
 - protonvpn-wg: modules/nixos/mullvad-egress/default.nix
 - remote-building-${instanceName}: modules/clan/remote-building/default.nix

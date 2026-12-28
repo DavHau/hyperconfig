@@ -12,6 +12,7 @@ import release
 from release import Refused
 
 HEAD = "a" * 40
+NAME = "pebble-link"
 STAMP = {"host": "h", "port": 443, "certificates": ["c"]}
 GOOD = {"package": "app", "versionCode": 3, "stamp": STAMP}
 
@@ -67,46 +68,52 @@ class Releases(unittest.TestCase):
 
     def test_order(self):
         a, b, a2 = self.package("a", "a"), self.package("b", "b"), self.package("a2", "a")
-        release.accept(self.dir, 3, a)
+        release.accept(self.dir, 3, a, NAME)
         self.assertEqual(release.released(self.dir), {3: a})
-        release.accept(self.dir, 3, a)  # again
-        release.accept(self.dir, 3, a2)  # the same bytes from another build
+        release.accept(self.dir, 3, a, NAME)  # again
+        release.accept(self.dir, 3, a2, NAME)  # the same bytes from another build
         with self.assertRaisesRegex(Refused, "raise it"):
-            release.accept(self.dir, 3, b)
+            release.accept(self.dir, 3, b, NAME)
         with self.assertRaisesRegex(Refused, "older"):
-            release.accept(self.dir, 2, b)
+            release.accept(self.dir, 2, b, NAME)
         self.assertEqual(release.released(self.dir), {3: a})
-        release.accept(self.dir, 10, b)  # numbers, not strings
+        release.accept(self.dir, 10, b, NAME)  # numbers, not strings
         with self.assertRaisesRegex(Refused, "older"):
-            release.accept(self.dir, 9, a)
+            release.accept(self.dir, 9, a, NAME)
 
     def test_gone(self):
         (self.dir / "7").symlink_to(self.tmp / "collected")
         self.assertEqual(release.released(self.dir), {})
-        release.accept(self.dir, 7, self.package("a", "a"))
+        release.accept(self.dir, 7, self.package("a", "a"), NAME)
         with self.assertRaisesRegex(Refused, "gone"):
-            release.accept(self.dir, 8, str(self.tmp / "missing"))
+            release.accept(self.dir, 8, str(self.tmp / "missing"), NAME)
         self.assertEqual(list(release.released(self.dir)), [7])
 
     def test_package(self):
         with self.assertRaises(Refused):
-            release.unsigned_apk(self.dir)
+            release.unsigned_apk(NAME, self.dir)
         p = Path(self.package("a", "a"))
         (p / "more").touch()
         with self.assertRaises(Refused):
-            release.unsigned_apk(p)
+            release.unsigned_apk(NAME, p)
         (p / "more").unlink()
-        release.unsigned_apk(p)
+        release.unsigned_apk(NAME, p)
         (self.tmp / "link").symlink_to(p)
         (p / "pebble-link-1-unsigned.apk").rename(self.tmp / "outside")
         (p / "pebble-link-1-unsigned.apk").symlink_to(self.tmp / "outside")
         other = Path(self.package("other", "a"))
         (other / "pebble-link-1-unsigned.apk").rename(other / "hermes-mobile-1-unsigned.apk")
         with self.assertRaises(Refused):
-            release.unsigned_apk(other)
+            release.unsigned_apk(NAME, other)
+        # One person's app never passes for another's, nor for the first one's
+        roman = Path(self.package("roman", "a"))
+        (roman / "pebble-link-1-unsigned.apk").rename(roman / "pebble-link-roman-1-unsigned.apk")
+        release.unsigned_apk("pebble-link-roman", roman)
+        with self.assertRaises(Refused):
+            release.unsigned_apk(NAME, roman)
         for bad in (p, self.tmp / "link"):
             with self.assertRaisesRegex(Refused, "plain file"):
-                release.unsigned_apk(bad)
+                release.unsigned_apk(NAME, bad)
 
 
 class Serve(unittest.TestCase):
@@ -124,7 +131,7 @@ class Serve(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t, unittest.mock.patch.object(release, "run", run):
             os.mkdir(f"{t}/releases")
             cfg = {"steps": {n: [n] for n in ("resolve", "build", "inspect", "sign")}, "flake": "repo?rev=@commit@#x",
-                   "appId": "app", "stamp": STAMP, "releases": f"{t}/releases", "signed": t, "signer": "s", "lock": f"{t}/lock"}
+                   "name": NAME, "appId": "app", "stamp": STAMP, "releases": f"{t}/releases", "signed": t, "signer": "s", "lock": f"{t}/lock"}
             a, b = socket.socketpair()
             with a, b:
                 thread = threading.Thread(target=release.serve, args=(cfg, b))
@@ -176,7 +183,7 @@ class Signed(unittest.TestCase):
                 info = {**GOOD, "signers": ["s"], **signed} if "--signed" in argv else GOOD
                 return {"resolve": HEAD, "build": str(t / "p"), "inspect": json.dumps(info)}.get(name, "")
 
-            cfg = {"steps": {n: [n] for n in ("resolve", "build", "inspect", "sign")}, "flake": "@commit@", "appId": "app",
+            cfg = {"steps": {n: [n] for n in ("resolve", "build", "inspect", "sign")}, "flake": "@commit@", "name": NAME, "appId": "app",
                    "stamp": STAMP, "releases": str(t / "releases"), "signed": str(t), "signer": "s"}
             with unittest.mock.patch.object(release, "run", run):
                 return release.release(cfg, "", lambda _: None)

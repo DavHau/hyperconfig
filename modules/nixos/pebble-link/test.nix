@@ -10,6 +10,11 @@
 # running until it restarts it; pebble-link-reapply meanwhile, while pebble-link
 # is stopped, while it starts, and when it is stopped under a run; a broken
 # daemon and a failing run still end as failed units.
+# And two instances on one host (dave, roman): a phone approved at one is a
+# stranger at the other, each server has a key of its own, neither user reads
+# the other's state, sockets or token, each release service signs its own app
+# only, a preset of one does not exist for the other. How roman's socket gets
+# into his container: ../spaces/test.nix.
 # unstamped: packages.pebble-link-apk, for its Android SDK.
 { pkgs, unstamped }:
 let
@@ -29,6 +34,7 @@ let
       code,
       id ? "com.davhau.pebblelink",
       host ? stamp.host,
+      person ? "",
       extra ? "",
       broken ? false,
     }:
@@ -39,12 +45,14 @@ let
           pkgs.python3
         ];
         config = builtins.toJSON (stamp // { inherit host; });
-        pname = "pebble-link";
+        pname = "pebble-link${person}";
         version = "1-${toString code}";
         passthru = {
-          apk = "pebble-link-1-${toString code}-unsigned.apk";
+          apk = "pebble-link${person}-1-${toString code}-unsigned.apk";
           versionCode = code;
-          inherit stamp;
+          stamp = stamp // {
+            inherit host;
+          };
         };
       }
       ''
@@ -56,7 +64,7 @@ let
           mkdir assets && echo ${extra} > assets/extra && touch -d @315532800 assets/extra && zip -q -X app.apk assets/extra
         ''}
         export PATH=$PATH:${unstamped.buildTools}
-        printf %s "$config" | bash ${./stamp-apk.sh} app.apk $out/pebble-link-1-${toString code}-unsigned.apk
+        printf %s "$config" | bash ${./stamp-apk.sh} app.apk $out/pebble-link${person}-1-${toString code}-unsigned.apk
         ${lib.optionalString broken ''
           python3 ${pkgs.writeText "damage.py" ''
             import sys, zipfile
@@ -93,6 +101,11 @@ let
       host = "evil.test";
     };
     unmerged = app { code = 9; };
+    roman = app {
+      code = 3;
+      host = "watch-roman.test";
+      person = "-roman";
+    };
   };
   repo = pkgs.runCommand "repo" { } ''
     mkdir -p $out/apps
@@ -101,12 +114,15 @@ let
     cp ${pkgs.writeText "flake.nix" ''
       {
         outputs = { self }: {
-          nixosConfigurations.som.config.services.hyperhermes.androidApps.apps.pebble-link = derivation {
+          nixosConfigurations.som.config.services.hyperhermes.androidApps.apps = builtins.mapAttrs (_: src: derivation {
             name = "pebble-link-stamped";
             system = "x86_64-linux";
             builder = "''${self}/busybox";
             args = [ "sh" "-c" "$builder mkdir $out && $builder cp $src/* $out/" ];
-            src = "''${self}/apps/''${builtins.readFile "''${self}/which"}";
+            inherit src;
+          }) {
+            pebble-link = "''${self}/apps/''${builtins.readFile "''${self}/which"}";
+            pebble-link-roman = "''${self}/apps/roman";
           };
         };
       }
@@ -116,23 +132,29 @@ let
   presetApp = pkgs.runCommand "app.pbw" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1], "w").writestr("pebble-js-app.js", "\"@WATCH_PRESET@\"")' $out
   '';
-  tls = pkgs.runCommand "tls" { nativeBuildInputs = [ pkgs.openssl ]; } ''
-    mkdir $out
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 36500 \
-      -subj /CN=pebble-link -keyout $out/key.pem -out $out/cert.pem
-  '';
+  tlsFor =
+    name:
+    pkgs.runCommand "tls-${name}" { nativeBuildInputs = [ pkgs.openssl ]; } ''
+      mkdir $out
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 36500 \
+        -subj /CN=pebble-link -keyout $out/key.pem -out $out/cert.pem
+    '';
+  tls = tlsFor "dave";
+  tlsRoman = tlsFor "roman";
+  # A phone: only its key counts.
+  phone = tlsFor "phone";
   # Another app, signed after pebble-link; without /run/zz.apk that fails.
-  zz =
-    pkgs.runCommand "zz" {
-      pname = "zz";
-      version = "1";
-      passthru.apk = "zz.apk";
-    } "mkdir $out && ln -s /run/zz.apk $out/zz.apk";
+  zz = pkgs.runCommand "zz" {
+    pname = "zz";
+    version = "1";
+    passthru.apk = "zz.apk";
+  } "mkdir $out && ln -s /run/zz.apk $out/zz.apk";
 in
 pkgs.testers.runNixOSTest {
   name = "pebble-release";
 
-  node.specialArgs.inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.pebble-link-apk = unstamped;
+  node.specialArgs.inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.pebble-link-apk =
+    unstamped;
   nodes.som =
     { config, lib, ... }:
     {
@@ -145,6 +167,7 @@ pkgs.testers.runNixOSTest {
       # Stand-ins for what ./default.nix sets or reads elsewhere.
       options = {
         hyper.infraSpace.agentTools.sockets = lib.mkOption { type = lib.types.anything; };
+        hyper.spaces = lib.mkOption { type = lib.types.anything; };
         hyper.porkbunRecords.records = lib.mkOption { type = lib.types.anything; };
         networking.publicIPv6 = lib.mkOption {
           default = {
@@ -159,10 +182,15 @@ pkgs.testers.runNixOSTest {
           "cert.pem".path = "${tls}/cert.pem";
           "key.pem".path = "${tls}/key.pem";
         };
+        clan.core.vars.generators.pebble-link-roman-tls.files = {
+          "cert.pem".path = "${tlsRoman}/cert.pem";
+          "key.pem".path = "${tlsRoman}/key.pem";
+        };
         # The app's build tree, 1.2 GiB.
         system.extraDependencies = lib.mkForce [ ];
-        hyper.pebbleLink = {
-          enable = true;
+        hyper.pebbleLink.instances.dave = {
+          id = "pebble-link";
+          uid = 1239;
           inherit (stamp) host;
           release.signer = lib.fileContents ./release/test-key.sha256;
           # Without its token file the daemon starts all the same.
@@ -172,6 +200,20 @@ pkgs.testers.runNixOSTest {
             pbw = "${presetApp}";
           };
         };
+        hyper.pebbleLink.instances.roman = {
+          uid = 1243;
+          host = "watch-roman.test";
+          space = {
+            name = "his";
+            user = "t-infra";
+          };
+          release.signer = lib.fileContents ./release/test-key.sha256;
+          presets.his = {
+            url = "https://his.test";
+            tokenFile = "/run/test-secrets/his";
+            pbw = null;
+          };
+        };
         # Switches here are the test's own.
         system.preSwitchChecks.fleet-deploy-guard = lib.mkForce "";
         hyper.fleetDeployGuard.remote = "git://127.0.0.1/repo";
@@ -179,6 +221,7 @@ pkgs.testers.runNixOSTest {
           enable = true;
           host = "apps.test";
           apps.pebble-link = lib.mkForce apps.v3;
+          apps.pebble-link-roman = lib.mkForce apps.roman;
           apps.zz = zz;
           keystoreFile = "/run/test-secrets/keystore.p12";
           passwordFile = "/run/test-secrets/password";
@@ -188,6 +231,7 @@ pkgs.testers.runNixOSTest {
           "d /run/test-secrets 0700 root root -"
           "C /run/test-secrets/keystore.p12 0400 root root - ${./release/test-key.p12}"
           "f /run/test-secrets/password 0400 root root - ${password}"
+          "f /run/test-secrets/his 0400 root root - his.to.ken"
         ];
         services.nginx = {
           enable = true;
@@ -210,8 +254,10 @@ pkgs.testers.runNixOSTest {
           serviceConfig.ExecStart = "${pkgs.git}/bin/git daemon --reuseaddr --export-all --base-path=/srv /srv";
           serviceConfig.ExecStartPre = "${pkgs.coreutils}/bin/mkdir -p /srv";
         };
-        specialisation.older.configuration.services.hyperhermes.androidApps.apps.pebble-link = lib.mkOverride 40 apps.v2;
-        specialisation.newer.configuration.services.hyperhermes.androidApps.apps.pebble-link = lib.mkOverride 40 apps.v5;
+        specialisation.older.configuration.services.hyperhermes.androidApps.apps.pebble-link =
+          lib.mkOverride 40 apps.v2;
+        specialisation.newer.configuration.services.hyperhermes.androidApps.apps.pebble-link =
+          lib.mkOverride 40 apps.v5;
         # A deploy that changes the daemon: its activation lasts until /run/go
         # is there, then the daemon is slow to listen.
         specialisation.link.configuration = {
@@ -229,6 +275,7 @@ pkgs.testers.runNixOSTest {
         environment.systemPackages = [
           pkgs.git
           pkgs.apksigner
+          pkgs.openssl
           pkgs.python3
         ];
         virtualisation = {
@@ -241,6 +288,7 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
+    import shlex
 
     signed = "/var/lib/android-apps"
     ctl = "runuser -u infra -- python3 ${./server}/pebblectl.py release-app --sign-only"
@@ -260,6 +308,72 @@ pkgs.testers.runNixOSTest {
         "git -C /root/work init -q -b main", "git init -q --bare -b main /srv/repo",
         "git -C /root/work remote add origin /srv/repo",
     )
+
+    CTL = {"dave": "/run/pebble-link/control/control.sock", "roman": "/run/pebble-link-roman/control/control.sock"}
+    HOST = {"dave": "watch.test", "roman": "watch-roman.test"}
+
+    def control(who, path, *more):
+        return json.loads(som.succeed(f"curl -sf --unix-socket {CTL[who]} {' '.join(more)} http://x{path}"))
+
+    def knock(who):
+        """The phone at that person's address: 403, or what an approved key gets for a file that is not there."""
+        return som.succeed(
+            f"curl -sk -o /dev/null -w '%{{http_code}}' --resolve {HOST[who]}:443:127.0.0.1"
+            f" --cert ${phone}/cert.pem --key ${phone}/key.pem https://{HOST[who]}/v1/blob/{'0' * 32}"
+        ).strip()
+
+    with subtest("two people: a phone of one is a stranger to the other"):
+        som.wait_for_unit("pebble-link-roman.service")
+        som.wait_for_unit("nginx.service")
+        assert (knock("dave"), knock("roman")) == ("403", "403")
+        (key,) = control("roman", "/devices")["pending"]
+        control("roman", "/approve", "-d", f"'{json.dumps({'key': key, 'name': 'his'})}'")
+        assert (knock("dave"), knock("roman")) == ("403", "404")
+        assert list(control("roman", "/devices")["approved"]) == [key]
+        assert control("dave", "/devices")["approved"] == {}
+
+    with subtest("two people: each server shows its own certificate"):
+        for who, cert in (("dave", "${tls}/cert.pem"), ("roman", "${tlsRoman}/cert.pem")):
+            shown = som.succeed(f"openssl s_client -connect 127.0.0.1:443 -servername {HOST[who]} </dev/null 2>/dev/null | openssl x509")
+            assert shown.strip() == som.succeed(f"cat {cert}").strip(), who
+
+    with subtest("two people: nobody opens the other's socket, state or token"):
+        both = {"dave": ("pebble-link", "pebble-release"), "roman": ("pebble-link-roman", "pebble-release-roman")}
+        for me, other in (("dave", "roman"), ("roman", "dave")):
+            user, (link, release_id) = both[me][0], both[other]
+            for path in (CTL[other], f"/run/{link}/phone/phone.sock"):
+                som.fail(f"runuser -u {user} -- curl -s --max-time 5 --unix-socket {path} http://x/devices")
+            som.fail(f"runuser -u {user} -- ls /var/lib/{link}")
+            som.fail(f"runuser -u {user} -- ls /run/credentials/{link}.service")
+            som.fail(f"runuser -u {user} -- python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"/run/{release_id}/release.sock\")'")
+            som.succeed(f"runuser -u {user} -- curl -sf --unix-socket {CTL[me]} http://x/devices")
+        # the infra agent releases dave's app, not roman's
+        som.fail("runuser -u infra -- python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"/run/pebble-release-roman/release.sock\")'")
+
+    with subtest("two people: presets and private rows of one do not exist for the other"):
+        answer = lambda who, name: som.succeed(
+            f"curl -s --unix-socket {CTL[who]} --data-binary @${presetApp} 'http://x/preset/{name}?hash'"
+        )
+        assert '"sha256"' in answer("roman", "his"), answer("roman", "his")
+        assert "no preset his" in answer("dave", "his") and "no preset home" in answer("roman", "home")
+        control("roman", "/private", "-X", "PUT", "-d", "'{\"health\": {\"heightMm\": 1}}'")
+        assert control("dave", "/private") == {}
+        assert "his.to.ken" not in som.succeed("journalctl -o cat; cat /var/lib/pebble-link-roman/*.json")
+
+    with subtest("two people: root's pebblectl for roman's watch has a name of its own"):
+        assert list(json.loads(som.succeed("pebblectl-roman devices"))["approved"]) == [key]
+        assert json.loads(som.succeed("pebblectl devices"))["approved"] == {}
+        # Each daemon answers at once for a phone that is away, with its own last status only
+        som.succeed("""echo '{"time": 1, "mark": "his"}' > /var/lib/pebble-link-roman/last-status.json""")
+        code, out = som.execute("timeout 5 pebblectl-roman status 2>/dev/null")
+        away = json.loads(out)
+        assert (code, away["connected"], away["linkOpen"], away["lastStatus"]["mark"]) == (1, False, False, "his"), (code, out)
+        assert json.loads(som.succeed("pebblectl devices"))["lastStatus"] is None
+        assert "no phone approved yet" in som.fail("timeout 5 pebblectl status 2>&1")
+        # What was applied last is his word: root opens no file it names
+        secret = {"applied": {"apps": {"x": {"pbw": "/run/test-secrets/password", "uuid": "u"}}}}
+        som.succeed(f"echo {shlex.quote(json.dumps(secret))} > /tmp/d", f"curl -sf --unix-socket {CTL['roman']} -X PUT -d @/tmp/d http://x/declared")
+        assert "runs in the space his" in som.fail("pebblectl-roman reapply 2>&1")
 
     def commit(which, branch="main"):
         som.succeed(
@@ -289,6 +403,14 @@ pkgs.testers.runNixOSTest {
         v3 = commit("v3")
         r = release()
         assert (r["commit"], r["versionCode"]) == (v3, 3), r
+        assert state() == first, state()
+
+    with subtest("each release service signs its own app only"):
+        out = json.loads(som.succeed(
+            "runuser -u pebble-link-roman -- env PEBBLE_RELEASE_SOCKET=/run/pebble-release-roman/release.sock"
+            " python3 ${./server}/pebblectl.py release-app --sign-only --output /dev/null"
+        ))
+        assert (out["file"], out["versionCode"]) == ("pebble-link-roman-1-3.apk", 3), out
         assert state() == first, state()
 
     with subtest("a newer commit of main, by id"):

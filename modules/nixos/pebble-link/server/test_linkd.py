@@ -11,6 +11,7 @@ import json
 import socket
 import sys
 import tempfile
+import tracemalloc
 import unittest
 import unittest.mock
 import urllib.parse
@@ -73,7 +74,8 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
             voice_socket, pointer_socket, pointer_token = d / "v", d / "tv", d / "token"
             presets = d / "presets.json"
 
-        Args.presets.write_text(json.dumps({"home": {"url": "https://home.example", "pbw": str(d / "home.pbw")}}))
+        Args.presets.write_text(json.dumps({"home": {"url": "https://home.example", "pbw": str(d / "home.pbw")}, "any": {"url": "https://any.example"}}))
+        (d / "preset-any").write_text("dd.ee.ff\n")
         (d / "preset-home").write_text("aa.bb.cc\n")
         credentials = unittest.mock.patch.dict("os.environ", {"CREDENTIALS_DIRECTORY": str(d)})
         credentials.start()
@@ -388,6 +390,93 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         await ws.send_json({"type": "result", "id": msg["id"], "ok": True, "result": {}})
         self.assertIn('"ok": true', await (await call).text())
         self.assertEqual(list(blobs.iterdir()), [])
+
+    async def test_preset_for_any_build(self):
+        """A preset without an app of the host stamps the build that comes along; the others never do."""
+        await self.approve()
+        control = aiohttp.ClientSession(connector=aiohttp.UnixConnector(str(self.control)))
+        self.addAsyncCleanup(control.close)
+
+        def app(note):
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as z:
+                z.writestr(zipfile.ZipInfo("pebble-js-app.js"), f'var P = "@WATCH_PRESET@"; // {note}')
+            return data.getvalue()
+
+        async def script(name, body):
+            async with control.post("http://x/preset/" + name, data=body) as r:
+                if r.status != 200:
+                    return r.status, await r.text()
+                blob = await r.json()
+            async with self.http.get("http://x/v1/blob/" + blob["id"], headers=self.headers()) as r:
+                return blob, zipfile.ZipFile(io.BytesIO(await r.read())).read("pebble-js-app.js").decode()
+
+        mine = app("mine")
+        blob, text = await script("any", mine)
+        self.assertEqual(blob["source"], hashlib.sha256(mine).hexdigest())
+        self.assertIn("dd.ee.ff", text)
+        self.assertIn("// mine", text)
+        # The host's app is taken where the host names one, whatever comes along
+        (Path(self.tmp.name) / "home.pbw").write_bytes(app("host"))
+        blob, text = await script("home", mine)
+        self.assertIn("// host", text)
+        self.assertNotIn("// mine", text)
+        with unittest.mock.patch.object(linkd, "MAX_PRESET_APP", 1000):
+            for body, status in ((None, 400), (b"no zip", 400), (b"x" * 1001, 413)):
+                got, text = await script("any", body)
+                self.assertEqual(got, status, text)
+                self.assertNotIn("dd.ee.ff", text)
+
+    async def test_a_client_that_means_harm(self):
+        """The control socket of a space: no bomb, no pile of files, nothing of its own in the journal."""
+        control = aiohttp.ClientSession(connector=aiohttp.UnixConnector(str(self.control)))
+        self.addAsyncCleanup(control.close)
+        good = io.BytesIO()
+
+        size = 8 * linkd.preset.MAX_UNPACKED + 0x123457  # bytes that stand nowhere else in the file
+
+        def bomb(claimed):
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w", zipfile.ZIP_BZIP2) as z:
+                z.writestr("pebble-js-app.js", '"@WATCH_PRESET@"')
+                z.writestr("big", bytes(size))
+            # the size as it stands in both headers
+            assert data.getvalue().count(size.to_bytes(4, "little")) == 2
+            return data.getvalue().replace(size.to_bytes(4, "little"), (claimed or size).to_bytes(4, "little"))
+
+        with zipfile.ZipFile(good, "w") as z:
+            z.writestr("pebble-js-app.js", '"@WATCH_PRESET@"')
+        for claimed in (None, 1):
+            body = bomb(claimed)
+            self.assertEqual(zipfile.ZipFile(io.BytesIO(body)).getinfo("big").file_size, claimed or size)
+            tracemalloc.start()
+            async with control.post("http://x/preset/any", data=body) as r:
+                text = await r.text()
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+            self.assertEqual(r.status, 400, text)
+            self.assertLess(peak, 4 * linkd.preset.MAX_UNPACKED)
+        answers = []
+        for _ in range(linkd.MAX_PRESETS + 2):
+            async with control.post("http://x/preset/any", data=good.getvalue()) as r:
+                answers.append(r.status)
+        self.assertEqual(answers, [200] * linkd.MAX_PRESETS + [507] * 2)
+        self.assertEqual(len(list((Path(self.tmp.name) / "blobs").iterdir())), linkd.MAX_PRESETS)
+        with self.assertNoLogs("pebble-link"):
+            for body in (*({"cmd": c} for c in ("status\nforged line", "x" * 41, "", None, 1)), [], "status", {},
+                         {"cmd": "status", "timeout": "x\ny"}, {"cmd": "status", "answer": "x"}, {"cmd": "status", "args": []}):
+                async with control.post("http://x/call", json=body) as r:
+                    self.assertEqual(r.status, 400, body)
+            async with control.post("http://x/call", data=b" " * (linkd.MAX_JSON + 1)) as r:
+                self.assertEqual(r.status, 413)
+        key = await self.approve()
+        async with control.post("http://x/approve", json={"key": key, "name": "x\nforged"}) as r:
+            self.assertEqual(r.status, 200)
+        with self.assertLogs("pebble-link") as logs:
+            await self.phone()
+            while not any("connected" in x for x in logs.output):
+                await asyncio.sleep(0.01)
+        self.assertFalse([x for x in logs.output if "\n" in x])
 
     async def test_documents_and_lock(self):
         control = aiohttp.ClientSession(connector=aiohttp.UnixConnector(str(self.control)))

@@ -1,4 +1,5 @@
-# Signs an update of the phone app without a deploy of this host: whoever may
+# Per instance (./default.nix), for the app of that instance alone:
+# signs an update of the phone app without a deploy of this host: whoever may
 # open the socket names a commit (or nothing: main's tip) and gets the signed
 # app back; `pebblectl release-app` does that and updates the phone.
 #
@@ -20,10 +21,11 @@
   ...
 }:
 let
-  cfg = config.hyper.pebbleLink;
+  instances = config.hyper.pebbleLink.instances;
   guard = config.hyper.fleetDeployGuard;
   apps = config.services.hyperhermes.androidApps;
-  attribute = "nixosConfigurations.${config.networking.hostName}.config.services.hyperhermes.androidApps.apps.pebble-link";
+  # One signing at a time: a second restart of the unit would cut off the first.
+  signLock = "/run/pebble-release-sign.lock";
 
   # argv that runs a command as a unit of its own.
   step =
@@ -86,41 +88,50 @@ let
   '';
 
   scheme = lib.optionalString (!lib.hasPrefix "git:" guard.remote) "git+";
-  settings = pkgs.writeText "pebble-release.json" (
-    builtins.toJSON {
-      flake = "${scheme}${guard.remote}?ref=main&rev=@commit@&shallow=1#${attribute}";
-      inherit (cfg.release) signer;
-      appId = "com.davhau.pebblelink";
-      inherit (apps.apps.pebble-link) stamp;
-      releases = "${apps.releasesDir}/pebble-link";
-      signed = "/var/lib/android-apps";
-      lock = "/run/pebble-release/lock";
-      steps = {
-        resolve = step {
-          StateDirectory = "pebble-release-main";
-          RuntimeDirectory = "pebble-release-main";
-          RuntimeMaxSec = "300";
-          MemoryMax = "1G";
-        } resolve;
-        build = step {
-          CacheDirectory = "pebble-release-build";
-          RuntimeMaxSec = "5400";
-          MemoryMax = "8G";
-        } build;
-        inspect = step {
-          PrivateNetwork = "yes";
-          RestrictAddressFamilies = "AF_UNIX";
-          RuntimeMaxSec = "120";
-          MemoryMax = "1G";
-        } inspect;
-        sign = [
-          "${config.systemd.package}/bin/systemctl"
-          "restart"
-          "android-apps-sign.service"
-        ];
-      };
-    }
-  );
+  settings =
+    cfg:
+    pkgs.writeText "pebble-release.json" (
+      let
+        inherit (cfg.release) id;
+        attribute = "nixosConfigurations.${config.networking.hostName}.config.services.hyperhermes.androidApps.apps.${cfg.id}";
+      in
+      builtins.toJSON {
+        name = cfg.id;
+        flake = "${scheme}${guard.remote}?ref=main&rev=@commit@&shallow=1#${attribute}";
+        inherit (cfg.release) signer;
+        appId = "com.davhau.pebblelink";
+        inherit (apps.apps.${cfg.id}) stamp;
+        releases = "${apps.releasesDir}/${cfg.id}";
+        signed = "/var/lib/android-apps";
+        lock = "/run/${id}/lock";
+        steps = {
+          resolve = step {
+            StateDirectory = "${id}-main";
+            RuntimeDirectory = "${id}-main";
+            RuntimeMaxSec = "300";
+            MemoryMax = "1G";
+          } resolve;
+          build = step {
+            CacheDirectory = "${id}-build";
+            RuntimeMaxSec = "5400";
+            MemoryMax = "8G";
+          } build;
+          inspect = step {
+            PrivateNetwork = "yes";
+            RestrictAddressFamilies = "AF_UNIX";
+            RuntimeMaxSec = "120";
+            MemoryMax = "1G";
+          } inspect;
+          sign = [
+            "${pkgs.util-linux}/bin/flock"
+            signLock
+            "${config.systemd.package}/bin/systemctl"
+            "restart"
+            "android-apps-sign.service"
+          ];
+        };
+      }
+    );
   program = pkgs.runCommand "pebble-release" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     cp ${./release}/*.py .
     python3 -W error test_release.py
@@ -128,63 +139,86 @@ let
   '';
 in
 {
-  options.hyper.pebbleLink.release.signer = lib.mkOption {
-    type = lib.types.strMatching "[0-9a-f]{64}";
-    description = ''
-      SHA-256 of the certificate the phone app is signed with (`apksigner verify --print-certs`);
-      an app signed with another one is not handed out.
-    '';
+  options.hyper.pebbleLink.instances = lib.mkOption {
+    type = lib.types.attrsOf (
+      lib.types.submodule (
+        { config, ... }:
+        {
+          options.release = {
+            signer = lib.mkOption {
+              type = lib.types.strMatching "[0-9a-f]{64}";
+              description = ''
+                SHA-256 of the certificate the phone app is signed with (`apksigner verify --print-certs`);
+                an app signed with another one is not handed out.
+              '';
+            };
+            id = lib.mkOption {
+              type = lib.types.str;
+              readOnly = true;
+              default = "pebble-release" + lib.removePrefix "pebble-link" config.id;
+              description = "Name of the units and of the directory in /run.";
+            };
+          };
+        }
+      )
+    );
   };
 
-  config = lib.mkIf cfg.enable {
-    systemd.sockets.pebble-release = {
-      description = "Requests for a signed build of the Pebble phone app";
-      wantedBy = [ "sockets.target" ];
-      listenStreams = [ "/run/pebble-release/release.sock" ];
-      socketConfig = {
-        Accept = true;
-        MaxConnections = 4;
-        # The infra agent's identity on this host (../infra-space/agent-tools.nix).
-        SocketUser = "infra";
-        SocketMode = "0600";
-        DirectoryMode = "0755";
+  config.systemd = lib.mkMerge (
+    [
+      { tmpfiles.rules = lib.optional (instances != { }) "f ${signLock} 0600 root root -"; }
+    ]
+    ++ lib.mapAttrsToList (_: cfg: {
+      sockets.${cfg.release.id} = {
+        description = "Requests for a signed build of the Pebble phone app";
+        wantedBy = [ "sockets.target" ];
+        listenStreams = [ "/run/${cfg.release.id}/release.sock" ];
+        socketConfig = {
+          Accept = true;
+          MaxConnections = 4;
+          # The infra agent's identity on this host (../infra-space/agent-tools.nix),
+          # or whom a space's socket is dialled as (./default.nix).
+          SocketUser = if cfg.space == null then "infra" else cfg.id;
+          SocketMode = "0600";
+          DirectoryMode = "0755";
+        };
       };
-    };
-    systemd.services."pebble-release@" = {
-      description = "Build and sign the Pebble phone app of a commit on main";
-      # A deploy meanwhile does not cut it off.
-      restartIfChanged = false;
-      # A refused request is no failed unit.
-      unitConfig.CollectMode = "inactive-or-failed";
-      serviceConfig = {
-        ExecStart = "${pkgs.python3}/bin/python3 ${program}/release.py ${settings}";
-        StandardInput = "socket";
-        StandardOutput = "journal";
-        StandardError = "journal";
-        # The lock: flock works on a descriptor that can only read.
-        UMask = "0077";
-        RuntimeMaxSec = 7200;
-        MemoryMax = "1G";
-        ProtectSystem = "strict";
-        ReadWritePaths = [
-          "/run/pebble-release"
-          "${apps.releasesDir}/pebble-link"
-        ];
-        ProtectHome = true;
-        PrivateTmp = true;
-        PrivateDevices = true;
-        PrivateNetwork = true;
-        RestrictAddressFamilies = "AF_UNIX";
-        NoNewPrivileges = true;
-        CapabilityBoundingSet = "";
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        ProtectKernelLogs = true;
-        ProtectControlGroups = true;
-        LockPersonality = true;
-        RestrictNamespaces = true;
-        SystemCallFilter = [ "@system-service" ];
+      services."${cfg.release.id}@" = {
+        description = "Build and sign the Pebble phone app of a commit on main";
+        # A deploy meanwhile does not cut it off.
+        restartIfChanged = false;
+        # A refused request is no failed unit.
+        unitConfig.CollectMode = "inactive-or-failed";
+        serviceConfig = {
+          ExecStart = "${pkgs.python3}/bin/python3 ${program}/release.py ${settings cfg}";
+          StandardInput = "socket";
+          StandardOutput = "journal";
+          StandardError = "journal";
+          # The lock: flock works on a descriptor that can only read.
+          UMask = "0077";
+          RuntimeMaxSec = 7200;
+          MemoryMax = "1G";
+          ProtectSystem = "strict";
+          ReadWritePaths = [
+            "/run/${cfg.release.id}"
+            "${apps.releasesDir}/${cfg.id}"
+          ];
+          ProtectHome = true;
+          PrivateTmp = true;
+          PrivateDevices = true;
+          PrivateNetwork = true;
+          RestrictAddressFamilies = "AF_UNIX";
+          NoNewPrivileges = true;
+          CapabilityBoundingSet = "";
+          ProtectKernelTunables = true;
+          ProtectKernelModules = true;
+          ProtectKernelLogs = true;
+          ProtectControlGroups = true;
+          LockPersonality = true;
+          RestrictNamespaces = true;
+          SystemCallFilter = [ "@system-service" ];
+        };
       };
-    };
-  };
+    }) instances
+  );
 }

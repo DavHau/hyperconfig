@@ -51,7 +51,7 @@ def request(method, path, body=None):
 
 
 def api(method, path, body=None):
-    return json.load(request(method, path, None if body is None else json.dumps(body)))
+    return json.load(request(method, path, body if body is None or isinstance(body, bytes) else json.dumps(body)))
 
 
 def call(cmd, timeout=120, wait=0, answer=None, **args):

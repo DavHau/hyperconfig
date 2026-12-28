@@ -15,6 +15,8 @@ import sys
 import zipfile
 
 MARK = b'"@WATCH_PRESET@"'
+# Of all files in the app, unpacked: a few hundred bytes of zip can hold gigabytes.
+MAX_UNPACKED = 32 * 1024 * 1024
 SCRIPT = "pebble-js-app.js"
 
 
@@ -36,7 +38,15 @@ def stamp(source, target, url, token, favourites):
     # ASCII only, so it is valid JavaScript as well
     value = json.dumps({"url": url, "token": token, "favourites": favourites}, sort_keys=True).encode()
     with zipfile.ZipFile(source) as src:
-        files = [(info, src.read(info)) for info in src.infolist()]
+        # The sizes in the headers may be false, and src.read() unpacks everything before it looks at them.
+        files, left = [], MAX_UNPACKED
+        for info in src.infolist():
+            with src.open(info) as f:
+                data = f.read(left + 1)
+            left -= len(data)
+            if left < 0:
+                raise ValueError("the app is too large")
+            files.append((info, data))
     if [data.count(MARK) for info, data in files if info.filename == SCRIPT] != [1]:
         raise ValueError("the app has no place for a preset")
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

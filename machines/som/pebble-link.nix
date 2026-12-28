@@ -23,7 +23,7 @@ in
     };
     files.token.restartUnits = [ "pebble-link.service" ];
   };
-  hyper.pebbleLink.presets.home-assistant = {
+  hyper.pebbleLink.instances.dave.presets.home-assistant = {
     url = "https://bearhouse.davhau.com";
     pbw = "${inputs.self.legacyPackages.${pkgs.stdenv.hostPlatform.system}.pebble-apps.home-assistant}/home-assistant.pbw";
     tokenFile = config.clan.core.vars.generators.pebble-home-assistant.files.token.path;
@@ -38,9 +38,11 @@ in
     enable = true;
     clientUser = "pebble-link";
   };
-  hyper.pebbleLink = {
+  hyper.pebbleLink.instances.dave = {
+    # the first one: its names are older than the instances
+    id = "pebble-link";
+    uid = 1239;
     voiceSocket = config.hyper.voiceSophon.watch.socket;
-    enable = true;
     host = "watch.davhau.com";
     watch = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.pebble-watch;
     # the shared key android-app-signing (services.hyperhermes.androidApps)

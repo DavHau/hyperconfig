@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import contextlib
 import hashlib
+import io
 import json
 import logging
 import os
@@ -34,8 +35,14 @@ import preset
 log = logging.getLogger("pebble-link")
 
 MAX_BLOB = 400 * 1024 * 1024
+# Of a JSON request; files are streamed and have MAX_BLOB.
+MAX_JSON = 4 * 1024 * 1024
 MAX_PENDING = 20
 BLOB_TTL = 3600
+# An app sent along for a preset; it is stamped in memory.
+MAX_PRESET_APP = 16 * 1024 * 1024
+# Such apps that wait for the phone at once
+MAX_PRESETS = 8
 # An app with a token in it (preset.py) goes when its installation ends, or after this time without one.
 PRESET_TTL = 600
 # An incoming packet wakes a dozing phone, its own timers do not run. The app gives up on a silent
@@ -128,7 +135,10 @@ class Blobs:
         (self.dir / blob_id).unlink(missing_ok=True)
 
     def preset(self, source, *values):
-        """A copy of the host's app with address and token in it."""
+        """A copy of the app with address and token in it."""
+        self.expire()
+        if sum("ttl" in m for m in self.meta.values()) >= MAX_PRESETS:
+            raise web.HTTPInsufficientStorage(text="too many apps with a preset wait for the phone")
         blob_id = secrets.token_hex(16)
         path = self.dir / blob_id
         try:
@@ -220,7 +230,7 @@ class Server:
         self.fpr, self.hello = fpr, hello
         self.devices[fpr]["lastSeen"] = int(time.time())
         self.save()
-        log.info("connected: %s %s", self.devices[fpr]["name"], hello.get("phone", {}).get("version"))
+        log.info("connected: %.80r %.80r", self.devices[fpr]["name"], str(hello.get("phone", {}).get("version")))
         if old is not None:
             # Not awaited: the old socket is usually dead and its close would block.
             asyncio.create_task(old.close(code=4001, message=b"replaced"))
@@ -442,6 +452,12 @@ class Server:
 
     async def control_call(self, request):
         body = await request.json()
+        # It goes into the host's journal, and the client may be in a container.
+        try:
+            seconds = [float(body.get(k, d)) for k, d in (("timeout", 120), ("wait", REACH_SECONDS), ("answer", ANSWER_SECONDS))]
+            assert re.fullmatch(r"[a-z.-]{1,40}", body["cmd"]) and isinstance(body.get("args", {}), dict)
+        except (AssertionError, AttributeError, KeyError, TypeError, ValueError):
+            raise web.HTTPBadRequest(text="no such command")
         response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson"})
         await response.prepare(request)
 
@@ -453,7 +469,6 @@ class Server:
                 raise ClientLeft from e
 
         log.info("call %s", body["cmd"])
-        seconds = (float(body.get(k, d)) for k, d in (("timeout", 120), ("wait", REACH_SECONDS), ("answer", ANSWER_SECONDS)))
         events = self.call(body["cmd"], body.get("args", {}), *seconds)
         try:
             try:
@@ -556,9 +571,10 @@ class Server:
         return web.json_response(await self.blobs.receive(request, "to-phone"))
 
     async def control_preset(self, request):
-        """The host's own app with its address and token, ready for the phone; the client only learns the hashes.
+        """An app with its address and token, ready for the phone; the client only learns the hashes. ?hash: keep no file.
 
-        Never an uploaded app: that one could send the token anywhere. ?hash: keep no file.
+        Which app: the host's own. An uploaded one could send the token anywhere, so the body is not even read,
+        unless the preset names no app (`pbw = null` in default.nix): then the client's build is the body.
         """
         name = request.match_info["name"]
         if name not in self.presets:
@@ -566,13 +582,25 @@ class Server:
         p, path = self.presets[name], self.state / "private.json"
         private = json.loads(path.read_text()) if path.exists() else {}
         rows = private.get("presets", {}).get(name, {}).get("favourites", [])
+        if "pbw" in p:
+            source = Path(p["pbw"])
+        else:
+            data = bytearray()
+            async for chunk in request.content.iter_chunked(1 << 16):
+                data += chunk
+                if len(data) > MAX_PRESET_APP:
+                    raise web.HTTPRequestEntityTooLarge(max_size=MAX_PRESET_APP, actual_size=len(data))
+            if not data:
+                raise web.HTTPBadRequest(text=f"preset {name}: the app's file is gone: build the declaration again and apply it")
+            source = io.BytesIO(data)
         try:
-            blob = self.blobs.preset(p["pbw"], p["url"], p["token"], rows)
+            digest = hashlib.sha256(source.read_bytes() if "pbw" in p else data).hexdigest()
+            blob = self.blobs.preset(source, p["url"], p["token"], rows)
         except (OSError, ValueError, zipfile.BadZipFile) as e:
             raise web.HTTPBadRequest(text=f"preset {name}: {e}")
         if "hash" in request.query:
             self.blobs.remove(blob["id"])
-        return web.json_response({**blob, "source": hashlib.sha256(Path(p["pbw"]).read_bytes()).hexdigest()})
+        return web.json_response({**blob, "source": digest})
 
     async def control_get_blob(self, request):
         """Once: health data and screenshots do not stay here after they were fetched."""
@@ -589,7 +617,7 @@ class Server:
 
 
 def read_presets(path):
-    """{name: {"url": ..., "pbw": ...}} from the file, each token from the service's credentials."""
+    """{name: {"url": ..., "pbw": ...}} from the file, each token from the service's credentials. No pbw: any build."""
     if path is None:
         return {}
     credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
@@ -616,7 +644,7 @@ async def serve(args):
             web.post("/v1/blob", server.phone_put_blob),
         ]
     )
-    control = web.Application(client_max_size=MAX_BLOB)
+    control = web.Application(client_max_size=MAX_JSON)
     control.add_routes(
         [
             web.post("/call", server.control_call),

@@ -181,7 +181,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/unlock-target.nix — Where and how clan-unlock (../../tools/clan-unlock) reaches this machine's initrd, so `clan-unlock <machine>` needs not… <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/user-dave.nix — Home-manager profile and nix trust for the `dave` user on Dave's desktops (amy, som, vit via ./dave.nix); <- amy, som, vit
 - modules/nixos/user-grmpf.nix — The `grmpf` user: Dave's desktop account on amy (uid 1000 there; dave is 1001), with dave's password and home-manager p… <- amy
-- modules/nixos/vault-ids.nix — Principals of the vault NFS export, pinned to the same numeric ids on the server (bam) and every wg-vault client. <- m/hermes-agents-gpu-host.nix, m/vault-nfs-client.nix, m/vault-nfs-server.nix
+- modules/nixos/vault-ids.nix — Principals of the vault NFS export, pinned to the same numeric ids on the server (bam) and every wg-vault client. <- m/hermes-agents-gpu-host.nix, m/pebble-link/default.nix, m/vault-nfs-client.nix, m/vault-nfs-server.nix
 - modules/nixos/vault-nfs-client.nix — Mount bam's vault pool at /vault over NFSv4.2, via the wg-vault kernel WireGuard star (bam.wg-vault comes from the inst… <- amy, som, vit
 - modules/nixos/vault-nfs-server.nix — NFSv4.2 export of bam's `vault` pool to amy/vit/som over the wg-vault WireGuard star (instance in modules/flake-parts/n… <- bam
 - modules/nixos/virtualisation.nix — Containers and VMs on Dave's desktops: <- m/dave.nix
@@ -481,8 +481,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/owntracks/skill/SKILL.md — "Where is Dave right now (or recently)? Read the location his phone reports (OwnTracks via Home Assistant): position, ac <- m/owntracks/agents.nix, m/owntracks/test.nix
 - modules/nixos/p2p-ssh-iroh/default.nix — The fallback SSH route's dumbpipe (clan-core's p2p-ssh-iroh service: <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/p2p-ssh-iroh/test.nix — The fallback SSH route (./default.nix) survives packets it can't accept. <- flake.nix
-- modules/nixos/pebble-link/default.nix — Remote control of a Pebble watch through the phone that holds its Bluetooth connection: <- machines/som/pebble-link.nix, m/infra-space/agent-tools.nix, m/pebble-link/test.nix, m/spaces/pebble-workshop.nix, m/tv-remote/pointer/chain-test.nix, m/voice-sophon/default.nix
-- modules/nixos/pebble-link/release.nix — Signs an update of the phone app without a deploy of this host: <- m/pebble-link/default.nix
+- modules/nixos/pebble-link/default.nix — Remote control of Pebble watches through the phones that hold their Bluetooth connections: <- machines/som/pebble-link.nix, m/infra-space/agent-tools.nix, m/pebble-link/test.nix, m/spaces/pebble-workshop.nix, m/tv-remote/pointer/chain-test.nix, m/voice-sophon/default.nix
+- modules/nixos/pebble-link/release.nix — Per instance (./default.nix), for the app of that instance alone: <- m/pebble-link/default.nix
 - modules/nixos/pebble-link/stamp-apk.sh — !/usr/bin/env bash stamp-apk IN OUT <config.json: <- m/pebble-link/default.nix, m/pebble-link/test.nix
 - modules/nixos/pebble-link/test.nix — ./release.nix with the real signing module, a throwaway key and a git server in place of GitHub (VM: <- flake.nix
 - modules/nixos/pebble-link/android/dev.sh — pebble-link-dev [release/debug]: <- m/pebble-link/android/package.nix
@@ -634,6 +634,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/spaces/herdr-space-machines.py — - <- m/spaces/client.nix
 - modules/nixos/spaces/home-migrate-test.nix — space-home-migrate (./home-migrate.sh): <- flake.nix
 - modules/nixos/spaces/home-migrate.sh — space-home-migrate NAME presync/switch/rollback/finalize <- m/spaces/default.nix, m/spaces/home-migrate-test.nix
+- modules/nixos/spaces/host-sockets.nix — `hyper.spaces.<name>.hostSockets.<socket>`: <- m/spaces/default.nix
 - modules/nixos/spaces/host.nix — The host side of one space container: <- m/dave-desktop/isolated-apps.nix, m/dave-desktop/mesh-dashboards.nix, m/infra-space/default.nix, m/space-gui/default.nix, m/space-gui/test.nix, m/spaces/agave/default.nix, m/spaces/agave/guest.nix, m/spaces/default.nix, +6
 - modules/nixos/spaces/immutable-helper.py — One request of a space guest's root (./host.nix, immutableHelper): <- m/spaces/host.nix
 - modules/nixos/spaces/instance.nix — One space-like container on this host, everything infra-space (../infra-space) and the named spaces (./default.nix) sha… <- m/infra-space/default.nix, m/spaces/afk.nix, m/spaces/agave/default.nix, m/spaces/default.nix, m/spaces/guest.nix
@@ -641,7 +642,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/spaces/public.nix — Every space-like container Dave reaches from his desktops, one entry per copy: <- m/agave-tunnel.nix, m/spaces/client.nix, m/spaces/default.nix
 - modules/nixos/spaces/publish-guest.nix — A space's published web apps, the guest's side (./publish.nix has the host's, ./default.nix wires both from hyper.space… <- m/spaces/default.nix, m/spaces/guest.nix, m/spaces/publish.nix
 - modules/nixos/spaces/publish.nix — The spaces' published web apps, the host's front (som: <- som, m/spaces/default.nix, m/spaces/publish-guest.nix
-- modules/nixos/spaces/registry.nix — The named agent spaces (./default.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/default.nix, m/spaces/agave/default.nix, m/spaces/client.nix, m/spaces/default.nix, m/spaces/geninf-space.nix, m/spaces/public.nix, m/spaces/publish.nix, +2
+- modules/nixos/spaces/registry.nix — The named agent spaces (./default.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/default.nix, m/pebble-link/default.nix, m/spaces/agave/default.nix, m/spaces/client.nix, m/spaces/default.nix, m/spaces/geninf-space.nix, m/spaces/public.nix, +3
 - modules/nixos/spaces/slot-forwards.nix — The mesh way into the container slots of ./slots.nix on this machine: <- m/spaces/default.nix
 - modules/nixos/spaces/slots.nix — Container slots (hyperhermes' container-slots, deployed from other repos) that Dave reaches from his desktops like a sp… <- machines/som/dave-hermes-nmm.nix, m/spaces/client.nix, m/spaces/public.nix, m/spaces/slot-forwards.nix
 - modules/nixos/spaces/test-daemon.nix — Shared by the `spaces`, `infra-space` and `infra-space-agent-tools` VM tests (./test.nix, ../infra-space/test.nix, ../i… <- m/guest-gcroots/test.nix, m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/pebble-workshop/test.nix, m/space-gui/test.nix, m/spaces/test.nix

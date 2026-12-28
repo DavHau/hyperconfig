@@ -408,6 +408,21 @@ in
                 if lib.hasPrefix "--load-credential=" flag then
                   lib.hasInfix "/space-${name}-" flag
                   || (i.inference && lib.hasSuffix ":${vars.inference-api-key.files.token.path}" flag)
+                else if lib.hasPrefix "--bind-ro=/run/space-sockets/${name}:" flag then
+                  # only its own watch's (../../pebble-link); another service is added here on purpose
+                  lib.all (
+                    s:
+                    lib.any (
+                      w:
+                      w.space != null
+                      && w.space.name == name
+                      && s.user == w.id
+                      && lib.any (d: lib.hasPrefix "/run/${d}/" s.socket) [
+                        w.id
+                        w.release.id
+                      ]
+                    ) (lib.attrValues (config.hyper.pebbleLink.instances or { }))
+                  ) (lib.attrValues config.hyper.spaces.${name}.hostSockets)
                 else if lib.hasPrefix "--bind" flag then
                   # its own login user's home, its own firmware directory (../pebble-workshop.nix)
                   lib.any (d: lib.hasPrefix "--bind=/var/lib/spaces/${name}/${d}:" flag) [

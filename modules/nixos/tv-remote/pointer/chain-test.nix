@@ -123,6 +123,7 @@ pkgs.testers.runNixOSTest {
     options = {
       hyper.infraSpace.agentTools.sockets = lib.mkOption { type = lib.types.anything; };
       hyper.porkbunRecords.records = lib.mkOption { type = lib.types.anything; };
+      hyper.spaces = lib.mkOption { type = lib.types.anything; };
       services.hyperhermes = lib.mkOption { type = lib.types.anything; };
       networking.publicIPv6 = lib.mkOption {
         default = {
@@ -144,8 +145,9 @@ pkgs.testers.runNixOSTest {
         "key.pem".path = "${tls}/link-key.pem";
       };
       hyper.fleetDeployGuard.remote = "git://127.0.0.1/repo";
-      hyper.pebbleLink = {
-        enable = true;
+      hyper.pebbleLink.instances.dave = {
+        id = "pebble-link";
+        uid = 1239;
         host = "watch.test";
         release.signer = lib.fileContents ../../pebble-link/release/test-key.sha256;
       };

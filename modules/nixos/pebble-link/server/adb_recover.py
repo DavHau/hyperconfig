@@ -326,7 +326,7 @@ def pair_main(a):
         if not re.fullmatch("[0-9]{6}", code):
             raise Refused("the pairing code has 6 digits")
         if a.pair:
-            at = target(a.pair, a.network) or sys.exit("not an address:port in the networks of hyper.pebbleLink.adb")
+            at = target(a.pair, a.network) or sys.exit("not an address:port in this instance's adb.networks")
         else:
             with Adb(a.adb, a.key, mdns=True) as adb:
                 at = find(adb, a.network)

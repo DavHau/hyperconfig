@@ -22,7 +22,7 @@ in
 {
   imports = [ ./token.nix ];
 
-  hyper.pebbleLink.pointer = {
+  hyper.pebbleLink.instances.dave.pointer = {
     inherit socket;
     token = config.clan.core.vars.generators.tv-pointer-token.files.token.path;
   };

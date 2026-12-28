@@ -4,7 +4,8 @@
 
 The phone app dials out and stays connected, so nothing on the phone listens. `pebblectl --help` lists the commands.
 
-- `default.nix`: service, nginx, certificate, APK for `/apps/`, the agent's access. som: `machines/som/pebble-link.nix`.
+- `default.nix`: service, nginx, certificate, APK for `/apps/`, the agent's access, once per person. som:
+  `machines/som/pebble-link.nix` (Dave).
 - `server/`: daemon, CLI, `adb_recover.py`, `declared.py` (the declared watch), `preset.py` (address and token for an app) and their tests (run in the package build).
 - `android/package.nix`: Gravel at a release tag + `android/patches` + the gradle module `android/link`, which holds
   all of our code. Upstream code is patched only where the module cannot reach.
@@ -18,6 +19,30 @@ While the phone is away, `pebblectl status` says so at once (`"connected": false
 last status under `lastStatus`. Other commands give up within 5 s; `pebblectl --wait 600 apply ...` waits for its return.
 `release-app` waits 3 minutes by itself.
 
+## One instance per person
+
+`hyper.pebbleLink.instances.<person>` shares the code and nothing else: host name, server key, user, state, approved
+phones, private document, presets, sockets and the release of the app are its own. The app is the same source and the same
+applicationId with another host and certificate in it (`/apps/pebble-link-<person>-<version>.apk`), so an app of one person
+never connects to the server of another, and the key of a phone counts at one server only.
+
+`pebblectl` has no switch for the person. It talks to the one socket that its place has:
+
+| where | watch |
+|---|---|
+| infra-space, and `pebblectl` as root on som | the instance without `space` |
+| the space named in `space`, as its `user` | that instance |
+| `pebblectl-<person>` as root on som | that instance |
+
+The socket gets into a space as a single file (`../spaces/host-sockets.nix`): a confined space reaches no port of som.
+
+What the person's own agent does without us: everything `pebblectl` does, with faces, apps and a declared file of its own
+(`watch` is a path there), presets included (`pbw = null`: any build gets the token), and `pebblectl release-app` for an app
+that is already on main. What takes us: a change to the phone app's source, a deploy for daemon or `pebblectl`, a new preset
+(address or token).
+
+A second person: an instance with the next uid, `clan vars generate`, deploy, then "Installing on a phone" from their agent.
+
 ## Who gets in
 
 The app accepts one server certificate, byte for byte; no CA counts. The phone's key is made in its Android Keystore and
@@ -28,7 +53,7 @@ a watch without recovery firmware and a battery that is unknown or below 30 %; f
 
 ## Installing on a phone
 
-Once, over adb (`P=com.davhau.pebblelink`; the exact list is `GRANTS` in `e2e/run.py`, which the test runs):
+Android only: an iPhone has no app of ours. Once, over adb (`P=com.davhau.pebblelink`; the exact list is `GRANTS` in `e2e/run.py`, which the test runs):
 
 1. Uninstall Gravel or another Pebble app first: they would fight over the watch, and Gravel's build blocks the install.
    The Bluetooth bond belongs to Android and stays.
@@ -94,12 +119,13 @@ it, and spaces with `pebbleWorkshop` (`../spaces/README.md`) have it. The e2e be
 - **Not in the file, because the repository is public:** body data and notification apps. `pebblectl private FILE` stores
   `{"health": {"heightMm": ...}, "notifications": {"<package>": "always"}}` on som (`/var/lib/pebble-link/private.json`,
   0600). `plan` and `apply` include them and print neither values nor packages (`notifications.#1`).
-- **An app that needs an address and a token** has `preset = "NAME"`, defined in `hyper.pebbleLink.presets` (default.nix).
+- **An app that needs an address and a token** has `preset = "NAME"`, defined in `presets` of the instance (default.nix).
   The daemon puts both into the app while it is installed, together with the rows of its first screen from
   `pebblectl private`: `{"presets": {"home-assistant": {"favourites": [{"entity_id": "light.x", "name": "X"}]}}}`, in the
   order of the screen. `pebblectl private` replaces the whole document, so change it with
   `pebblectl private | jq '...' | pebblectl private -`. A new list or token shows up in `plan` as a change
-  of the app. Only the build in the host's configuration gets the token, so a new build is deployed first and applied then.
+  of the app. Only the build in the host's configuration gets the token, so a new build is deployed first and applied then
+  (with `pbw = null` in the preset any build that `apply` brings along gets it, and none is deployed).
   pebblectl never shows the token, but the control socket is no barrier against its holder: they can approve a phone key of
   their own and fetch the app. On som that is root and the infra agent, who can read the clan var anyway. The token also
   lies in the phone app's storage of installed apps.

@@ -349,7 +349,7 @@ class Watch:
         return out
 
     def digest(self, name, app):
-        """The hash the app has on the watch. With a preset it is made by the daemon, from the build of its host."""
+        """The hash the app has on the watch. With a preset it is made by the daemon, from its host's build or ours."""
         if "preset" not in app:
             return app["sha256"]
         key = f"apps.{name}"
@@ -366,7 +366,9 @@ class Watch:
         return made["sha256"] if self.restoring or made["source"] == app["sha256"] else "another build"
 
     def made(self, app, query=""):
-        return self.api("POST", f"/preset/{app['preset']}{query}")
+        """Our build goes along; a daemon whose host names the build does not read it and answers for its own."""
+        ours = Path(app["pbw"])
+        return self.api("POST", f"/preset/{app['preset']}{query}", ours.read_bytes() if ours.exists() else None)
 
     def blob(self, app):
         if "preset" not in app:

@@ -29,8 +29,9 @@ from pathlib import Path
 COMMIT = re.compile("[0-9a-f]{40}")
 CODE = re.compile("[1-9][0-9]{0,9}")
 PACKAGE = re.compile("/nix/store/[0-9a-z]{32}-pebble-link-stamped")
-# The prefix keeps it from taking the place of another app that android-apps-sign serves.
-APK = re.compile(r"pebble-link-[A-Za-z0-9._-]{1,100}-unsigned\.apk")
+# After the app's name (`name` in the settings). With a digit behind it, no app can take the place of another
+# one that android-apps-sign serves, not pebble-link-<person>'s either.
+APK = r"-[0-9][A-Za-z0-9._-]{0,99}-unsigned\.apk"
 
 
 class Refused(Exception):
@@ -87,9 +88,9 @@ def check_app(info, app_id, stamp):
     return code
 
 
-def unsigned_apk(package):
+def unsigned_apk(name, package):
     names = os.listdir(package)
-    if len(names) != 1 or not APK.fullmatch(names[0]):
+    if len(names) != 1 or not re.fullmatch(re.escape(name) + APK, names[0]):
         raise Refused(f"{package} is not a package of one unsigned APK")
     apk = Path(package) / names[0]
     # Only bytes in the store: what was inspected is what gets signed.
@@ -107,7 +108,7 @@ def released(directory):
     return out
 
 
-def accept(directory, code, package):
+def accept(directory, code, package, name):
     """Makes the package the release `code`, never below or instead of an existing one."""
     have = released(directory)
     if have and code < max(have):
@@ -121,7 +122,7 @@ def accept(directory, code, package):
         if not link.exists():
             link.unlink()
             raise Refused(f"{package} is gone from the store; try again")
-    elif not filecmp.cmp(unsigned_apk(have[code]), unsigned_apk(package), shallow=False):
+    elif not filecmp.cmp(unsigned_apk(name, have[code]), unsigned_apk(name, package), shallow=False):
         raise Refused(f"versionCode {code} is already released with other contents: raise it in android/package.nix")
 
 
@@ -142,12 +143,12 @@ def release(cfg, commit, say):
     package = step("build", cfg["flake"].replace("@commit@", commit))
     if not PACKAGE.fullmatch(package):
         raise Refused(f"build answered {package!r}")
-    apk = unsigned_apk(package)
+    apk = unsigned_apk(cfg["name"], package)
     code = check_app(json.loads(step("inspect", str(apk))), cfg["appId"], cfg["stamp"])
     # android-apps-sign knows by the file name whether it has signed a release before.
     if not apk.name.endswith(f"-{code}-unsigned.apk"):
         raise Refused(f"{apk.name} does not end in its versionCode {code}")
-    accept(Path(cfg["releases"]), code, package)
+    accept(Path(cfg["releases"]), code, package, cfg["name"])
     say(f"signing versionCode {code}")
     step("sign")
     signed = Path(cfg["signed"]) / (apk.name.removesuffix("-unsigned.apk") + ".apk")

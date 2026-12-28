@@ -22,6 +22,8 @@
 #     its own keys only, the fleet role's in agave-fleet alone; the import
 #     and a key change (./agave/test-script.nix);
 #   - the clones of its org's repositories fail softly without the forges;
+#   - one socket of a host service for one account of geninf-space, for
+#     nobody else (./host-sockets.nix);
 #   - published window: this host's nginx (only its uid) reaches the
 #     guest's 8000-8099 on the veth address, not 8100; space-publish
 #     forwards a 127.0.0.1-only app; the URL scheme in env, motd, skill
@@ -226,6 +228,13 @@ pkgs.testers.runNixOSTest {
         }))
         (lib.mapAttrs (_: agaveHost: { guestModules = [ (agaveTestGuest agaveHost) ]; }) agaveHosts)
         {
+          # one socket of this host's test-service for one account (./host-sockets.nix)
+          geninf-space.hostSockets.service = {
+            socket = "/run/test-service/control.sock";
+            user = "test-service";
+            guestSocket = "/run/there/service.sock";
+            guestUser = "geninf-space";
+          };
           # port 1 of the controller's buses (USB 2 or 3, whichever takes the stick)
           geninf-space.usbPorts = lib.mkForce (
             map (b: "0000:00:1e.0/usb${toString b}/${toString b}-1") (lib.range 1 8)
@@ -310,6 +319,34 @@ pkgs.testers.runNixOSTest {
           });
         };
         host-change.configuration.containers.geninf-space.extraFlags = [ "--setenv=SPACE_TEST=1" ];
+      };
+
+      # The service of geninf-space's `hostSockets` above; it answers with the uid that asks.
+      users.users.test-service = {
+        isSystemUser = true;
+        uid = 1300;
+        group = "test-service";
+      };
+      users.groups.test-service.gid = 1300;
+      systemd.services.test-service = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig = {
+          User = "test-service";
+          RuntimeDirectory = "test-service";
+          RuntimeDirectoryMode = "0700";
+          ExecStart = "${pkgs.python3}/bin/python3 ${pkgs.writeText "who.py" ''
+            import http.server, socket, socketserver, struct
+            class H(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    c = self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"asked by %d\n" % struct.unpack("3i", c)[1])
+                def log_message(self, *a):
+                    pass
+            socketserver.UnixStreamServer("/run/test-service/control.sock", H).serve_forever()
+          ''}";
+        };
       };
 
       clan.core.vars.generators.inference-api-key.files.token = { };
@@ -578,6 +615,26 @@ pkgs.testers.runNixOSTest {
           in_space(name, 'grep -q space-publish "$(readlink -f "$(command -v afk)")"')
           space_root(name, "sh -c 'grep -q https://{port}.geninf-space.davhau.fyi $(grep -o \"motd=[^ ]*\" /etc/pam.d/sshd | cut -d= -f2)'")
           space_root(name, "systemctl stop pub-8095 pub-8100 pub-8096 pub-fwd")
+
+      with subtest("hostSockets: one account of one space uses the socket, nobody else, and nothing beside it"):
+          ask = "curl -s --max-time 10 --unix-socket /run/there/service.sock http://x/"
+          assert space_root("geninf-space", f"runuser -u geninf-space -- {ask}").strip() == "asked by 1300"
+          # another account of the same space
+          host.fail(f"nixos-container run geninf-space -- runuser -u nobody -- {ask} | grep asked")
+          # another space has neither the socket nor its directory
+          host.fail(f"nixos-container run agave-fleet -- {ask} | grep asked")
+          host.fail("nixos-container run agave-fleet -- ls /run/space-sockets")
+          # no account of this host, but the service's own, gets past the directories
+          for user in ("tenant", "nobody"):
+              host.fail(f"runuser -u {user} -- curl -s --max-time 10 --unix-socket /run/space-sockets/geninf-space/service http://x/ | grep asked")
+              host.fail(f"runuser -u {user} -- ls /run/space-sockets/geninf-space")
+          # the space sees its one socket, not the service's directory, and can't replace it
+          assert space_root("geninf-space", "ls /run/space-sockets").split() == ["service"]
+          host.fail("nixos-container run geninf-space -- ls /run/test-service")
+          host.fail("nixos-container run geninf-space -- rm /run/space-sockets/service")
+          # the service restarts, the space needs no restart
+          host.succeed("systemctl restart test-service space-socket-geninf-space-service.socket")
+          host.wait_until_succeeds(f"nixos-container run geninf-space -- runuser -u geninf-space -- {ask} | grep 1300", timeout=60)
 
       with subtest("agave-fleet: Agave serves through this host's nginx uid (the SNI front) only, its keys root's and the tenant's"):
           name = "agave-fleet"
