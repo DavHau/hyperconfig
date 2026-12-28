@@ -228,6 +228,46 @@ let
       builtins.readFile ./agave-fleet-behind.sh
     );
   };
+  # Agave's Connect makes a new deploy key in that place: put the registered
+  # one back, also when its second file lands while the first one's run is
+  # still going.
+  remoteKeyWatch = inputs.hyperhermes.lib.watchedPath {
+    name = "agave-fleet-remote-key";
+    wantedBy = [ "multi-user.target" ];
+    paths = [
+      "${home}/.ssh/fleet-remote"
+      "${home}/.ssh/fleet-remote.pub"
+    ];
+    service = {
+      description = "Put the registered GitHub key where Agave's sync reads it";
+      after = [ "agave-tenant-keys.service" ];
+      path = [ pkgs.openssh pkgs.coreutils pkgs.diffutils ];
+      serviceConfig = {
+        Type = "oneshot";
+        User = tenant;
+        Group = tenant;
+        LoadCredential = [ "github" ];
+      };
+      script = ''
+        set -eu
+        umask 077
+        k=$HOME/.ssh/fleet-remote
+        # the key and its .pub both ours (Agave's Connect writes the pair
+        # one after the other; either change starts this)
+        if cmp -s "$CREDENTIALS_DIRECTORY/github" "$k" &&
+          [ "$(ssh-keygen -y -f "$k" | cut -d' ' -f1-2)" = "$(cut -d' ' -f1-2 "$k.pub" 2>/dev/null)" ]; then
+          exit 0
+        fi
+        new=$(mktemp "$k.XXXXXX")
+        cat "$CREDENTIALS_DIRECTORY/github" > "$new"
+        ssh-keygen -y -f "$new" > "$new.pub"
+        chmod 0644 "$new.pub"
+        mv -f "$new.pub" "$k.pub"
+        mv -f "$new" "$k"
+        echo "replaced the deploy key Agave made with the registered one"
+      '';
+    };
+  };
   # A fleet machine whose tunnel is down has no socket, so Agave's
   # `Match exec "test -S ..."` block does not apply and ssh would look the
   # bare name up in DNS ("Could not resolve hostname vit", 2026-12-18,
@@ -290,40 +330,10 @@ in
   };
 
   systemd.services = {
+    inherit (remoteKeyWatch.services) agave-fleet-remote-key agave-fleet-remote-key-again;
     agave-tenant-keys.script = lib.mkAfter ''
       mkdir -p "$HOME/.cache/agave-fleet-gate"
     '';
-    # Agave's Connect makes a new deploy key in that place: put the
-    # registered one back (the path unit below starts this).
-    agave-fleet-remote-key = {
-      description = "Put the registered GitHub key where Agave's sync reads it";
-      after = [ "agave-tenant-keys.service" ];
-      path = [ pkgs.openssh pkgs.coreutils pkgs.diffutils ];
-      serviceConfig = {
-        Type = "oneshot";
-        User = tenant;
-        Group = tenant;
-        LoadCredential = [ "github" ];
-      };
-      script = ''
-        set -eu
-        umask 077
-        k=$HOME/.ssh/fleet-remote
-        # the key and its .pub both ours (Agave's Connect writes the pair
-        # one after the other; either change starts this)
-        if cmp -s "$CREDENTIALS_DIRECTORY/github" "$k" &&
-          [ "$(ssh-keygen -y -f "$k" | cut -d' ' -f1-2)" = "$(cut -d' ' -f1-2 "$k.pub" 2>/dev/null)" ]; then
-          exit 0
-        fi
-        new=$(mktemp "$k.XXXXXX")
-        cat "$CREDENTIALS_DIRECTORY/github" > "$new"
-        ssh-keygen -y -f "$new" > "$new.pub"
-        chmod 0644 "$new.pub"
-        mv -f "$new.pub" "$k.pub"
-        mv -f "$new" "$k"
-        echo "replaced the deploy key Agave made with the registered one"
-      '';
-    };
     # The secrets store's checkout (header), retried until it exists.
     agave-fleet-clone-secrets = {
       description = "Clone the clan vars' secrets store for Agave's tenant";
@@ -404,16 +414,8 @@ in
     timerConfig.OnUnitInactiveSec = "10min";
     timerConfig.OnBootSec = "10min";
   };
-  systemd.paths.agave-fleet-remote-key = {
-    wantedBy = [ "multi-user.target" ];
-    pathConfig = {
-      PathChanged = [
-        "${home}/.ssh/fleet-remote"
-        "${home}/.ssh/fleet-remote.pub"
-      ];
-      Unit = "agave-fleet-remote-key.service";
-    };
-  };
+  systemd.paths.agave-fleet-remote-key = remoteKeyWatch.paths.agave-fleet-remote-key;
+  systemd.timers.agave-fleet-remote-key = remoteKeyWatch.timers.agave-fleet-remote-key;
   systemd.timers.agave-fleet-clone-secrets = {
     wantedBy = [ "timers.target" ];
     timerConfig = {

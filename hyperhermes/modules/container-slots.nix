@@ -279,6 +279,7 @@
   ...
 }:
 let
+  inherit (import ../lib/core.nix { inherit lib; }) watchedPath;
   cfg = config.services.container-slots;
   inherit (lib) mkOption types;
 
@@ -576,6 +577,33 @@ let
         esac
       done
     '';
+
+  publishingSlots = lib.filterAttrs (_: s: s.publishBins != [ ]) cfg.slots;
+  # publishBins: re-resolve whenever the slot deploys a new system (the
+  # profile's links change) besides every switch of this host. A deploy
+  # makes the new generation's link and moves `system` onto it a moment
+  # later, often while the run the first one started is still going.
+  binsWatch =
+    name: slot:
+    watchedPath {
+      name = binsUnit name;
+      paths = [ (profileDir name) ];
+      service = {
+        description = "Publish binaries of slot ${name} to this host";
+        # Root, reading only links of the slot's profile; writes only
+        # under binsDir.
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = binsScript name slot.publishBins;
+          TimeoutStartSec = "1min";
+          ProtectSystem = "strict";
+          ReadWritePaths = [ binsDir ];
+          PrivateNetwork = true;
+          NoNewPrivileges = true;
+          CapabilityBoundingSet = [ "CAP_DAC_READ_SEARCH" ];
+        };
+      };
+    };
 
   # A unit that runs `script` inside the running slot as its root, after
   # every start of the slot and every change of the script (see root keys in
@@ -1602,26 +1630,7 @@ in
         )
       ) (lib.filterAttrs (_: s: s.managedFiles != { }) cfg.slots))
 
-      (lib.mapAttrs' (
-        name: slot:
-        lib.nameValuePair (binsUnit name) {
-          description = "Publish binaries of slot ${name} to this host";
-          wantedBy = [ "multi-user.target" ];
-          # Root, reading only links of the slot's profile; writes only
-          # under binsDir.
-          serviceConfig = {
-            Type = "oneshot";
-            ExecStart = binsScript name slot.publishBins;
-            TimeoutStartSec = "1min";
-            ProtectSystem = "strict";
-            ReadWritePaths = [ binsDir ];
-            PrivateNetwork = true;
-            NoNewPrivileges = true;
-            CapabilityBoundingSet = [ "CAP_DAC_READ_SEARCH" ];
-          };
-          unitConfig.StartLimitIntervalSec = 0;
-        }
-      ) (lib.filterAttrs (_: s: s.publishBins != [ ]) cfg.slots))
+      (lib.mkMerge (lib.mapAttrsToList (name: slot: (binsWatch name slot).services) publishingSlots))
 
       # forwardPorts / hostOnlyPorts next to an iptables firewall: its own
       # nft table, which the firewall's reloads leave alone.
@@ -1644,21 +1653,12 @@ in
       })
     ];
 
-    # publishBins: re-resolve whenever the slot deploys a new system (the
-    # profile's links change) besides every switch of this host.
-    systemd.paths = lib.mapAttrs' (
-      name: _:
-      lib.nameValuePair (binsUnit name) {
-        wantedBy = [ "paths.target" ];
-        pathConfig = {
-          PathChanged = profileDir name;
-          Unit = "${binsUnit name}.service";
-          # A slot churning its profile must not push this into
-          # trigger-limit-hit (it would stop re-publishing until a switch).
-          TriggerLimitIntervalSec = 0;
-        };
-      }
-    ) (lib.filterAttrs (_: s: s.publishBins != [ ]) cfg.slots);
+    systemd.paths = lib.mkMerge (
+      lib.mapAttrsToList (name: slot: (binsWatch name slot).paths) publishingSlots
+    );
+    systemd.timers = lib.mkMerge (
+      lib.mapAttrsToList (name: slot: (binsWatch name slot).timers) publishingSlots
+    );
 
     programs.fuse.userAllowOther = lib.mkIf (lib.any (s: s.shares != { }) (
       lib.attrValues cfg.slots

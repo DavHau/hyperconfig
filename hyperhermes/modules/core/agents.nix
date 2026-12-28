@@ -368,6 +368,32 @@ let
         fi
         exit $rc
       '';
+      # Entries created, renamed or removed in profiles/ (hermes publishes a
+      # new profile by renaming its staging directory in), one that lands
+      # while the sync runs included (../../lib/watched-path.nix). The sync
+      # writes inside the profiles only, never in profiles/ itself.
+      # Not for a paused agent, of which nothing runs (./paused.nix): the
+      # gateway's start syncs its profiles when it resumes.
+      watchProfiles = !locked && !ucfg.paused;
+      profileWatch = hlib.watchedPath {
+        name = "hermes-profile-env-${user}";
+        description = "Watch the profiles of ${user} for new ones";
+        wantedBy = [ "multi-user.target" ];
+        paths = [ "${hermesHome}/profiles" ];
+        service = {
+          description = "hermes-native .env blocks into the profiles of ${user}";
+          unitConfig.RequiresMountsFor = mounts;
+          serviceConfig = {
+            Type = "oneshot";
+            User = user;
+            Group = "users";
+            ExecStart = syncNewProfiles;
+            UMask = "0077";
+          }
+          // hardening
+          // cfg.backendBindRules user;
+        };
+      };
       # "<key> <store path>" per Nix skill root (ac.skillCopies), for
       # hermes-skills-<agent>.
       skillList = pkgs.writeText "hermes-skills-${user}" (
@@ -573,29 +599,7 @@ let
           };
         };
       }
-      // lib.optionalAttrs (!locked) {
-        "hermes-profile-env-${user}" = {
-          description = "hermes-native .env blocks into the profiles of ${user}";
-          unitConfig = {
-            RequiresMountsFor = mounts;
-            # Each run is cheap and idempotent, and a start limit here
-            # would only drop changes. A burst past the path unit's own
-            # trigger limit leaves the path unit failed until it is
-            # restarted (the next deploy or reboot); the gateway's
-            # preStart still syncs every profile on its next start.
-            StartLimitIntervalSec = 0;
-          };
-          serviceConfig = {
-            Type = "oneshot";
-            User = user;
-            Group = "users";
-            ExecStart = syncNewProfiles;
-            UMask = "0077";
-          }
-          // hardening
-          // cfg.backendBindRules user;
-        };
-      }
+      // lib.optionalAttrs watchProfiles profileWatch.services
       // {
         "hermes-agent-${user}" = {
           description = "Hermes Agent gateway for ${user}";
@@ -849,18 +853,8 @@ let
         };
       };
 
-      paths = lib.optionalAttrs (!locked) {
-        "hermes-profile-env-${user}" = {
-          description = "Watch the profiles of ${user} for new ones";
-          wantedBy = [ "multi-user.target" ];
-          # Entries created, renamed or removed in profiles/ (hermes
-          # publishes a new profile by renaming its staging directory in).
-          pathConfig = {
-            PathChanged = "${hermesHome}/profiles";
-            Unit = "hermes-profile-env-${user}.service";
-          };
-        };
-      };
+      paths = lib.optionalAttrs watchProfiles profileWatch.paths;
+      timers = lib.optionalAttrs watchProfiles profileWatch.timers;
 
       # The units hand their tools the owner's session bus and runtime dir
       # (withSession), so a tool can start a process under the owner's
@@ -905,6 +899,7 @@ in
   config = lib.mkIf anyUser {
     systemd.services = forEachUser (u: u.services);
     systemd.paths = forEachUser (u: u.paths);
+    systemd.timers = forEachUser (u: u.timers);
     systemd.tmpfiles.rules = [
       "d ${hlib.stateRoot} 0755 root root - -"
     ]

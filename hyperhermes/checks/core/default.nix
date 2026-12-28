@@ -4,7 +4,8 @@
 # else's, and a rotated value replaces the old one on restart; the .env
 # of each of her named profiles gets the same hermes-native blocks
 # (credentials and environment, ANTHROPIC_BASE_URL among them): a
-# profile created while the gateway runs within seconds, all of them
+# profile created while the gateway runs within seconds (also while the
+# sync is already running, or while nothing watched), all of them
 # again with the rotated value on restart, a stale hand-copied block
 # replaced rather than duplicated, a symlinked .env or profile directory
 # never followed, a tombstoned profile left alone, a key the profile sets
@@ -130,6 +131,11 @@ pkgs.testers.runNixOSTest {
       "f ${llmKey} 0400 root root - fake-key"
     ];
 
+    # Keeps alice's profile sync active after its last look, for as long as
+    # /run/hh-hold-sync exists.
+    systemd.services.hermes-profile-env-alice.serviceConfig.ExecStartPost =
+      pkgs.writeShellScript "hold-sync" "while [ -e /run/hh-hold-sync ]; do sleep 0.1; done";
+
     systemd.services.fake-llm = {
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {
@@ -197,8 +203,12 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed(f"grep -c '^HH_TEST_TOKEN=' {env}").strip() == "1"
 
     with subtest("a profile created while the gateway runs gets the blocks"):
-        machine.succeed("systemctl is-active hermes-profile-env-alice.path")
+        for unit in ("path", "timer"):
+            machine.succeed(f"systemctl is-active hermes-profile-env-alice.{unit}")
+        # The sync ends cleanly without any profile.
         as_alice(f"mkdir -p {profiles}")
+        machine.fail(f"ls -d {profiles}/*/")
+        machine.succeed("systemctl start hermes-profile-env-alice.service")
         publish_profile("fresh", env_text="# Per-profile secrets\n")
         machine.wait_until_succeeds(f"grep -qx 'HH_TEST_TOKEN=first-secret' {profiles}/fresh/.env", timeout=10)
         blocks_once(f"{profiles}/fresh/.env", "first-secret")
@@ -217,6 +227,48 @@ pkgs.testers.runNixOSTest {
         # One made by hand, its marker a moment after the directory.
         as_alice(f"mkdir {profiles}/byhand && sleep 1 && touch {profiles}/byhand/config.yaml")
         machine.wait_until_succeeds(f"grep -qx 'HH_TEST_TOKEN=first-secret' {profiles}/byhand/.env", timeout=10)
+
+    # Once the sync is idle, with no run queued. Checked right then, not
+    # waited for: any later change in profiles/ would run it again and hide
+    # a missed one.
+    idle = (
+        "for u in hermes-profile-env-alice hermes-profile-env-alice-again; do "
+        "until test \"$(systemctl show -p ActiveState --value $u.service)\" = inactive "
+        "&& test -z \"$(systemctl show -p Job --value $u.service)\"; do sleep 0.1; done; done"
+    )
+
+    def sync_idle():
+        machine.succeed(f"timeout 60 sh -c {shlex.quote(idle)}")
+
+    def has_blocks_once_idle(name, first="true"):
+        machine.succeed(
+            f"{first} && timeout 60 sh -c {shlex.quote(idle)} && "
+            f"grep -qx 'HH_TEST_TOKEN=first-secret' {profiles}/{name}/.env && "
+            f"grep -q '${hlib.workspace "alice"}' {profiles}/{name}/config.yaml")
+
+    with subtest("a profile created while the sync is already running gets the blocks"):
+        sync_idle()
+        machine.succeed("touch /run/hh-hold-sync")
+        publish_profile("before")
+        # The sync has done its work and is held before its end.
+        machine.wait_until_succeeds(
+            "systemctl show -p SubState --value hermes-profile-env-alice.service | grep -qx start-post", timeout=30)
+        publish_profile("during")
+        machine.fail(f"test -e {profiles}/during/.env")
+        has_blocks_once_idle("during", first="rm /run/hh-hold-sync")
+
+    with subtest("a profile created while nothing watched gets the blocks"):
+        machine.succeed("systemctl stop hermes-profile-env-alice.path")
+        publish_profile("unwatched")
+        has_blocks_once_idle("unwatched", first="systemctl start hermes-profile-env-alice.path")
+        # A switch starts the active targets again: that runs the sync, with
+        # the path unit up all along.
+        def last_run():
+            return machine.succeed("systemctl show -p ExecMainStartTimestampMonotonic --value hermes-profile-env-alice.service")
+        before = last_run()
+        machine.succeed("systemctl start multi-user.target")
+        sync_idle()
+        assert last_run() != before, before
 
     with subtest("bob's profiles get his blocks, none of alice's"):
         bob_profiles = "${profilesOf "bob"}"

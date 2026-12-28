@@ -6,8 +6,9 @@
 #     bus, and a switch ends in "user activation for bob failed" (4);
 #   - the switch that pauses bob exits 0, still reloads alice's user
 #     units, drops bob's linger and runtime dir, and his gateway and
-#     dashboard stop; a start of them is skipped, not failed; a
-#     connection to his dashboard forward starts nothing;
+#     dashboard stop, as does the watch on his profiles; a start of
+#     them is skipped, not failed; a connection to his dashboard forward
+#     starts nothing;
 #   - the next switch (bob paused) exits 0 as well;
 #   - resuming exits 0 and brings bob's manager and gateway back; pausing
 #     him while his manager runs exits 0 too.
@@ -79,6 +80,9 @@ pkgs.testers.runNixOSTest {
           machine.succeed("systemctl is-active user@1001.service")
           machine.fail("systemctl is-active hermes-agent-bob.service")
           machine.fail("systemctl is-active hermes-dashboard-bob.service")
+          for unit in ("path", "timer"):
+              machine.succeed(f"systemctl is-active hermes-profile-env-alice.{unit}")
+              machine.fail(f"systemctl is-active hermes-profile-env-bob.{unit}")
 
       with subtest("a paused agent's units are skipped, not failed"):
           machine.succeed("systemctl start hermes-agent-bob.service")
