@@ -81,6 +81,15 @@ in
       # The forward is upstream's (`sshd` in agave-tunnel.nix: the socket
       # takes clan's machine name); an upstream change there needs the same
       # change here.
+      #
+      # -F none (ssh takes options after the host too): no ssh_config. With
+      # ./ssh.nix's ControlMaster auto + ControlPersist the tunnel's ssh
+      # became a multiplexing master: it went to the background once the
+      # forward was up and the foreground ssh ended with status 0, so this
+      # script paused as after a failure and its exit then killed the
+      # working tunnel, every 5 min. A lost or refused connection is 255;
+      # status 0 is an ssh that went to the background or was terminated,
+      # and is logged as that.
       systemd.services.agave-tunnel.serviceConfig.ExecStart = lib.mkForce (
         pkgs.writeShellScript "agave-tunnel" ''
           state=/run/agave-tunnel-backoff
@@ -88,11 +97,16 @@ in
           case "$delay" in "" | *[!0-9]*) delay=0 ;; esac
           start=$SECONDS
           rc=0
-          ${config.agave.tunnel.ssh "/run/agave/infra/${config.clan.core.settings.machine.name}.sock:localhost:22"} || rc=$?
-          if [ $((SECONDS - start)) -ge 60 ]; then delay=0; fi
+          ${config.agave.tunnel.ssh "/run/agave/infra/${config.clan.core.settings.machine.name}.sock:localhost:22"} -F none || rc=$?
+          lasted=$((SECONDS - start))
+          if [ "$lasted" -ge 60 ]; then delay=0; fi
           next=$((delay == 0 ? 5 : (delay * 2 > 300 ? 300 : delay * 2)))
           echo "$next" > "$state"
-          echo "agave-tunnel: ssh exited with $rc, next attempt in $((delay + 5))s"
+          if [ "$rc" = 0 ]; then
+            echo "<4>agave-tunnel: ssh left with status 0 after ''${lasted}s (went to the background, or was terminated?), next attempt in $((delay + 5))s"
+          else
+            echo "agave-tunnel: connection failed or lost after ''${lasted}s (ssh status $rc), next attempt in $((delay + 5))s"
+          fi
           sleep "$delay"
         ''
       );

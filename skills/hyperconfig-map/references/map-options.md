@@ -12,7 +12,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - ashift: machines/amy/disko.nix, machines/som/disko.nix
 - barToggle: modules/clan/remote-building/default.nix
 - browser.enable: hyperhermes/modules/browser/options.nix
-- clan.core: modules/clan/oidc/test.nix
+- clan.core: modules/clan/oidc/test.nix, modules/nixos/agave-tunnel-test.nix
 - clan.core.postgresql: modules/nixos/atproto-pds/test-parts.nix
 - clan.core.settings: modules/nixos/spaces/test.nix
 - clan.core.settings.directory: modules/nixos/infra-space/agent-tools-test.nix, modules/nixos/ipv4-forward-slots-test/default.nix

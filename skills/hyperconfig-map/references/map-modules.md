@@ -14,7 +14,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/afk-user-skills-test.nix — A user's own skill in ~/.agents/skills (./afk.nix header) survives what rewrites the Nix-managed skills (spaces' relink… <- flake.nix
 - modules/nixos/afk.nix — afk: the omp-based harness (profile + patchset) from the local ../afk flake checkout. Default package is the non-sandbo… <- m/afk-user-skills-test.nix, m/afk-worktree-age-out/default.nix, m/dave.nix, m/spaces/afk.nix
 - modules/nixos/agave-root-access.nix — Root for Dave's Agave (docs/agave.md, "Two deployers"; <- m/agave-tunnel.nix, m/fleet-deploy-guard/access-test.nix, m/infra-space/fleet-access.nix, m/spaces/agave/default.nix
-- modules/nixos/agave-tunnel.nix — Agave's tunnel on every fleet machine but the installer (the `agave-tunnel` importer instance in modules/flake-parts/ni… <- modules/flake-parts/nixosConfigurations.nix, m/agave-root-access.nix, m/ipv4-forward.nix
+- modules/nixos/agave-tunnel-test.nix — VM test (check agave-tunnel) of ./agave-tunnel.nix on a machine with ./ssh.nix (Dave's desktops: <- flake.nix
+- modules/nixos/agave-tunnel.nix — Agave's tunnel on every fleet machine but the installer (the `agave-tunnel` importer instance in modules/flake-parts/ni… <- modules/flake-parts/nixosConfigurations.nix, m/agave-root-access.nix, m/agave-tunnel-test.nix, m/ipv4-forward.nix
 - modules/nixos/agent-user.nix — Fleet-wide `agent` user. <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/fleet-access.nix, m/sbox-age.nix
 - modules/nixos/alacritty.nix — Alacritty terminal, wrapped with FiraCode Nerd Font at size 14. <- m/dave.nix
 - modules/nixos/all-hardware.nix — Enables hardware.enableAllHardware (plus the x86 vmd initrd module) for broad hardware support. <- m/common.nix
@@ -161,7 +162,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/ssh-tpm-confirm-dialog-test.nix — Sandboxed regression test + screenshot harness for the ssh-tpm-agent confirm dialog (see ssh-tpm-confirm-dialog.py). <- flake.nix
 - modules/nixos/ssh-tpm-confirm-dialog.nix — The ssh-tpm-agent confirmation dialog (see ssh-tpm-confirm-dialog.py). <- flake.nix, m/ssh-tpm-agent.nix, m/ssh-tpm-confirm-dialog-test.nix
 - modules/nixos/ssh-tpm-confirm-dialog.py — !/usr/bin/env python3 <- m/niri-float-rules.nix, m/ssh-tpm-confirm-dialog.nix
-- modules/nixos/ssh.nix — ssh client defaults on Dave's desktops: <- m/agent-upload/default.nix, m/dave.nix
+- modules/nixos/ssh.nix — ssh client defaults on Dave's desktops: <- m/agave-tunnel-test.nix, m/agent-upload/default.nix, m/dave.nix
 - modules/nixos/storagebox-readahead.sh — Tune a FUSE mount for a high-latency link. <- m/storagebox.nix
 - modules/nixos/storagebox-sync.nix — Daily pull of the storage box's depth archive into the vault's parquet dataset. <- bam
 - modules/nixos/storagebox-sync.sh — Pull the storage box's depth archive into the vault, newest hours first. <- m/storagebox-sync.nix
@@ -319,7 +320,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/dashboard.nix — The infra-space agent's hermes dashboard, published by this host's nginx (som only: <- m/agent-upload/default.nix, m/infra-space/default.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix
 - modules/nixos/infra-space/decisions.nix — The fleet's decision registry: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/telegram-send/default.nix
 - modules/nixos/infra-space/default.nix — infra-space: a NixOS container on every member machine (./members.nix), identical on each, from which the fleet is mana… <- amy, som, m/infra-space/agent-tools-test.nix, m/infra-space/dashboard.nix, m/infra-space/fleet-access.nix, m/infra-space/gcroots.nix, m/infra-space/guest.nix, m/infra-space/hermes.nix, +11
-- modules/nixos/infra-space/fleet-access.nix — infra-space's root access on every clan machine (wired via the `sshd` instance's server extraModules in modules/flake-p… <- modules/flake-parts/nixosConfigurations.nix, m/agave-root-access.nix, m/fleet-deploy-guard/access-test.nix, m/infra-space/default.nix, m/infra-space/test.nix, m/telegram-send/default.nix
+- modules/nixos/infra-space/fleet-access.nix — infra-space's root access on every clan machine (wired via the `sshd` instance's server extraModules in modules/flake-p… <- modules/flake-parts/nixosConfigurations.nix, m/agave-root-access.nix, m/agave-tunnel-test.nix, m/fleet-deploy-guard/access-test.nix, m/infra-space/default.nix, m/infra-space/test.nix, m/telegram-send/default.nix
 - modules/nixos/infra-space/gcroots.nix — GC roots on this host for systems built from the infra-space guest (a host module, imported by ./default.nix; <- m/guest-gcroots/default.nix, m/infra-space/default.nix
 - modules/nixos/infra-space/guest.nix — The system inside the infra-space container (./default.nix sets the options below from the host side). <- m/infra-space/default.nix, m/infra-space/gcroots.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix, m/spaces/client.nix, m/spaces/guest-base.nix
 - modules/nixos/infra-space/hermes.nix — The infra-space's hermes agent, inside the container (./default.nix appends this to the guest's modules on every member… <- m/infra-space/agent-tools-guest.nix, m/infra-space/auto-deploy.nix, m/infra-space/dashboard.nix, m/infra-space/decisions.nix, m/infra-space/default.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/patch-watch.nix, m/infra-space/voice-api.nix

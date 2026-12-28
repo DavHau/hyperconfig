@@ -261,7 +261,9 @@ What upstream gives a self-hoster now:
 - **Tunnels**: every machine but the installer runs upstream's tunnel
   module (`modules/nixos/agave-tunnel.nix`, with the quiet backoff we
   had). It gives Agave a socket to each sshd, where root admits Agave's
-  tenant key (from localhost only).
+  tenant key (from localhost only). Its ssh reads no ssh_config: our
+  desktops' multiplexing defaults (`modules/nixos/ssh.nix`) sent it to the
+  background, and the tunnel was cut every 5 min (check `agave-tunnel`).
 - **The repository**: GitHub DavHau/hyperconfig `main`, read-write,
   with the fleet's existing deploy key ("Two deployers").
 

@@ -620,6 +620,11 @@
               inherit inputs;
               system = "x86_64-linux";
             }).check;
+          # Agave's tunnel stays up beside our ssh client defaults (VM).
+          agave-tunnel = import ./modules/nixos/agave-tunnel-test.nix {
+            pkgs = checkPkgs;
+            inherit (inputs) agave;
+          };
           # Agave's root through its tunnel only, key-only localhost logins
           # (Roman's LAN password intact), the guard as a real pre-switch
           # check (VM).
