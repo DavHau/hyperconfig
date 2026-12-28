@@ -200,5 +200,9 @@
     ./patches/hermes-stream-final-response.patch
     # Leases and the runtime status, rewritten in every turn, without an fsync.
     ./patches/hermes-process-state-no-fsync.patch
+    # After the resume patches above (auto_resume.py, resumable.py): a busy
+    # credential store never ends a subagent's automatic resume, and handing
+    # out a credential neither waits for the store's lock nor writes under it.
+    ./patches/hermes-resume-busy-credentials.patch
   ];
 }

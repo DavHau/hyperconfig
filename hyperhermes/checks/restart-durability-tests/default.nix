@@ -69,6 +69,14 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/tools/test_slow_handover_at_exit.py"
     # hermes-auto-resume-times-name-the-day.patch
     "tests/tools/test_auto_resume_times.py"
+    # hermes-resume-busy-credentials.patch, and upstream's tests of the pool and of the refusals it changes
+    "tests/tools/test_auto_resume_busy_credentials.py"
+    "tests/tools/test_delegate_auto_resume_route.py"
+    "tests/tools/test_dashboard_subagent_auto_resume.py"
+    "tests/agent/test_credential_pool.py"
+    "tests/agent/test_credential_pool_operations.py"
+    "tests/agent/test_credential_pool_disk_order.py"
+    "tests/hermes_cli/test_auth_lock_timeout_diagnosis.py"
     # Upstream's own tests of what v2 changes: lease holders, auto-continue, the notification turn claim.
     "tests/neutral/test_neutral_helpers.py"
     "tests/tui_gateway/test_auto_continue.py"
