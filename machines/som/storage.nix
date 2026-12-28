@@ -5,7 +5,7 @@
 # ../../modules/nixos/entity-storage. Alerts (under 200 GB free:
 # digest; under 100 GB, filling fast, or what grew: Telegram):
 # ../../modules/nixos/monitoring-alerts.nix.
-{ lib, ... }:
+{ lib, pkgs, ... }:
 {
   imports = [ ../../modules/nixos/nix-build-scratch ];
 
@@ -20,6 +20,21 @@
   # Build directories: fsyncs of the test programs in nix builds were most of
   # what the pool's log had to write (../../modules/nixos/nix-build-scratch).
   hyper.nixBuildScratch.dataset = "zroot/root/nobackup/nix-builds";
+
+  # Trim at 100 MB/s (about 2 h for 550 GB free) instead of as fast as the
+  # disk takes it: the day's longest stall of 2026-12-28, 76 s, fell into the
+  # unlimited weekly trim. Every night, not weekly: up to 500 GB a day are
+  # freed here, and until a trim the SSD still counts them as in use.
+  services.zfs.trim.interval = "daily";
+  systemd.services.zpool-trim.serviceConfig.ExecStart = lib.mkForce (
+    pkgs.writeShellScript "zpool-trim" ''
+      # One still running (by hand, or resumed at boot) is no failure.
+      case "$(zpool status -t zroot)" in
+        *"% trimmed, started"*) echo "zroot is being trimmed already"; exit 0 ;;
+      esac
+      exec zpool trim -r 100M zroot
+    ''
+  );
 
   # Space homes are agent workspaces (clones, omp worktrees): scratch,
   # one dataset each, no snapshots, no backup (docs/storage-layout.md).
