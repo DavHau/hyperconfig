@@ -166,6 +166,11 @@ pkgs.runCommand "auto-deploy-wait-test"
     : > plan
     echo "ok: no live switch that stops ssh or the mesh, or without a plan"
 
+    # this container goes down already: nothing is begun, and it says so
+    printf '%s\n' '#!${pkgs.runtimeShell}' '[ -e $work/stopping ] && echo stopping || echo running' > bin/systemctl; chmod +x bin/systemctl
+    touch stopping; begin; apply; rc=$?; rm stopping
+    [ $rc = 75 ] && grep -q "^INTERRUPTED" status && ! grep -qx build calls || { cat out; fail "a deploy begins while its container stops: rc=$rc"; }
+
     # what takes this container down waits for the other deploy runs,
     # without the deploy lock
     apply_reboot() { AUTO_DEPLOY_STATUS=$PWD/status DEPLOY_TELL=1 bash ad.sh apply som reboot "$@" >> out 2>&1; }

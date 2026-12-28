@@ -80,10 +80,31 @@ run_enter() {
   fi
   som_stays
 }
+# going_down: this container (or machine) is being stopped.
+going_down() {
+  local s i
+  # (no systemd here, as in a test: nothing that could stop)
+  command -v systemctl >/dev/null || return 1
+  # no answer: asked again; none at all: its bus is gone, so it is stopping
+  for i in 1 2 3; do
+    s=$(timeout 10 systemctl is-system-running 2>/dev/null)
+    case $s in '' | unknown | offline) ;; *) break ;; esac
+    sleep 2
+  done
+  case $s in stopping | '' | unknown | offline) return 0 ;; esac
+  return 1
+}
 # som_stays: waits while a reboot or switch of som is scheduled or under way
 # (15 min at most), which would end this container and the run with it. The
 # run that scheduled it has ended by then, and its lock with it.
 som_stays() {
+  # this container is on its way down: nothing begun now comes to an end
+  # (2026-12-28 19:32: two runs began between som's reboot and their own
+  # end, and one called its cut-off build a failed one)
+  if going_down; then
+    deploy_tell "INTERRUPTED $(date +%T): infra-space is being stopped (or its systemd does not answer); nothing was begun, run it again"
+    exit 75
+  fi
   local end=$((SECONDS + ${DEPLOY_SOM_WAIT:-900})) told='' rc
   while [ "$SECONDS" -lt "$end" ]; do
     T=20 r som <<<'# goes-down

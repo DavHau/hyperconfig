@@ -602,6 +602,8 @@ collect_one() {
   runtime=$(echo "$vout" | sed -n 's/^hermes-runtime=//p' | tail -n 1)
   [ "$rc" != 8 ] || runtime=STALE
   failed=$(echo "$vout" | sed -n 's/^new-failed=//p' | tail -n 1)
+  # (deploy-run.sh takes it out when it reuses the directory for a new run)
+  st=$(sed -n 's/^status=//p' "$f")
   if [ -n "$st" ] && [ -d "$(dirname "$st")" ]; then
     case $rc in
       4) echo "$m UNREACHABLE-AFTER-SWITCH exit=4 $(date +%T) (collected after the detached $action)" ;;
