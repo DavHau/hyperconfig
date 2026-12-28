@@ -198,6 +198,19 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         # aiohttp's, calls and strangers, and room for the daemon's own under the unit's limit
         self.assertLessEqual(3 * (few.LINES + 1), 200 - 50)
 
+    def test_the_daemon_logs_that_way(self):
+        def serve(_):
+            raise RuntimeError("line\nforged")
+
+        root = logging.getLogger()
+        with unittest.mock.patch.object(root, "handlers", []), unittest.mock.patch.object(linkd, "serve", serve), \
+                unittest.mock.patch.object(sys, "argv", ["linkd", "--state", "/x", "--host", "x", "--phone-socket", "/p", "--control-socket", "/c"]):
+            with self.assertRaises(RuntimeError):
+                linkd.main()
+            (handler,) = root.handlers
+        self.assertIsInstance(handler.formatter, linkd.OneLine)
+        self.assertIsInstance(handler.filters[0], linkd.Few)
+
     def test_every_log_record_is_one_short_line(self):
         try:
             raise LookupError("x\n" * 9000)
@@ -234,6 +247,7 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
 
         async def assistant(request):
             seen.append(request.headers["X-Device"])
+            self.assertNotIn("Authorization", request.headers, "the TV's token")
             ws = aiohttp.web.WebSocketResponse()
             await ws.prepare(request)
             async for msg in ws:
@@ -331,6 +345,43 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(e.exception.status, 503)
         self.assertEqual((await self.ctl("revoke", key))[0], 0)
         self.assertIn((await ws.receive()).type, (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR))
+
+    async def test_no_voice_and_no_pointer_here(self):
+        """An instance without them says 404, which the app takes for: there is none."""
+        with tempfile.TemporaryDirectory() as t:
+            server = linkd.Server(Path(t), "watch.example")
+            server.devices = {linkd.fingerprint(self.cert): {"name": "x"}}
+            for name in ("voice", "pointer"):
+                request = unittest.mock.Mock(headers=self.headers(), path=f"/v1/{name}")
+                with self.assertRaises(aiohttp.web.HTTPNotFound):
+                    await server.phone_pass_on(request)
+
+    async def test_text_of_the_phone_is_harmless_in_a_terminal(self):
+        await self.approve()
+        ws = await self.phone()
+        asking = asyncio.create_task(self.ctl("connect"))
+        async with asyncio.timeout(HANGS):
+            call = await ws.receive_json()
+        for event in ({"type": "progress", "text": "a\x1b]0;x\x07b\x9bc"}, {"type": "result", "ok": False, "error": "d\x1b[2Je\rf \u202eg ü"}):
+            await ws.send_json({"id": call["id"], **event})
+        code, _, err = await asking
+        self.assertEqual((code, err), (1, "a\\x1b]0;x\\x07b\\x9bc\nconnect: d\\x1b[2Je\\rf \\u202eg ü\n"))
+
+    async def test_json_is_harmless_in_a_terminal_and_unchanged(self):
+        await self.approve()
+        ws = await self.phone()
+        result = {"a": "\x1b[2J\x9b\x9d\x7f\u202e\U000e0001\n", "b": "ü ไทย 😀"}
+        asking = asyncio.create_task(self.ctl("connect"))
+        async with asyncio.timeout(HANGS):
+            call = await ws.receive_json()
+        shown = []
+        loads = json.loads
+        with unittest.mock.patch.object(json, "loads", lambda x, **k: shown.append(x) or loads(x, **k)):
+            await ws.send_json({"id": call["id"], "type": "result", "ok": True, "result": result})
+            self.assertEqual((await asking)[1], result)
+        text = next(x.decode() for x in shown if isinstance(x, bytes) and x.startswith(b"{\n"))
+        self.assertTrue(all(c.isprintable() or c == "\n" for c in text), ascii(text))
+        self.assertIn("ü ไทย 😀", text)
 
     async def test_a_dead_way_to_the_tv_ends_the_pointer(self):
         """The far end keeps its socket open but answers nothing, not even a ping."""
@@ -495,57 +546,58 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_app_of_another_host(self):
         """update-app with another person's app: refused here, the phone never hears of it."""
-        await self.approve()
-        ws = await self.phone()
-        file = Path(self.tmp.name) / "x.apk"
+        async with asyncio.timeout(HANGS):
+            await self.approve()
+            ws = await self.phone()
+            file = Path(self.tmp.name) / "x.apk"
 
-        def app(*stamps):
-            with zipfile.ZipFile(file, "w") as z, warnings.catch_warnings(action="ignore"):
-                z.writestr("classes.dex", "x")
-                for s in stamps:
-                    z.writestr("assets/pebble-link.json", s)
+            def app(*stamps):
+                with zipfile.ZipFile(file, "w") as z, warnings.catch_warnings(action="ignore"):
+                    z.writestr("classes.dex", "x")
+                    for s in stamps:
+                        z.writestr("assets/pebble-link.json", s)
 
-        own, other = (json.dumps({"host": h, "port": 443}) for h in ("watch.example", "watch-roman.example"))
-        for stamps, reason in (((other,), "belongs to 'watch-roman.example'"), ((own, other), "not exactly one"), ((), "not exactly one"),
-                               (("[]",), "not an app"), (("{}",), "not an app"), (("no json",), "not an app")):
-            app(*stamps)
-            code, _, err = await self.ctl("update-app", str(file))
-            self.assertEqual(code, 1, stamps)
-            self.assertIn(reason, err)
-        # Files that break the reader: no zip, a comment, a corrupt stream, a directory of 2 MB
-        broken = [b"no zip", b"x" * 100]
-        app(own)
-        broken.append(file.read_bytes()[:-2] + b"\1\0x")
-        with zipfile.ZipFile(file, "w", zipfile.ZIP_DEFLATED) as z:
-            z.writestr("assets/pebble-link.json", own * 50)
-        data = bytearray(file.read_bytes())
-        data[30 + len("assets/pebble-link.json")] = 0xFF
-        broken.append(bytes(data))
-        with zipfile.ZipFile(file, "w") as z:
-            z.writestr("assets/pebble-link.json", own)
-            for i in range(20000):
-                z.writestr(f"{i:060}", "")
-        broken.append(file.read_bytes())
-        reasons = []
-        for data in broken:
-            file.write_bytes(data)
-            code, _, err = await self.ctl("update-app", str(file))
-            self.assertEqual(code, 1)
-            self.assertIn("app.update: not an app of this link: ", err)
-            reasons.append(err)
-        self.assertIn("no plain zip", reasons[2])
-        self.assertIn("too many files", reasons[4])
-        # The next call is the first the phone sees: its own app
-        app(own)
-        asking = asyncio.create_task(self.ctl("update-app", str(file)))
-        call = await ws.receive_json()
-        while call["type"] != "call":
+            own, other = (json.dumps({"host": h, "port": 443}) for h in ("watch.example", "watch-roman.example"))
+            for stamps, reason in (((other,), "belongs to 'watch-roman.example'"), ((own, other), "not exactly one"), ((), "not exactly one"),
+                                   (("[]",), "not an app"), (("{}",), "not an app"), (("no json",), "not an app")):
+                app(*stamps)
+                code, _, err = await self.ctl("update-app", str(file))
+                self.assertEqual(code, 1, stamps)
+                self.assertIn(reason, err)
+            # Files that break the reader: no zip, a comment, a corrupt stream, a directory of 2 MB
+            broken = [b"no zip", b"x" * 100]
+            app(own)
+            broken.append(file.read_bytes()[:-2] + b"\1\0x")
+            with zipfile.ZipFile(file, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr("assets/pebble-link.json", own * 50)
+            data = bytearray(file.read_bytes())
+            data[30 + len("assets/pebble-link.json")] = 0xFF
+            broken.append(bytes(data))
+            with zipfile.ZipFile(file, "w") as z:
+                z.writestr("assets/pebble-link.json", own)
+                for i in range(20000):
+                    z.writestr(f"{i:060}", "")
+            broken.append(file.read_bytes())
+            reasons = []
+            for data in broken:
+                file.write_bytes(data)
+                code, _, err = await self.ctl("update-app", str(file))
+                self.assertEqual(code, 1)
+                self.assertIn("app.update: not an app of this link: ", err)
+                reasons.append(err)
+            self.assertIn("no plain zip", reasons[2])
+            self.assertIn("too many files", reasons[4])
+            # The next call is the first the phone sees: its own app
+            app(own)
+            asking = asyncio.create_task(self.ctl("update-app", str(file)))
             call = await ws.receive_json()
-        self.assertEqual(call["cmd"], "app.update")
-        async with self.http.get("http://x/v1/blob/" + call["args"]["blob"]["id"], headers=self.headers()) as r:
-            self.assertEqual(await r.read(), file.read_bytes())
-        await ws.send_json({"type": "result", "id": call["id"], "ok": True, "result": {"outcome": "installed"}})
-        self.assertEqual((await asking)[0], 0)
+            while call["type"] != "call":
+                call = await ws.receive_json()
+            self.assertEqual(call["cmd"], "app.update")
+            async with self.http.get("http://x/v1/blob/" + call["args"]["blob"]["id"], headers=self.headers()) as r:
+                self.assertEqual(await r.read(), file.read_bytes())
+            await ws.send_json({"type": "result", "id": call["id"], "ok": True, "result": {"outcome": "installed"}})
+            self.assertEqual((await asking)[0], 0)
 
     async def test_a_client_that_means_harm(self):
         """The control socket of a space: no bomb, no pile of files, nothing of its own in the journal."""

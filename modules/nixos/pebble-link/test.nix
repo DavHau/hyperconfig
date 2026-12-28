@@ -193,6 +193,12 @@ pkgs.testers.runNixOSTest {
           uid = 1239;
           inherit (stamp) host;
           release.signer = lib.fileContents ./release/test-key.sha256;
+          # What roman must not get
+          voiceSocket = "/run/test-voice.sock";
+          pointer.socket = "/run/test-pointer.sock";
+          pointer.token = "/run/test-secrets/pointer";
+          adb.key = "/run/test-secrets/adbkey";
+          adb.networks = [ "192.0.2.0/24" ];
           # Without its token file the daemon starts all the same.
           presets.home = {
             url = "https://home.test";
@@ -232,6 +238,8 @@ pkgs.testers.runNixOSTest {
           "C /run/test-secrets/keystore.p12 0400 root root - ${./release/test-key.p12}"
           "f /run/test-secrets/password 0400 root root - ${password}"
           "f /run/test-secrets/his 0400 root root - his.to.ken"
+          "f /run/test-secrets/pointer 0400 root root - pointer.to.ken"
+          "f /run/test-secrets/adbkey 0400 root root - none"
         ];
         services.nginx = {
           enable = true;
@@ -265,7 +273,11 @@ pkgs.testers.runNixOSTest {
           systemd.services.pebble-link.serviceConfig.ExecStart = lib.mkForce (
             pkgs.writeShellScript "slow-linkd" ''
               ${pkgs.coreutils}/bin/sleep 10
-              exec ${config.systemd.services.pebble-link.serviceConfig.ExecStart}
+              exec ${
+                # %d is systemd's
+                lib.replaceStrings [ "%d" ] [ "$CREDENTIALS_DIRECTORY" ]
+                  config.systemd.services.pebble-link.serviceConfig.ExecStart
+              }
             ''
           );
         };
@@ -315,11 +327,11 @@ pkgs.testers.runNixOSTest {
     def control(who, path, *more):
         return json.loads(som.succeed(f"curl -sf --unix-socket {CTL[who]} {' '.join(more)} http://x{path}"))
 
-    def knock(who):
-        """The phone at that person's address: 403, or what an approved key gets for a file that is not there."""
+    def knock(who, what=f"blob/{'0' * 32}"):
+        """The phone at that person's address: 403, or what an approved key gets for something that is not there."""
         return som.succeed(
             f"curl -sk -o /dev/null -w '%{{http_code}}' --resolve {HOST[who]}:443:127.0.0.1"
-            f" --cert ${phone}/cert.pem --key ${phone}/key.pem https://{HOST[who]}/v1/blob/{'0' * 32}"
+            f" --cert ${phone}/cert.pem --key ${phone}/key.pem https://{HOST[who]}/v1/{what}"
         ).strip()
 
     with subtest("two people: a phone of one is a stranger to the other"):
@@ -331,6 +343,20 @@ pkgs.testers.runNixOSTest {
         assert (knock("dave"), knock("roman")) == ("403", "404")
         assert list(control("roman", "/devices")["approved"]) == [key]
         assert control("dave", "/devices")["approved"] == {}
+
+    with subtest("two people: voice, TV pointer and adb of one are not there for the other"):
+        def handed(id):
+            return som.succeed(f"systemctl cat {id}.service")
+        marks = ("--voice-socket", "--pointer-", "pointer-token", "--adb-socket")
+        assert all(m in handed("pebble-link") for m in marks), handed("pebble-link")
+        assert not any(m in handed("pebble-link-roman") for m in marks), handed("pebble-link-roman")
+        assert som.succeed("ls /run/credentials/pebble-link-roman.service").split() == ["preset-his"]
+        som.succeed("systemctl cat pebble-link-adb.socket", "command -v pebble-link-adb-pair")
+        som.fail("systemctl cat pebble-link-roman-adb.socket")
+        som.fail("command -v pebble-link-roman-adb-pair")
+        # his approved phone asks for them
+        for name in ("voice", "pointer"):
+            assert knock("roman", name) == "404", name
 
     with subtest("two people: each server shows its own certificate"):
         for who, cert in (("dave", "${tls}/cert.pem"), ("roman", "${tlsRoman}/cert.pem")):

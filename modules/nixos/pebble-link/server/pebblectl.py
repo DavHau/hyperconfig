@@ -38,6 +38,17 @@ class Connection(http.client.HTTPConnection):
         self.sock.connect(SOCKET)
 
 
+def plain(text):
+    """What the phone and the daemon say may come from another person's space: no control characters for this terminal."""
+    return "".join(c if c.isprintable() or c in "\n\t" else ascii(c)[1:-1] for c in str(text))
+
+
+def plain_json(value):
+    """Readable, and still the same JSON: what `plain` would change stands as \\uXXXX."""
+    text = json.dumps(value, indent=2, ensure_ascii=False)
+    return "".join(c if c.isprintable() or c == "\n" else json.dumps(c)[1:-1] for c in text)
+
+
 def request(method, path, body=None):
     c = Connection()
     try:
@@ -46,7 +57,7 @@ def request(method, path, body=None):
     except OSError as e:
         sys.exit(f"pebble-link is not reachable at {SOCKET}: {e}")
     if r.status != 200:
-        sys.exit(f"{path}: {r.read().decode()}")
+        sys.exit(plain(f"{path}: {r.read().decode(errors='replace')}"))
     return r
 
 
@@ -61,11 +72,11 @@ def call(cmd, timeout=120, wait=0, answer=None, **args):
     for line in r:
         event = json.loads(line)
         if event["type"] == "progress":
-            print(event["text"], file=sys.stderr, flush=True)
+            say(event["text"])
         elif event["ok"]:
             return event["result"]
         else:
-            sys.exit(f"{cmd}: {event['error']}")
+            sys.exit(plain(f"{cmd}: {event['error']}"))
     sys.exit(f"{cmd}: the server closed the connection")
 
 
@@ -118,7 +129,7 @@ def find(name):
 
 
 def say(text):
-    print(text, file=sys.stderr, flush=True)
+    print(plain(text), file=sys.stderr, flush=True)
 
 
 @contextlib.contextmanager
@@ -214,7 +225,7 @@ def remote_input(what, payload, ms):
     """Injected input (PebbleOS 4.48, endpoint 0xf00d): what was sent, the watch's answer and the app that runs now."""
     with lock(what, 10) as other:
         if other:
-            sys.exit(f"{what}: {other}")
+            sys.exit(plain(f"{what}: {other}"))
         # Waiting out the whole sequence: a second one meanwhile would be refused.
         sent = declared.frame(0xF00D, payload)
         replies = call("protocol", timeout=120, send=[sent.hex()], seconds=ms // 1000 + 1)["replies"]
@@ -222,7 +233,7 @@ def remote_input(what, payload, ms):
         ack = next((r[len(head):] for r in replies if r.startswith(head)), None)
         if ack is not None and ack != "00":
             reasons = {"01": "the watch is busy with other injected input", "02": "refused as invalid (touch switched off?)"}
-            sys.exit(f"{what}: {reasons.get(ack, f'answer {ack}')}")
+            sys.exit(plain(f"{what}: {reasons.get(ack, f'answer {ack}')}"))
         status = call("status", wait=RETURN_SECONDS)
         running = next((w.get("runningApp") for w in status["watches"] if w["state"] == "connected"), None)
         out = {"sent": what, "confirmed": ack == "00", "runningApp": running}
@@ -259,7 +270,7 @@ def signed_app(commit, out):
                         say(event["text"])
                         continue
                     if not event.pop("ok"):
-                        sys.exit(f"not released: {event['error']}")
+                        sys.exit(plain(f"not released: {event['error']}"))
                     data = f.read(event["size"])
                     if hashlib.sha256(data).hexdigest() != event["sha256"]:
                         sys.exit("the signed app did not arrive whole; ask again")
@@ -279,7 +290,7 @@ def release_app(a):
         code = result["versionCode"]
         before = call("status", wait=180)["phone"]["versionCode"]
         if before > code:
-            sys.exit(f"the phone already has versionCode {before}, newer than {code}")
+            sys.exit(plain(f"the phone already has versionCode {before}, newer than {code}"))
         if before < code:
             say(f"updating the phone from versionCode {before} to {code}")
             call("app.update", timeout=600, wait=180, blob=upload(f.name))
@@ -293,7 +304,7 @@ def release_app(a):
             break
         time.sleep(1)
     if now != code:
-        sys.exit(f"the phone still runs versionCode {now}, not {code}")
+        sys.exit(plain(f"the phone still runs versionCode {now}, not {code}"))
     if not connected:
         a.code = 1
         say("the phone app is updated, but the watch is not connected")
@@ -530,9 +541,8 @@ def main():
     try:
         result = a.run(a)
     except declared.Wrong as e:
-        sys.exit(f"{a.command}: {e}")
-    json.dump(result, sys.stdout, indent=2, ensure_ascii=False)
-    print()
+        sys.exit(plain(f"{a.command}: {e}"))
+    print(plain_json(result))
     sys.exit(a.code)
 
 
