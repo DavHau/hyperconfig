@@ -271,22 +271,28 @@ it never presses OK and never removes an entry.
   title and focuses a stream of an allowed add-on, then stops. Whether the
   film plays is not tested: playing writes into "Continue watching", also on
   the sync server, and removing that entry deletes the title's progress.
-  Keep Nuvio's auto-play, "reuse last link" and "reuse binge group" off (the
-  default): with one of them a film can start by itself and run up to 15 s
-  before the test closes it.
+  Before it, look in Nuvio's settings that automatic stream selection is
+  "manual" and "reuse last link" and "reuse binge group" are off (the
+  default): with one of them on a film can start by itself and change its
+  resume point. The last two show only in Advanced mode (Essential hides
+  them, their values stay in force), "reuse binge group" only while "prefer
+  binge group" is on. The test cannot read them (private files; on the settings
+  page only after an OK), so it refuses without `--autoplay-off`.
 - **Video (SmartTube):** really plays one fixed, free video with the intent
   flag `INCOGNITO_INTENT` and compares YouTube's history before and after.
   SmartTube may keep that video's position on the TV. After a SmartTube
   update check the flag, then add the version to `INCOGNITO_KNOWN`.
 
-It needs a sleeping TV, silences it before an app opens and puts volume, mute
-and sleep back, also after a kill or a lost connection (`ExecStopPost`). When
-somebody uses the TV meanwhile it notices at its next own command, then sends
-nothing more, so the TV may still be muted at volume 0. Voice commands get "busy" while
-it runs. As root on cm-pi, with `live_test.py`, `tv_control.py` and
-`tv_play.py` in a directory `hass` can read:
+It needs a sleeping TV that was switched off on its home screen, with a volume
+of at most 30, silences it before an app opens and puts volume, mute and sleep back, also after a kill or a lost
+connection (`ExecStopPost`). `"restored": "yes"` comes only after the TV stayed
+that way for 8 s, 30 s after a lost connection. When somebody uses the TV
+meanwhile the test notices at its next own command, then sends nothing more,
+so the TV may be on and muted at volume 0. Voice commands get "busy" while it
+runs. As root on cm-pi, with `live_test.py`, `tv_control.py` and `tv_play.py`
+in a directory `hass` can read:
 
-    <python> live_test.py <tv-remote.json> start film "<title>"
+    <python> live_test.py <tv-remote.json> start film --autoplay-off "<title>"
     <python> live_test.py <tv-remote.json> start video
 
 `<python>` and `<tv-remote.json>` stand in `systemctl cat

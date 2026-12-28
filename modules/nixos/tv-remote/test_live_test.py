@@ -43,6 +43,8 @@ class FakeTV:
         self.lose, self.boot, self.lag, self.connects = [], 0.0, 0, 0
         self.late, self.under_way, self.anr = [], [], ""  # lost, and carried out `delay` later
         self.delay, self.deaf, self.loud = 0.5, False, False
+        self.step = 1
+        self.read_time, self.key_time, self.slow = 0.05, 0.05, 0  # slow: seconds `dumpsys input` takes longer
         self.hooks = []  # (substring, action): runs after a command
 
     # -- what a person does
@@ -79,7 +81,7 @@ class FakeTV:
         elif key in ("VOLUME_UP", "VOLUME_DOWN"):
             self.is_muted = False
             if not self.stuck:
-                self.vol = max(0, self.vol + (1 if key == "VOLUME_UP" else -1))
+                self.vol = max(0, self.vol + (self.step if key == "VOLUME_UP" else -self.step))
         elif key == "DPAD_DOWN":
             self.at += 1
         elif key == "DPAD_UP":
@@ -105,7 +107,7 @@ class FakeTV:
     def sh(self, cmd, timeout=10):
         self.deliver()
         self.cmds.append(cmd)
-        self.clock.now += 0.05
+        self.clock.now += self.key_time if "keyevent" in cmd else self.read_time
         for sub in [x for x in self.late if x in cmd]:
             self.late.remove(sub)
             self.under_way.append((self.clock.now + self.delay, cmd))
@@ -127,9 +129,13 @@ class FakeTV:
     def answer(self, cmd):
         if cmd == l.LOOK:
             top = "" if self.asleep else f"  topResumedActivity=ActivityRecord{{1 u0 {self.front}/.Main t1}}\n"
+            up = self.clock.now - self.boot
+            self.clock.now += self.slow() if callable(self.slow) else self.slow
             ev = "".join(f"    {k}, age={round((self.clock.now - at) * 1000)}ms\n" for k, at in self.events)
-            return (f"mWakefulness={'Asleep' if self.asleep else 'Awake'}\n{top}up={self.clock.now - self.boot:.2f}\n"
-                    f"  RecentQueue: length={len(self.events)}\n{ev}  PendingEvent: <none>\n{self.anr}")
+            return (f"mWakefulness={'Asleep' if self.asleep else 'Awake'}\n{top}up={up:.2f}\n"
+                    f"  RecentQueue: length={len(self.events)}\n{ev}  PendingEvent: <none>\n{self.anr}upto={self.clock.now - self.boot:.2f}")
+        if "mFocusedApp" in cmd:
+            return f"  mFocusedApp=ActivityRecord{{1 u0 {self.front}/.Main t1}}"
         if cmd.startswith("dumpsys audio | grep -A") and self.deaf:
             return ""
         if cmd.startswith("dumpsys audio | grep -A"):
@@ -323,11 +329,21 @@ def test_something_paused_is_left_alone(clock, cfg, app):
     assert "paused" in go(tv, cfg)["error"] and tv.sent() == []
 
 
-def test_a_tv_that_wakes_up_in_an_app_goes_back_to_sleep(clock, cfg):
+@pytest.mark.parametrize("what", ["film", "video"])
+@pytest.mark.parametrize("app", ["com.netflix.ninja", t.NUVIO, t.SMARTTUBE])
+def test_a_tv_switched_off_in_an_app_is_not_touched(clock, cfg, app, what):
     tv = FakeTV(clock)
-    tv.front = "com.netflix.ninja"
+    tv.front = app
+    r = go(tv, cfg, what)
+    assert "home screen" in r["error"] and "restored" not in r and tv.sent() == [] and tv.asleep and tv.front == app
+
+
+def test_a_tv_that_does_not_wake_up_is_said(clock, cfg):
+    tv = FakeTV(clock)
+    old = tv.key
+    tv.key = lambda key: (old(key), setattr(tv, "asleep", True))
     r = go(tv, cfg)
-    assert "home screen" in r["error"] and tv.sent() == ["input keyevent KEYCODE_WAKEUP", "input keyevent KEYCODE_SLEEP"]
+    assert "does not wake up" in r["error"] and not any("VOLUME" in c for c in tv.cmds) and r["restored"] == "yes"
 
 
 @pytest.mark.parametrize("vol,muted", [(4, True), (0, False), (23, False), (23, True)])
@@ -393,7 +409,7 @@ def test_nuvio_starting_a_film_by_itself_is_stopped_at_once(clock, cfg):
     tv = FakeTV(clock)
     tv.autoplay = True
     r = go(tv, cfg)
-    assert "auto-play" in r["error"] and tv.players == {} and as_before(tv)
+    assert "by itself" in r["error"] and tv.players == {} and as_before(tv)
     start = next(i for i, c in enumerate(tv.cmds) if "am start" in c)
     assert not any("uiautomator" in c for c in tv.cmds[start:])  # not even one more screen read
 
@@ -438,7 +454,7 @@ def test_a_restart_alone_is_noticed(clock, cfg):
     tv = FakeTV(clock)
     tv.events, tv.boot = [], clock.now - 5
     hands = l.Hands(tv.connect, l.State(cfg["lock"] + ".live-test"))
-    hands.state.data = {"up": 500.0, "events": [], "awake": False, "fronts": []}
+    hands.state.data = {"up": [500.0, 500.0], "events": [], "awake": False, "fronts": []}
     with pytest.raises(l.Takeover, match="restarted"):
         hands.check()
 
@@ -625,7 +641,7 @@ def restore(h):
 l.restore = restore
 tv.hooks.append(("am start", lambda: {act}))
 l.tv_control.TV = lambda cfg: tv.connect()
-sys.exit(l.main(["x", {cfg!r}, "film", "Long Voyage"]))
+sys.exit(l.main(["x", {cfg!r}, "film", "--autoplay-off", "Long Voyage"]))
 '''
 
 
@@ -674,11 +690,11 @@ def command(monkeypatch, tmp_path, cfg, tv, *args, unit="1"):
 
 def test_main(clock, cfg, monkeypatch, tmp_path, capsys):
     tv = FakeTV(clock)
-    assert command(monkeypatch, tmp_path, cfg, tv, "film", "Long Voyage") == 0
+    assert command(monkeypatch, tmp_path, cfg, tv, "film", "--autoplay-off", "Long Voyage") == 0
     assert json.loads(capsys.readouterr().out)["restored"] == "yes" and as_before(tv)
     assert signal.getitimer(signal.ITIMER_REAL)[0] > 0 or signal.getsignal(signal.SIGALRM) == signal.SIG_IGN
     tv.streams = []
-    assert command(monkeypatch, tmp_path, cfg, tv, "film", "Long Voyage") == 1
+    assert command(monkeypatch, tmp_path, cfg, tv, "film", "--autoplay-off", "Long Voyage") == 1
 
 
 def test_main_has_a_time_limit(clock, cfg, monkeypatch, tmp_path):
@@ -690,7 +706,7 @@ def test_main_has_a_time_limit(clock, cfg, monkeypatch, tmp_path):
 
 def test_main_runs_only_as_a_unit(clock, cfg, monkeypatch, tmp_path, capsys):
     tv = FakeTV(clock)
-    assert command(monkeypatch, tmp_path, cfg, tv, "film", "Long Voyage", unit="") == 1
+    assert command(monkeypatch, tmp_path, cfg, tv, "film", "--autoplay-off", "Long Voyage", unit="") == 1
     assert "start" in capsys.readouterr().out and tv.cmds == []
 
 
@@ -698,7 +714,7 @@ def test_main_does_not_wait_long_for_the_lock(clock, cfg, monkeypatch, tmp_path,
     tv, begin = FakeTV(clock), clock.now
     with open(cfg["lock"], "a") as held:
         l.fcntl.flock(held, l.fcntl.LOCK_EX)
-        assert command(monkeypatch, tmp_path, cfg, tv, "film", "Long Voyage") == 1
+        assert command(monkeypatch, tmp_path, cfg, tv, "film", "--autoplay-off", "Long Voyage") == 1
     assert "busy" in capsys.readouterr().out and tv.cmds == [] and clock.now - begin <= l.LOCK_WAIT + 1
 
 
@@ -735,7 +751,7 @@ def test_an_own_key_that_lands_late_is_not_somebody_else(clock, cfg, key):
     assert tv.late == [] and r["restored"] == "yes" and as_before(tv) and not left(cfg)
 
 
-@pytest.mark.parametrize("delay", [0.3, 2, 4.5])
+@pytest.mark.parametrize("delay", [0.3, 4.5, 8, 25])
 @pytest.mark.parametrize("what,cmd", [("film", "nuvio://auth"), ("video", "watch?v="), ("video", "zylon")])
 def test_an_app_that_starts_late_is_closed_before_the_sound_is_back(clock, cfg, what, cmd, delay):
     tv = FakeTV(clock)
@@ -754,21 +770,24 @@ def test_an_app_that_comes_up_during_the_restore_is_closed_again(clock, cfg, bef
         tv.front, tv.players[t.SMARTTUBE] = t.SMARTTUBE, "PLAYING(3)"
     tv.hooks.append(("KEYCODE_HOME", lambda: tv.hooks.append((before, up))))
     r = go(tv, cfg, "video", None)
-    assert r["restored"] == "yes" and tv.players == {} and (tv.vol, tv.is_muted, tv.asleep, tv.front) == (4, False, True, HOMEPKG)
-    # it may be heard for a moment: it came up after the last look at the player
+    assert "may have been heard" in r["restored"] and not l.good(r)
+    assert tv.players == {} and (tv.vol, tv.is_muted, tv.asleep, tv.front) == (4, False, True, HOMEPKG)
+    assert "SLEEP" in tv.sent()[-1]  # closed before the TV is switched off, not after
 
 
 def test_an_app_without_a_player_that_comes_up_during_the_restore_is_closed(clock, cfg):
     tv = FakeTV(clock)
     tv.hooks.append(("KEYCODE_HOME", lambda: tv.hooks.append(("KEYCODE_VOLUME_UP", lambda: setattr(tv, "front", t.NUVIO)))))
-    assert go(tv, cfg)["restored"] == "yes" and as_before(tv)
+    r = go(tv, cfg)
+    assert "came up again" in r["restored"] and not l.good(r) and as_before(tv)
+    assert "SLEEP" in tv.sent()[-1]  # closed before the TV is switched off, not after
 
 
 def test_a_player_behind_another_screen_is_closed_too(clock, cfg):
     tv = FakeTV(clock)
     tv.hooks.append(("KEYCODE_HOME", lambda: tv.hooks.append(
         ("KEYCODE_VOLUME_UP", lambda: tv.players.update({t.SMARTTUBE: "PLAYING(3)"})))))
-    assert go(tv, cfg, "video", None)["restored"] == "yes" and tv.players == {} and tv.asleep
+    assert "came up again" in go(tv, cfg, "video", None)["restored"] and tv.players == {} and tv.asleep
 
 
 def test_somebody_right_after_the_wake_is_noticed_before_anything_else(clock, cfg):
@@ -817,8 +836,10 @@ def test_new_inputs_with_little_left_of_the_old_list():
     assert l.new_inputs(pair, [["KeyEvent", 2900]] * 2 + focus, 3) is None
     assert l.new_inputs([["FocusEvent", 100]], [["FocusEvent", 2500 - i] for i in range(10)], 3) is None
     assert l.new_inputs([["FocusEvent", 900]] + pair, [["FocusEvent", 3500]] + [["KeyEvent", 3100]] * 2, 3) is None  # other gaps
-    # with a gap to compare a slow answer of the TV is no person
-    assert l.new_inputs([["FocusEvent", 900]] + pair, [["FocusEvent", 4200]] + [["KeyEvent", 3400]] * 2, 3) == 0
+    # how long the reading took counts, not a guess
+    slow = [["FocusEvent", 4200]] + [["KeyEvent", 3400]] * 2
+    assert l.new_inputs([["FocusEvent", 900]] + pair, slow, 3, 3.4) == 0
+    assert l.new_inputs([["FocusEvent", 900]] + pair, slow, 3, 3.1) is None
 
 
 def test_a_persons_key_is_not_taken_for_a_lost_sleep(clock, cfg):
@@ -896,7 +917,7 @@ def test_the_old_list_after_an_anr_is_not_read(clock, cfg):
 def test_a_read_followed_by_something_else_is_refused(clock, cfg, cmd):
     tv = FakeTV(clock)
     hands = l.Hands(tv.connect, l.State(cfg["lock"] + ".live-test"))
-    hands.state.data = {"app": t.NUVIO, "up": 0.0, "events": [], "awake": False, "fronts": []}
+    hands.state.data = {"app": t.NUVIO, "up": [0.0, 0.0], "events": [], "awake": False, "fronts": []}
     with pytest.raises(l.Refused):
         hands.sh(cmd)
     assert tv.cmds == []
@@ -913,7 +934,7 @@ def test_a_film_that_starts_during_a_screen_read_is_closed_next(clock, cfg):
     tv, at = FakeTV(clock), []
     tv.hooks.append(("uiautomator", lambda: (tv.players.update({t.NUVIO: "PLAYING(3)"}), at.append(len(tv.cmds)))))
     r = go(tv, cfg)
-    assert "auto-play" in r["error"] and tv.sent(at[0])[0] == f"am force-stop {t.NUVIO}" and as_before(tv)
+    assert "by itself" in r["error"] and tv.sent(at[0])[0] == f"am force-stop {t.NUVIO}" and as_before(tv)
 
 
 def test_the_test_video_in_the_history_plays_nothing(clock, cfg):
@@ -933,4 +954,374 @@ def test_restore_waits_longer_for_the_lock(clock, cfg, monkeypatch, tmp_path):
     with open(cfg["lock"], "a") as held:
         l.fcntl.flock(held, l.fcntl.LOCK_EX)
         assert command(monkeypatch, tmp_path, cfg, tv, "restore", unit="") == 1
-    assert 85 < clock.now - begin < 95 and "TimeoutStopSec=300" in l.unit("cfg.json", [])
+    assert 85 < clock.now - begin < 95 and "TimeoutStopSec=600" in l.unit("cfg.json", [])
+
+
+# ------------------------------------------------ late commands, end state
+@pytest.mark.parametrize("delay", [7, 25])
+@pytest.mark.parametrize("key", ["WAKEUP", "VOLUME_DOWN", "VOLUME_MUTE", "HOME", "VOLUME_UP", "SLEEP", "--set 0"])
+def test_a_very_late_command_is_waited_for(clock, cfg, key, delay):
+    tv = FakeTV(clock)
+    if key == "--set 0":
+        old = tv.answer
+        tv.answer = lambda cmd: (setattr(tv, "vol", int(cmd.split()[-1])), "")[1] if "--set" in cmd else old(cmd)
+    tv.late, tv.delay = [key if key == "--set 0" else "KEYCODE_" + key], delay
+    r = go(tv, cfg)
+    clock.now += 60
+    tv.deliver()
+    assert tv.late == [] and r["restored"] == "yes" and as_before(tv) and not left(cfg)
+
+
+def after_sleep(tv, clock, seconds, act):
+    """`act` that many seconds after the test's SLEEP."""
+    def begin():
+        at = clock.now + seconds
+
+        def tick():
+            if clock.now >= at:
+                clock.hook = None
+                act()
+        clock.hook = tick
+    tv.hooks.append(("KEYCODE_SLEEP", begin))
+
+
+def test_a_tv_that_comes_on_after_the_end_is_no_yes(clock, cfg):
+    for act in (lambda tv: tv.key("WAKEUP"), lambda tv: setattr(tv, "asleep", False), lambda tv: tv.key("VOLUME_MUTE")):
+        tv = FakeTV(clock)
+        after_sleep(tv, clock, 5, lambda tv=tv, act=act: act(tv))
+        r = go(tv, cfg)
+        assert r["restored"].startswith("hands off") and "after everything was put back" in r["restored"] and not l.good(r)
+        assert "SLEEP" in tv.sent()[-1] and not left(cfg)
+
+
+def test_an_app_that_comes_up_after_the_end_is_closed_and_no_yes(clock, cfg):
+    tv = FakeTV(clock)
+    after_sleep(tv, clock, 5, lambda: tv.players.update({t.SMARTTUBE: "PLAYING(3)"}))
+    r = go(tv, cfg, "video", None)
+    assert r["restored"].startswith("no: the app came up again") and tv.players == {} and tv.asleep and not l.good(r)
+    assert "KEYCODE" not in tv.sent()[-1]  # HOME would wake it
+
+
+def test_a_volume_that_changes_after_the_end_is_no_yes(clock, cfg):
+    tv = FakeTV(clock)
+    after_sleep(tv, clock, 5, lambda: setattr(tv, "vol", 0))
+    assert go(tv, cfg)["restored"].startswith("no: the volume changed again")
+
+
+def test_after_a_lost_connection_the_end_is_watched_longer(clock, cfg):
+    for lost in ([], ["am force-stop"]):
+        tv = FakeTV(clock)
+        tv.lose = list(lost)
+        after_sleep(tv, clock, 20, lambda tv=tv: tv.key("WAKEUP"))
+        r = go(tv, cfg)
+        clock.hook = None
+        assert (r["restored"] == "yes") is (not lost)
+
+
+@pytest.mark.parametrize("app", ["com.netflix.ninja", "com.tcl.tv"])
+def test_another_app_after_a_lost_sleep_is_left_alone(clock, cfg, app):
+    tv, at = FakeTV(clock), []
+    real = tv.sh
+
+    def sh(cmd, timeout=10):
+        if "KEYCODE_SLEEP" in cmd and not at:
+            tv.front = app  # cast or HDMI: no key event
+            at.append(len(tv.cmds))
+            raise ConnectionError("lost")
+        return real(cmd, timeout)
+    tv.sh = sh
+    r = go(tv, cfg)
+    assert "another app" in r["restored"] and tv.sent(at[0]) == [] and not tv.asleep and tv.front == app
+
+
+# --------------------------------------------- slow TV, high volume, settings
+@pytest.mark.parametrize("what", ["film", "video"])
+def test_a_slow_answer_now_and_then_is_nobody(clock, cfg, what):
+    tv, n = FakeTV(clock), []
+
+    def slow():
+        n.append(1)
+        return (0.05, 0.45, 1.5, 0.3)[len(n) % 4]
+    tv.slow = slow
+    r = go(tv, cfg, what)
+    assert "error" not in r and r["restored"] == "yes" and as_before(tv)
+
+
+def test_a_tv_that_stays_slow_is_called_slow(clock, cfg):
+    tv = FakeTV(clock)
+    tv.hooks.append(("am start", lambda: setattr(tv, "slow", 1.5)))
+    r = go(tv, cfg)
+    assert "too slowly" in r["error"] and "too slowly" in r["restored"] and "hands off" not in r["restored"]
+    assert "may still be on" in r["restored"] and left(cfg) and not l.good(r)
+    tv.slow = 0
+    hands = l.Hands(tv.connect, l.State(cfg["lock"] + ".live-test"))
+    assert hands.state.load() and l.restore(hands) == "yes" and as_before(tv)
+
+
+@pytest.mark.parametrize("vol,read,key", [(15, 0.6, 1.2), (23, 0.3, 0.8), (30, 0.3, 0.8), (30, 0.6, 1.2)])
+def test_a_higher_volume_on_a_tv_with_real_delays(clock, cfg, vol, read, key):
+    tv, begin = FakeTV(clock, vol), clock.now
+    tv.read_time, tv.key_time = read, key
+    lowered = []
+    tv.hooks.append(("am start", lambda: lowered.append(clock.now - begin)))
+    r = go(tv, cfg)
+    assert r["stream_in_focus"] and r["restored"] == "yes" and as_before(tv, vol)
+    assert lowered[0] < l.LIMIT - 120  # time for the test itself
+
+
+def test_too_high_a_volume_is_explained_and_not_touched(clock, cfg):
+    tv = FakeTV(clock, 45)
+    r = go(tv, cfg)
+    assert "volume is 45" in r["error"] and "at most 30" in r["error"] and r["restored"] == "yes" and as_before(tv, 45)
+    assert tv.sent() == ["input keyevent KEYCODE_WAKEUP", "input keyevent KEYCODE_SLEEP"]
+
+
+def test_no_film_check_without_the_word_on_autoplay(clock, cfg, monkeypatch, tmp_path, capsys):
+    for args in (["film", "Long Voyage"], ["film"], ["film", "Long Voyage", "--autoplay-off"]):
+        tv = FakeTV(clock)
+        assert command(monkeypatch, tmp_path, cfg, tv, *args) == 1 and tv.connects == 0
+        said = json.loads(capsys.readouterr().out)["error"]
+        assert "reuse last link" in said and "reuse binge group" in said and "automatic stream selection" in said
+
+
+def test_a_film_that_reuses_the_last_link_is_closed_within_a_second(clock, cfg):
+    tv, at = FakeTV(clock), []
+
+    def begin():
+        start = clock.now + 2
+
+        def tick():
+            if clock.now >= start:
+                clock.hook = None
+                tv.players[t.NUVIO] = "PLAYING(3)"
+                at.append(clock.now)
+        clock.hook = tick
+    old = tv.answer
+
+    def answer(cmd):
+        if at and cmd == f"am force-stop {t.NUVIO}" and len(at) == 1:
+            at.append(clock.now)
+        return old(cmd)
+    tv.answer = answer
+    tv.hooks.append(("am start", begin))
+    r = go(tv, cfg)
+    assert "resume point" in r["error"] and at[1] - at[0] < 3 and as_before(tv)
+
+
+def test_a_film_that_starts_between_two_screen_reads_stops_the_reading(clock, cfg):
+    tv, at = FakeTV(clock), []
+    tv.streams = []  # the list never comes: it reads again and again
+
+    def begin():
+        def tick():
+            clock.hook = None
+            tv.players[t.NUVIO] = "PLAYING(3)"
+            at.append(len(tv.cmds))
+        clock.hook = tick
+    tv.hooks.append(("uiautomator", begin))
+    r = go(tv, cfg)
+    assert at and "by itself" in r["error"] and not any("uiautomator" in c for c in tv.cmds[at[0]:]) and as_before(tv)
+
+
+@pytest.mark.parametrize("step,vol", [(3, 4), (5, 7), (3, 6), (5, 20)])
+def test_a_soundbar_with_big_steps_comes_to_an_end(clock, cfg, step, vol):
+    tv, begin = FakeTV(clock, vol), clock.now
+    tv.step = step
+    r = go(tv, cfg)
+    assert clock.now - begin < 400 and tv.asleep and not left(cfg)
+    assert (r["restored"] == "yes") is (tv.vol == vol) and (vol % step or tv.vol == vol)
+
+
+def test_putting_the_volume_back_has_a_time_limit(clock, cfg):
+    tv = FakeTV(clock)
+    hands, begin = l.Hands(tv.connect, l.State(cfg["lock"] + ".live-test")), clock.now
+    hands.settled = lambda: (int(10**6 - clock.now), False)  # a little nearer each time, for ever
+    old, l.tv_control.set_level = l.tv_control.set_level, lambda tv, want: clock.sleep(5)
+    try:
+        l.to_level(hands, 0)
+    finally:
+        l.tv_control.set_level = old
+    assert l.LEVEL_LIMIT <= clock.now - begin < l.LEVEL_LIMIT + 10
+
+
+@pytest.mark.parametrize("delay", range(31, 61, 2))
+@pytest.mark.parametrize("vol", [4, 20])
+def test_an_app_that_was_heard_is_never_a_yes(clock, cfg, vol, delay):
+    tv = FakeTV(clock, vol)
+    tv.late, tv.delay, tv.read_time, tv.key_time = ["watch?v="], delay, 0.2, 0.4
+    r = go(tv, cfg, "video", None)
+    assert not tv.under_way or r["restored"] == "yes"
+    if tv.loud:
+        assert r["restored"] != "yes" and not l.good(r)
+    if not tv.under_way:
+        assert tv.players == {}
+
+
+def test_the_sound_is_not_raised_further_while_the_app_plays(clock, cfg):
+    tv, at = FakeTV(clock, 20), []
+    tv.hooks.append(("KEYCODE_HOME", lambda: tv.hooks.append(
+        ("KEYCODE_VOLUME_UP", lambda: (tv.players.update({t.SMARTTUBE: "PLAYING(3)"}), at.append((len(tv.cmds), tv.vol)))))))
+    r = go(tv, cfg, "video", None)
+    closed = next(i for i, c in enumerate(tv.cmds[at[0][0]:]) if "force-stop" in c)
+    assert not any("VOLUME" in c for c in tv.cmds[at[0][0]:][:closed]) and at[0][1] < 5
+    assert tv.vol == 20 and "may have been heard" in r["restored"]
+
+
+@pytest.mark.parametrize("wait", [1, 15, 28])
+def test_a_tv_switched_on_by_a_device_after_a_lost_wakeup_is_left_on(clock, cfg, wait):
+    tv = FakeTV(clock)
+    tv.lose = ["KEYCODE_WAKEUP"]
+    start = clock.now
+
+    def on():  # HDMI: no key event
+        if clock.now >= start + wait:
+            clock.hook, tv.asleep = None, False
+    clock.hook = on
+    r = go(tv, cfg)
+    assert "switched the TV on" in r["restored"] and tv.sent() == ["input keyevent KEYCODE_WAKEUP"] and not tv.asleep
+
+
+def test_an_app_in_front_of_the_sleeping_tv_is_closed_and_said(clock, cfg):
+    tv = FakeTV(clock)
+    after_sleep(tv, clock, 3, lambda: setattr(tv, "front", t.NUVIO))
+    r = go(tv, cfg)
+    assert r["restored"].startswith("no: the app came up again") and tv.front == HOMEPKG and tv.asleep
+
+
+@pytest.mark.parametrize("dump", [0, 0.3, 0.45])
+@pytest.mark.parametrize("at", ["am start", "KEYCODE_WAKEUP", "KEYCODE_HOME"])
+def test_a_state_file_of_the_version_before_is_restored(clock, cfg, at, dump):
+    tv = FakeTV(clock)
+    tv.slow = dump
+    tv.hooks.append((at, lambda: (setattr(tv, "dead", True), tv.lose.append(""))))
+    go(tv, cfg)
+    path = cfg["lock"] + ".live-test"
+    s = json.loads(open(path).read())
+    s["up"] = s["up"][0]
+    for k in ("sent", "woken", "cut", "heard"):
+        s.pop(k, None)
+    open(path, "w").write(json.dumps(s))
+    tv.dead, tv.slow = False, 0
+    hands = l.Hands(tv.connect, l.State(path))
+    assert hands.state.load() and l.restore(hands) == "yes" and as_before(tv) and not left(cfg)
+
+
+def test_a_failed_restore_says_what_may_still_run(clock, cfg):
+    tv = FakeTV(clock)
+    tv.hooks.append(("watch?v=", lambda: setattr(tv, "slow", 1.5)))
+    r = go(tv, cfg, "video", None)
+    assert "app running" in r["restored"] and "`restore`" in r["restored"] and left(cfg)
+
+
+def test_the_refusal_says_where_the_settings_show(clock, cfg, monkeypatch, tmp_path, capsys):
+    command(monkeypatch, tmp_path, cfg, FakeTV(clock), "film", "Long Voyage")
+    said = capsys.readouterr().out
+    assert "Advanced mode" in said and "prefer binge group" in said
+
+
+@pytest.mark.parametrize("levels", [[4], [3, 6]])
+def test_a_volume_that_gets_no_nearer_is_given_up_early(clock, cfg, monkeypatch, levels):
+    hands, begin, n = l.Hands(None, l.State(cfg["lock"] + ".live-test")), clock.now, []
+    hands.settled = lambda: (n.append(1), (levels[len(n) % len(levels)], False))[1]
+    monkeypatch.setattr(l.tv_control, "set_level", lambda tv, want: clock.sleep(5))
+    l.to_level(hands, 0)
+    assert clock.now - begin <= 20
+
+
+def test_a_late_key_after_a_state_file_of_the_version_before(clock, cfg):
+    tv = FakeTV(clock)
+    tv.late = ["KEYCODE_HOME"]
+    real = tv.sh
+
+    def sh(cmd, timeout=10):
+        try:
+            return real(cmd, timeout)
+        except ConnectionError:
+            tv.dead = True
+            raise
+    tv.sh = sh
+    go(tv, cfg)
+    path = cfg["lock"] + ".live-test"
+    s = json.loads(open(path).read())
+    assert s["pending"] == 1
+    s["up"] = s["up"][0]
+    for k in ("sent", "woken", "cut", "heard"):
+        s.pop(k, None)
+    open(path, "w").write(json.dumps(s))
+    tv.dead, tv.under_way = False, [(clock.now + 3, "input keyevent KEYCODE_HOME")]
+    hands = l.Hands(tv.connect, l.State(path))
+    assert hands.state.load() and l.restore(hands) == "yes" and as_before(tv)
+
+
+def test_a_player_without_a_screen_is_closed_before_the_tv_is_switched_off(clock, cfg):
+    tv = FakeTV(clock)
+    came = []
+
+    def tick():  # the sound is back, no volume key follows
+        if not came and not tv.asleep and (tv.vol, tv.is_muted) == (4, False) and "input keyevent KEYCODE_HOME" in tv.cmds:
+            came.append(1)
+            tv.players[t.SMARTTUBE] = "PLAYING(3)"
+    clock.hook = tick
+    r = go(tv, cfg, "video", None)
+    assert came and "may have been heard" in r["restored"] and tv.players == {} and "SLEEP" in tv.sent()[-1]
+
+
+@pytest.mark.parametrize("outage", [0, 5, 60])
+@pytest.mark.parametrize("lost", ["the answer to the wakeup", "a look after it"])
+def test_another_app_right_after_the_wakeup_is_left_alone(clock, cfg, lost, outage):
+    tv, at = FakeTV(clock), []
+
+    def cast():  # HDMI or cast: no key event; the connection is gone meanwhile
+        tv.front = "com.tcl.tv"
+        clock.now += outage
+        at.append(len(tv.cmds))
+        raise ConnectionError("lost")
+
+    def later():
+        tv.hooks.append(("dumpsys power", cast))
+    tv.hooks.append(("KEYCODE_WAKEUP", cast if lost == "the answer to the wakeup" else later))
+    r = go(tv, cfg)
+    assert "another app" in r["restored"] and tv.sent(at[0]) == [] and not tv.asleep and tv.front == "com.tcl.tv"
+
+
+def test_the_own_wakeup_is_not_somebody_else(clock, cfg):
+    tv = FakeTV(clock)
+    tv.lose_after, tv.lose = ["KEYCODE_WAKEUP"], ["KEYCODE_SLEEP"]
+    assert go(tv, cfg)["restored"] == "yes" and as_before(tv) and tv.lose == []
+
+
+@pytest.mark.parametrize("focus", [0, 10])
+@pytest.mark.parametrize("lost", [False, True])
+def test_an_app_that_came_up_at_the_end_is_not_forgotten(clock, cfg, lost, focus):
+    tv = FakeTV(clock)
+
+    def up():
+        tv.players[t.SMARTTUBE], tv.front = "PLAYING(3)", t.SMARTTUBE
+        tv.events = (tv.events + [["FocusEvent", clock.now]] * focus)[-10:]
+        if lost:
+            tv.lose_after.append("am force-stop")
+    after_sleep(tv, clock, 3, up)
+    r = go(tv, cfg, "video", None)
+    assert "may have been heard" in r["restored"] and not l.good(r) and tv.players == {} and tv.asleep
+    assert "muted at volume 0" not in r["restored"]
+
+
+def test_hands_off_after_the_end_does_not_claim_a_muted_tv(clock, cfg):
+    tv = FakeTV(clock)
+    after_sleep(tv, clock, 3, lambda: tv.key("WAKEUP"))
+    r = go(tv, cfg)
+    assert r["restored"].startswith("hands off") and "were back already" in r["restored"] and "volume 0" not in r["restored"]
+
+
+def test_a_tv_too_slow_for_its_volume_is_called_slow(clock, cfg):
+    tv = FakeTV(clock, 30)
+    tv.read_time, tv.key_time = 1.2, 2.5
+    r = go(tv, cfg)
+    assert "too slow to lower volume 30" in r["error"] and not any("am start" in c for c in tv.cmds)
+    assert r["restored"] == "yes" and as_before(tv, 30)
+
+
+def test_a_volume_that_does_not_follow_is_not_called_slow(clock, cfg):
+    tv = FakeTV(clock)
+    tv.stuck = True
+    assert "does not follow the keys" in go(tv, cfg)["error"]
