@@ -5,7 +5,7 @@
 The phone app dials out and stays connected, so nothing on the phone listens. `pebblectl --help` lists the commands.
 
 - `default.nix`: service, nginx, certificate, APK for `/apps/`, the agent's access, once per person. som:
-  `machines/som/pebble-link.nix` (Dave).
+  `machines/som/pebble-link.nix` (Dave), `machines/som/pebble-link-roman.nix` (Roman).
 - `server/`: daemon, CLI, `adb_recover.py`, `declared.py` (the declared watch), `preset.py` (address and token for an app) and their tests (run in the package build).
 - `android/package.nix`: Gravel at a release tag + `android/patches` + the gradle module `android/link`, which holds
   all of our code. Upstream code is patched only where the module cannot reach.
@@ -35,6 +35,10 @@ never connects to the server of another, and the key of a phone counts at one se
 | `pebblectl-<person>` as root on som | that instance |
 
 The socket gets into a space as a single file (`../spaces/host-sockets.nix`): a confined space reaches no port of som.
+
+Two limits: an app of one person installs over another's, as id and signing key are the same, and nothing checks that yet: the
+phone would then ask the other server. `release-app` always picks the right file; with `update-app` look at its name. And through its release socket a space can keep one evaluation of som busy, which is no more
+than it can ask of som's nix-daemon anyway.
 
 What the person's own agent does without us: everything `pebblectl` does, with faces, apps and a declared file of its own
 (`watch` is a path there), presets included (`pbw = null`: any build gets the token), and `pebblectl release-app` for an app

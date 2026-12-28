@@ -103,6 +103,24 @@ let
       };
     };
 
+    # Roman's watch (../machines/som/pebble-link-roman.nix): its app Casa or
+    # Playa calls through edi from wherever his phone is, so not local_only.
+    # No admin, but like every user it sees and switches all devices of the
+    # house. Token leaked or watch lost: `is_active = false` and apply. A
+    # new token alone is not enough: the old one may have made others. Without
+    # this block the user stays (apply deletes none): delete it there too.
+    users.pebble-watch = {
+      group_ids = [ "system-users" ];
+      local_only = false;
+      is_active = true;
+      token = {
+        machine = "som";
+        var = "pebble-roman-home-assistant-${name}/token";
+        clientName = "Pebble watch (hyperconfig)";
+        lifespanDays = 3650;
+      };
+    };
+
     # Core's http settings (stable/pending pair in .storage/http since HA
     # 2026.10; YAML `http:` is ignored): trust edi's nginx as the reverse
     # proxy, so HA sees the internet client's address instead of edi's

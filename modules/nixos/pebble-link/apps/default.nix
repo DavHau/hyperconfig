@@ -6,12 +6,53 @@
 # patches next to this file or, for an app that needs webpack, a release:
 #   timestyle = fetchurl { url = "https://.../timestyle.pbw"; hash = "..."; };
 {
+  lib,
   callPackage,
   fetchFromGitHub,
   stdenv,
 }:
 let
   inherit (callPackage ./buildPebbleApp.nix { }) buildPebbleApp;
+
+  # The same app again under a name and uuid of its own: one build holds one
+  # server, and the watch keeps apps apart by uuid. The name is in the watch's
+  # menu and above the first screen.
+  homeAssistantFor =
+    { name, uuid }:
+    homeAssistant.overrideAttrs (old: {
+      pname = "home-assistant-${lib.toLower name}";
+      postPatch = old.postPatch + ''
+        substituteInPlace appinfo.json \
+          --replace-fail '"longName": "Home Assistant"' '"longName": "${name}"' \
+          --replace-fail '"shortName": "Home Assistant"' '"shortName": "${name}"' \
+          --replace-fail d75f6046-9504-4d50-ad01-8d7ec23a6138 ${uuid}
+        substituteInPlace src/js/app/pages/MainMenuPage.js --replace-fail "title: 'Home Assistant'" "title: '${name}'"
+      '';
+    });
+
+  # Home Assistant on the watch: Home Assistant WS (MIT) without its settings
+  # page (it opened a foreign website with the token in the address), its
+  # plugin for other apps, account and timeline tokens and location. Address,
+  # token and the rows of the first screen are put in at the installation
+  # (../server/preset.py). A press on such a row acts, a long press opens it;
+  # an air conditioner goes to `cool`, never through `turn_on`, which may heat.
+  # When there is no answer the screen says so. Needs `network`.
+  homeAssistant = buildPebbleApp {
+    pname = "home-assistant";
+    version = "5.0";
+    file = "home-assistant.pbw";
+    src = fetchFromGitHub {
+      owner = "skylord123";
+      repo = "pebble-home-assistant-ws";
+      rev = "a30da95e4b5979e32b258819656219490e7ddd24";
+      hash = "sha256-X+SStZvZY1BstP3lGGR0NUKKe0zvKvO713CBvn6e5Vg=";
+    };
+    patches = [ ./home-assistant.patch ];
+    postPatch = ''
+      rm -r config plugin src/js/clay.js src/js/ui/tests.js src/js/app/ConfigBridge.js \
+        waftools/bundle_config_page.py
+    '';
+  };
 in
 {
   # Core Devices' Sliding Text with the heart rate at the bottom.
@@ -61,30 +102,6 @@ in
     '';
   };
 
-  # Home Assistant on the watch: Home Assistant WS (MIT) without its settings
-  # page (it opened a foreign website with the token in the address), its
-  # plugin for other apps, account and timeline tokens and location. Address,
-  # token and the rows of the first screen are put in at the installation
-  # (../server/preset.py). A press on such a row acts, a long press opens it;
-  # an air conditioner goes to `cool`, never through `turn_on`, which may heat.
-  # When there is no answer the screen says so. Needs `network`.
-  home-assistant = buildPebbleApp {
-    pname = "home-assistant";
-    version = "5.0";
-    file = "home-assistant.pbw";
-    src = fetchFromGitHub {
-      owner = "skylord123";
-      repo = "pebble-home-assistant-ws";
-      rev = "a30da95e4b5979e32b258819656219490e7ddd24";
-      hash = "sha256-X+SStZvZY1BstP3lGGR0NUKKe0zvKvO713CBvn6e5Vg=";
-    };
-    patches = [ ./home-assistant.patch ];
-    postPatch = ''
-      rm -r config plugin src/js/clay.js src/js/ui/tests.js src/js/app/ConfigBridge.js \
-        waftools/bundle_config_page.py
-    '';
-  };
-
   # Moves an arrow on the TV with the forearm. Needs the gyroscope calls of our
   # own firmware (0xf0 = the version it keeps for them) and ../../tv-remote/pointer.
   tv-pointer = buildPebbleApp {
@@ -96,5 +113,16 @@ in
     nativeCheckInputs = [ stdenv.cc ];
     doCheck = true;
     checkPhase = "export CC=cc; python3 test/test_pointer.py && python3 test/test_main.py";
+  };
+
+  home-assistant = homeAssistant;
+  # Two houses, two servers: machines/som/pebble-link-roman.nix.
+  home-assistant-casa = homeAssistantFor {
+    name = "Casa";
+    uuid = "bdce257f-2494-40ba-9d34-4e9ebde472b4";
+  };
+  home-assistant-playa = homeAssistantFor {
+    name = "Playa";
+    uuid = "418c251a-66fb-4768-8210-c48a92e91834";
   };
 }

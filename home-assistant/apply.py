@@ -219,7 +219,8 @@ def apply(host, state, remote, dry_run, skip_token):
         mint = [
             name
             for name, user in state["users"].items()
-            if "token" in user and needs_mint(host, state, name, user["token"])
+            # nobody can log in as an inactive user, which minting takes
+            if "token" in user and user["is_active"] and needs_mint(host, state, name, user["token"])
         ]
     with open(remote, "rb") as script:
         if ssh(state, f"cat > {REMOTE_PATH}", stdin=script).returncode != 0:
