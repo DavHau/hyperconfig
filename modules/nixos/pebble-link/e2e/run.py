@@ -101,8 +101,9 @@ class Env:
     def watch(self, *args, **kw):
         return sh("pebble-emu", *args, env=self.env, **kw).stdout
 
-    def ctl(self, *args, fail=False, timeout=400):
-        r = sh(sys.executable, E["PEBBLECTL"], *args, env=self.env, check=not fail, timeout=timeout)
+    def ctl(self, *args, fail=False, timeout=400, wait=60):
+        """wait None: pebblectl's own limit, short for an emulated phone that was just restarted."""
+        r = sh(sys.executable, E["PEBBLECTL"], *(["--wait", str(wait)] if wait else []), *args, env=self.env, check=not fail, timeout=timeout)
         if fail:
             assert r.returncode, f"{args} should have failed: {r.stdout}"
             return r.stderr.strip()
@@ -110,7 +111,7 @@ class Env:
 
     def declared(self, *args, code=0):
         """plan, apply or reapply, which report in JSON and through their exit code."""
-        r = sh(sys.executable, E["PEBBLECTL"], *args, env=self.env, check=False, timeout=900)
+        r = sh(sys.executable, E["PEBBLECTL"], "--wait", "60", *args, env=self.env, check=False, timeout=900)
         assert r.returncode == code, f"{args}: exit {r.returncode}, not {code}: {r.stdout}{r.stderr}"
         out = json.loads(r.stdout)
         return {i["item"]: i["action"] for i in out["items"]} if "items" in out else out
@@ -356,7 +357,7 @@ def test(e):
     def network():
         e.shell("svc wifi disable; svc data disable")
         until("phone offline", 30, lambda: sh(SDK / "platform-tools/adb", "-s", f"emulator-{EMU_PORT}", "shell", "ping -c1 -W1 10.0.2.2", env=e.env, check=False).returncode)
-        err = e.ctl("status", fail=True)
+        err = e.ctl("status", fail=True, wait=None, timeout=20)
         assert "not connected" in err or "does not answer" in err, err
         e.shell("svc wifi enable; svc data enable")
         t = time.monotonic()

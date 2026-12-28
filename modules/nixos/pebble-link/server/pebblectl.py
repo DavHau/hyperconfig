@@ -7,6 +7,7 @@ Prints JSON on stdout, progress on stderr; exit 1 with a message when something 
 import argparse
 import contextlib
 import datetime
+import functools
 import hashlib
 import http.client
 import json
@@ -21,6 +22,10 @@ from pathlib import Path
 import declared
 
 SOCKET = os.environ.get("PEBBLE_LINK_SOCKET", "/run/pebble-link/control/control.sock")
+# Seconds a command waits for a phone that is away; --wait changes it. With the start of Python under 5.
+REACH_SECONDS = 4
+# In the middle of something, a lost link is worth waiting for.
+RETURN_SECONDS = 60
 RELEASE_SOCKET = os.environ.get("PEBBLE_RELEASE_SOCKET", "/run/pebble-release/release.sock")
 
 
@@ -49,8 +54,10 @@ def api(method, path, body=None):
     return json.load(request(method, path, None if body is None else json.dumps(body)))
 
 
-def call(cmd, timeout=120, wait=60, **args):
-    r = request("POST", "/call", json.dumps({"cmd": cmd, "args": args, "timeout": timeout, "wait": wait}))
+def call(cmd, timeout=120, wait=0, answer=None, **args):
+    """answer: seconds for a connected phone to react, if not the daemon's own."""
+    body = {"cmd": cmd, "args": args, "timeout": timeout, "wait": max(wait, REACH_SECONDS)}
+    r = request("POST", "/call", json.dumps(body if answer is None else {**body, "answer": answer}))
     for line in r:
         event = json.loads(line)
         if event["type"] == "progress":
@@ -141,8 +148,29 @@ def lock(what, wait):
         time.sleep(0.5)
 
 
+def status(a):
+    """What the phone says now; without it at once what is known, under names that nobody takes for the present."""
+    link = api("GET", "/devices")
+    if link["connected"] or a.reach is not None or not link["approved"]:
+        try:
+            return {"connected": True, **call("status", answer=REACH_SECONDS)}
+        except SystemExit as e:
+            if not declared.out_of_reach(e):
+                raise
+            say(e)
+    else:
+        say("status: the phone is not connected")
+    a.code = 1
+    seen = max((d.get("lastSeen", 0) for d in link["approved"].values()), default=0)
+    ago = {"lastSeen": seen, "lastSeenSecondsAgo": int(time.time()) - seen} if seen else {"lastSeen": None}
+    # linkOpen: a link is there, but the phone does not react: asleep, or gone without a word
+    return {"connected": False, "linkOpen": link["connected"], **ago, "lastStatus": link.get("lastStatus")}
+
+
 def watch():
-    return declared.Watch(call, upload, api, say)
+    w = declared.Watch(call, upload, api, say)  # asks the phone first: one that is away ends it here
+    w.call = functools.partial(call, wait=RETURN_SECONDS)
+    return w
 
 
 def on_declared(run, a, **options):
@@ -195,7 +223,7 @@ def remote_input(what, payload, ms):
         if ack is not None and ack != "00":
             reasons = {"01": "the watch is busy with other injected input", "02": "refused as invalid (touch switched off?)"}
             sys.exit(f"{what}: {reasons.get(ack, f'answer {ack}')}")
-        status = call("status")
+        status = call("status", wait=RETURN_SECONDS)
         running = next((w.get("runningApp") for w in status["watches"] if w["state"] == "connected"), None)
         out = {"sent": what, "confirmed": ack == "00", "runningApp": running}
     if ack is None:
@@ -254,7 +282,7 @@ def release_app(a):
             sys.exit(f"the phone already has versionCode {before}, newer than {code}")
         if before < code:
             say(f"updating the phone from versionCode {before} to {code}")
-            call("app.update", timeout=600, blob=upload(f.name))
+            call("app.update", timeout=600, wait=180, blob=upload(f.name))
     # The new app connects to us first and then to the watch.
     end = time.monotonic() + 180
     while True:
@@ -332,7 +360,7 @@ def hrv_measure(a):
     seconds, polls, last = 0, 0, None
     while time.monotonic() < end:
         # The window carries the watch's clock, which may be a little off
-        for m in call("hrv.show", start=sent["requested"] - 60)["measurements"]:
+        for m in call("hrv.show", wait=RETURN_SECONDS, start=sent["requested"] - 60)["measurements"]:
             if not (m["requested"] and m["start"] >= sent["requested"] - 5 and m["ended"] != "running"):
                 continue
             if not a.raw:
@@ -368,7 +396,10 @@ def workout_correct(a):
 
 
 def main():
+    global REACH_SECONDS
     p = argparse.ArgumentParser(prog="pebblectl", description=__doc__)
+    p.add_argument("--wait", dest="reach", type=number(1, 86400), metavar="SECONDS",
+                   help=f"before the command: how long to wait for a phone that is away (default: {REACH_SECONDS}; `status` answers at once)")
     sub = p.add_subparsers(dest="command", required=True, metavar="command")
 
     def cmd(name, help_, run, *arguments):
@@ -382,7 +413,7 @@ def main():
 
     perms = [arg(f"--{x}", choices=["allow", "deny"], help=f"{x} access of the app's JavaScript") for x in ("network", "location")]
 
-    cmd("status", "phone, watch, firmware, battery, active face", lambda a: call("status"))
+    cmd("status", "phone, watch, firmware, battery, active face", status)
     cmd("devices", "phone keys, approved and pending", lambda a: api("GET", "/devices"))
     cmd("approve", "let a phone key in", lambda a: api("POST", "/approve", {"key": a.key, "name": a.name}),
         arg("key", help="16 or more digits; compare with the phone's notification or its service dump"),
@@ -495,6 +526,7 @@ def main():
 
     a = p.parse_args()
     a.code = 0
+    REACH_SECONDS = a.reach or REACH_SECONDS
     try:
         result = a.run(a)
     except declared.Wrong as e:

@@ -40,6 +40,7 @@ class ReleaseApp(unittest.TestCase):
                 self.calls.append(cmd)
                 if cmd == "app.update":
                     self.assertEqual(args["blob"], APK)
+                    self.assertGreaterEqual(args["wait"], 60, "a short loss of the link does not end a release")
                     if installs:
                         self.phone = code
                     return {}
@@ -81,6 +82,16 @@ class ReleaseApp(unittest.TestCase):
     def test_sign_only(self):
         self.assertEqual(self.run_it(sign_only=True, commit="a" * 40)["versionCode"], 3)
         self.assertEqual((self.calls, self.requests), ([], [b"a" * 40 + b"\n"]))
+
+    def test_an_apply_survives_a_short_loss(self):
+        """A phone that is away ends it at the first question; in the middle its return is worth a wait."""
+        waits = []
+        body = lambda *_: waits.append(json.loads(_[2])["wait"]) or [b'{"type": "result", "ok": true, "result": {}}']
+        with mock.patch.object(pebblectl, "request", body), \
+                mock.patch.object(pebblectl.declared, "Watch", lambda call, *_: call("status") or mock.Mock()):
+            pebblectl.watch().call("app.start")
+        self.assertEqual(waits, [pebblectl.REACH_SECONDS, pebblectl.RETURN_SECONDS])
+        self.assertTrue(waits[0] < 5 <= 60 <= waits[1])
 
     def test_not_installed(self):
         self.assertIn("still runs versionCode 2", self.run_it(installs=False))

@@ -14,6 +14,10 @@ The phone app dials out and stays connected, so nothing on the phone listens. `p
 - `e2e/run.py`: emulated phone + emulated watch + the real APK, nginx rules, daemon and CLI. `e2e/adb.py`: the same phone,
   on Android 17, for "adb after a restart".
 
+While the phone is away, `pebblectl status` says so at once (`"connected": false`, exit 1), with when it was last seen and the
+last status under `lastStatus`. Other commands give up within 5 s; `pebblectl --wait 600 apply ...` waits for its return.
+`release-app` waits 3 minutes by itself.
+
 ## Who gets in
 
 The app accepts one server certificate, byte for byte; no CA counts. The phone's key is made in its Android Keystore and

@@ -86,9 +86,10 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(self.task, return_exceptions=True)
         self.tmp.cleanup()
 
-    async def ctl(self, *args):
+    async def ctl(self, *args, wait=HANGS):
+        """wait None: pebblectl's own limit, which a busy host can exceed."""
         p = await asyncio.create_subprocess_exec(
-            sys.executable, str(HERE / "pebblectl.py"), *args, env={"PEBBLE_LINK_SOCKET": str(self.control)},
+            sys.executable, str(HERE / "pebblectl.py"), *(["--wait", str(wait)] if wait else []), *args, env={"PEBBLE_LINK_SOCKET": str(self.control)},
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         out, err = await asyncio.wait_for(p.communicate(), 2 * HANGS)
@@ -452,6 +453,133 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code, 1)
         self.assertIn("restarted", err)
 
+    async def test_says_at_once_that_the_phone_is_away(self):
+        await self.approve()
+        waits, call = [], linkd.Server.call
+
+        def spy(server, cmd, args, timeout, wait, answer):
+            waits.append((cmd, wait, answer))
+            return call(server, cmd, args, timeout, 0.1, 0.1)  # how long it is: not this test's time
+
+        with unittest.mock.patch.object(linkd.Server, "call", spy):
+            code, out, err = await self.ctl("status", wait=None)
+            self.assertEqual((code, out), (1, {"connected": False, "linkOpen": False, "lastSeen": None, "lastStatus": None}))
+            self.assertIn("not connected", err)
+            self.assertEqual(waits, [], "answered without asking the phone")
+            code, out, err = await self.ctl("apps", wait=None)
+            self.assertEqual((code, out, waits), (1, None, [("apps", linkd.REACH_SECONDS, linkd.ANSWER_SECONDS)]))
+            self.assertIn("not connected (never seen)", err)
+
+        ws = await self.phone()
+        now = {"phone": {"versionCode": 3}, "watches": [{"state": "connected", "battery": 50}]}
+        ctl = asyncio.create_task(self.ctl("status"))
+        await ws.send_json({"type": "result", "id": (await ws.receive_json())["id"], "ok": True, "result": now})
+        self.assertEqual((await ctl)[:2], (0, {"connected": True, **now}))
+
+        # A link that looks open, and nobody there
+        with self.assertLogs(level="INFO") as logs:
+            probe = unittest.mock.patch.object(linkd, "PROBE_SECONDS", HANGS)  # it would cut the link before we do
+            probe.start()
+            self.addCleanup(probe.stop)
+            with unittest.mock.patch.object(linkd.Server, "call", spy):
+                code, out, err = await self.ctl("status", wait=None)
+            self.assertEqual((code, out["connected"], out["linkOpen"]), (1, False, True))
+            self.assertEqual(err, "status: the phone does not answer\n")
+            self.assertEqual(waits[1:], [("status", linkd.REACH_SECONDS, linkd.REACH_SECONDS)])
+            await ws.close()
+            await self.logged(logs, "disconnected")
+        code, out, _ = await self.ctl("status", wait=None)
+        self.assertEqual((code, out["connected"]), (1, False))
+        self.assertGreaterEqual(out["lastSeenSecondsAgo"], 0)
+        self.assertEqual({k: v for k, v in out["lastStatus"].items() if k != "time"}, now)
+        self.assertNotIn("watches", out, "a script would take the old state for the present one")
+
+        (Path(self.tmp.name) / "last-status.json").write_text("")  # a power cut
+        self.assertIsNone((await self.ctl("status", wait=None))[1]["lastStatus"])
+
+    async def test_last_seen_is_the_last_message(self):
+        key = await self.approve()
+        ws = await self.phone()
+        ctl = asyncio.create_task(self.ctl("status"))
+        msg = await ws.receive_json()
+        times = lambda: self.ctl("devices")
+        with unittest.mock.patch.object(linkd.time, "time", lambda: 5000):
+            await ws.send_json({"type": "result", "id": msg["id"], "ok": True, "result": {}})
+            await ctl
+        self.assertEqual((await times())[1]["approved"][key]["lastSeen"], 5000)
+        on_disk = json.loads((Path(self.tmp.name) / "devices.json").read_text())
+        self.assertEqual(on_disk[key]["lastSeen"], 5000, "a stop of the service would lose it")
+        with self.assertLogs(level="INFO") as logs:
+            await ws.close()
+            await self.logged(logs, "disconnected")
+        self.assertEqual((await times())[1]["approved"][key]["lastSeen"], 5000, "not when the link was given up")
+
+        # Approved again, as for another name, while connected: the link and its next message survive that
+        ws = await self.phone()
+        ctl = asyncio.create_task(self.ctl("status"))
+        msg = await ws.receive_json()
+        self.assertEqual((await self.ctl("approve", key, "--name", "new"))[0], 0)
+        await ws.send_json({"type": "result", "id": msg["id"], "ok": True, "result": {}})
+        self.assertEqual((await ctl)[0], 0)
+        self.assertFalse(ws.closed)
+        self.assertGreater((await times())[1]["approved"][key]["lastSeen"], 5000)
+        self.assertEqual((await self.ctl("revoke", key))[0], 0)
+        code, _, err = await self.ctl("status", wait=None)
+        self.assertEqual(code, 1)
+        self.assertIn("pebblectl approve", err)
+        self.assertIsNone((await times())[1]["lastStatus"], "of a phone that is no longer ours")
+
+    async def test_a_slow_phone_is_not_a_failed_command(self):
+        """It would carry out what we called failed. Its ack is late here by a whole round: we asked whether it lives."""
+        await self.approve()
+        ws = await self.phone()
+        call = linkd.Server.call
+        short = unittest.mock.patch.object(linkd.Server, "call", lambda self, cmd, args, timeout, wait, answer: call(self, cmd, args, timeout, 0.1, answer))
+        short.start()
+        self.addCleanup(short.stop)
+        with unittest.mock.patch.multiple(linkd, ACK_SECONDS=0.1, PROBE_SECONDS=HANGS, ANSWER_SECONDS=HANGS):
+            ctl = asyncio.create_task(self.ctl("notify", "a", "b", wait=None))
+            msg = await ws.receive_json()
+            self.assertEqual(await ws.receive_json(), {"type": "ping"})
+            await ws.send_json({"type": "result", "id": msg["id"], "ok": True, "result": {}})
+            self.assertEqual((await ctl)[0], 0)
+        with unittest.mock.patch.multiple(linkd, ACK_SECONDS=0.1, PROBE_SECONDS=HANGS, ANSWER_SECONDS=0.3):
+            _, _, err = await self.ctl("notify", "a", "b", wait=None)
+        self.assertIn("does not answer; it may still carry this out", err)
+
+    async def test_time_to_answer_starts_with_every_delivery(self):
+        """In simulated steps: the first link was dead, the phone gets the call again after 45 s and acks 20 s later."""
+        server = linkd.Server(Path(self.tmp.name) / "s", None)
+        server.devices = {"f": {"name": "x"}}
+        server.hello = {"instance": "one", "phone": {}}
+        now, late = [1000.0], []
+
+        class Link(dict):
+            async def send_json(self, msg):
+                late.append((now[0], msg["type"]))
+
+        async def step(event, seconds):
+            """asyncio.wait_for in simulated time."""
+            event.close()
+            now[0] += seconds
+            if now[0] >= 1045 and len([x for x in late if x[1] == "call"]) == 1:
+                await server.resend(server.socket)
+            if now[0] >= 1065:
+                call, = server.calls.values()
+                call.acked.set()
+                call.events.put_nowait({"type": "result", "ok": True, "result": {}})
+                return call.events.get_nowait() if event.__name__ == "get" else None
+            raise TimeoutError
+
+        server.socket = Link()
+        loop = unittest.mock.Mock(time=lambda: now[0])
+        with unittest.mock.patch.object(server, "check", lambda *_: asyncio.sleep(0)), \
+                unittest.mock.patch.object(linkd.asyncio, "get_running_loop", lambda: loop), \
+                unittest.mock.patch.object(linkd.asyncio, "wait_for", step):
+            events = [e async for e in server.call("notify", {}, 120, 4, 60)]
+        self.assertTrue(events[-1]["ok"])
+        self.assertGreater(now[0], 1060)
+
     async def test_waits_for_the_phone(self):
         await self.approve()
         with self.assertLogs(level="INFO") as logs:
@@ -468,7 +596,7 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
 
         async def leave():
             _, writer = await asyncio.open_unix_connection(str(self.control))
-            body = b'{"cmd": "status", "wait": 20}'
+            body = b'{"cmd": "status", "wait": %d}' % HANGS
             writer.write(b"POST /call HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
             await writer.drain()
             await self.logged(logs, "call status")

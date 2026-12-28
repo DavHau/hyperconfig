@@ -44,6 +44,12 @@ PING_SECONDS = 240
 PONG_SECONDS = 60
 ACK_SECONDS = 30
 PASS_ON_SECONDS = 5
+PROBE_SECONDS = 10
+# How long a command waits for a phone that is away, unless its caller asks for more.
+REACH_SECONDS = 4
+# How long one that is on its way to the phone waits for the ack: a phone slow to wake up still carries it out,
+# and must not be reported as failed.
+ANSWER_SECONDS = 60
 ADB_SECONDS = 110
 # The largest voice message is about 700 bytes.
 # Seconds; aiohttp gives up after one and a half. The bridge answers no ping while the TV starts, and the watch waits 12 s for that.
@@ -72,6 +78,7 @@ class Call:
         self.message = {"type": "call", "id": self.id, "cmd": cmd, "args": args, "timeout": timeout}
         self.cmd = cmd
         self.instance = None
+        self.sent = None  # when it last went to the phone
         self.acked = asyncio.Event()
         self.events = asyncio.Queue()
 
@@ -156,6 +163,8 @@ class Server:
         self.blobs = Blobs(state / "blobs")
         self.state = state
         self.running = None
+        self.status_file = state / "last-status.json"
+        self.checking = None
         self.socket = None
         self.fpr = None
         self.hello = None
@@ -222,6 +231,11 @@ class Server:
             await self.resend(ws)
             async for msg in ws:
                 if msg.type == WSMsgType.TEXT:
+                    if fpr in self.devices:
+                        now, last = int(time.time()), self.devices[fpr].get("lastSeen", 0)  # none after another approve
+                        self.devices[fpr]["lastSeen"] = now
+                        if now // 60 != last // 60:  # a stop of this service runs no `finally`
+                            self.save()
                     self.incoming(json.loads(msg.data))
         except (ValueError, KeyError, ConnectionError) as e:
             log.warning("link dropped: %r", e)
@@ -230,9 +244,7 @@ class Server:
             if self.socket is ws:
                 self.socket = None
                 log.info("disconnected")
-            if fpr in self.devices:
-                self.devices[fpr]["lastSeen"] = int(time.time())
-                self.save()
+            self.save()  # lastSeen: its last message, a dead link can end much later
         return ws
 
     async def resend(self, ws):
@@ -247,6 +259,7 @@ class Server:
 
     async def deliver(self, call, ws):
         call.instance = self.hello["instance"]
+        call.sent = asyncio.get_running_loop().time()
         with contextlib.suppress(ConnectionError):
             await ws.send_json(call.message)
 
@@ -302,6 +315,11 @@ class Server:
                 transport.abort()
             return False
 
+    async def check(self, ws, seconds):
+        """A dead socket looks open until something is unanswered."""
+        if not await self.probe(ws, seconds) and self.socket is ws:
+            self.socket = None
+
     async def phone_pass_on(self, request):
         """One conversation of the watch: messages go through as they are, either end closing closes both."""
         fpr = self.authenticate(request)
@@ -355,15 +373,18 @@ class Server:
 
     # --- control side
 
-    async def call(self, cmd, args, timeout, wait):
+    async def call(self, cmd, args, timeout, wait, answer):
         """Yields progress messages, then one result."""
         if not self.devices:
             raise CallError("no phone approved yet: pebblectl devices, then pebblectl approve")
         call = Call(cmd, args, timeout)
         deadline = asyncio.get_running_loop().time() + wait
         self.calls[call.id] = call
+        maybe = "" if cmd == "status" else "; it may still carry this out"
         try:
             while not call.acked.is_set():
+                if call.sent:
+                    deadline = max(deadline, call.sent + answer)
                 remaining = deadline - asyncio.get_running_loop().time()
                 if self.socket is None:
                     try:
@@ -372,19 +393,24 @@ class Server:
                                 self.connected.wait_for(lambda: self.socket is not None), max(remaining, 0.01)
                             )
                     except TimeoutError:
-                        raise CallError(f"the phone is not connected ({self.last_seen()})")
+                        if self.socket is None:
+                            raise CallError(f"the phone is not connected ({self.last_seen()})" + (maybe if call.sent else ""))
                 ws = self.socket
                 if ws is not None and call.instance is None:
                     await self.deliver(call, ws)
+                now = asyncio.get_running_loop().time()
+                if call.sent:
+                    deadline = max(deadline, call.sent + answer)
+                patience = min(max(deadline - now, 0.01), ACK_SECONDS)
                 try:
-                    await asyncio.wait_for(call.acked.wait(), ACK_SECONDS)
+                    await asyncio.wait_for(call.acked.wait(), patience)
                 except TimeoutError:
-                    # A dead socket looks open until something is unanswered.
-                    if ws is not None and self.socket is ws:
-                        if not await self.probe(ws, 10) and self.socket is ws:
-                            self.socket = None
-                    if remaining <= 0:
-                        raise CallError("the phone does not answer")
+                    if ws is not None and self.socket is ws and (self.checking is None or self.checking.done()):
+                        # Not awaited, and an impatient caller does not cut a slow phone's link earlier.
+                        self.checking = asyncio.create_task(self.check(ws, ACK_SECONDS - patience + PROBE_SECONDS))
+                    # Sent again meanwhile, after a reconnect: that one has its own time.
+                    if asyncio.get_running_loop().time() >= max(deadline, (call.sent or 0) + answer):
+                        raise CallError("the phone does not answer" + maybe)
             end = asyncio.get_running_loop().time() + timeout
             while True:
                 try:
@@ -396,6 +422,11 @@ class Server:
                         yield {"type": "result", "ok": True, "result": {"outcome": "restarted", "phone": self.hello["phone"]}}
                         return
                     raise CallError("the phone app restarted during the call; check the state before repeating it")
+                if cmd == "status" and event["type"] == "result" and event["ok"]:
+                    try:
+                        self.store(self.status_file, {"time": int(time.time()), **event["result"]})
+                    except OSError as e:
+                        log.warning("last status not kept: %s", e)
                 yield event
                 if event["type"] == "result":
                     return
@@ -422,7 +453,8 @@ class Server:
                 raise ClientLeft from e
 
         log.info("call %s", body["cmd"])
-        events = self.call(body["cmd"], body.get("args", {}), float(body.get("timeout", 120)), float(body.get("wait", 60)))
+        seconds = (float(body.get(k, d)) for k, d in (("timeout", 120), ("wait", REACH_SECONDS), ("answer", ANSWER_SECONDS)))
+        events = self.call(body["cmd"], body.get("args", {}), *seconds)
         try:
             try:
                 async with contextlib.aclosing(events):
@@ -436,6 +468,12 @@ class Server:
         # Ended by aiohttp, which takes a closed connection quietly.
         return response
 
+    def last_status(self):
+        try:
+            return json.loads(self.status_file.read_text())
+        except (OSError, ValueError):
+            return None
+
     async def control_devices(self, request):
         return web.json_response(
             {
@@ -444,6 +482,7 @@ class Server:
                 "phone": self.hello and self.hello.get("phone"),
                 "approved": self.devices,
                 "pending": self.pending,
+                "lastStatus": self.last_status(),
             }
         )
 
@@ -470,6 +509,7 @@ class Server:
             raise web.HTTPBadRequest(text="give at least 16 digits of an approved key")
         del self.devices[matches[0]]
         self.save()
+        self.status_file.unlink(missing_ok=True)
         # Cut, not closed: a close waits for a peer that does not read, and it may be the one being shut out.
         ours = [self.socket] if self.fpr == matches[0] and self.socket is not None else []
         for ws in [*self.passing.get(matches[0], ()), *ours]:
