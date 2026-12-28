@@ -1,6 +1,7 @@
 # Package overlays for security fixes (../security-fixes.nix
-# applies them on every machine): version overrides and upstream patches
-# (./<name>.patch) for a CVE, nothing else. A list of overlays:
+# applies them on every machine, ../spaces/host.nix in every space's guest):
+# version overrides and upstream patches (./<name>.patch) for a CVE, nothing
+# else. A list of overlays:
 #
 #   [
 #     (final: prev: {

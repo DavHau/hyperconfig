@@ -2,7 +2,8 @@
 # it): the overlay list ./security-fixes/overlays.nix and patch files next
 # to it (./security-fixes/<name>.patch), and newer kernels
 # (./security-fixes/kernel.nix), applied on every machine but the
-# installer. Used by the security nights (infra-space/security-jobs.nix)
+# installer; the overlay list also in every space's guest
+# (./spaces/host.nix). Used by the security nights (infra-space/security-jobs.nix)
 # and by hand.
 { inputs, ... }:
 {

@@ -110,7 +110,7 @@ cleanup() {
     done <"$heldf"
   fi
   rm -f "$heldf"
-  [ -z "$wt" ] || { git -C "$repo" worktree remove --force "$wt" >/dev/null 2>&1; git -C "$repo" worktree prune; }
+  [ -z "$wt" ] || { rm -f "$steps/source.$$"; git -C "$repo" worktree remove --force "$wt" >/dev/null 2>&1; git -C "$repo" worktree prune; }
 }
 trap cleanup EXIT
 # newer_there MACHINE: exit 10 (the caller's "nothing to do"), before the
@@ -165,7 +165,13 @@ worktree() { # origin/main in a throwaway worktree: sets wt and rev
   fi
   wt=$(mktemp -d "${TMPDIR:-/tmp}/auto-deploy.XXXXXX")
   git -C "$repo" worktree add -q --detach "$wt" "$rev" || die "worktree failed"
+  # Keep its source in the store for this run: clan copies it there and may
+  # then wait long for an eval slot; a GC in between deleted it (edi
+  # 2026-12-28, "opening file /nix/store/...-source: No such file"). Not
+  # next to $wt: a container's /tmp is no place the host's GC looks at.
   mkdir -p "$steps"
+  "${nixc[@]}" flake prefetch --out-link "$steps/source.$$" "$wt" >/dev/null 2>&1 ||
+    echo "auto-deploy: note: main's source is not rooted, a GC during the run can break it" >&2
   echo "rev $rev"
 }
 

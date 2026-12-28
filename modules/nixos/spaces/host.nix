@@ -419,6 +419,9 @@ lib.mkMerge [
       imports = [
         guestConfig
         ../nixpkgs-fixes.nix
+        # the host's package security fixes: this guest's nixpkgs is
+        # evaluated without the host's overlays (its kernel is the host's)
+        { nixpkgs.overlays = import ../security-fixes/overlays.nix; }
       ];
     }
     // lib.optionalAttrs (!hostNixDaemon) { nix.enable = false; };
