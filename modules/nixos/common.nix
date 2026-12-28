@@ -14,6 +14,7 @@
     # reaps daemon workers whose client is gone; worker/gc.lock metrics
     ./nix-daemon-reaper
     ./ghostty-terminfo.nix
+    ./networkmanager-restart-late.nix
     ./no-ca-derivations.nix
     ./security-fixes.nix
     # hyper.backupDumps: database copies for the borg backup

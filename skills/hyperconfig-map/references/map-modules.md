@@ -36,7 +36,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/clan-vars-restart-units-test.nix — restartUnits of clan vars with the age backend (./clan-vars-restart-units.nix) in real switches. <- flake.nix
 - modules/nixos/clan-vars-restart-units.nix — `restartUnits` of clan vars, for clan's age backend. <- modules/flake-parts/nixosConfigurations.nix, m/clan-vars-restart-units-test.nix
 - modules/nixos/common-tools.nix — Small CLI toolset (bat, git, htop, tmux, vim, ...) on every server and desktop, plus ./prune-gcroots.nix. <- bam, cm-pi, edi, joy, nas, sgp, m/shell-profile.nix
-- modules/nixos/common.nix — Fleet-wide defaults for every machine but the installer (imported by each machine's configuration.nix): <- bam, cm-pi, edi, joy, nas, sgp, modules/flake-parts/nixosConfigurations.nix, m/borgbackup-resume/default.nix, +7
+- modules/nixos/common.nix — Fleet-wide defaults for every machine but the installer (imported by each machine's configuration.nix): <- bam, cm-pi, edi, joy, nas, sgp, m/borgbackup-resume/default.nix, m/dave.nix, +6
 - modules/nixos/container-stop.nix — Bounded stops for the nspawn containers, so a reboot of a host with many of them (som: <- m/common.nix
 - modules/nixos/cpu-powersave-cap.nix — Apply an extra CPU frequency ceiling on top of power-profiles-daemon's `power-saver` profile, going below what PPD does… <- m/laptop.nix
 - modules/nixos/dave.nix — Dave's desktops and workstations (amy, som, vit): <- amy, som, vit, m/dave-desktop/default.nix
@@ -95,7 +95,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/monitoring-zfs-pools.nix — Pushes ZFS pool health and capacity to Mimir for ./monitoring-alerts.nix. <- modules/flake-parts/nixosConfigurations.nix, m/disk-health/default.nix
 - modules/nixos/nautilus.nix — Nautilus right-click "Open in Ghostty" (folder background and folder items), via the nautilus-open-any-terminal extensi… <- m/dave.nix
 - modules/nixos/networking-desktop.nix — Desktop networking: NetworkManager and the wired link-local address (./wired-link-local.nix). <- m/dave.nix
-- modules/nixos/networkmanager-restart-late.nix — Keep the network up through switch-to-configuration's daemon-reload. <- modules/flake-parts/nixosConfigurations.nix
+- modules/nixos/networkmanager-restart-late.nix — Keep the network and the mesh up through switch-to-configuration's daemon-reload. <- m/common.nix
 - modules/nixos/nginx-log-no-query.nix — nginx's access log without query strings, for the whole host: <- machines/bam/nextcloud-test.nix, modules/clan/oidc/default.nix, m/atproto-pds/test.nix, m/headwind-mdm/test.nix
 - modules/nixos/niri-float-rules.nix — Floating window rules layered on top of the spaces base niri config. <- m/dave.nix
 - modules/nixos/niri-layout-tweaks.nix — Host-local niri layout tweaks layered on top of the spaces base config. <- m/dave.nix

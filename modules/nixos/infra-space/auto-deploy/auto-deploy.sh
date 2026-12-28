@@ -204,10 +204,18 @@ for f in $(cd "$T/etc/systemd/system" && ls -d zfs-import* *.mount 2>/dev/null) 
 done | sort -u
 cmp -s "$C/switch-inhibitors" "$T/switch-inhibitors" 2>/dev/null || echo "CHANGE switch-inhibitors (systemd/dbus: a live switch is refused)"
 echo "--- dry-activate"
-P=$("$T/bin/switch-to-configuration" dry-activate 2>&1)
-grep -E "^would (stop|restart|start|reload)|NOT" <<<"$P" | cut -c1-400 | head -n 40
-# its own line: the lists above are cut
-! grep -qE "^would (stop|restart) .*container@infra-space[.]service" <<<"$P" || echo "RESTARTS-INFRA-SPACE"'
+P=$("$T/bin/switch-to-configuration" dry-activate 2>&1); rc=$?
+# in full: may_switch and restarts_us look for units in these lists
+grep -E "^would (stop|restart|start|reload)|NOT" <<<"$P"
+case $rc in
+  0) echo "--- planned" ;;
+  100) echo "CHANGE switch-inhibitors (another init interface: a live switch is refused)"; echo "--- planned" ;;
+  *) tail -n 5 <<<"$P"; echo "dry-activate failed (rc=$rc)" ;;
+esac'
+# planned CHANGES: both looks got their answer, the boot parts' too
+planned() { ! grep -q '^CHANGE unknown' <<<"$1" && grep -qx -e '--- planned' <<<"$1"; }
+# restarts_us CHANGES: that switch of som restarts this container
+restarts_us() { grep -qE '^would (stop|restart) .*container@infra-space[.]service' <<<"$1"; }
 
 # The fleet's one "reboot needed" rule (../../restart-needed/restart-needed.sh,
 # the taskbar badge's and the alert's): MACHINE TOPLEVEL -> one
@@ -309,7 +317,7 @@ verify_copy() { # MACHINE OUT
   esac
 }
 may_switch() { # MACHINE CHANGES: exit 3 when a live switch is not allowed
-  if echo "$2" | grep -qE '^CHANGE (mount-unit|switch-inhibitors)|^would stop .*(sshd|NetworkManager|wpa_supplicant|zerotierone|yggdrasil|systemd-networkd)'; then
+  if grep -qE '^CHANGE (mount-unit|switch-inhibitors)|^would stop .*(sshd|NetworkManager|wpa_supplicant|zerotierone|yggdrasil|systemd-networkd)' <<<"$2"; then
     echo "auto-deploy: a live switch of $1 would stop network/ssh/mounts or is inhibited: use reboot (or hold $1)" >&2
     exit 3
   fi
@@ -317,7 +325,7 @@ may_switch() { # MACHINE CHANGES: exit 3 when a live switch is not allowed
   # kernel-params) mean boot + reboot on servers, never a live switch: a
   # new module set under the old kernel breaks drivers (vit, NVIDIA
   # 2026-12). A laptop switches live and its taskbar shows Restart Needed.
-  if echo "$2" | grep -qx 'REBOOT-NEEDED'; then
+  if grep -qx 'REBOOT-NEEDED' <<<"$2"; then
     is_laptop "$1" || { echo "auto-deploy: $1 needs a reboot ($(echo "$2" | sed -n 's/^CHANGE //p' | tr '\n' ' ')): use reboot" >&2; exit 3; }
     echo "$1: restart-pending (laptop): switching live; Dave's taskbar shows Restart Needed"
   fi
@@ -702,14 +710,16 @@ case "$cmd" in
     changes=$(boot_changes "$m" "$out"; T=300 r "$m" "$out" <<<"$compare")
     echo "$changes"
     verify_copy "$m" "$out"
-    [ "$action" != switch ] || may_switch "$m" "$changes"
+    # (without an answer it is asked again under the lock: another switch of
+    # that machine, which has its own lock there, may be all there is)
+    if [ "$action" = switch ] && planned "$changes"; then may_switch "$m" "$changes"; fi
     # Ready: from here on one deploy at a time.
     wait=${DEPLOY_LOCK_WAIT:-3600}
     locked_out() { echo "auto-deploy: BUSY $m: the deploy lock $lock is still held after $wait s by $(lock_holder "$lock"); nothing changed on $m, try again later" >&2; exit 75; }
     # som's reboot takes this container down, and so does a switch that
     # restarts it
     alone=''
-    if [ "$m" = som ] && { [ "$action" = reboot ] || grep -qx RESTARTS-INFRA-SPACE <<<"$changes"; }; then alone=1; fi
+    if [ "$m" = som ] && { [ "$action" = reboot ] || restarts_us "$changes"; }; then alone=1; fi
     if [ -n "$alone" ] && ! run_alone "$lock" "$wait"; then
       echo "auto-deploy: BUSY $m: other deploys still run after $wait s, by $(lock_holder "${lock%.lock}.runs"); this one would kill them; nothing changed on $m, try again later" >&2
       exit 75
@@ -732,14 +742,26 @@ case "$cmd" in
     [ $? != 3 ] || { echo "auto-deploy: BLOCKED-ROLLED-BACK $m: ${said#selfheal: }; nothing changed on $m (after looking: selfheal clear there)" >&2; exit 11; }
     now=$(T=30 r "$m" <<<"$facts") || die "$m unreachable"
     if up_to_date "$m" "$out" "$rev" "$now" "$action"; then echo "auto-deploy: $said" >&2; exit 10; fi
+    again=''
     if [ "$(grep -E '^(current|booted|profile)=' <<<"$now")" != "$(grep -E '^(current|booted|profile)=' <<<"$before")" ]; then
       echo "$m changed while this deploy was prepared:"
       echo "$now" | grep -E '^(current|kernel|state|failed)='
-      changes=$(boot_changes "$m" "$out"; T=300 r "$m" "$out" <<<"$compare")
-      echo "$changes"
-      [ "$action" != switch ] || may_switch "$m" "$changes"
+      again=1
+    fi
+    if [ -n "$again" ] || { [ "$action" = switch ] && ! planned "$changes"; }; then
+      for _ in 1 2; do
+        changes=$(boot_changes "$m" "$out"; T=300 r "$m" "$out" <<<"$compare")
+        echo "$changes"
+        # (a reboot doesn't go by it)
+        [ "$action" = switch ] && ! planned "$changes" || break
+      done
+      if [ "$action" = switch ]; then
+        # no answer is not "stops nothing", nor a reason to reboot
+        planned "$changes" || { echo "auto-deploy: BUSY $m: no answer to what a live switch would stop there (a look at it failed, see above); nothing changed on $m, try again later" >&2; exit 75; }
+        may_switch "$m" "$changes"
+      fi
       # no wait for the other runs under the lock, which they need
-      if [ "$m" = som ] && [ -z "$alone" ] && grep -qx RESTARTS-INFRA-SPACE <<<"$changes"; then
+      if [ "$m" = som ] && [ -z "$alone" ] && restarts_us "$changes"; then
         echo "auto-deploy: BUSY $m: other deploys may run, and this switch now restarts infra-space under them; nothing changed on $m, try again later" >&2
         exit 75
       fi

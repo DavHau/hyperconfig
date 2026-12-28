@@ -43,8 +43,11 @@ when one gets stuck. Your last message is the report.
    kernel|initrd|kernel-modules|kernel-params` + `REBOOT-NEEDED` (the
    fleet's one rule, `restart-needed`: a new NVIDIA driver changes
    kernel-modules only), mount or zfs-import units, switch inhibitors, the dry-activate
-   stop/restart lines (when the closure is already there; `apply` prints
-   the full comparison before it touches anything). Also check what
+   stop/restart lines, in full (when the closure is already there; `apply`
+   prints the full comparison before it touches anything, refuses a live
+   switch that would stop ssh or the network, ends 75 when it can't find
+   that out, and
+   waits for other deploys when som's switch restarts infra-space). Also check what
    last night's run left (som's result especially: `current=` vs main,
    failed units) and fix that first. Nothing to do anywhere: report
    `unchanged`.
@@ -98,8 +101,10 @@ when one gets stuck. Your last message is the report.
    touched). `AUTO_DEPLOY_FORCE=1` deploys anyway (a repair that must
    re-run the same system); 75 `BUSY`: Agave is deploying that machine right now, or the
    deploy lock stayed held for an hour (the line names the holder), or
-   som's deploy would have killed other deploys that still ran: try
-   it again after the others,
+   som's deploy would have killed other deploys that still ran, or the
+   look at what a switch would stop got no answer (`no answer to what`):
+   try it again after the others. The same twice for want of an answer:
+   find out why, never reboot for it,
    11 `BLOCKED-ROLLED-BACK`: its guard rolled a deploy back while this one
    waited; look at the machine first (`selfheal status` there), no som
    deploy until it is clear,

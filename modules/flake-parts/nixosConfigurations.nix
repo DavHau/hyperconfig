@@ -157,10 +157,6 @@ in {
               ];
               roles.controller.settings.allowedIds = ztEuAllowedIds;
             };
-            importer.roles.default.extraModules = [
-              ../../modules/nixos/common.nix
-              ../../modules/nixos/networkmanager-restart-late.nix
-            ];
             # clan's age backend ignores vars' restartUnits
             # (../nixos/clan-vars-restart-units.nix does them), on every
             # machine of the inventory.

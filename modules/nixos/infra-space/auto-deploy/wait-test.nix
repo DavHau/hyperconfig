@@ -61,14 +61,17 @@ pkgs.runCommand "auto-deploy-wait-test"
       '  *--unit=auto-deploy-reboot*) echo reboot >> $work/calls; touch $work/going-down ;;' \
       '  *boot_id*) cat $work/facts ;;' \
       '  *sha256sum*) cd $work/vars && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256sum | cut -d" " -f1 ;;' \
-      '  *--why*) exit 1 ;;' \
+      '  *--why*) [ ! -e $work/why-fails ] || { rm $work/why-fails; exit 255; }; exit 1 ;;' \
       '  *dry-activate*) echo checked >> $work/calls; T=$work/new-system bash -c "$(sed -n "/^P=/,\$p" <<<"$script")" ;;' \
       '  *claim*) echo claim >> $work/calls; [ ! -e $work/claim-ok ] || exit 0; echo refused; exit 4 ;;' \
       '  *status*) echo "high-water=$(cat $work/hw)" ;;' \
       '  *) exit 0 ;;' 'esac' > bin/ssh
     # the plan of the new system, for the script's own end to read
     mkdir -p new-system/bin
-    printf '%s\n' '#!${pkgs.runtimeShell}' '[ ! -e $work/restarts-us ] || echo "would restart the following units: $(seq -s ", " -f "acme-order-renew-%g.service" 40), container@infra-space.service"' > new-system/bin/switch-to-configuration
+    printf '%s\n' '#!${pkgs.runtimeShell}' 'cat $work/plan; rc=$(cat $work/plan-rc); [ ! -e $work/plan-once ] || { rm $work/plan-once; echo 0 > $work/plan-rc; }; exit $rc' > new-system/bin/switch-to-configuration
+    # plan VERB UNIT: the last one of a long list
+    plan() { echo "would $1 the following units: $(seq -s ", " -f "acme-order-renew-%g.service" 40), $2" > plan; }
+    : > plan; echo 0 > plan-rc
     chmod +x new-system/bin/*
     # nix-slot: its arguments, then the command
     printf '%s\n' '#!${pkgs.runtimeShell}' 'echo "place $*" >> $work/calls' \
@@ -135,6 +138,34 @@ pkgs.runCommand "auto-deploy-wait-test"
     flock -n lock true || fail "lock CMD leaves the lock"
     echo "ok: a held lock is BUSY, no place under a caller's lock"
 
+    # a live switch that would stop ssh or the mesh, behind many other units,
+    # is refused (3: needs a reboot) before anything is written
+    for unit in sshd.service zerotierone.service; do
+      plan stop $unit
+      begin; apply; rc=$?
+      [ $rc = 3 ] && ! grep -q claim calls || { cat out; fail "a live switch that stops $unit: rc=$rc"; }
+    done
+    # so is one that needs another init interface
+    : > plan; echo 100 > plan-rc
+    begin; apply; rc=$?
+    [ $rc = 3 ] && ! grep -q claim calls || { cat out; fail "a live switch to another init interface: rc=$rc"; }
+    # a plan that can't be made says nothing about a reboot: later (75)
+    echo 1 > plan-rc
+    begin; apply; rc=$?
+    [ $rc = 75 ] && grep -q "BUSY sgp: no answer" out && ! grep -q claim calls || { cat out; fail "a live switch without a plan: rc=$rc"; }
+    # and one that fails once is made again
+    touch plan-once
+    begin; apply; grep -q claim calls || { cat out; fail "a plan that fails once ends the deploy"; }
+    echo 0 > plan-rc
+    # the same for the look at the boot parts
+    touch why-fails
+    begin; apply; grep -q claim calls || { cat out; fail "a failed look at the boot parts asks for a reboot"; }
+    # a restart of ssh keeps the connections
+    plan restart sshd.service
+    begin; apply; grep -q claim calls || { cat out; fail "a restart of sshd refuses the switch"; }
+    : > plan
+    echo "ok: no live switch that stops ssh or the mesh, or without a plan"
+
     # what takes this container down waits for the other deploy runs,
     # without the deploy lock
     apply_reboot() { AUTO_DEPLOY_STATUS=$PWD/status DEPLOY_TELL=1 bash ad.sh apply som reboot "$@" >> out 2>&1; }
@@ -174,10 +205,10 @@ pkgs.runCommand "auto-deploy-wait-test"
     begin; DEPLOY_LOCK_WAIT=2 apply_reboot --detach; rc=$?
     [ $rc = 75 ] && grep -q "BUSY som: other deploys still run" out || { cat out; fail "a reboot over a running deploy: rc=$rc"; }
     # a switch that restarts the container: the same; any other: goes on
-    touch restarts-us
+    plan restart container@infra-space.service
     begin; AUTO_DEPLOY_STATUS=$PWD/status DEPLOY_LOCK_WAIT=2 bash ad.sh apply som switch --detach >> out 2>&1; rc=$?
     [ $rc = 75 ] || { cat out; fail "a switch that restarts the container over a running deploy: rc=$rc"; }
-    rm restarts-us
+    : > plan
     begin; AUTO_DEPLOY_STATUS=$PWD/status DEPLOY_LOCK_WAIT=2 bash ad.sh apply som switch --detach >> out 2>&1
     grep -q claim calls || { cat out; fail "a plain switch of som waits for other deploys"; }
     pkill -P $h; wait $h
