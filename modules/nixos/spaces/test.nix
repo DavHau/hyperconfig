@@ -24,6 +24,9 @@
 #   - the clones of its org's repositories fail softly without the forges;
 #   - one socket of a host service for one account of geninf-space, for
 #     nobody else (./host-sockets.nix);
+#   - what an Agave is handed from this host (evaluation only): its own
+#     watch's sockets, no other watch, service, directory or credential
+#     (./agave/handed-test.nix);
 #   - published window: this host's nginx (only its uid) reaches the
 #     guest's 8000-8099 on the veth address, not 8100; space-publish
 #     forwards a 127.0.0.1-only app; the URL scheme in env, motd, skill
@@ -163,6 +166,7 @@ pkgs.testers.runNixOSTest {
         ../infra-space
         ./default.nix
         ./client.nix
+        ./agave/handed-test.nix
         # herdr for Dave, as on amy (../dave.nix)
         ../herdr-jj.nix
         # an idmappable store for the guests' own user namespaces
@@ -420,7 +424,9 @@ pkgs.testers.runNixOSTest {
         hostV4 = hostV4 name;
         hostKey = pub "hostkey-${name}.pub";
       }) registry;
+      wrong = nodes.host.test.handedWrong;
     in
+    assert lib.assertMsg (wrong == [ ]) "spaces/agave, what an instance is handed: ${toString wrong}";
     ''
       import json, re, shlex
 

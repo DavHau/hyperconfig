@@ -97,7 +97,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.ollama.allowedUsers: modules/nixos/ollama.nix
 - hyper.ompResume: modules/nixos/herdr-omp-resume/default.nix
 - hyper.owntracks: modules/nixos/owntracks/default.nix, modules/nixos/owntracks/home-assistant.nix
-- hyper.pebbleLink.instances: modules/nixos/pebble-link/default.nix, modules/nixos/pebble-link/release.nix
+- hyper.pebbleLink.instances: modules/nixos/pebble-link/default.nix, modules/nixos/pebble-link/release.nix, modules/nixos/spaces/agave/handed-test.nix
 - hyper.perUserTmp: modules/nixos/per-user-tmp/default.nix
 - hyper.porkbunRecords: modules/nixos/porkbun-records/default.nix
 - hyper.postgresCollation: modules/nixos/postgres-collation/default.nix
@@ -228,6 +228,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - teamclaude: hyperhermes/modules/teamclaude.nix
 - tempfail-on-error: hyperhermes/modules/mail/default.nix
 - test: modules/nixos/zfs-mount-guard/test.nix
+- test.handedWrong: modules/nixos/spaces/agave/handed-test.nix
 - testSecret: modules/nixos/clan-vars-restart-units-test.nix
 - toolSandbox: hyperhermes/modules/core/tool-sandbox.nix
 - usbPorts: modules/nixos/spaces/usb-ports.nix

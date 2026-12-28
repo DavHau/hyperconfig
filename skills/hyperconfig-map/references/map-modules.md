@@ -668,6 +668,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/spaces/usb-ports.py — - <- m/spaces/usb-ports.nix
 - modules/nixos/spaces/agave/default.nix — Self-hosted Agave instances: <- m/agave-tunnel.nix, m/spaces/agave-fleet-deploy.nix, m/spaces/agave/guest.nix, m/spaces/agave/state.nix, m/spaces/default.nix, m/spaces/pebble-workshop.nix
 - modules/nixos/spaces/agave/guest.nix — A self-hosted Agave instance, the guest's side (./default.nix has the host's and the design): <- m/spaces/agave/default.nix
+- modules/nixos/spaces/agave/handed-test.nix — For the test host (../test.nix): <- m/spaces/test.nix
 - modules/nixos/spaces/agave/import.sh — agave-import [--replace]: <- m/spaces/agave/state.nix
 - modules/nixos/spaces/agave/instances.nix — The self-hosted Agave instances (./default.nix), one entry per space of ../registry.nix. <- m/spaces/agave/default.nix, m/spaces/agave/guest.nix, m/spaces/test.nix
 - modules/nixos/spaces/agave/rekey.sh — agave-rekey: the age files a fleet's tenant opens, for a change of its age identity (./state.nix; docs/agave-roman.md,… <- m/spaces/agave/state.nix
