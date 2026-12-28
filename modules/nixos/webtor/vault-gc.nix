@@ -31,6 +31,12 @@
 #     of the host's data they see only the store, the journal and their own
 #     state (no /vault, no Webtor directory, no database). What goes is
 #     deleted by Webtor's vault service, which knows only its own bucket.
+#   - A unit without any line is normal (a quiet one, its lines rotated
+#     away). For a unit with nothing new the record keeps where the journal
+#     ended and which of journald's files must still exist for no later line
+#     to be lost (vault_gc.py, marker()). One of them gone, or the last line
+#     read: later lines may be gone too, a gap, once. So is a file that is
+#     damaged or not readable, which journalctl leaves out with exit 0.
 #   - In doubt nothing goes: a gap in the journal or a lost state file
 #     starts every clock again; each run first requests 64 KiB of a film
 #     through the public vhost and must find it in the record; at most a
@@ -83,6 +89,14 @@ let
       inherit (cfg) publicHost;
       inherit (gc) front;
       units = map (u: "${u}.service") recorded;
+      # whose journal file each writes to
+      uids = lib.listToAttrs (
+        map (
+          u:
+          lib.nameValuePair "${u}.service"
+            config.users.users.${config.systemd.services.${u}.serviceConfig.User or "root"}.uid
+        ) recorded
+      );
       inherit stateDir;
       metrics = "${metricsDir}/webtor-vault-gc.prom";
     }

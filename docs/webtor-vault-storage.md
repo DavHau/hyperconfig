@@ -140,6 +140,28 @@ only if it is really played). Until then it stays in the vault's catalogue;
 so does a film removed by hand, which is not pledged again. Finished dubs and their
 subtitles stay in /var/lib/dubbing, which holds a complete copy.
 
+**Quiet units.** dubd and nuvio-addon may log nothing for days, and journald
+may delete all their lines, often at a reboot. That fails no run. If unread
+lines may have been among them, the clocks start again, once; after that the
+unit's silence restarts nothing. The same for a journal file that is
+damaged or that the cleaner's user may not read, which journalctl leaves
+out: once per file, however long it stays, unless it is still written to.
+
+**Rollback** to a version from before 2026-12-29: that one cannot read the
+record's cursors that begin with `@`: every run fails and nothing is deleted
+(one that only ends with ` ~...` is a gap to it). As root on som, after the
+rollback, turn them into cursors that no longer exist:
+
+```
+cd /var/lib/webtor-vault-gc && flock lock sh -c '
+  jq ".cursors |= map_values(if test(\"^@| ~\") then \"s=00000000000000000000000000000000;i=1\" else . end)" state.json > state.new &&
+  cat state.new > state.json && rm state.new'
+```
+
+The next run then starts all clocks again, once. Do not remove the cursors
+instead: without any, the old version takes the record for a new one and does
+not notice the gap. It still fails while a unit has no line in the journal.
+
 **In doubt nothing goes.** A gap in the journal or a lost state file starts
 all clocks again, and films released but not deleted yet are pledged again. Each run requests 64 KiB of a film through the public
 vhost and must find that in the record. No playback of anything for 30

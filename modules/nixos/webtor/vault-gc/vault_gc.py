@@ -14,6 +14,7 @@ most MAX_STEP, so neither a clock jump nor a pause makes a film due.
 """
 import contextlib
 import fcntl
+import functools
 import hashlib
 import http.client
 import json
@@ -22,6 +23,7 @@ import re
 import secrets
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -48,6 +50,8 @@ PROBLEM_SECONDS = DAY      # how long a hole in the record is reported
 CANARY_DAYS = 3            # longest the record may go unproven
 CANARY_BYTES = 65536
 MARK = "vault-gc-canary"
+JOURNALS = ("/var/log/journal", "/run/log/journal")
+MACHINE_ID = "/etc/machine-id"
 HASH = re.compile(r"[0-9a-f]{40}")
 FIELD = re.compile(r'(\w+)=("(?:[^"\\]|\\.)*"|\S*)')
 DUB = re.compile(r"\bplayed infohash=([0-9a-f]{40}) bytes=(\d+)(?: job=(\d+) of=(\d+))?$")
@@ -127,36 +131,199 @@ def parse(message):
     return ev | {"kind": "end", "viewer": viewer, "bytes": int(f["bytes"]), "seconds": float(f["duration"])}
 
 
-def journal(unit, cursor):
-    """(events after cursor, last cursor, hole) of one unit. The entry of
-    `cursor` must still be there, else lines are missing between the two
-    reads. One cursor per unit: journald rotates each user's file alone."""
-    cmd = ["journalctl", "--quiet", "--all", "--output=json", "--output-fields=MESSAGE", f"_SYSTEMD_UNIT={unit}",
-           f"--cursor={cursor}" if cursor else "--lines=1"]
-    out, first, last = [], None, None
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace") as p:
+def journalctl(paths, *args):
+    """The lines of these journal files as journalctl's JSON objects. With
+    `--file` it fails when it cannot open one of them. Without, it leaves such
+    files out, exits 0 and names only one of them per kind of error."""
+    cmd = ["journalctl", "--quiet", "--all", "--output=json", "--output-fields=MESSAGE", *args, *(f"--file={p}" for p in paths)]
+    with (open(os.memfd_create("stderr"), "w+", errors="replace") as err,
+          subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True, errors="replace") as p):
         timer = threading.Timer(300, p.kill)
         timer.start()
         try:
             for line in p.stdout:
-                e = json.loads(line)
-                last = e["__CURSOR"]
-                first = first or last
-                if last == cursor or not cursor:
-                    continue
-                ev = parse(e.get("MESSAGE"))
-                if ev:
-                    out.append((int(e["__REALTIME_TIMESTAMP"]) / 1e6, ev))
-        except (ValueError, KeyError, TypeError) as e:
+                yield json.loads(line)
+        except BaseException:
             p.kill()
-            raise Problem(f"a line of {unit} has another shape: {e}") from e
+            raise
         finally:
             timer.cancel()
-    if p.returncode != 0:
-        raise Problem(f"journalctl failed for {unit} ({p.returncode})")
-    if last is None:
-        raise Problem(f"the journal holds no line of {unit}")
-    return out, last, bool(cursor) and first != cursor
+        code = p.wait()
+        err.seek(0)
+        said = " ".join(err.read(500).split())
+        if code != 0:
+            raise Problem(f"journalctl failed for {args[0]} ({code}): {said}")
+        if said:
+            log(f"journalctl for {args[0]}: {said}")
+
+
+def opens(paths):
+    """Whether journalctl can open every one of these files."""
+    try:
+        code = subprocess.run(["journalctl", "--quiet", "--header", *(f"--file={p}" for p in paths)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode
+    except (subprocess.TimeoutExpired, OSError) as e:
+        raise Problem(f"journalctl does not run: {type(e).__name__}") from e
+    if code < 0:
+        raise Problem(f"journalctl was killed ({code})")
+    return code == 0
+
+
+def openable(paths):
+    """(the files journalctl can open, file_mark() of the lost ones: those it
+    cannot open, and those journald gave up (`.journal~`, after a crash for
+    example), as what they held may be unreadable)"""
+    bad = [] if opens(paths) else [p for p in paths if not opens([p])]
+    if bad:
+        time.sleep(0.2)    # journald may just be creating or growing it
+        bad = [p for p in bad if not opens([p])]
+    return [p for p in paths if p not in bad], {file_mark(p) for p in paths if p in bad or p.endswith("~")}
+
+
+def file_mark(path):
+    """Stands for a lost file: its header may be unreadable, its name changes
+    once more when journald gives it up."""
+    st = os.stat(path)
+    return f"{st.st_ino}.{st.st_mtime_ns}"
+
+
+def journal_files():
+    """({file id: (path, seqnum id, entries, first seqnum)}, all paths) of
+    journald's files. The id is in the header and stays when a file is
+    archived (renamed). FileNotFoundError: one went during the look."""
+    with open(MACHINE_ID) as f:
+        machine = f.read().strip()
+    out, paths = {}, []
+    for d in JOURNALS:
+        d = os.path.join(d, machine)
+        try:
+            names = sorted(os.listdir(d))
+        except FileNotFoundError:
+            continue
+        for name in names:
+            if not name.endswith((".journal", ".journal~")):
+                continue
+            path = os.path.join(d, name)
+            paths.append(path)
+            if name.endswith("~"):
+                continue
+            try:
+                with open(path, "rb") as f:
+                    head = f.read(176)
+            except PermissionError:
+                # stays so for one archived before systemd-tmpfiles gave
+                # /var/log/journal its group (first boot, the clock set
+                # back): lost, as openable() finds
+                continue
+            if len(head) == 176:
+                entries, _, first = struct.unpack_from("<QQQ", head, 152)
+                out[head[24:40].hex()] = (path, head[72:88].hex(), entries, first)
+    return out, paths
+
+
+def seqnum_id(cursor):
+    return cursor.split(";")[0].removeprefix("s=")
+
+
+def marker(uid, files, paths):
+    """Where the journal ends now, for a unit (of user `uid`) that is quiet:
+    `@<cursor of the newest line of all units> <file ids>`. By cursor, not by
+    time: journald numbers its lines, whatever the clock does.
+
+    While these files exist, no line the unit writes from now on was deleted.
+    journald deletes archived files only, the lowest first number first
+    (journal-vacuum.c), so every file begun from now on goes after the newest
+    one archived by now. Files begun before and still written to may go
+    earlier: the user's own and system.journal must be there themselves.
+    `files` are those of `paths` in journal_files(), from before: one begun
+    since then is covered by the order. A lost file is a gap already
+    (journal()) and is not named here.
+    Not covered, each only within the time between two runs:
+    - a damaged file (`.journal~`) that appears and is deleted again: these go
+      by time, so early only if the clock was also set back;
+    - nothing is archived in the current numbering (a new or emptied journal)
+      and the unit has no file with entries: its first file is begun, archived
+      and deleted, and the rest stays;
+    - a file already known as lost takes a line, is archived and deleted."""
+    newest = None
+    for e in journalctl(paths, "--lines=1"):
+        newest = e["__CURSOR"]
+    if newest is None:
+        raise Problem("the journal is empty")
+    archived, keep = [], []
+    for i, (path, seqnums, entries, first) in files.items():
+        name = os.path.basename(path)
+        if not entries:
+            continue
+        if "@" in name:
+            if seqnums == seqnum_id(newest):
+                archived.append((first, i))
+        elif uid is None or name in ("system.journal", f"user-{uid}.journal"):
+            keep.append(i)
+    if archived:
+        keep.append(max(archived)[1])
+    if not keep:
+        raise Problem("journald's files are not where they should be")
+    return f"@{newest} {','.join(sorted(keep))}"
+
+
+def journal(unit, cursor, uids=None):
+    """(events after cursor, new cursor, hole) of one unit. The entry of
+    `cursor` must still be there, else lines may be missing between the two
+    reads. One cursor per unit: journald rotates each user's file alone.
+    A unit without a line (a quiet one whose lines were all rotated away) is
+    normal. When nothing new is there, the new cursor is a marker() taken
+    before the read: next time the unit is read from there, and its last
+    entry may go once its file was archived.
+    A lost file (damaged, or not readable for this user) may have held lines
+    of any unit: a gap, once. The cursor ends with the known ones,
+    ` ~<file_mark()s>`; without that: none known.
+    Not covered: damage inside a file whose header is sound, until journald
+    itself notices; journalctl does not tell."""
+    at, _, known = cursor.partition(" ~")
+    since, _, needed = at.removeprefix("@").partition(" ")
+    for _ in range(20):
+        out, first, last, problem = [], None, None, None
+        try:
+            before, listed = journal_files()
+            paths, lost = openable(listed)
+            try:
+                if not paths:
+                    raise Problem("no journal file can be opened")
+                # before the read: a line written meanwhile is behind it
+                end = marker((uids or {}).get(unit), {i: f for i, f in before.items() if f[0] in paths}, paths)
+                for e in journalctl(paths, f"_SYSTEMD_UNIT={unit}", f"--cursor={since}" if since else "--lines=1"):
+                    last = e["__CURSOR"]
+                    first = first or last
+                    if last == since or not cursor:
+                        continue
+                    ev = parse(e.get("MESSAGE"))
+                    if ev:
+                        out.append((int(e["__REALTIME_TIMESTAMP"]) / 1e6, ev))
+            except Problem as e:
+                problem = e
+            files, now = journal_files()
+        except FileNotFoundError:
+            continue
+        except (ValueError, KeyError, TypeError) as e:
+            raise Problem(f"a line of {unit} has another shape: {e}") from e
+        except OSError as e:
+            raise Problem(f"the journal cannot be read: {type(e).__name__}") from e
+        # else renamed or deleted meanwhile, or begun, with a line that is
+        # older than the new cursor: read again
+        if now == listed and {i: f[0] for i, f in files.items()} == {i: f[0] for i, f in before.items()}:
+            break
+    else:
+        raise Problem("journald's files change all the time")
+    if problem:
+        raise problem
+    if needed:
+        hole = not set(needed.split(",")) <= files.keys() or seqnum_id(since) != seqnum_id(end[1:])
+    else:
+        hole = bool(cursor) and first != since
+    hole = hole or bool(cursor) and not lost <= set(known.split(","))
+    new = end if last in (None, since) else last
+    return out, new + (f" ~{','.join(sorted(lost))}" if lost else ""), hole
 
 
 # --- Webtor -------------------------------------------------------------------
@@ -424,10 +591,11 @@ def read_record(st, units, read=journal):
     got = [(unit, *read(unit, st["cursors"].get(unit, ""))) for unit in units]
     events = []
     begun = bool(st["cursors"])
-    for unit, new, cursor, hole in got:
-        if hole:
-            restart_clocks(st, f"the journal lost lines of {unit} that were not read yet")
-        elif begun and unit not in st["cursors"]:
+    lost = [unit for unit, _, _, hole in got if hole]
+    if lost:
+        restart_clocks(st, f"the journal may have lost lines of {', '.join(lost)} that were not read yet")
+    for unit, new, cursor, _ in got:
+        if not lost and begun and unit not in st["cursors"]:
             restart_clocks(st, f"{unit} is new to the record, what it saw before is unknown", gap=False)
         events += new
         st["cursors"][unit] = cursor
@@ -744,6 +912,7 @@ def main(argv):
     with open(os.path.join(os.environ["CREDENTIALS_DIRECTORY"], "key")) as f:
         web = Webtor(cfg, f.read().strip())
     days, units = cfg["days"], cfg["units"]
+    read = functools.partial(journal, uids=cfg["uids"])
     path = os.path.join(cfg["stateDir"], "state.json")
     if argv[1] == "dry-run":
         now = time.time()
@@ -765,7 +934,7 @@ def main(argv):
             # on a copy: a failed step leaves the record as it was
             nonlocal st
             new = json.loads(json.dumps(st))
-            tick(new, units, web, time.time())
+            tick(new, units, web, time.time(), read)
             save(new)
             st = new
         if argv[1] == "track":
@@ -774,7 +943,7 @@ def main(argv):
                 step()
                 if last_look(st):
                     try:
-                        prove(st, units, web, patience=60)
+                        prove(st, units, web, read, patience=60)
                     finally:
                         save(st)
                         write(cfg["metrics"], metrics(st, days), 0o644)
@@ -785,7 +954,7 @@ def main(argv):
         problem = ""
         try:
             patiently(step)
-            collect(st, units, web, days, save)
+            collect(st, units, web, days, save, read)
         except Problem as e:
             problem = str(e)
             log(f"nothing more removed: {problem}")

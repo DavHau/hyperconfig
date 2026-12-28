@@ -785,9 +785,13 @@ pkgs.testers.runNixOSTest {
         som.succeed(f"echo keep > {bucket}/../beside; echo keep > /srv/other")
         assert vault()["points"]["funded"] > 0
 
-        # the first tick: every film counts from now; then a month passes
+        # the first tick: every film counts from now; then a month passes.
+        # One journal file is not readable for the unit, as one that journald
+        # archived on the first boot before tmpfiles set the group
+        journals = "/var/log/journal/$(cat /etc/machine-id)"
+        som.succeed(f"install -m 0600 -g root /dev/null {journals}/user-6.journal")
         run("webtor-vault-gc-track.service")
-        assert metric("items") == 3 and metric("due_items") == 0, state()
+        assert metric("items") == 3 and metric("due_items") == 0 and metric("record_restarts_total") == 0, state()
         DAY = 86400
         def age(st, **days):
             st["clock"] = st["proven"] = st["last_play"] = 100.0 * DAY
@@ -817,12 +821,24 @@ pkgs.testers.runNixOSTest {
 
         # lines lost before they were read: all clocks start again, no removal
         ready = state()
-        put(ready | {"cursors": {u: re.sub(";i=[0-9a-f]+", ";i=1", c) for u, c in ready["cursors"].items()}})
+        put(ready | {"cursors": {u: re.sub("s=[0-9a-f]+", "s=" + "0" * 32, c) for u, c in ready["cursors"].items()}})
         out = run("webtor-vault-gc.service")
         assert "nothing more removed: the record had a gap" in out, out
         assert pledged() == films.keys() and state()["gc"]["ok"] is False
         run("webtor-vault-gc-track.service")
         assert metric("ok") == 0 and metric("due_items") == 0
+
+        # a journal file journalctl leaves out may have held a playback: a gap,
+        # once each, though journalctl names only one of those damaged alike;
+        # the last one is not readable for the unit
+        gaps = metric("record_restarts_total")
+        for n in (1, 2, 3, 4):
+            som.succeed(f"head -c 8192 /dev/zero > {journals}/user-{10 + n}.journal")
+            if n == 4:
+                som.succeed(f"chmod 0600 {journals}/user-14.journal")
+            for _ in range(2):
+                run("webtor-vault-gc-track.service")
+                assert metric("record_restarts_total") == gaps + n, state()
 
         # a broken state file: the same
         som.succeed("echo '{' > /var/lib/webtor-vault-gc/state.json")
@@ -878,7 +894,7 @@ pkgs.testers.runNixOSTest {
 
         # lines lost after the release: it may be playing, so it is pledged again
         lost = state()
-        put(lost | {"cursors": {u: re.sub(";i=[0-9a-f]+", ";i=1", c) for u, c in lost["cursors"].items()}})
+        put(lost | {"cursors": {u: re.sub("s=[0-9a-f]+", "s=" + "0" * 32, c) for u, c in lost["cursors"].items()}})
         run("webtor-vault-gc-track.service")
         assert pledged() == films.keys() and metric("removed_items") == 0, state()
         run("webtor-job-vault-reap.service")
