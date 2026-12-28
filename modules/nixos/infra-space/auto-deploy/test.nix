@@ -3,7 +3,8 @@
 # scheduled) never blocks it; a Tang server (vit <-> som) with a pending
 # reboot does, and so does one that stays unreachable (after retries); a
 # Tang server that answers on a later try does not. Each refusal names
-# the server and the reason.
+# the server and the reason. Also: plan's retries (plan_facts) and the
+# release of held Tang peers.
 { pkgs }:
 pkgs.runCommand "auto-deploy-unlock-test"
   {
@@ -67,5 +68,18 @@ pkgs.runCommand "auto-deploy-unlock-test"
     [ "$(tr '\n' ' ' < released)" = "vit hermes bam hermes " ] || { echo "FAIL: held peers not released: $(cat released)"; exit 1; }
     : > released; keep_held=1 bash held.sh
     [ ! -s released ] || { echo "FAIL: released although the reboot still needs it"; exit 1; }
+    # plan: a machine that answers on a later try is not offline, and a
+    # failed try's partial answer is not shown; one that never answers is
+    cat > facts.sh <<'EOF'
+    eval "$(sed -n '/^plan_facts() {/,/^}/p' "$script")"
+    facts=x
+    sleep() { :; }
+    r() { cat > /dev/null; echo x >> tries-facts; [ "$(wc -l < tries-facts)" -ge "$OK_AT" ] || { echo partial; return 124; }; echo "current=$1"; }
+    plan_facts som || echo offline
+    EOF
+    f() { rm -f tries-facts; got=$(OK_AT=$1 bash facts.sh); [ "$got" = "$2" ] || { echo "FAIL: plan_facts ok at try $1: '$got', want '$2'"; exit 1; }; }
+    f 1 current=som
+    f 3 current=som
+    f 4 offline
     touch $out
   ''

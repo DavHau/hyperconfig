@@ -192,6 +192,18 @@ loginctl list-sessions --no-legend 2>/dev/null | while read -r s _; do
   echo "desktop=$s user=$(loginctl show-session "$s" -p Name --value) locked=$(loginctl show-session "$s" -p LockedHint --value)"
 done'
 
+# plan_facts MACHINE: its facts, asked up to 3 times: one stalled ssh (som
+# busy with a switch, 2026-12-29) is not an offline machine. A failed try
+# prints nothing.
+plan_facts() {
+  local got i
+  for i in 1 2 3; do
+    [ "$i" = 1 ] || sleep 1
+    if got=$(T=30 r "$1" <<<"$facts" 2>/dev/null); then echo "$got"; return 0; fi
+  done
+  return 1
+}
+
 # What booting T would change, read on the target (T present there). The
 # boot parts (kernel, initrd, kernel-modules, kernel-params) are judged by
 # boot_changes below, the fleet's one rule.
@@ -636,11 +648,12 @@ case "$cmd" in
     worktree
     for m in "$@"; do
       echo "=== $m"
-      if ! T=30 r "$m" <<<"$facts" 2>/dev/null; then echo "offline"; continue; fi
+      got=$(plan_facts "$m") || { echo "offline"; continue; }
+      echo "$got"
       out=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$m.config.system.build.toplevel.outPath" 2>/dev/null) || { echo "eval FAILED"; continue; }
       echo "new=$out"
       if "${nixc[@]}" path-info "$out" >/dev/null 2>&1; then echo "built=yes"; else echo "built=no"; fi
-      cb=$(T=30 r "$m" <<<'echo "$(readlink -f /run/current-system) $(readlink -f /run/booted-system)"')
+      cb="$(sed -n 's/^current=//p' <<<"$got") $(sed -n 's/^booted=//p' <<<"$got")"
       if [ "$cb" = "$out $out" ]; then echo "up-to-date"; continue; fi
       if [ "${cb%% *}" = "$out" ]; then
         # runs main, booted an older generation: owed only if its boot parts differ
