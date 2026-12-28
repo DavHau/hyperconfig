@@ -1,7 +1,8 @@
 # `nix` and `nix-slot` of infra-space (../nix-slots.nix sets $cmd to the
 # name): a som-wide limit on heavy nix runs (`nix eval`, `nix build`, `nix
 # flake check|show`). Every other nix command (copy, path-info, store,
-# flake update/lock/prefetch, ...) runs at once, and so do the legacy
+# flake update/lock/prefetch, ...) runs at once, and so do --help, an `eval
+# --expr` that loads no file, flake or URL, and the legacy
 # nix-build/nix-instantiate (nix's own links to the real nix).
 #
 #   nix-slot [--max 90m] [--name TEXT] -- CMD...
@@ -21,6 +22,16 @@
 # file with a flock; a dead one is removed by the next who looks. (So all
 # who share the directory must see each other's processes: one container.)
 # p.<id>/ beside a nix-slot's ticket is the line of the runs inside it.
+#
+# Turns: on 2026-12-28 one agent queued ten evals at once, and a single one
+# of another agent waited behind them all. So in the agents' line a new
+# ticket is dated @turn@ s ahead for each one its owner has there already,
+# and behind those of them that wait: others get in between, an owner's own
+# order stays, and nobody waits for ever, because the date is fixed. Without
+# others in the line it costs nothing.
+# Owner: $NIX_SLOT_OWNER, else the Hermes session, else the unit's name up to
+# the first "-" (r3-qe-t1.service: r3); unknown: no such date. It is for
+# fairness among honest agents: another name is another owner.
 #
 # Deploys (nix-slot --deploy, or NIX_SLOT_DEPLOY=1 for a single run;
 # auto-deploy, deploy-parallel.sh and a clan run that holds the secrets
@@ -74,7 +85,7 @@ started() {
 owned() {
   local pid start since
   [ -e "$1" ] || return 1
-  IFS=. read -r _ _ pid start <<<"${1##*/}"
+  IFS=. read -r _ _ pid start _ <<<"${1##*/}"
   [ -n "$start" ] && started "$pid" && [ "$since" = "$start" ]
 }
 # place_line TICKET: the line of the runs inside that nix-slot
@@ -86,7 +97,7 @@ alive() {
   # looked for once, before its owner: a ticket is renamed while it lives,
   # and one that is only missing for a moment must not pass for a dead one
   [ -e "$1" ] || return 1
-  IFS=. read -r _ _ pid start <<<"${1##*/}"
+  IFS=. read -r _ _ pid start _ <<<"${1##*/}"
   if [ -n "$start" ] && started "$pid" && [ "$since" = "$start" ]; then return 0; fi
   inner=$(place_line "$1")
   for t in "$inner"/r.*; do
@@ -141,6 +152,7 @@ roomy() {
 }
 fits() { # LINE
   local d
+  tight=
   case $1 in
     */p.*) [ "$(running "$1")" = 0 ] && roomy "$1" ;;
     deploys) [ "$(running deploys)" -lt $((@maxDeploys@ + single)) ] ;;
@@ -177,14 +189,60 @@ tell() {
 }
 # over LINE: LINE is a nix-slot's, and that has given its place back
 over() { case $1 in */p.*) [ -e "$dir/$1/over" ] || [ ! -d "$dir/$1" ] ;; *) return 1 ;; esac; }
+# sets $owner (header)
+whose() {
+  local unit
+  owner=${NIX_SLOT_OWNER:-${HERMES_SESSION_ID:-}}
+  if [ -z "$owner" ]; then
+    { read -r unit </proc/self/cgroup; } 2>/dev/null || return 0
+    unit=${unit##*/}
+    case $unit in
+      # names no agent chose
+      run-* | session-* | user@* | hermes-*) ;;
+      *.service | *.scope) owner=${unit%%[-.@]*} ;;
+    esac
+  fi
+  owner=${owner//[!A-Za-z0-9_-]/_}
+  owner=${owner:0:80}
+}
+# sets $at, the date of a new ticket in the agents' line, and removes the
+# dead ones there: a waiter looks only as far as the first living one
+date_ticket() {
+  local t date last=0 own=0
+  for t in "$dir"/agents/[rw].*; do
+    alive "$t" || continue
+    [ -n "$owner" ] && [ "${t##*.}" = "$owner" ] || continue
+    own=$((own + 1))
+    date=${t##*/?.}
+    date=${date%%.*}
+    # its own order: behind those that still wait. Only a number: anybody
+    # can write a name here, and $(( )) would run a command in it.
+    [[ $t == */w.* && $date =~ ^[1-8][0-9]{18}$ ]] || continue
+    [ "$date" -le "$last" ] || last=$date
+  done
+  at=$(($(date +%s%N) + own * @turn@ * 1000000000))
+  [ "$at" -gt "$last" ] || at=$((last + 1))
+}
 # take LINE WHAT: waits for a place; then $ticket is it. 1: no such line
 # here, or it is over.
 take() {
-  local line=$1 id since told=0 start=$SECONDS next=${NIX_SLOT_TELL:-180}
+  local line=$1 id since at owner='' order told=0 start=$SECONDS next=${NIX_SLOT_TELL:-180}
   started $$
-  id=$(date +%s%N).$$.$since
+  if [ "$line" = agents ]; then
+    whose
+    # One after the other, for those that start together. A script that keeps
+    # this lock costs each new ticket 2 s, and those that start together
+    # their turns; never a place.
+    { exec {order}<"$dir/agents"; } 2>/dev/null && flock -w 2 "$order"
+    date_ticket
+  else
+    at=$(date +%s%N)
+  fi
+  id=$at.$$.$since${owner:+.$owner}
   ticket=$dir/$line/w.$id
-  { printf 'pid %s since %(%H:%M)T: %s\n' "$$" -1 "$(printf %s "$2" | tr '\n' ' ' | cut -c1-160)" >"$ticket"; } 2>/dev/null || { ticket=''; return 1; }
+  { printf 'pid %s since %(%H:%M)T: %s\n' "$$" -1 "$(printf %s "$2" | tr '\n' ' ' | cut -c1-160)" >"$ticket"; } 2>/dev/null || ticket=''
+  [ -z "${order:-}" ] || exec {order}<&-
+  [ -n "$ticket" ] || return 1
   # shellcheck disable=SC2064 # this line's values
   trap "tell 'stopped (SIGTERM) while waiting for an eval slot'; rm -f '$dir/$line/'[wr].'$id'; exit 143" TERM
   while ! over "$line"; do
@@ -375,6 +433,28 @@ if [ -z "${NIX_SLOT_HELD:-}" ]; then
   done
   case "$sub $next" in
     "eval "* | "build "* | "flake check" | "flake show") heavy=1 ;;
+  esac
+  # An expression is light when nothing in the call can name a file, a flake
+  # or a URL, and it uses no builtins. That sorts honest calls; it does not
+  # bound what an expression can take.
+  expr=0
+  for arg in "$@"; do
+    case $arg in
+      --help | --version) heavy=0 ;;
+      --expr) [ "$expr" != 0 ] || expr=1 ;;
+      --*) ;;
+      # -f, also joined to others (-Lf)
+      -*f*) expr=no ;;
+    esac
+  done
+  case $expr in
+    1)
+      all="$*"
+      case ${all,,} in
+        *[/\<]* | *import* | *flake* | *fetch* | *builtins* | *__* | *derivation* | *file*) ;;
+        *) [ "$sub" != eval ] || heavy=0 ;;
+      esac
+      ;;
   esac
 fi
 [ "$heavy" = 1 ] || exec "$real" "$@"

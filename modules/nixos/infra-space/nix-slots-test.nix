@@ -17,6 +17,9 @@
 # again; killed, it frees the place; inside a deploy's, no nix call waits.
 # Memory: an agent's run waits for room below the container's limit, says
 # so, and starts after a while all the same; a deploy's never waits for it.
+# Turns: one run of another owner goes between ten of one; dead tickets
+# delay nobody and are removed, living ones stay; --help and an expression
+# that loads nothing don't wait.
 #
 # Nothing here depends on how fast the builder is: a `long` run lasts until
 # `go NAME`, so what must not wait for it is given 60 s, and what must wait
@@ -214,7 +217,7 @@ pkgs.runCommand "nix-slots-test"
     : > $CALLS
     touch /build/slots/slot-{1,2,3}
     grab=()
-    for f in /build/slots /build/slots/* ; do flock "$f" sleep 600 & grab+=($!); done
+    for f in /build/slots /build/slots/* ; do flock --no-fork "$f" sleep 600 & grab+=($!); done
     sleep 0.3
     NIX_SLOT_DEPLOY=1 timeout 60 nix eval under-grab || { echo "FAILED: a flock keeps a deploy waiting"; exit 1; }
     timeout 60 nix eval under-grab2 || { echo "FAILED: a flock keeps an agent waiting"; exit 1; }
@@ -314,7 +317,7 @@ pkgs.runCommand "nix-slots-test"
     nix-slot --deploy -- sh -c 'nix eval dg1; echo first >> $CALLS; until_ "[ -e /build/go/dg ]"; nix eval dg2; echo second >> $CALLS' & d1=$!
     started first
     grab=()
-    for f in $(find /build/slots); do flock "$f" sleep 600 & grab+=($!); done
+    for f in $(find /build/slots); do flock --no-fork "$f" sleep 600 & grab+=($!); done
     sleep 0.3
     go dg
     started second || { echo "FAILED: a flock stops a running deploy"; exit 1; }
@@ -381,6 +384,90 @@ pkgs.runCommand "nix-slots-test"
     kill -CONT $w; wait $w || { echo "FAILED: the woken waiter did not run"; exit 1; }
     wait
     echo "ok: a stopped waiter holds nobody up"
+
+    # both places taken: what loads nothing runs at once, the rest waits
+    : > $CALLS
+    for i in 1 2; do nix build long-u$i & done
+    started "build long-u1"; started "build long-u2"
+    timeout 60 nix eval --help || { echo "FAILED: --help waits"; exit 1; }
+    timeout 60 nix eval --raw --impure --expr "x" || { echo "FAILED: a trivial expression waits"; exit 1; }
+    timeout 60 nix eval --expr '{ a = 1 + 1; }' a || { echo "FAILED: a trivial expression waits"; exit 1; }
+    for e in 'import x' 'builtins.genList (x: x) 9' '__genList (x: x) 9' '(builtins.getFlake "nixpkgs").x' '<nixpkgs>' 'builtins.fetchTarball "x"' 'scopedImport { } x'; do
+      if timeout 1 nix eval --expr "$e" 2>/dev/null; then echo "FAILED: $e passes for trivial"; exit 1; fi
+    done
+    for a in '--expr x -Lf y.nix' '--expr x -vvvf y.nix' '--expr x -f y.nix'; do
+      if timeout 1 nix eval $a 2>/dev/null; then echo "FAILED: $a passes for trivial"; exit 1; fi
+    done
+    # --help or --expr inside an argument is not the option
+    if timeout 1 nix eval .#x --apply 'x: "run --expr y"' 2>/dev/null; then echo "FAILED: --expr in a text makes a run light"; exit 1; fi
+    if timeout 1 nix build --expr 'run "hello --version --help now"' 2>/dev/null || timeout 1 nix eval x --apply 'x: "a --help b"' 2>/dev/null; then
+      echo "FAILED: --help in a text makes a run light"; exit 1
+    fi
+    if timeout 1 nix build --expr x 2>/dev/null; then echo "FAILED: build --expr passes for trivial"; exit 1; fi
+    echo "ok: help and trivial expressions don't wait"
+
+    # dead tickets, before and behind a living waiter (their processes are
+    # gone, or their pid is another process now): the next that comes removes
+    # them, the living one stays, and both run
+    soonw() { until_ "ls /build/slots/agents | grep -q '^w.*\.$1\$'"; }
+    NIX_SLOT_OWNER=live1 nix eval hold-live1 & w1=$!
+    soonw live1
+    sleep 0 & gone=$!; wait $gone
+    for id in 1.$gone.1 2.$gone.1.x 3.$$.1 9999999999999999999.$gone.1.x; do echo dead > /build/slots/agents/w.$id; done
+    NIX_SLOT_OWNER=live2 nix eval hold-live2 & w2=$!
+    soonw live2
+    until_ '[ "$(ls /build/slots/agents | grep -c "^w")" = 2 ]' || { echo "FAILED: dead tickets stay in the line"; ls /build/slots/agents; exit 1; }
+    [ "$(ls /build/slots/agents | grep -c '^w.*\.live[12]$')" = 2 ] || { echo "FAILED: a living ticket was removed"; exit 1; }
+    # they come first in the line and delay nobody
+    for id in 1.$gone.1 1.$$.1; do echo dead > /build/slots/agents/w.$id; done
+    go long-u1
+    wait $w1 $w2 || { echo "FAILED: dead tickets hold up the line"; exit 1; }
+    go long-u2
+    wait
+    soon || { echo "FAILED: tickets left behind"; ls -A /build/slots/*; exit 1; }
+    echo "ok: dead tickets delay nobody and go, living ones stay"
+
+    # one owner queues ten at the same moment, then another one a single run:
+    # that is second, and the ten keep their order
+    : > $CALLS
+    for i in 1 2; do nix build long-n$i & done
+    started "build long-n1"; started "build long-n2"
+    for i in 1 2 3 4 5 6 7 8 9 10; do NIX_SLOT_OWNER=many nix eval many-$i 2>/dev/null & done
+    until_ '[ "$(ls /build/slots/agents | grep -c "^w.*\.many$")" = 10 ]'
+    NIX_SLOT_OWNER=one nix eval single 2>/dev/null &
+    soonw one
+    ls /build/slots/agents | grep '^w' | sed 's/.*\.//' | head -n 3 | tr '\n' ' ' > /build/turns
+    [ "$(cat /build/turns)" = "many one many " ] || { echo "FAILED: turns: $(cat /build/turns)"; exit 1; }
+    go long-n1
+    started "eval single"
+    until_ '[ "$(grep -c "eval many-" $CALLS)" = 10 ]' || { echo "FAILED: a queued run never starts"; exit 1; }
+    n=$(sed '/eval single/q' $CALLS | grep -c "eval many-")
+    [ "$n" = 1 ] || { echo "FAILED: $n of ten ran before the other owner's single run"; exit 1; }
+    go long-n2
+    wait
+    echo "ok: another owner's run goes between ten of one"
+
+    # an owner's run that started early, dated 3 h ahead, does not push its
+    # next one there; a planted name is no command; a long owner gets a place
+    soon || { echo "FAILED: tickets left behind"; ls -A /build/slots/*; exit 1; }
+    read -r me < /proc/$$/stat; me=($(sed 's/.*) //' <<< "$me")); me=$$.''${me[19]}
+    now=$(date +%s)
+    echo x > "/build/slots/agents/r.$((now + 10800))000000000.$me.busy"
+    echo x > "/build/slots/agents/w.x[\$(touch pwned)].$me.busy"
+    echo x > "/build/slots/agents/w.9999999999999999999.$me.busy"
+    NIX_SLOT_OWNER=busy nix eval long-busy & w=$!
+    started "eval long-busy"
+    at=$(ls /build/slots/agents | grep '^r.*\.busy$' | cut -d. -f2 | sort -n | head -n 1)
+    [ $((at / 1000000000 - now)) -le 1800 ] || { echo "FAILED: dated $((at / 1000000000 - now)) s ahead"; exit 1; }
+    ! ls /build/slots/agents | grep -q '^[rw]\.-' || { echo "FAILED: a planted date overflows"; exit 1; }
+    [ ! -e pwned ] || { echo "FAILED: a ticket's name was run"; exit 1; }
+    go long-busy
+    wait $w
+    rm /build/slots/agents/[rw].*.busy
+    long=$(printf 'o%.0s' {1..240})
+    NIX_SLOT_OWNER=$long timeout 60 nix eval bigowner 2>/build/bigowner.err
+    ! grep -q "running without one" /build/bigowner.err || { echo "FAILED: no place for a long owner name"; exit 1; }
+    echo "ok: no debt from early starts, planted and long names do nothing"
 
     # memory: with 25 of 34 GiB in use an agent's run waits, says why, and
     # starts when there is room; a deploy's starts at once
