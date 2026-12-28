@@ -11,7 +11,8 @@
 # boots healthy), ./watchdog.nix (the runtime watchdog: repairs, reboots
 # when cut off; reuses the health checks), ./emergency.nix (reboot out of
 # emergency/rescue mode with a console countdown; root's password for the
-# initrd emergency shell).
+# initrd emergency shell), ./hang.nix (reboot out of a hang, not out of a
+# slow disk).
 #
 # Health (`selfheal health [--level deploy|local|boot] [--json]`):
 #   deploy: sshd active and listening on services.openssh.ports, every mesh
@@ -165,6 +166,7 @@ in
     ./boot-counting.nix
     ./deploy-guard.nix
     ./emergency.nix
+    ./hang.nix
     ./hardware-watchdog.nix
     ./verify-closure.nix
     ./watchdog.nix

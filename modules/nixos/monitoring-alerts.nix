@@ -47,6 +47,8 @@
 #   - the runtime watchdog rebooted a cut-off machine (critical, 2 h); it
 #     repaired one (warning, digest); a gate holds its reboot for 30 min
 #     (warning) (./self-heal/watchdog.nix)
+#   - a machine rebooted through a kernel panic (critical, 2 h;
+#     ./self-heal/selfheal.py, boot_after_panic)
 #   - hermes work a restart interrupted (a turn, a subagent, a session the
 #     startup resume could not reopen) not resumed (critical; the exporter
 #     in ./recurring-tasks also files a decision-registry work item)
@@ -430,6 +432,17 @@ in
                 for = "0s";
                 severity = "critical";
                 summary = "{{ .Labels.instance }} was unreachable (sshd down or no overlay anchor) for 30 min and the runtime watchdog rebooted it; `selfheal watchdog status` and /var/lib/selfheal/log.jsonl on {{ .Labels.instance }} (docs/self-heal.md)";
+              })
+              # The kernel panicked and rebooted the machine: it is back, so
+              # nothing else would tell (vit, twice in December 2026). The
+              # stamp is the time of the boot, hence the window.
+              (rule {
+                uid = "selfheal-boot-after-panic";
+                title = "Machine rebooted through a kernel panic";
+                expr = "max by (instance, reason) (time() - selfheal_boot_after_panic_timestamp_seconds < 7200)";
+                for = "0s";
+                severity = "critical";
+                summary = "{{ .Labels.instance }} rebooted itself after a kernel panic ({{ .Labels.reason }}); what ran then was cut off. Trace: /var/lib/systemd/pstore on {{ .Labels.instance }} (docs/self-heal.md, part 8)";
               })
               # Repairs that worked are routine; the digest lists the
               # machines that needed one in the last day.

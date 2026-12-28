@@ -130,20 +130,12 @@
   # vit is the GPU box the hermes agents run jobs on, so a hang takes it
   # offline until someone walks to the machine. Self-recover
   # where possible: hardware watchdog (iTCO, 30 s, fleet-wide from
-  # modules/nixos/self-heal/hardware-watchdog.nix) reboots a wedged kernel,
-  # hung tasks
-  # (D-state > 120s) escalate to a panic, hard/soft lockups panic too
-  # (2026-07-24: they defaulted to backtrace-and-continue, which on a dead
-  # console is indistinguishable from a hang), and kernel.panic reboots 10s
-  # after any panic so the box cycles instead of sitting at a dead console.
-  # Panics land in efi-pstore (/sys/fs/pstore) for post-mortem.
-  boot.kernel.sysctl = {
-    "kernel.hung_task_timeout_secs" = 120;
-    "kernel.hung_task_panic" = 1;
-    "kernel.hardlockup_panic" = 1;
-    "kernel.softlockup_panic" = 1;
-    "kernel.panic" = 10;
-  };
+  # modules/nixos/self-heal/hardware-watchdog.nix) reboots a wedged kernel;
+  # tasks blocked for 10 min and hard/soft lockups panic and reboot
+  # (modules/nixos/self-heal/hang.nix, which also bounds unwritten data so
+  # that a slow disk doesn't count as a hang). Panics land in efi-pstore,
+  # kept in /var/lib/systemd/pstore, for post-mortem.
+  hyper.selfHeal.hang.enable = true;
   # Compute-box duty: sleeping breaks vit.d for every consumer, and the
   # resume path is the prime suspect for the freeze. This machine is a
   # laptop, but it must not sleep — lid close no longer suspends.

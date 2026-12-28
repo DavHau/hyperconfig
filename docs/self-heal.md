@@ -19,6 +19,7 @@ one CLI `selfheal`), enabled on every machine but the installer by
 | 5 | External power-cycle | Out of scope for now. | not planned |
 | 6 | Emergency mode | A machine stuck in emergency/rescue mode reboots after a 10 min console countdown, unless someone uses it on purpose; the initrd emergency shell takes root's password. | on main, not yet deployed |
 | 7 | Store integrity | Store paths are fsynced before Nix registers them (`fsync-store-paths`); before any boot entry or live switch the new closure's paths are verified on disk, repaired from the caches, and the switch is refused (`REBOOT-REFUSED-CORRUPT`) when that fails. | on main, not yet deployed |
+| 8 | Hangs and slow disks | A task blocked for 10 min or a locked-up CPU panics and reboots the machine (vit); unwritten data is bounded so that a slow disk stays below that; a boot after a panic pages. | on main, not yet deployed |
 
 ## Health
 
@@ -887,6 +888,39 @@ no countdown, no restart; a systemd-boot VM booted with
 `rd.systemd.unit=emergency.target` rejects a wrong password and opens the
 initrd shell with the right one.
 
+## Part 8: hangs and slow disks
+
+`modules/nixos/self-heal/hang.nix` (options
+`hyper.selfHeal.hang.{enable,timeout,dirtyBytes}`), on for vit only. The
+kernel panics when a task has been blocked for `timeout` (10 min) or a CPU
+locks up, and a panic reboots after 10 s.
+
+Why the bound: vit rebooted itself on 2026-12-16 and 2026-12-28 in the
+middle of a deploy although its disk was healthy. tuned's
+throughput-performance profile (only vit runs tuned) lets 40 % of the RAM
+pile up as unwritten file data; about 13 GB were waiting when
+`switch-to-configuration` called `syncfs()`, which returns only when all of
+it is on disk. That took longer than the 120 s the limit was then.
+
+Now writers have to wait once 512 MiB are unwritten (`vm.dirty_bytes`).
+Data written while a sync runs lengthens it (3.4 times the bound in the
+first test run), so vit's disk has to write about 3 MB/s to stay below 10 min: a wide
+margin, not a proof. tuned starts after systemd-sysctl and overwrites it, so
+the same bound is also in the tuned profiles that tuned-ppd can select.
+
+Not covered: a dead NVMe disk whose requests the kernel gives up on
+(timeouts, then I/O errors) blocks no task, so this rule doesn't fire.
+
+The other machines have no such rule (`hung_task_panic` = 0, read live
+2026-12-28; amy and joy were offline, the repo sets none for them): a slow
+disk can't reboot them this way, and a blocked task doesn't either.
+
+After every boot `selfheal boot` looks for a kernel panic in
+`/var/lib/systemd/pstore` that happened just before it. The metric
+`selfheal_boot_after_panic_timestamp_seconds{reason}` pages as "Machine
+rebooted through a kernel panic" for 2 h, by one boot
+per panic. It needs a pstore
+backend (EFI variables); a machine without one never reports.
 
 ## Per-machine policy
 
@@ -965,3 +999,8 @@ edges, one-boot uptime vs cross-boot wall clock, NTP steps, a future
 stamp, no record, the record across our reboot, a reboot and a one-tick
 flap mid-outage (no lockout), the refresh rate.
 (e) roaming laptop: report only.
+
+`checks.x86_64-linux.self-heal-hang` (`modules/nixos/self-heal/hang-test.nix`):
+an encrypted disk throttled to 4 MB/s; the bound survives tuned, a sync
+behind busy writers ends well below the limit, a disk that answers nothing
+panics the VM and the next boot reports it, once.

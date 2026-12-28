@@ -526,6 +526,11 @@
           self-heal-hardware-watchdog = import ./modules/nixos/self-heal/hardware-watchdog-test.nix {
             pkgs = checkPkgs;
           };
+          # A slow, busy disk is no hang; one that answers nothing panics the
+          # VM, and the next boot reports it.
+          self-heal-hang = import ./modules/nixos/self-heal/hang-test.nix {
+            pkgs = checkPkgs;
+          };
           # Emergency/rescue mode: a failing mount reboots after the console
           # countdown; deliberate use (kernel command line, console login,
           # hold) doesn't; the initrd emergency shell takes root's password.

@@ -607,5 +607,67 @@ class BootGate(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+class Panic(unittest.TestCase):
+    BOOTED = 1_798_441_650
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def record(self, at, text):
+        d = os.path.join(self.tmp.name, str(at), "001")
+        os.makedirs(d)
+        with open(os.path.join(d, "dmesg.txt"), "w") as f:
+            f.write(text)
+
+    def reason(self):
+        return sh.panic_before_boot(self.BOOTED, self.tmp.name)
+
+    def test_panic_just_before_this_boot(self):
+        # one panic, two records: the reason is in the older one
+        self.record(self.BOOTED - 15, "<6>[1.0] x\n<0>[18310.7] Kernel panic - not syncing: hung_task: blocked tasks\n")
+        self.record(self.BOOTED - 14, "<6>[17.4] early boot lines\n")
+        self.assertEqual(self.reason(), (self.BOOTED - 15, "hung_task: blocked tasks"))
+
+    def test_panic_of_an_earlier_boot(self):
+        # also when it was restarted again soon after
+        self.record(self.BOOTED - 1800, "Kernel panic - not syncing: hung_task: blocked tasks\n")
+        self.record(self.BOOTED - 12 * 86400, "Kernel panic - not syncing: hung_task: blocked tasks\n")
+        self.assertIsNone(self.reason())
+
+    def test_oops_is_no_panic(self):
+        self.record(self.BOOTED - 15, "Oops#1 Part1\n<1>[5.0] BUG: unable to handle page fault\n")
+        self.assertIsNone(self.reason())
+
+    def test_no_records(self):
+        self.assertIsNone(self.reason())
+        self.assertIsNone(sh.panic_before_boot(self.BOOTED, self.tmp.name + "/missing"))
+
+    def metric(self, boot):
+        with mock.patch.dict(sh.CFG, {"metricsDir": self.tmp.name, "stateDir": self.tmp.name}), \
+             mock.patch.object(sh, "event"), \
+             mock.patch.object(sh, "boot_id", lambda: boot), \
+             mock.patch.object(sh, "PSTORE_DIR", self.tmp.name):
+            sh.boot_after_panic()
+        with open(os.path.join(self.tmp.name, "panic.prom")) as f:
+            return f.read()
+
+    def test_metric_once_per_panic(self):
+        booted = int(sh.now() - sh.time.clock_gettime(sh.time.CLOCK_BOOTTIME))
+        series = r'(?m)^selfheal_boot_after_panic_timestamp_seconds\{reason="a  quoted    reason"\} \d+$'
+        self.record(booted - 300, 'Kernel panic - not syncing: a "quoted" \\ reason\n')
+        self.assertRegex(self.metric("first"), series)
+        self.assertRegex(self.metric("first"), series)  # run again in the same boot
+        self.assertNotIn("reason=", self.metric("second"))  # a clean restart minutes later
+        self.record(booted - 15, "Kernel panic - not syncing: another\n")
+        self.assertIn('reason="another"', self.metric("third"))
+
+    def test_metric_without_state(self):
+        booted = int(sh.now() - sh.time.clock_gettime(sh.time.CLOCK_BOOTTIME))
+        self.record(booted - 15, "Kernel panic - not syncing: x\n")
+        with mock.patch.object(sh, "write_json", side_effect=OSError("disk full")):
+            self.assertIn('reason="x"', self.metric("first"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

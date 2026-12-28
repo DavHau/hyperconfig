@@ -935,7 +935,60 @@ def cmd_boot(args):
     finally:
         write_metrics()
         boot_fallback()
+        boot_after_panic()
     return 0
+
+
+# ---------------------------------------------------------------- panics
+
+PSTORE_DIR = "/var/lib/systemd/pstore"
+PANIC_MARK = "Kernel panic - not syncing: "
+
+
+def panic_before_boot(booted, root=PSTORE_DIR, after=0):
+    """(record, reason) of the kernel panic that led to this boot, or None.
+    systemd-pstore keeps what the kernel saved while dying under
+    <root>/<unix time of the record>/. The kernel of this boot started
+    (`booted`) seconds to minutes after it (firmware), however long the disk
+    then waited to be unlocked. Older records are of earlier boots; an oops
+    without a panic didn't end one. Records up to `after` were
+    reported by an earlier boot."""
+    for name in sorted(os.listdir(root), reverse=True) if os.path.isdir(root) else []:
+        if not name.isdigit() or int(name) <= after or not booted - 600 <= int(name) <= booted + 60:
+            continue
+        for d, _, files in sorted(os.walk(os.path.join(root, name))):
+            if "dmesg.txt" not in files:
+                continue
+            with open(os.path.join(d, "dmesg.txt"), errors="replace") as f:
+                for line in f:
+                    if PANIC_MARK in line:
+                        return int(name), line.split(PANIC_MARK, 1)[1].strip()[:120] or "unknown"
+    return None
+
+
+def boot_after_panic():
+    """selfheal_boot_after_panic_timestamp_seconds{reason}: when this boot
+    was found to follow a kernel panic. No series otherwise."""
+    try:
+        t = now()
+        seen_path = os.path.join(state_dir(), "last-panic.json")
+        seen = read_json(seen_path) or {}
+        # a panic is reported by one boot only
+        after = 0 if seen.get("bootId") == boot_id() else seen.get("record", 0)
+        found = panic_before_boot(t - time.clock_gettime(time.CLOCK_BOOTTIME), PSTORE_DIR, after)
+        text = "# TYPE selfheal_boot_after_panic_timestamp_seconds gauge\n"
+        if found:
+            record, reason = found
+            event("boot-after-panic", reason=reason)
+            label = "".join(c if c.isprintable() and c not in '"\\' else " " for c in reason)
+            text += f'selfheal_boot_after_panic_timestamp_seconds{{reason="{label}"}} {int(t)}\n'
+        os.makedirs(CFG["metricsDir"], exist_ok=True)
+        write_atomic(os.path.join(CFG["metricsDir"], "panic.prom"), text)
+        # after the metric: a full disk must not hide the panic
+        if found:
+            write_json(seen_path, {"record": record, "bootId": boot_id()})
+    except Exception as e:  # noqa: BLE001 -- metrics never break an action
+        log(f"cannot write the panic metric: {e}")
 
 
 # ---------------------------------------------------------------- boot counting
