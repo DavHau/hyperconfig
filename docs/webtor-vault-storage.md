@@ -164,7 +164,16 @@ not notice the gap. It still fails while a unit has no line in the journal.
 
 **In doubt nothing goes.** A gap in the journal or a lost state file starts
 all clocks again, and films released but not deleted yet are pledged again. Each run requests 64 KiB of a film through the public
-vhost and must find that in the record. No playback of anything for 30
+vhost and must find that in the record. In the last hour before Webtor's
+reaper this test is made again; a playback or gap it reads counts at once.
+A released film is taken back when that test fails, was not made within
+23.5 h of the release, or came before an outage of more than an hour. When Webtor
+refuses to take it back, `webtor-vault-gc-track` fails and systemd starts it
+again after 5 s, later every minute, until it is back (at the latest 36 h
+after the release, if it is deleted by then); the alert comes after 15 min.
+A film counts as deleted once two full hours, more than a day after the
+release, passed with a good run shortly before and after each. In doubt
+before that a film Webtor did delete is stored, so downloaded, again. No playback of anything for 30
 days stops the runs. Half the vault (at least 3 films) due at once alerts
 and waits three days, then the films go in steps. Alert: "Webtor vault
 cleaner".

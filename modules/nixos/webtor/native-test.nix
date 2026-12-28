@@ -914,6 +914,35 @@ pkgs.testers.runNixOSTest {
         run("webtor-vault-gc-track.service")
         assert metric("removed_items") == 1
 
+        # the last look: opened again, but the run hangs and is killed, then
+        # Webtor is down. systemd goes on by itself until the film is back,
+        # before the reaper comes
+        released = state()
+        x = released["leaving"][o]
+        put(released | {"leaving": {o: x | {"at": x["at"] - 23.2 * 3600, "clock": x["clock"] - 23.2 * 3600}}})
+        som.succeed(f"curl -sf {ph} -r 0-99 '{pub}{opath}' -o /dev/null")
+        som.succeed("systemctl kill -s STOP webtor-web-ui.service; systemctl start --no-block webtor-vault-gc-track.service")
+        som.wait_until_succeeds("[ $(systemctl show -P MainPID webtor-vault-gc-track.service) != 0 ]", timeout=30)
+        time.sleep(1)
+        som.succeed("systemctl kill -s KILL webtor-vault-gc-track.service")
+        som.wait_until_succeeds("[ $(systemctl show -P NRestarts webtor-vault-gc-track.service) -ge 1 ]", timeout=60)
+        som.succeed("systemctl kill -s CONT webtor-web-ui.service; systemctl stop webtor-vault-gc-track.service webtor-web-ui.service")
+        grace(10**6)        # no waiting for Webtor: it fails at once
+        som.succeed("systemctl start --no-block webtor-vault-gc-track.service")
+        som.wait_until_succeeds("[ $(systemctl show -P NRestarts webtor-vault-gc-track.service) -ge 2 ]", timeout=90)
+        som.succeed("rm -r /run/systemd/system/webtor-vault-gc-track.service.d; systemctl daemon-reload")
+        som.succeed("systemctl start webtor-web-ui.service webtor-nginx.service webtor-provision.service")
+        som.wait_until_succeeds(f"curl -sf {api} {lan}/api/v1/vault/pledges/{o}", timeout=180)
+        som.wait_until_succeeds("[ $(systemctl show -P ActiveState webtor-vault-gc-track.service) = inactive ]", timeout=180)
+        assert pledged() == films.keys() and metric("ok") == 1, state()
+        dbq("webtor", "UPDATE vault.resource SET expired_at = expired_at - interval '25 hours' WHERE expired")
+        run("webtor-job-vault-reap.service")
+        assert objects().keys() == films.keys()
+        put(st | {"touched": {}, "cursors": state()["cursors"]})
+        assert f"removed {o} size=" in run("webtor-vault-gc.service")
+        run("webtor-vault-gc-track.service")
+        assert metric("removed_items") == 1
+
         # Webtor's reaper takes it after a day, not before
         run("webtor-job-vault-reap.service")
         assert objects().keys() == films.keys()

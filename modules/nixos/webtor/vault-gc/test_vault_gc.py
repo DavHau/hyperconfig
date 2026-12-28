@@ -51,7 +51,7 @@ class World:
         if self.lose_answer:
             raise g.Problem("no answer")
 
-    def pledge(self, h):
+    def pledge(self, h, timeout=15):
         if self.refuse:
             raise g.Problem("422")
         self.pledged.append(h)
@@ -87,14 +87,23 @@ class World:
     def tick(self):
         g.tick(self.st, UNITS, self, self.now, self.read)
 
+    def track(self):
+        """As the program's `track`: with the last look."""
+        self.tick()
+        if g.last_look(self.st):
+            with contextlib.suppress(g.Problem):
+                g.prove(self.st, UNITS, self, self.read, wait=1, patience=0)
+
     def pass_days(self, n, gc=True):
-        """A tick every two hours, a run a day; the run's problems. Somebody
+        """Runs of `track` around every full hour, a run a day; the run's problems. Somebody
         always plays something that is not in the vault."""
         problems = []
         for _ in range(round(n)):
-            for _ in range(12):
-                self.now += 7200
+            for _ in range(24):
+                self.now += 3000
                 self.tick()
+                self.now += 600
+                self.track()
             self.say(thp("f" * 40, bytes_=10**9))
             if gc:
                 problems.append(self.gc())
@@ -103,7 +112,8 @@ class World:
     def gc(self):
         self.tick()
         try:
-            g.collect(self.st, UNITS, self, self.days, lambda s: None, self.read, wait=1, patience=0)
+            with mock.patch("vault_gc.time.time", lambda: self.now):
+                g.collect(self.st, UNITS, self, self.days, lambda s: None, self.read, wait=1, patience=0)
         except g.Problem as e:
             return str(e)
         return ""
@@ -222,13 +232,13 @@ class Due(unittest.TestCase):
         self.assertEqual(w.pledged, [A])
 
     def test_after_the_reaper_only_a_playback_stores_it_again(self):
-        for hours, play, kept in ((25.5, False, False), (26.5, True, True), (40, True, False)):
+        for hours, play, kept in ((26.5, False, False), (26.5, True, True), (40, True, False)):
             w = World(A)
             w.pass_days(30)
             released = w.st["leaving"][A]["clock"]
             while w.st["clock"] - released < hours * 3600:
-                w.now += 1800
-                w.tick()
+                w.now += 600
+                w.track()
             if play:
                 w.play(A)
             else:
@@ -558,9 +568,9 @@ class Distrust(unittest.TestCase):
 
     def test_doubt_after_the_reaper_stores_nothing_again(self):
         w = self.released()
-        while w.st["clock"] - w.st["leaving"][A]["clock"] < 26 * 3600:
-            w.now += 1800
-            w.tick()
+        while w.st["clock"] - w.st["leaving"][A]["clock"] < 27 * 3600:
+            w.now += 600
+            w.track()
         w.hole = True
         w.tick()
         g.take_back(w.st, w)
@@ -570,7 +580,7 @@ class Distrust(unittest.TestCase):
         w = self.released()
         self.assertFalse(g.last_look(w.st))
         while w.st["clock"] - w.st["leaving"][A]["clock"] < 23 * 3600:
-            w.now += 1800
+            w.now += 600
             w.tick()
         self.assertTrue(g.last_look(w.st))
         g.prove(w.st, UNITS, w, w.read, wait=1, patience=0)
@@ -582,14 +592,55 @@ class Distrust(unittest.TestCase):
             g.prove(w.st, UNITS, w, w.read, wait=1, patience=0)
         self.kept(w)
 
+    def test_the_vault_list_leaves_time_before_the_reaper(self):
+        """The run at :59:20 has 40 s."""
+        w = g.Webtor({"api": "http://127.0.0.1:1", "front": "http://127.0.0.1:1", "publicHost": "webtor.example"}, "k")
+        with mock.patch("vault_gc.http.client.HTTPConnection") as c:
+            c.return_value.request.side_effect = TimeoutError
+            for ask in (w.films, lambda: w.pledge(A), lambda: w.videos(A)):
+                self.assertRaises(g.NotYet, ask)
+        self.assertEqual([x.kwargs["timeout"] for x in c.call_args_list], [15, 15, 15])
+
+    def test_pledges_to_a_slow_webtor(self):
+        """It drops a request whose client hangs up. For each film how long
+        it needs and when it is back."""
+        w = g.Webtor({"api": "http://127.0.0.1:1", "front": "http://127.0.0.1:1", "publicHost": "webtor.example"}, "k")
+        for hangs, needs, back in ((0, [1], [1]), (12, [1], [13]), (16, [1], [17]), (0, [16], [31]), (0, [59], [74]), (0, [61], [None]),
+                                   (0, [99, 1], [None, 16]), (0, [30, 5], [50, 20]), (0, [99, 99, 30, 1], [None, None, 196, 46])):
+            for how in ("wanted", "in doubt"):
+                with self.subTest(hangs=hangs, needs=needs, how=how):
+                    clock, done, films = [0.0], {}, [f"{n:040x}" for n in range(len(needs))]
+
+                    def call(method, path, ok, body=None, timeout=60):
+                        h = body["resource_id"]
+                        need = max(hangs - clock[0], 0) + needs[films.index(h)]
+                        clock[0] += min(need, timeout)
+                        if need > timeout:
+                            raise g.NotYet("TimeoutError")
+                        done[h] = clock[0]
+                        return 201, None
+                    st = g.new_state(0.0)
+                    st["leaving"] = {h: {"at": 0.0, "clock": 0.0, "size": 1, "since": 0.0, "notices": [], "counted": True,
+                                         "refused": False, "looked": True, "reaps": 0} for h in films}
+                    with mock.patch.object(w, "call", call), mock.patch("vault_gc.log"):
+                        if how == "wanted":
+                            g.keep_wanted(st, w, {})
+                        else:
+                            g.take_back(st, w)
+                    self.assertEqual([done.get(h) for h in films], back)
+                    self.assertEqual([h in st["leaving"] and st["leaving"][h]["refused"] for h in films], [b is None for b in back])
+        with mock.patch.object(w, "call", side_effect=g.Problem("422")) as c:
+            self.assertEqual([h for h, e in g.pledge_all(w, [A, B]) if e], [A, B])
+        self.assertEqual(c.call_count, 2)       # refused, not unanswered
+
     def test_outage_after_a_release(self):
         w = self.released()                    # 14 h ago
-        w.now += 10 * 3600                     # the clock gains 2 h of these
+        w.now += 9.2 * 3600                    # the clock gains 2 h of these
         w.tick()
         self.assertTrue(g.last_look(w.st))
-        w.now += 3 * 3600
+        w.now += 1800                          # no look in time: it stays
         w.tick()
-        self.assertEqual(g.unreaped(w.st), [])
+        self.assertEqual(w.pledged, [A])
 
     def test_lost_lines_in_an_outage_after_a_release(self):
         w = self.released()
@@ -641,9 +692,9 @@ class Distrust(unittest.TestCase):
 
     def test_a_long_request_opened_late(self):
         w = self.released()
-        while w.st["clock"] - w.st["leaving"][A]["clock"] < 25.5 * 3600:
-            w.now += 1800
-            w.tick()
+        while w.st["clock"] - w.st["leaving"][A]["clock"] < 26.5 * 3600:
+            w.now += 600
+            w.track()
         w.say(thp(A, end=False))
         w.tick()
         self.assertEqual(w.pledged, [A])
@@ -778,7 +829,7 @@ class Distrust(unittest.TestCase):
                 w.films = mock.Mock(side_effect=error)
                 clock, pledged = [0.0], []
 
-                def pledge(h, back=0.0 if up == 240 else 5.0):
+                def pledge(h, timeout=15, back=0.0 if up == 240 else 5.0):
                     """Webtor takes it `back` seconds after the first try."""
                     if clock[0] < back:
                         raise g.NotYet("502")
@@ -1381,6 +1432,788 @@ class Reboot(unittest.TestCase):
                                 self.assertEqual(st["restarts"], 0)
 
 
+class LastLook(unittest.TestCase):
+    """The whole program from a film's release to Webtor's reaper, 24 h later
+    at a full hour. Until then a film somebody wants must be pledged again,
+    by the run that learns of it: the next one may come after the reaper."""
+    PLAYS = {"started": [thp(A, end=False)], "played": [thp(A, end=False), thp(A)],
+             "opened": [f"opened infohash={A}"], "dub": [Quiet.PLAY], "needed by a dub": [f"needs infohash={A}"],
+             "opened, unknown which": ["opened infohash=unknown"]}
+
+    def setUp(self):
+        self.d = self.enterContext(tempfile.TemporaryDirectory())
+        self.clock, self.canaries, self.during = 0.0, [], None
+        with open(self.d + "/config", "w") as f:
+            json.dump({"days": 30, "units": UNITS, "uids": {}, "stateDir": self.d, "metrics": self.d + "/prom"}, f)
+        open(self.d + "/key", "w").close()
+        for name, new in (("journal", lambda unit, cursor, uids: self.w.read(unit, cursor)), ("Webtor", lambda cfg, key: self.w),
+                          ("time.sleep", self.sleep), ("time.monotonic", lambda: self.clock), ("time.time", lambda: self.w.now),
+                          ("uptime", lambda: 9e5), ("os.fsync", lambda fd: None), ("log", lambda msg: None)):
+            self.enterContext(mock.patch(f"vault_gc.{name}", new))
+        self.enterContext(mock.patch.dict(os.environ, {"VAULT_GC_CONFIG": self.d + "/config", "CREDENTIALS_DIRECTORY": self.d,
+                                                       "VAULT_GC_BOOT_GRACE": "900"}))
+
+    def sleep(self, seconds):
+        self.clock += seconds
+
+    month = {}      # what world() simulated, by its films
+
+    def world(self, *due):
+        """B is watched every day; `due` were last watched 31 days ago."""
+        self.during = None
+        if due not in self.month:
+            w = World(B, *due)
+            for _ in range(31):
+                w.pass_days(1, gc=False)
+                w.play(B)
+                g.announce(w.st, 30)
+            w.st["proven"] = w.st["clock"]
+            self.month[due] = w.now, json.dumps(w.st)
+        self.w = w = World(B, *due)
+        w.now, w.st = self.month[due][0], json.loads(self.month[due][1])
+        canary = w.canary
+
+        def watched(h, nonce):
+            self.canaries.append((w.now, h))
+            canary(h, nonce)
+            if self.during:
+                self.during()
+        w.canary = watched
+        w.rows = []
+
+        def read(unit, cursor):
+            """As journalctl: what is after the cursor, however often asked."""
+            if unit != UNITS[0]:
+                return [], "c", False
+            new = w.rows[int(cursor) if cursor.isdigit() else 0:]
+            events = [(t, g.parse(m)) for t, m in new if m != "GAP"]
+            return [e for e in events if e[1]], str(len(w.rows)), any(m == "GAP" for _, m in new)
+        w.read = read
+        self.put(w.st)
+        return w
+
+    def put(self, st):
+        with open(self.d + "/state.json", "w") as f:
+            json.dump(st, f)
+        open(self.d + "/state.json.begun", "w").close()
+
+    def state(self):
+        with open(self.d + "/state.json") as f:
+            return json.load(f)
+
+    def metrics(self):
+        with open(self.d + "/prom") as f:
+            return f.read()
+
+    def run_program(self, what="track", after=0):
+        """Its exit status when it fails."""
+        self.w.now += after
+        try:
+            g.main(["x", what])
+        except (SystemExit, KeyError) as e:
+            return str(e) or "failed"
+        return ""
+
+    def released(self, *films, hours=23):
+        """`films` were released `hours` ago, the last run was just now."""
+        w = self.world(*films)
+        self.assertEqual(self.run_program("gc"), "")
+        self.assertEqual((sorted(w.released), set(w.vault)), (sorted(films), {B}))
+        self.canaries.clear()
+        for _ in range(int(hours * 2) - 1):
+            self.assertEqual(self.run_program(after=1800), "")
+        self.assertEqual(self.canaries, [])
+        return w
+
+    def test_every_film_gets_one_look_in_its_last_hour(self):
+        w = self.world(A)
+        self.run_program("gc")
+        at = {A: w.now}
+        self.canaries.clear()
+        for _ in range(2 * 2):          # a second film, released 2 h later
+            self.run_program(after=1800)
+        w.vault[C] = 10**10
+        self.run_program()
+        st = self.state()
+        st["films"][C] |= {"since": st["clock"] - 31 * g.DAY, "notices": [1.0, 2.0, 3.0]}
+        self.put(st)
+        self.run_program("gc")
+        at[C] = w.now
+        self.assertEqual(w.released, [A, C])
+        self.canaries.clear()
+        for _ in range(2 * 40):
+            self.assertEqual(self.run_program(after=1800), "")
+        self.assertEqual([t for t, _ in self.canaries], [at[A] + 23 * 3600, at[C] + 23 * 3600])
+        self.assertEqual({h for _, h in self.canaries}, {B})        # asked for one that is stored
+        self.assertEqual(w.pledged, [])
+
+    def test_a_look_that_fails_takes_the_film_back_at_once(self):
+        def fails(error):
+            def read(unit, cursor):
+                raise error
+            return lambda: setattr(self.w, "read", read)
+        for name, broken in (("not in the record", lambda w: setattr(w, "canary_logged", False)),
+                             ("refused", lambda w: setattr(w, "canary_ok", False)),
+                             ("a bug", lambda w: setattr(w, "canary", mock.Mock(side_effect=KeyError("id")))),
+                             ("the journal hangs", lambda w: setattr(self, "during", fails(g.Problem("journalctl failed (-9)")))),
+                             ("the journal, a bug", lambda w: setattr(self, "during", fails(KeyError("x")))),
+                             ("Webtor hangs", lambda w: setattr(w, "canary", mock.Mock(side_effect=g.NotYet("TimeoutError"))))):
+            for films in ((A,), (C, A), (A, C)):
+                with self.subTest(name, films=films):
+                    w = self.released(*films)
+                    broken(w)
+                    self.assertNotEqual(self.run_program(after=1800), "")
+                    self.assertEqual(set(w.vault), {B, *films})
+                    self.assertFalse(any(x["looked"] for x in self.state()["leaving"].values()))
+                self.during = None
+
+    def test_a_film_wanted_during_the_look_is_kept_at_once(self):
+        for name, lines in self.PLAYS.items():
+            for what in ("track", "gc"):
+                with self.subTest(name, what=what):
+                    w = self.released(A)
+                    self.during = lambda: [self.w.say(m) for m in lines]
+                    self.assertEqual(self.run_program(what, after=1800), "")
+                    self.assertIn(A, w.vault)
+                    self.during = None
+                    self.assertEqual(self.run_program(after=600), "")
+                    self.assertEqual((self.state()["leaving"], self.state()["removed_items"]), ({}, 0))
+
+    def test_a_gap_found_by_the_look_keeps_the_film_at_once(self):
+        for what in ("track", "gc"):
+            with self.subTest(what):
+                w = self.released(A)
+                self.during = lambda: self.w.say("GAP")
+                self.run_program(what, after=1800)
+                self.assertIn(A, w.vault)
+                self.during = None
+
+    def test_a_refused_pledge_is_tried_again(self):
+        w = self.released(A)
+        self.during = lambda: self.w.say(self.PLAYS["started"][0])
+        w.refuse = True
+        for n in range(3):          # loud, and again at once
+            self.assertEqual(self.run_program(after=5 if n else 1800), "75")
+            self.assertIn("webtor_vault_gc_ok 0", self.metrics())
+        self.assertNotIn(A, w.vault)
+        w.refuse, self.during = False, None
+        self.assertEqual(self.run_program(after=5), "")
+        self.assertIn(A, w.vault)
+        self.assertIn("webtor_vault_gc_ok 1", self.metrics())
+
+    def test_the_daily_run_hands_a_refused_pledge_to_track(self):
+        for seconds in (0, 200, 1e9):   # Webtor refuses for so long
+            w = self.released(A)
+            self.during = lambda: self.w.say(self.PLAYS["started"][0])
+            pledge, end = w.pledge, self.clock + seconds
+
+            def refuses(h, timeout=15):
+                if self.clock < end:
+                    raise g.Problem("422")
+                pledge(h)
+            w.pledge = refuses
+            self.assertEqual(self.run_program("gc", after=1800), "" if seconds < 1e9 else "75")
+            self.assertEqual((A in w.vault, self.state()["gc"]["problem"]), (seconds < 1e9, ""))
+        w.pledge = pledge
+        w.refuse, self.during = False, None
+        self.assertEqual(self.run_program(after=5), "")
+        self.assertIn(A, w.vault)
+
+    def test_a_failure_without_a_released_film_waits_for_the_timer(self):
+        w = self.world()
+        w.down = True
+        self.assertEqual(self.run_program(after=600), "1")
+        w = self.released(A)
+        w.down = w.refuse = True
+        self.assertEqual(self.run_program(after=600), "75")
+        for broken in ({"films": mock.Mock(side_effect=KeyError("x"))}, {"films": mock.Mock(side_effect=g.Problem("500"))}):
+            with mock.patch.multiple(w, **broken):
+                self.assertEqual(self.run_program(after=5), "75")
+                self.assertIn("webtor_vault_gc_ok 0", self.metrics())
+        with mock.patch("vault_gc.fcntl.flock", side_effect=BlockingIOError):
+            self.assertEqual(self.run_program(after=5), "75")
+        with mock.patch("vault_gc.uptime", lambda: 60):
+            w.down = g.NotYet("502")
+            self.assertEqual(self.run_program(after=5), "75")       # also while the host boots
+
+    def test_a_look_after_an_outage_past_the_reapers_time(self):
+        """The reaper was off too: it comes at the next full hour."""
+        for hours, looked in ((14, False), (22, False), (23, True)):
+            for refuse in (False, True):
+                with self.subTest(hours=hours, refuse=refuse):
+                    w = self.released(A, hours=min(hours, 23))
+                    self.assertEqual(self.run_program(after=2400 if looked else 60), "")
+                    self.assertEqual(self.state()["leaving"][A]["looked"], looked)
+                    w.refuse = refuse
+                    self.assertEqual(self.run_program(after=12 * 3600), "75" if refuse else "")
+                    w.refuse = False
+                    self.assertEqual(self.run_program(after=5), "")
+                    self.assertIn(A, w.vault)
+
+    def test_wanted_between_the_plan_and_the_deletion(self):
+        choose = g.choose
+
+        def planned(then):
+            def chosen(st, days):
+                out = choose(st, days)
+                self.assertIn(A, out)
+                then()
+                return out
+            return mock.patch("vault_gc.choose", chosen)
+        for name, lines in self.PLAYS.items():
+            with self.subTest(name):
+                w = self.world(A)
+                with planned(lambda: [w.say(m) for m in lines]):
+                    self.run_program("gc")
+                self.assertEqual((w.released, set(w.vault)), ([], {A, B}))
+            with self.subTest(name, while_another_goes=True):
+                w = self.world(A, C)
+                release = w.release
+
+                def first(h):
+                    release(h)
+                    if len(w.released) == 1:
+                        for m in lines:
+                            w.say(m.replace(A, ({A, C} - {h}).pop()))
+                w.release = first
+                self.run_program("gc")
+                self.assertEqual(len(w.released), 1)
+        for error in (g.Problem("journalctl failed (-9)"), KeyError("x")):
+            with self.subTest(str(error)):
+                w = self.world(A)
+
+                def read(unit, cursor):
+                    raise error
+                with planned(lambda: setattr(w, "read", read)):
+                    self.run_program("gc")
+                self.assertEqual(w.released, [])
+        with self.subTest("a gap"):
+            w = self.world(A)
+            with planned(lambda: w.say("GAP")):
+                self.run_program("gc")
+            self.assertEqual(w.released, [])
+
+    def test_wanted_right_after_the_release(self):
+        for name, lines in self.PLAYS.items():
+            with self.subTest(name):
+                w = self.world(A)
+                release = w.release
+
+                def then(h):
+                    release(h)
+                    for m in lines:
+                        w.say(m)
+                w.release = then
+                self.run_program("gc")
+                self.assertEqual(w.released, [A])
+                self.run_program(after=600)
+                self.assertIn(A, w.vault)
+
+    def real_time(self, wanted_at, lines, late=None, kill=None, down=(), wall=()):
+        """From the release at 05:30 with the timer (every 10 min and at
+        :59:20), systemd's restarts and the reaper at each full hour. `lines`
+        come at `wanted_at` s after the release; no run between `late`;
+        Webtor and its reaper are off in the `down` spans; the run due at
+        kill[0] is killed before its kill[1]-th effect; `wall`: from when on
+        the wall clock is off by how much. Returns whether the film was
+        deleted, and whether that kill happened."""
+        w = self.world(A)
+        w.now += 5.5 * 3600 - w.now % g.DAY + g.DAY
+        w.say(thp("f" * 40, bytes_=10**9))
+        self.run_program()              # a day without runs: 2 h by the clock
+        st = self.state()
+        st["films"][A]["since"], st["proven"] = 0.0, st["clock"]
+        self.put(st)
+        self.assertEqual(self.run_program("gc"), "")
+        self.assertEqual(w.released, [A])
+        start, gone, said, killed, again = w.now, False, False, False, None
+        off = lambda span, t: bool(span) and span[0] <= t < span[1]
+        shift = lambda t: next((by for at, by in reversed(wall) if t >= at), 0)
+        t = 0
+        while t < 26 * 3600 - min([0, *(by for _, by in wall)]):
+            t = min(x for x in (t - t % 600 + 600, t - t % 3600 + 1760 + (3600 if t % 3600 >= 1760 else 0), again) if x and x > t)
+            again = None
+            if not said and t >= wanted_at:
+                w.now, said = start + wanted_at + shift(wanted_at), True
+                for m in lines:
+                    w.say(m)
+            w.now = start + t + shift(t)
+            w.down = g.NotYet("502") if any(off(d, t) for d in down) else False
+            w.refuse = bool(w.down)
+            reaper = t % 3600 == 1800 and not w.down
+            if reaper and t + shift(t) >= g.DAY and A not in w.vault and not gone:
+                gone = True             # Webtor deletes it, for good
+            if off(late, t):
+                continue
+            if kill and t >= kill[0] and not killed:
+                killed = self.killed_run(kill[1])
+                again = t + 5
+                kill = kill if killed else None
+            elif self.run_program() == "75":
+                again = t + 5
+        self.assertTrue(said)
+        w.down = w.refuse = False
+        return gone, killed
+
+    def killed_run(self, n, what="track"):
+        """SIGKILL before the n-th thing the run does to the world."""
+        class Killed(BaseException):
+            pass
+        left = [n]
+
+        def deadly(f):
+            def run(*a, **kw):
+                if left[0] == 0:
+                    raise Killed
+                left[0] -= 1
+                return f(*a, **kw)
+            return run
+        w = self.w
+        names = ("films", "pledge", "release", "canary", "read")
+        kept = {k: getattr(w, k) for k in names}
+        try:
+            for k in names:
+                setattr(w, k, deadly(kept[k]))
+            with mock.patch("vault_gc.write", self.half_way(deadly)):
+                self.run_program(what)
+            return False
+        except Killed:
+            return True
+        finally:
+            for k in names:
+                setattr(w, k, kept[k])
+
+    @staticmethod
+    def half_way(deadly):
+        write = g.write
+
+        def run(path, text, mode):
+            deadly(lambda: None)()
+            write(path, text, mode)
+        return run
+
+    def test_in_real_time_a_wanted_film_outlives_the_reaper(self):
+        gone, _ = self.real_time(25.9 * 3600, [])
+        self.assertTrue(gone)           # the test's reaper works
+        for name, lines in self.PLAYS.items():
+            for at in (1, 12 * 3600, 23 * 3600 - 1, 23 * 3600 + 1, 23.5 * 3600, 24 * 3600 + 1, 24.5 * 3600 - 45):
+                with self.subTest(name, at=at / 3600):
+                    self.assertFalse(self.real_time(at, lines)[0])
+
+    def test_in_real_time_late_runs(self):
+        """No run for a while, over the time of the last look or up to the
+        reaper: a film wanted before is kept, and so is every other one."""
+        H = 3600
+        for late in ((22 * H, 23.6 * H), (22.9 * H, 24.4 * H), (20 * H, 24.4 * H)):
+            for lines in (self.PLAYS["played"], []):
+                with self.subTest(late=late, wanted=bool(lines)):
+                    self.assertFalse(self.real_time(late[0] + 60, lines, late=late)[0])
+        # Webtor and its reaper off for hours, over the reaper's time
+        for down in ((14 * H, 25.9 * H), (23.2 * H, 25.8 * H), (24.3 * H, 25.9 * H)):
+            for lines in (self.PLAYS["played"], []):
+                with self.subTest(down=down, wanted=bool(lines)):
+                    self.real_time(down[0] - 60, lines, late=down, down=[down])
+                    self.assertEqual(self.run_program(after=60), "")
+                    self.assertIn(A, self.w.vault)
+
+    def test_the_clock_is_set_during_the_daily_run(self):
+        """Its test request may take minutes; Webtor notes the time after."""
+        for step in (3 * 3600, -3 * 3600):
+            with self.subTest(step):
+                w = self.world(A)
+
+                def once():
+                    w.now += step
+                    self.during = None
+                self.during = once
+                self.assertEqual(self.run_program("gc"), "")
+                self.assertEqual((w.released, self.state()["leaving"][A]["at"]), ([A], w.now))
+
+    def test_a_look_before_the_clock_was_set_back_is_void(self):
+        self.released(A)
+        self.run_program(after=1800)
+        self.assertTrue(self.state()["leaving"][A]["looked"])
+        self.run_program(after=-3600)
+        self.assertFalse(self.state()["leaving"][A]["looked"])
+
+    def test_one_full_hour_proves_no_deletion(self):
+        """Webtor's reaper may fail or be slow once."""
+        w = self.released(A)
+        at = self.state()["leaving"][A]["at"]
+        self.assertEqual(self.state()["leaving"][A]["reaps"], 0)
+        while self.state()["leaving"][A]["reaps"] < 1:
+            self.assertEqual(self.run_program(after=600), "")
+            self.assertLess(w.now - at, 25.5 * 3600)
+        w.say(thp(A, bytes_=1000, seconds=0.1))
+        self.run_program(after=600)
+        self.assertIn(A, w.vault)
+
+    def test_refused_after_a_long_outage(self):
+        w = self.released(A)
+        for _ in range(7):
+            self.run_program(after=600)
+        w.refuse = True
+        self.assertEqual(self.run_program(after=13 * 3600), "75")
+        w.refuse = False
+        self.assertEqual(self.run_program(after=5), "")
+        self.assertIn(A, w.vault)
+
+    def pledged_after(self, w):
+        """Seconds from now to each pledge."""
+        start, pledge, out = self.clock, w.pledge, []
+
+        def noted(h, timeout=15):
+            pledge(h)
+            out.append(self.clock - start)
+        w.pledge = noted
+        return out
+
+    def test_a_daily_run_that_fails_minutes_before_the_reaper(self):
+        """Its test may go on for 5 min and more: not the film's taking back."""
+        for name, how in (("refused", "canary_ok"), ("blind", "canary_logged")):
+            with self.subTest(name):
+                w = self.released(A)
+                self.run_program(after=1800)
+                self.assertTrue(self.state()["leaving"][A]["looked"])
+                self.run_program(after=600)
+                setattr(w, how, False)
+                at = self.pledged_after(w)
+                self.assertEqual(self.run_program("gc", after=2100), "")
+                self.assertLessEqual(at[0], 0 if name == "refused" else 120)
+                self.assertNotEqual(self.state()["gc"]["problem"], "")
+        for name, lines in self.PLAYS.items():
+            for what in ("track", "gc"):
+                with self.subTest(name, what=what):     # read by a test that goes on
+                    w = self.released(A)
+                    w.canary_logged = False
+                    self.during = lambda: [w.say(m) for m in lines]
+                    at = self.pledged_after(w)
+                    self.run_program(what, after=1800)
+                    self.assertEqual(at[0], 0)
+
+    def test_the_last_look_ends_in_time(self):
+        for how in ("canary_ok", "canary_logged"):
+            w = self.released(A)
+            setattr(w, how, False)
+            start = self.clock
+            self.assertEqual(self.run_program(after=1800), "75")
+            self.assertLess(self.clock - start, 300)
+
+    def test_a_daily_run_without_an_answer_while_a_film_is_at_stake(self):
+        w = self.released(A)
+        w.down = w.refuse = True
+        self.assertEqual(self.run_program("gc", after=600), "75")
+        w = self.world(B)
+        w.down = True
+        self.assertEqual(self.run_program("gc", after=600), "")
+
+    def test_an_unexpected_error_in_the_daily_test_forgets_nothing(self):
+        w = self.released(A)
+        self.run_program(after=1800)
+        w.refuse = True
+        with mock.patch.object(w, "canary", mock.Mock(side_effect=KeyError("id"))):
+            self.assertNotEqual(self.run_program("gc", after=600), "")
+        self.assertEqual(self.run_program(after=5), "75")
+        w.refuse = False
+        self.assertEqual(self.run_program(after=5), "")
+        self.assertIn(A, w.vault)
+        w = self.released(A)            # the error itself is loud too
+        with mock.patch.object(w, "canary", mock.Mock(side_effect=KeyError("id"))):
+            self.assertNotEqual(self.run_program("gc", after=600), "")
+        self.assertIn(A, w.vault)
+
+    def test_a_hanging_file_list_does_not_delay_the_taking_back(self):
+        """Webtor answers for the pledge, but not for the file sizes."""
+        for name, lines in self.PLAYS.items():
+            with self.subTest(name):
+                w = self.released(A)
+                self.run_program(after=1800)
+
+                def hangs(h):
+                    self.clock += 60
+                    raise g.NotYet("TimeoutError")
+                w.videos = hangs
+                for h in (B, C, A):     # others touched too
+                    w.say(thp(h, bytes_=1000, seconds=0.1))
+                for m in lines:
+                    w.say(m)
+                at = self.pledged_after(w)
+                self.run_program(after=600)
+                self.assertEqual(at, [0])
+
+    def test_hanging_file_lists_cost_one_wait(self):
+        """The run at :59:20 must not wait for the one before."""
+        many = [f"{n:040x}" for n in range(12)]
+        w = self.released(A)
+        w.vault |= {h: 10**10 for h in many}
+        self.run_program(after=600)
+
+        def hangs(h):
+            self.clock += 60
+            raise g.NotYet("TimeoutError")
+        w.videos = hangs
+        for h in many:
+            w.say(thp(h, bytes_=1000, seconds=0.1))
+        start = self.clock
+        self.assertEqual(self.run_program(after=600), "")
+        self.assertEqual(self.clock - start, 60)
+        st = self.state()
+        self.assertEqual({g.idle(st, h) for h in many}, {0.0})      # in doubt played
+
+    def test_a_slow_pledge_does_not_make_the_record_blind(self):
+        w = self.released(A, C)
+        self.during = lambda: [w.say(self.PLAYS["started"][0].replace(A, h)) for h in (A, C)]
+        read, seen = w.read, []
+
+        def late(unit, cursor):
+            """The test's own lines come a second later."""
+            events, cur, hole = read(unit, cursor)
+            if any(e["mark"] for _, e in events) and not seen:
+                seen.append(1)
+                own = [x for x in events if x[1]["mark"]]
+                rows = [r for r in w.rows if g.MARK in r[1]]
+                w.rows[:] = [r for r in w.rows if r not in rows]
+                cur = str(len(w.rows))
+                w.rows += rows
+                events = [x for x in events if x not in own]
+            return events, cur, hole
+        w.read = late
+        pledge = w.pledge
+
+        def slow(h, timeout=15):
+            self.clock += 61
+            pledge(h)
+        w.pledge = slow
+        self.assertEqual(self.run_program(after=1800), "")
+        self.assertEqual((seen, self.state()["blind"], set(w.vault)), ([1], False, {A, B, C}))
+
+    def test_what_was_read_counts_before_the_files_are_asked(self):
+        """Webtor's file lists may hang; the film is back already."""
+        w = self.released(A)
+        order, pledge = [], w.pledge
+        w.pledge = lambda h, timeout: (order.append("pledge"), pledge(h))
+        w.videos = lambda h: order.append("files") or {}
+        w.say(thp(A, bytes_=1000, seconds=0.1))
+        self.run_program(after=600)
+        self.assertEqual(order, ["pledge", "files"])
+
+    def test_an_overdue_film_is_back_before_the_journal_is_read(self):
+        """The journal may hang too."""
+        w = self.released(A)
+        order, pledge, read = [], w.pledge, w.read
+        w.pledge = lambda h, timeout: (order.append("pledge"), pledge(h))
+        w.read = lambda unit, cursor: order.append("read") or read(unit, cursor)
+        self.run_program(after=3900)        # no look within 23.5 h
+        self.assertEqual(order[:2], ["pledge", "read"])
+
+    def test_a_blind_test_with_a_hanging_pledge_ends(self):
+        w = self.released(A)
+        w.canary_logged = False
+        self.during = lambda: w.say(self.PLAYS["started"][0])
+
+        def hangs(h, timeout=15):
+            self.clock += 60
+            raise g.NotYet("TimeoutError")
+        w.pledge = hangs
+        start = self.clock
+        self.assertEqual(self.run_program(after=1800), "75")
+        self.assertLess(self.clock - start, 600)
+
+    def test_a_refusal_ends_when_the_film_is_listed(self):
+        w = self.world(A)
+        w.release = mock.Mock(side_effect=g.NotYet("TimeoutError"))
+        self.run_program("gc")
+        w.canary_ok, w.refuse = False, True
+        self.run_program("gc", after=60)
+        self.assertEqual(self.run_program(after=5), "")
+
+    def test_a_refusal_after_a_failed_daily_test_is_loud(self):
+        w = self.released(A)
+        self.run_program(after=1800)
+        w.canary_ok, w.refuse = False, True
+        self.assertEqual(self.run_program("gc", after=600), "75")
+        # refused for 3 s only: taken back while the test still goes on
+        w = self.released(A)
+        self.run_program(after=1800)
+        w.canary_ok = False
+        end, pledge = self.clock + 3, w.pledge
+
+        def refuses(h, timeout=15):
+            if self.clock < end:
+                raise g.Problem("422")
+            pledge(h)
+        w.pledge = refuses
+        at = self.pledged_after(w)
+        self.run_program("gc", after=600)
+        self.assertEqual(at[0], 3)
+
+    def test_an_error_while_lines_are_used_reads_them_again(self):
+        w = self.released(A)
+        self.during = lambda: [w.say(m) for m in self.PLAYS["played"]]
+        feed = g.feed
+
+        def fails(st, t, ev):
+            if ev["hash"] == A:
+                raise KeyError("x")
+            feed(st, t, ev)
+        with mock.patch("vault_gc.feed", fails):
+            self.assertEqual(self.run_program(after=1800), "75")
+        first = next(n for n, (_, m) in enumerate(w.rows) if m == self.PLAYS["played"][0])
+        self.assertLessEqual(int(self.state()["cursors"][UNITS[0]]), first)
+        self.during = None
+        self.assertEqual(self.run_program(after=5), "")
+        self.assertLess(g.idle(self.state(), A), 60)
+
+    def test_a_release_that_takes_effect_late(self):
+        """The answer was lost, the pledge still there at the next run."""
+        for name, lines in self.PLAYS.items():
+            with self.subTest(name):
+                w = self.world(A)
+                w.release = mock.Mock(side_effect=g.NotYet("TimeoutError"))
+                self.run_program("gc")
+                self.assertEqual(self.run_program(after=5), "")
+                del w.vault[A]
+                for m in lines:
+                    w.say(m)
+                self.assertEqual(self.run_program(after=60), "")
+                self.assertIn(A, w.vault)
+        w = self.world(A)               # it never took effect
+        w.release = mock.Mock(side_effect=g.NotYet("TimeoutError"))
+        self.run_program("gc")
+        for _ in range(2):
+            self.run_program(after=600)
+        st = self.state()
+        self.assertEqual((st["leaving"], st["removed_items"]), ({}, 0))
+        self.assertGreater(g.idle(st, A), 30 * g.DAY)
+
+    def test_a_film_not_proven_deleted_is_not_forgotten(self):
+        """Runs 20 min apart prove nothing."""
+        w = self.released(A)
+        self.run_program(after=1800)
+        for _ in range(3 * 14):
+            self.assertEqual(self.run_program(after=1200), "")
+        self.assertEqual(w.pledged, [])
+        w.say(thp(A, bytes_=1000, seconds=0.1))
+        self.run_program(after=1200)
+        self.assertIn(A, w.vault)
+
+    def test_a_release_noted_by_an_older_version(self):
+        self.released(A)
+        st = self.state()
+        del st["leaving"][A]["reaps"]
+        self.put(st)
+        self.assertEqual(self.run_program(after=60), "")
+        new = self.state()
+        self.assertEqual((new["leaving"][A]["reaps"], new["restarts"]), (0, st["restarts"]))
+        with open(self.d + "/state.json.leaving", "w") as f:
+            json.dump({A: 10**10}, f)
+        self.assertEqual(g.recover(self.d + "/state.json", self.w.now, "x")["leaving"][A]["reaps"], 0)
+
+    def test_a_daily_run_killed_anywhere_forgets_no_release(self):
+        for name, lines in self.PLAYS.items():
+            n, killed, gone = 0, True, 0
+            while killed:
+                w = self.world(A, C)
+                killed = self.killed_run(n, "gc")
+                gone += killed and bool(w.released)
+                for h in (A, C):
+                    for m in lines:
+                        w.say(m.replace(A, h))
+                with self.subTest(name, n=n):
+                    self.assertEqual(self.run_program(after=5), "")
+                    self.assertEqual(set(w.vault), {A, B, C})
+                n += 1
+            self.assertGreater(gone, 3)
+
+    def test_a_released_film_wanted_while_another_goes(self):
+        for name, lines in self.PLAYS.items():
+            with self.subTest(name):
+                w = self.world(A, C)
+                release = w.release
+
+                def then(h):
+                    release(h)
+                    if len(w.released) == 1:
+                        for m in lines:
+                            w.say(m.replace(A, h))
+                w.release = then
+                self.run_program("gc")
+                self.assertIn(w.released[0], w.vault)       # by the same run
+
+    def test_a_refused_pledge_is_not_forgotten_after_a_day(self):
+        """Only opened, and Webtor refuses for longer than a film may take."""
+        w = self.released(A)
+        self.assertEqual(self.run_program(after=1800), "")
+        self.assertTrue(self.state()["leaving"][A]["looked"])
+        w.say(thp(A, bytes_=1000, seconds=0.1))
+        w.refuse = True
+        for _ in range(4 * 6):
+            self.assertEqual(self.run_program(after=600), "75")
+        w.refuse = False
+        self.assertEqual(self.run_program(after=5), "")
+        self.assertIn(A, w.vault)
+
+    def test_in_real_time_two_short_outages(self):
+        H = 3600
+        down = [(24.3 * H, 24.99 * H), (25.3 * H, 25.99 * H)]
+        for name in ("opened", "played"):
+            lines = self.PLAYS[name]
+            with self.subTest(name):
+                self.real_time(25.995 * H, lines, down=down)
+                self.run_program(after=300)
+                self.assertIn(A, self.w.vault)
+
+    def test_in_real_time_the_clock_is_set(self):
+        """Webtor's reaper goes by the wall clock; whole hours, so that it
+        still comes at the test's full hours."""
+        H = 3600
+        for wall in ([(10 * H, -3 * H)], [(10 * H, -13 * H)], [(10 * H, 7 * H), (10.25 * H, 0)],
+                     [(23.2 * H, -2 * H)], [(24.2 * H, -5 * H)], [(12 * H, -1 * H), (15 * H, -2 * H), (20 * H, -3 * H)]):
+            back = -wall[-1][1]
+            for name in ("opened", "started", "played", "opened, unknown which"):
+                for wanted in (10.1 * H, 23.1 * H + back, 24.3 * H + back):
+                    with self.subTest(name, wall=wall, wanted=wanted / H):
+                        self.assertFalse(self.real_time(wanted, self.PLAYS[name], wall=wall)[0])
+
+    def test_an_outage_never_makes_a_film_count_as_gone(self):
+        """Off just before the reaper's time, for minutes to days."""
+        H = 3600
+        for off in (0.4 * H, 0.9 * H, 1.1 * H, 1.9 * H, 3 * H, 50 * H):
+            for what in ("a gap", "a failed read", "blind"):
+                with self.subTest(off=off / H, what=what):
+                    w = self.released(A)
+                    self.run_program(after=1800)
+                    for _ in range(2):
+                        self.run_program(after=600)
+                    self.assertTrue(self.state()["leaving"][A]["looked"])
+                    # 24 h 50 min after the release, the reaper comes at 24 h 55
+                    while w.now - self.state()["leaving"][A]["at"] < 24.8 * H:
+                        self.run_program(after=600)
+                    self.assertEqual(w.pledged, [])
+                    if what == "a gap":
+                        w.say("GAP")
+                    elif what == "a failed read":
+                        w.read = mock.Mock(side_effect=g.Problem("journalctl failed"))
+                    else:
+                        w.canary_logged = False
+                    self.run_program(after=off)
+                    if what != "blind" or off > g.OUTAGE:
+                        self.assertIn(A, w.vault)
+
+    def test_in_real_time_killed_runs(self):
+        for name in ("started", "played", "opened"):
+            for wanted, at in ((22.9 * 3600, 23 * 3600), (24.4 * 3600, 24.4 * 3600 + 1)):
+                n = 0
+                while True:
+                    with self.subTest(name, at=at, n=n):
+                        gone, killed = self.real_time(wanted, self.PLAYS[name], kill=(at, n))
+                        self.assertFalse(gone)
+                    if not killed:
+                        break
+                    n += 1
+                self.assertGreater(n, 5)
+
+
 class Headers(unittest.TestCase):
     def test_journal_files(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1442,7 +2275,7 @@ class Api(unittest.TestCase):
                  [item("last"), item("s", media_format="subtitle"), {"type": "directory", "path": "/P", "size": 9}, item("0", size=0)]]
         asked = []
 
-        def call(method, path, ok):
+        def call(method, path, ok, timeout=60):
             asked.append(path)
             return 200, {"items": pages[len(asked) - 1], "items_count": 104}
         w.call = call

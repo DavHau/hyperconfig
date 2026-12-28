@@ -24,8 +24,14 @@
 #     days on som): a time per film, never who.
 #     Webtor may still be starting right after a boot: for 15 min a run that
 #     gets no answer ends without a failure and records nothing; later it
-#     fails the unit. A restart of Webtor is waited for (2 min). A failed
-#     test request before a deletion (last_look) fails the unit at any time.
+#     fails the unit. A restart of Webtor is waited for (2 min).
+#   - Between a film's release and its deletion a day later the same unit
+#     takes it back when somebody wants it. In the last hour it tests the
+#     record once more (last_look); what that reads counts in the same run.
+#     In doubt the film stays: a test that fails or comes too late, an
+#     outage over an hour. While a released film is at stake a failed or
+#     killed run starts again after 5 s, slowing to a minute, also right
+#     after a boot.
 #   - webtor-vault-gc (daily) gives the pledge back over Webtor's API (the
 #     agents' key). Points return at once; the film has no pledge left, so
 #     web-ui's hourly `vault reap` deletes it after
@@ -156,6 +162,8 @@ let
 
   webtor-vault-gc = {
     description = "Webtor vault: remove films not played for ${toString cfg.vaultUnwatchedDays} days";
+    # killed, or a released film could not be taken back
+    onFailure = [ "webtor-vault-gc-track.service" ];
     inherit after environment path;
     serviceConfig = serviceConfig // {
       Type = "oneshot";
@@ -207,7 +215,8 @@ in
     hyper.textfileMetrics.webtor-vault-gc = {
       directory = metricsDir;
       unit = "webtor-vault-gc-track";
-      onBoot = "3min";
+      # Webtor's reaper may run soon after a boot
+      onBoot = "1min";
       interval = "10min";
       # and just before the reaper's full hour, so that a film opened again
       # is pledged again in time
@@ -221,6 +230,14 @@ in
         inherit after environment path;
         serviceConfig = serviceConfig // {
           ExecStart = "${lib.getExe program} track";
+          # killed, or failed (75, TRY_AGAIN) while a released film may
+          # still be deleted: again at once, not at the next timer
+          Restart = "on-abnormal";
+          RestartForceExitStatus = 75;
+          RestartSec = "5s";
+          RestartSteps = 5;
+          RestartMaxDelaySec = "1min";
+          TimeoutStartSec = "15min";
           RuntimeDirectoryMode = "0755";
           BindPaths = [
             stateDir

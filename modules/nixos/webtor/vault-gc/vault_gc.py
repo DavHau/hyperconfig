@@ -28,6 +28,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 
 DAY = 86400
@@ -44,12 +45,18 @@ MAX_SHARE = 0.25           # most of the vault one run removes ...
 MIN_BATCH = 3              # ... but always up to this many
 HOLD_SHARE = 0.5           # this much due at once: stop and alert first
 LAST_LOOK = 23 * 3600      # the record is tested again before the reaper
-REAPED = 25 * 3600         # Webtor's reaper: hourly, 24 h after the release
-LEAVING = 36 * 3600        # ... or later, when it missed an hour
+OVERDUE = 23.5 * 3600      # not tested by then: the film is taken back
+OUTAGE = 3600              # no run for this long: a test before it is void
+REAP_AGE = DAY             # Webtor's reaper, at each full hour, deletes what
+                           # was released longer ago, by the wall clock
+REAPS = 2                  # full hours seen since (count_reaps): it is deleted
+CLOSE = 15 * 60            # two runs with no outage between them
+LEAVING = 36 * 3600        # then a playback stores it again, until this age
 PROBLEM_SECONDS = DAY      # how long a hole in the record is reported
 CANARY_DAYS = 3            # longest the record may go unproven
 CANARY_BYTES = 65536
 RESTART_SECONDS = 120      # `track` waits this long for a Webtor that restarts
+TRY_AGAIN = 75             # exit status: systemd starts `track` again at once
 MARK = "vault-gc-canary"
 JOURNALS = ("/var/log/journal", "/run/log/journal")
 MACHINE_ID = "/etc/machine-id"
@@ -337,9 +344,9 @@ class Webtor:
     def __init__(self, cfg, key):
         self.api, self.front, self.host, self.key = cfg["api"], cfg["front"], cfg["publicHost"], key
 
-    def call(self, method, path, ok, body=None):
+    def call(self, method, path, ok, body=None, timeout=60):
         u = urllib.parse.urlsplit(self.api)
-        c = http.client.HTTPConnection(u.hostname, u.port, timeout=60)
+        c = http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
         headers = {"Authorization": f"Bearer {self.key}"}
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -363,7 +370,8 @@ class Webtor:
 
     def films(self):
         """{hash: size} of what is completely stored and pledged."""
-        _, d = self.call("GET", "/vault", {200})
+        # a run comes 40 s before the reaper: time to take films back after it
+        _, d = self.call("GET", "/vault", {200}, timeout=15)
         try:
             out = {}
             for p in d["pledges"]:
@@ -381,14 +389,14 @@ class Webtor:
         if self.call("GET", f"/vault/pledges/{h}", {200, 404})[0] != 404:
             raise Problem("a pledge is still there after its removal")
 
-    def pledge(self, h):
-        self.call("POST", "/vault/pledges", {201, 409}, {"resource_id": h})
+    def pledge(self, h, timeout=15):
+        self.call("POST", "/vault/pledges", {201, 409}, {"resource_id": h}, timeout=timeout)
 
     def videos(self, h):
         """{file_key: size} of the film's video files."""
         out, offset = {}, 0
         while True:
-            _, d = self.call("GET", f"/resource/{h}/list?limit=100&offset={offset}", {200})
+            _, d = self.call("GET", f"/resource/{h}/list?limit=100&offset={offset}", {200}, timeout=15)
             try:
                 for i in d["items"]:
                     if i["type"] == "file" and i.get("media_format") == "video" and i["size"] > 0:
@@ -467,23 +475,51 @@ def played(st, h):
         x["since"], x["notices"] = st["clock"], []
 
 
-def unreaped(st):
-    """Released films that Webtor probably has not deleted yet."""
-    return [h for h in st["leaving"] if age(st, h) < REAPED]
+def reaped(x):
+    return x["reaps"] >= REAPS
 
 
 def doubtful(st):
-    """Released films to take back when the record is in doubt: by the
-    tracked clock alone, as Webtor's reaper does not run either while this
-    host is off."""
-    return [h for h, x in st["leaving"].items() if st["clock"] - x["clock"] < REAPED]
+    """Released films that Webtor may not have deleted yet."""
+    return [h for h, x in st["leaving"].items() if not reaped(x)]
+
+
+def count_reaps(st, now):
+    """Webtor's reaper surely ran at a full hour only when it answered both
+    shortly before and after it. An outage or a clock that jumps proves
+    nothing."""
+    hour = now - now % 3600
+    if st["last_tick"] < hour and now - st["last_tick"] <= CLOSE:
+        for x in st["leaving"].values():
+            x["reaps"] += hour - x["at"] > REAP_AGE
+
+
+def at_stake(st):
+    return doubtful(st) or any(x["refused"] for x in st["leaving"].values())
 
 
 def age(st, h):
-    """Since its release: Webtor's reaper goes by real time, which the clock
-    falls behind in an outage."""
-    x = st["leaving"][h]
-    return max(st["clock"] - x["clock"], st["last_tick"] - x["at"])
+    """Since its release, by the wall clock, as Webtor's reaper counts."""
+    return st["last_tick"] - st["leaving"][h]["at"]
+
+
+def pledge_all(web, hashes):
+    """Yields (hash, error or None). First 15 s for each: one that hangs must
+    not cost the others the 40 s before the reaper. Then 60 s for those
+    without an answer: a slow Webtor drops the pledge when we hang up."""
+    for timeout in (15, 60):
+        unanswered = []
+        for h in hashes:
+            try:
+                web.pledge(h, timeout)
+            except Problem as e:
+                if isinstance(e, NotYet) and timeout == 15:
+                    unanswered.append(h)
+                else:
+                    yield h, e
+            else:
+                yield h, None
+        hashes = unanswered
 
 
 def take_back(st, web):
@@ -492,11 +528,19 @@ def take_back(st, web):
     refuses) at the next tick, with a new clock."""
     for h in doubtful(st):
         st["leaving"][h] |= {"since": st["clock"], "notices": []}
-        try:
-            web.pledge(h)
+    for h, error in pledge_all(web, doubtful(st)):
+        st["leaving"][h]["refused"] = bool(error)
+        if error:
+            log(f"could not keep {h}, the record is in doubt after its removal: {error}")
+        else:
             log(f"kept {h}: the record is in doubt after its removal")
-        except Problem as e:
-            log(f"could not keep {h}, the record is in doubt after its removal: {e}")
+
+
+def check_kept(st):
+    """A film that could not be taken back must not wait for the next timer."""
+    n = sum(x["refused"] for x in st["leaving"].values())
+    if n:
+        raise Problem(f"{n} released films could not be taken back yet")
 
 
 def count_removal(st, h):
@@ -563,6 +607,7 @@ def feed(st, t, ev):
 def judge_small(st, web, films):
     """Sittings too short or small for feed(): most of a small file fetched
     at once is a playback too. In doubt it was one."""
+    hangs = None
     for h, s in st["sessions"].items():
         new, s["new"] = s["new"], False
         sittings, s["before"] = s["before"] + [s["files"]], []
@@ -572,8 +617,11 @@ def judge_small(st, web, films):
         if x and x["since"] >= s["clock"]:
             continue    # counted already
         try:
+            if hangs:       # one wait, not one for each: the next run is due
+                raise hangs
             sizes = web.videos(h)
         except Problem as e:
+            hangs = e if isinstance(e, NotYet) else None
             log(f"{h} counts as played, its file sizes are unknown: {e}")
             played(st, h)
             continue
@@ -604,9 +652,48 @@ def read_record(st, units, read=journal):
         if not lost and begun and unit not in st["cursors"]:
             restart_clocks(st, f"{unit} is new to the record, what it saw before is unknown", gap=False)
         events += new
-        st["cursors"][unit] = cursor
     for t, ev in sorted(events, key=lambda x: x[0]):
         feed(st, t, ev)
+    # last: after an error in between the same lines are read again
+    for unit, _, cursor, _ in got:
+        st["cursors"][unit] = cursor
+
+
+def uncount_removal(st, h):
+    x = st["leaving"].pop(h, None)
+    if x and x["counted"]:
+        st["removed_items"] -= 1
+        st["removed_bytes"] -= x["size"]
+
+
+def keep_wanted(st, web, films):
+    """Released films that were opened again before Webtor's reaper took them
+    are pledged again, with their old clock unless really played. `films`: the
+    vault's, those kept are added."""
+    wanted = []
+    for h, x in list(st["leaving"].items()):
+        if h in films:
+            continue
+        count_removal(st, h)
+        # by now probably deleted: only a playback stores it again
+        late = reaped(x)
+        playing = any(o["viewer"] for o in st["opens"].get(h, []))
+        if x["since"] >= x["clock"] or playing or x["refused"] or not late and st["touched"].get(h, -1) >= x["clock"]:
+            wanted.append(h)
+        elif late and age(st, h) >= LEAVING:
+            del st["leaving"][h]
+    for h, error in pledge_all(web, wanted):
+        x = st["leaving"][h]
+        if error:
+            x["refused"] = True     # tried again until the reaper took it
+            log(f"could not keep {h}, opened again after its removal: {error}")
+            if reaped(x) and age(st, h) >= LEAVING:
+                del st["leaving"][h]
+            continue
+        log(f"kept {h}: opened again after its removal")
+        films[h] = x["size"]
+        st["films"][h] = {"since": x["since"], "notices": x["notices"], "played": False, "size": x["size"]}
+        uncount_removal(st, h)
 
 
 def tick(st, units, web, now, read=journal):
@@ -616,10 +703,23 @@ def tick(st, units, web, now, read=journal):
     except Problem:
         take_back(st, web)
         raise
+    if not 0 <= now - st["last_tick"] <= OUTAGE:
+        for x in st["leaving"].values():
+            x["looked"] = False
+    count_reaps(st, now)
     st["clock"] += min(max(now - st["last_tick"], 0), MAX_STEP)
     st["last_tick"] = now
     clock = st["clock"]
+    overdue = [h for h in doubtful(st) if h not in films and age(st, h) >= OVERDUE and not st["leaving"][h]["looked"]]
+    for h in overdue:
+        # too late for last_look(): the reaper could come first
+        log(f"{h}: the record was not tested in time before its deletion")
+        st["leaving"][h] |= {"since": clock, "notices": []}
+    if overdue:
+        keep_wanted(st, web, films)
     read_or_take_back(st, units, web, read)
+    # before judge_small(), which may wait minutes for Webtor's file lists
+    keep_wanted(st, web, films)
     judge_small(st, web, films)
     # a request without an end line (Webtor was killed): count it as played
     for h, o in list(st["opens"].items()):
@@ -632,36 +732,16 @@ def tick(st, units, web, now, read=journal):
     st["sessions"] = {h: s for h, s in st["sessions"].items() if clock - s["clock"] < DAY}
     st["touched"] = {h: c for h, c in st["touched"].items() if clock - c < 2 * DAY}
     st["canaries"] = {}
-    # opened again before Webtor's reaper took it: keep it, with its old
-    # clock unless it was really played
-    for h, x in list(st["leaving"].items()):
-        if h in films:
-            continue
-        count_removal(st, h)
-        # by now probably deleted: only a playback stores it again
-        late = clock - x["clock"] >= REAPED
-        playing = any(o["viewer"] for o in st["opens"].get(h, []))
-        if x["since"] >= x["clock"] or playing or not late and st["touched"].get(h, -1) >= x["clock"]:
-            try:
-                web.pledge(h)
-            except Problem as e:
-                x["refused"] = True     # tried again until the reaper took it
-                log(f"could not keep {h}, opened again after its removal: {e}")
-                if clock - x["clock"] >= LEAVING:
-                    del st["leaving"][h]
-                continue
-            log(f"kept {h}: opened again after its removal")
-            films[h] = x["size"]
-            st["films"][h] = {"since": x["since"], "notices": x["notices"], "played": False}
-        elif clock - x["clock"] >= LEAVING:
-            del st["leaving"][h]
+    keep_wanted(st, web, films)
     for h, size in films.items():
         f = st["films"].setdefault(h, {"since": clock, "notices": [], "played": False})
         f["size"] = size
-        x = st["leaving"].pop(h, None)
-        if x and x["counted"]:
-            st["removed_items"] -= 1
-            st["removed_bytes"] -= x["size"]
+        x = st["leaving"].get(h)
+        if x:
+            x["refused"] = False
+            # a release without an answer may still take effect
+            if x["counted"] or age(st, h) >= CLOSE:
+                uncount_removal(st, h)
     st["films"] = {h: f for h, f in st["films"].items() if h in films}
 
 
@@ -712,16 +792,21 @@ def choose(st, days):
 def check_canary(st, units, web, read, wait=120):
     """The record must show a request made now, or it is blind. Plays it
     missed meanwhile are unknown: once it sees again, the clocks restart."""
-    h = min(st["films"], key=lambda x: (idle(st, x), x)) if st["films"] else unreaped(st)[0]
+    h = min(st["films"], key=lambda x: (idle(st, x), x)) if st["films"] else doubtful(st)[0]
     nonce = secrets.token_hex(8)
     web.canary(h, nonce)
-    for _ in range(wait):
+    end = time.monotonic() + wait
+    while True:
+        # asked before the read: a slow pledge must not cost the last one
+        last = time.monotonic() >= end
         read_record(st, units, read)
+        # what the test itself reads counts now: the reaper may be near
+        keep_wanted(st, web, dict.fromkeys(st["films"]))
         if {"start", "end"} <= set(st["canaries"].get(nonce, [])):
             break
+        if last:
+            raise Blind("a test request did not show up in the playback record")
         time.sleep(1)
-    else:
-        raise Blind("a test request did not show up in the playback record")
     unproven = st["clock"] - st["proven"] > CANARY_DAYS * DAY
     if st["blind"] or unproven:
         restart_clocks(st, "it did not show a test request" if st["blind"] else "it went unproven for days")
@@ -730,16 +815,29 @@ def check_canary(st, units, web, read, wait=120):
 
 def prove(st, units, web, read=journal, wait=120, patience=300):
     """Tests the record; in doubt released films are taken back."""
-    if st["films"] or unreaped(st):
+    def attempt():
+        nonlocal taken
         try:
-            patiently(lambda: check_canary(st, units, web, read, wait), patience)
+            check_canary(st, units, web, read, wait)
+        except Exception:
+            # at the first failure: the reaper may come before the last try
+            if not taken:
+                take_back(st, web)
+                taken = not any(st["leaving"][h]["refused"] for h in doubtful(st))
+            raise
+
+    taken = False
+    if st["films"] or doubtful(st):
+        try:
+            patiently(attempt, patience)
         except Exception as e:
             st["blind"] = st["blind"] or isinstance(e, Blind)
-            take_back(st, web)
             raise
-        for h in unreaped(st):
+        for h in doubtful(st):
             x = st["leaving"][h]
             x["looked"] = x["looked"] or age(st, h) >= LAST_LOOK
+        # check_canary() may have started the clocks again
+        keep_wanted(st, web, dict.fromkeys(st["films"]))
     else:
         st["blind"], st["proven"] = False, st["clock"]
 
@@ -748,7 +846,7 @@ def last_look(st):
     """A released film is about to be deleted and the record was not tested
     since shortly before."""
     return any(age(st, h) >= LAST_LOOK and not st["leaving"][h]["looked"]
-               for h in unreaped(st))
+               for h in doubtful(st))
 
 
 def collect(st, units, web, days, save, read=journal, wait=120, patience=300):
@@ -761,14 +859,16 @@ def collect(st, units, web, days, save, read=journal, wait=120, patience=300):
         announce(st, days)
     for h in chosen:
         read_or_take_back(st, units, web, read)
+        keep_wanted(st, web, dict.fromkeys(st["films"]))
         if busy(st, h) or idle(st, h) < days * DAY:
             log(f"skipped {h}: in use")
             continue
         f = st["films"][h]
         # written first: after a crash or a lost answer the next tick sees
         # whether the pledge is gone
-        st["leaving"][h] = {"at": st["last_tick"], "clock": st["clock"], "size": f["size"], "since": f["since"],
-                            "notices": f["notices"], "counted": False, "refused": False, "looked": False}
+        # (the clock may have been set since the tick: the time is asked anew)
+        st["leaving"][h] = {"at": time.time(), "clock": st["clock"], "size": f["size"], "since": f["since"],
+                            "notices": f["notices"], "counted": False, "refused": False, "looked": False, "reaps": 0}
         save(st)
         web.release(h)
         del st["films"][h]
@@ -778,9 +878,9 @@ def collect(st, units, web, days, save, read=journal, wait=120, patience=300):
     log(f"done: {len(st['films'])} films kept, {left} of them due and waiting for a later run")
 
 
-def metrics(st, days):
+def metrics(st, days, failed=False):
     f = st["films"]
-    problem = st["gc"]["problem"] or st["blind"] or any(x["refused"] for x in st["leaving"].values())
+    problem = failed or st["gc"]["problem"] or st["blind"] or any(x["refused"] for x in st["leaving"].values())
     rows = [
         ("items", "gauge", len(f)),
         ("bytes", "gauge", sum(x["size"] for x in f.values())),
@@ -822,7 +922,7 @@ def recover(path, now, why):
             for h, size in json.load(f).items():
                 if HASH.fullmatch(h):
                     st["leaving"][h] = {"at": now, "clock": 0.0, "size": int(size), "since": 0.0, "notices": [],
-                                        "counted": True, "refused": False, "looked": False}
+                                        "counted": True, "refused": False, "looked": False, "reaps": 0}
     except (OSError, ValueError, TypeError, AttributeError) as e:
         log(f"no list of released films: {type(e).__name__}")
     st["removed_items"] = len(st["leaving"])
@@ -852,6 +952,7 @@ def load(path, now):
             x.setdefault("new", False)
             x.setdefault("before", [])
         for x in st["leaving"].values():
+            x["reaps"] = int(x.get("reaps", 0))     # none before 2026-12-29
             for k in ("at", "clock", "since", "size"):
                 x[k] = float(x[k]) if k != "size" else int(x[k])
             if not all(type(x[k]) is bool for k in ("counted", "refused", "looked")) or type(x["notices"]) is not list:
@@ -878,7 +979,8 @@ def locked(path):
             except BlockingIOError:
                 time.sleep(1)
         else:
-            raise SystemExit("another run holds the lock for 10 min")
+            log("another run holds the lock for 10 min")
+            raise SystemExit(TRY_AGAIN)
         yield
 
 
@@ -968,19 +1070,30 @@ def main(argv):
             tick(new, units, web, time.time(), read)
             save(new)
             st = new
+            check_kept(st)
         if argv[1] == "track":
-            # a problem fails the unit; its age is what alerts
+            # a problem fails the unit. With a released film that may still be
+            # deleted, systemd tries again at once, also while the host boots
             try:
                 if not track_step(step, float(os.environ["VAULT_GC_BOOT_GRACE"])):
+                    if at_stake(st):
+                        raise SystemExit(TRY_AGAIN)
                     return None
                 if last_look(st):
                     try:
                         prove(st, units, web, read, patience=60)
                     finally:
                         save(st)
-                        write(cfg["metrics"], metrics(st, days), 0o644)
-            except Problem as e:
-                raise SystemExit(f"not tracked: {e}") from e
+                    check_kept(st)
+            except Exception as e:
+                if not isinstance(e, Problem):
+                    traceback.print_exc()
+                log(f"not tracked: {type(e).__name__}: {e}")
+                if not at_stake(st):
+                    raise SystemExit(1) from e
+                with contextlib.suppress(OSError):
+                    write(cfg["metrics"], metrics(st, days, failed=True), 0o644)
+                raise SystemExit(TRY_AGAIN) from e
             write(cfg["metrics"], metrics(st, days), 0o644)
             return None
         problem = ""
@@ -990,8 +1103,17 @@ def main(argv):
         except Problem as e:
             problem = str(e)
             log(f"nothing more removed: {problem}")
+        except Exception:
+            save(st)        # which films to take back; `track` starts now
+            raise
         st["gc"] = {"last": time.time(), "ok": not problem, "problem": problem}
         save(st)
+        if problem and at_stake(st) or any(x["refused"] for x in st["leaving"].values()):
+            try:
+                patiently(step)
+            except Problem as e:
+                log(str(e))
+                raise SystemExit(TRY_AGAIN) from e      # starts `track`
     return None
 
 
