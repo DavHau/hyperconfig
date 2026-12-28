@@ -49,6 +49,7 @@ LEAVING = 36 * 3600        # ... or later, when it missed an hour
 PROBLEM_SECONDS = DAY      # how long a hole in the record is reported
 CANARY_DAYS = 3            # longest the record may go unproven
 CANARY_BYTES = 65536
+RESTART_SECONDS = 120      # `track` waits this long for a Webtor that restarts
 MARK = "vault-gc-canary"
 JOURNALS = ("/var/log/journal", "/run/log/journal")
 MACHINE_ID = "/etc/machine-id"
@@ -66,6 +67,10 @@ NOT_FILM = {"srt2vtt", "external-proxy", "content-prober-http", "subtitle-transl
 
 class Problem(Exception):
     """The record or Webtor cannot be trusted now: remove nothing."""
+
+
+class NotYet(Problem):
+    """Webtor does not answer: normal while the host boots, a fault later."""
 
 
 class Blind(Problem):
@@ -343,11 +348,12 @@ class Webtor:
             r = c.getresponse()
             data = r.read()
         except (OSError, http.client.HTTPException) as e:
-            raise Problem(f"Webtor does not answer: {type(e).__name__}") from e
+            raise NotYet(f"Webtor does not answer: {type(e).__name__}") from e
         finally:
             c.close()
         if r.status not in ok:
-            raise Problem(f"Webtor answered {r.status} to {method} {path.split('/')[1]}")
+            # 502-504: its front is up, web-ui behind it is not
+            raise (NotYet if r.status in (502, 503, 504) else Problem)(f"Webtor answered {r.status} to {method} {path.split('/')[1]}")
         if r.status != 200:
             return r.status, None
         try:
@@ -877,7 +883,7 @@ def locked(path):
 
 
 def patiently(what, seconds=300):
-    """Webtor restarts within seconds (a deploy): try for five minutes."""
+    """Webtor restarts within seconds (a deploy): try for `seconds`."""
     end = time.monotonic() + seconds
     while True:
         try:
@@ -886,6 +892,31 @@ def patiently(what, seconds=300):
             if time.monotonic() >= end:
                 raise
             time.sleep(1)
+
+
+def uptime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def track_step(step, grace, patience=RESTART_SECONDS):
+    """One tick of `track`; False: not now, the host booted less than `grace`
+    seconds ago and Webtor does not answer yet. Nothing is recorded then: the
+    clocks and the cursors stay, so the next tick reads from the same place
+    and sees a gap, and no success is reported, so the alerts still come.
+    Later Webtor may be restarting: try again for `patience` seconds, then
+    the same is a failure."""
+    try:
+        step()
+        return True
+    except NotYet as e:
+        # no waiting while the host boots: a queued job keeps it "starting"
+        if uptime() < grace:
+            log(f"not tracked yet, the host has just booted: {e}")
+            return False
+    # the whole step: each try also takes released films back, and Webtor's
+    # reaper may be seconds away
+    patiently(step, patience)
+    return True
 
 
 def dry_run(st, web, days, now):
@@ -940,7 +971,8 @@ def main(argv):
         if argv[1] == "track":
             # a problem fails the unit; its age is what alerts
             try:
-                step()
+                if not track_step(step, float(os.environ["VAULT_GC_BOOT_GRACE"])):
+                    return None
                 if last_look(st):
                     try:
                         prove(st, units, web, read, patience=60)

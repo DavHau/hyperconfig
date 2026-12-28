@@ -22,6 +22,10 @@
 #   - webtor-vault-gc-track (every 10 min) moves that into
 #     /var/lib/webtor-vault-gc/state.json before the journal rotates (~2
 #     days on som): a time per film, never who.
+#     Webtor may still be starting right after a boot: for 15 min a run that
+#     gets no answer ends without a failure and records nothing; later it
+#     fails the unit. A restart of Webtor is waited for (2 min). A failed
+#     test request before a deletion (last_look) fails the unit at any time.
 #   - webtor-vault-gc (daily) gives the pledge back over Webtor's API (the
 #     agents' key). Points return at once; the film has no pledge left, so
 #     web-ui's hourly `vault reap` deletes it after
@@ -103,6 +107,8 @@ let
   );
   environment = {
     VAULT_GC_CONFIG = configFile;
+    # seconds after a boot (webtor-vault-gc-track, above)
+    VAULT_GC_BOOT_GRACE = "900";
     SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
   };
   serviceConfig = {
@@ -223,6 +229,14 @@ in
         };
       };
     };
+
+    # journald keeps 100 files by default, all users' together. som has 43
+    # users with one, and when the clock was set back after the boot of
+    # 2026-12-29 all were rotated at once: dubd's and nuvio-addon's lines
+    # were deleted, some perhaps unread, a gap that starts all clocks again.
+    # Only when files are deleted changes, not the order marker() relies on.
+    # SystemMaxUse (4G at most) still limits the size.
+    services.journald.settings.Journal.SystemMaxFiles = lib.mkDefault 1000;
 
     # a dropped line would be a playback nobody recorded (0 would mean
     # journald's global limit, not none)

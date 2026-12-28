@@ -814,8 +814,18 @@ pkgs.testers.runNixOSTest {
         # Webtor stopped: nothing changes, the unit fails
         before = state()
         som.succeed("systemctl stop webtor-web-ui.service")
+        def grace(seconds):
+            som.succeed("mkdir -p /run/systemd/system/webtor-vault-gc-track.service.d; "
+                        f"printf '[Service]\nEnvironment=VAULT_GC_BOOT_GRACE={seconds}\n' "
+                        "> /run/systemd/system/webtor-vault-gc-track.service.d/grace.conf; systemctl daemon-reload")
+        # ... but not right after a boot
+        grace(10**6)
+        out = run("webtor-vault-gc-track.service")
+        assert "not tracked yet, the host has just booted" in out and state() == before, out
+        grace(1)
         som.fail("systemctl start --wait webtor-vault-gc-track.service")
         assert state() == before
+        som.succeed("rm -r /run/systemd/system/webtor-vault-gc-track.service.d; systemctl daemon-reload")
         som.succeed("systemctl reset-failed; systemctl start webtor-web-ui.service webtor-nginx.service webtor-provision.service")
         som.wait_until_succeeds(f"curl -sf {api} {lan}/api/v1/vault", timeout=120)
 

@@ -1,4 +1,5 @@
 """The rules of vault_gc.py without Webtor: a fake record and a fake API."""
+import contextlib
 import json
 import os
 import struct
@@ -41,7 +42,7 @@ class World:
     # Webtor
     def films(self):
         if self.down:
-            raise g.Problem("down")
+            raise self.down if isinstance(self.down, g.Problem) else g.Problem("down")
         return dict(self.vault)
 
     def release(self, h):
@@ -737,6 +738,70 @@ class Distrust(unittest.TestCase):
             w.tick()
         self.assertEqual(json.dumps(w.st), before)
 
+    def track(self, error, up, grace=900):
+        """track_step() with a step that fails, `up` seconds after the boot."""
+        def step():
+            if error:
+                raise error
+        with mock.patch("vault_gc.uptime", lambda: up):
+            return g.track_step(step, grace, patience=0)
+
+    def test_not_up_yet_is_no_failure_only_after_a_boot(self):
+        late = g.NotYet("Webtor answered 502 to GET vault")
+        with mock.patch("vault_gc.time.sleep") as sleep:
+            self.assertFalse(self.track(late, up=240))
+        sleep.assert_not_called()       # no waiting during the boot
+        with self.assertRaises(g.Problem):
+            self.track(late, up=901)
+        # any other problem is one at once
+        for e in (g.Problem("another shape"), g.Blind("x")):
+            with self.assertRaises(g.Problem):
+                self.track(e, up=240)
+        self.assertTrue(self.track(None, up=240))
+        self.assertTrue(self.track(None, up=901))
+
+    def test_track_waits_for_a_restart_of_webtor(self):
+        step = mock.Mock(side_effect=[g.NotYet("502"), g.NotYet("502"), None])
+        with mock.patch("vault_gc.uptime", lambda: 9e5), mock.patch("vault_gc.time.sleep"):
+            self.assertTrue(g.track_step(step, 900, patience=60))
+        self.assertEqual(step.call_count, 3)
+
+    def test_failing_list_takes_a_released_film_back_at_once(self):
+        """The reaper may be seconds away: no wait before the pledge."""
+        for up in (240, 9e5):
+            for error in (g.Problem("500"), g.NotYet("502")):
+                w = World(A, B)
+                w.pass_days(29)
+                w.play(B)
+                w.pass_days(2)
+                self.assertEqual(w.released, [A])
+                w.films = mock.Mock(side_effect=error)
+                clock, pledged = [0.0], []
+
+                def pledge(h, back=0.0 if up == 240 else 5.0):
+                    """Webtor takes it `back` seconds after the first try."""
+                    if clock[0] < back:
+                        raise g.NotYet("502")
+                    pledged.append((h, clock[0]))
+                w.pledge = pledge
+                with (mock.patch("vault_gc.uptime", lambda up=up: up), contextlib.suppress(g.Problem),
+                      mock.patch("vault_gc.time.sleep", lambda n: clock.append(clock.pop() + n)),
+                      mock.patch("vault_gc.time.monotonic", lambda: clock[0])):
+                    g.track_step(w.tick, 900)
+                if up == 240 or isinstance(error, g.NotYet):
+                    self.assertEqual(pledged[0], (A, 0.0 if up == 240 else 5.0), (up, error))
+
+    def test_what_counts_as_not_up_yet(self):
+        w = g.Webtor({"api": "http://127.0.0.1:1", "front": "http://127.0.0.1:1", "publicHost": "webtor.example"}, "k")
+        with self.assertRaises(g.NotYet):       # nobody listens
+            w.films()
+        for status, kind in ((502, g.NotYet), (503, g.NotYet), (401, g.Problem), (500, g.Problem)):
+            with mock.patch("vault_gc.http.client.HTTPConnection") as c:
+                c.return_value.getresponse.return_value.status = status
+                with self.assertRaises(g.Problem) as e:
+                    w.films()
+                self.assertIs(type(e.exception), kind, status)
+
     def test_record_file(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "state.json")
@@ -1207,6 +1272,113 @@ class Quiet(unittest.TestCase):
             with open(p, "w") as f:
                 f.write(json.dumps(w.st))
             self.assertEqual(g.load(p, w.now), w.st)
+
+
+class Reboot(unittest.TestCase):
+    """The whole program over boots: Webtor answers late, and journald has
+    deleted some files (SystemMaxFiles decides how many) in the meantime."""
+    UNITS = [*UNITS, "nuvio-addon.service"]
+    OWNER = {UNITS[0]: 1227, UNITS[1]: 1232, "nuvio-addon.service": 1234}
+    PLAYS = {UNITS[0]: thp(A), UNITS[1]: Quiet.PLAY, "nuvio-addon.service": f"opened infohash={A}"}
+
+    def say(self, unit, message="x"):
+        self.j.log(f"user-{self.OWNER[unit]}", unit, message)
+
+    def run_program(self, what, d, up):
+        with (mock.patch("vault_gc.uptime", lambda: up), mock.patch("vault_gc.time.time", lambda: self.w.now),
+              mock.patch.dict(os.environ, {"VAULT_GC_CONFIG": d + "/config", "CREDENTIALS_DIRECTORY": d, "VAULT_GC_BOOT_GRACE": "900"}),
+              mock.patch("vault_gc.Webtor", lambda cfg, key: self.w), mock.patch("vault_gc.log")):
+            g.main(["x", what])
+
+    def boots(self, played_by, deleted, late, down, quiet):
+        """A film is played just before a boot (or after it, `down`), then
+        come `late` runs without an answer from Webtor: the program's age of
+        the film never exceeds the true one. The unit was `quiet` before (its
+        cursor is a marker) or the last run read a line of it."""
+        self.j = j = Journald()
+        self.w = w = World(A, B)
+        w.say = lambda message, at=None: self.say(UNITS[0], message)
+        with (tempfile.TemporaryDirectory() as d, contextlib.ExitStack() as stack):
+            for name in ("journal_files", "journalctl", "opens", "file_mark"):
+                stack.enter_context(mock.patch(f"vault_gc.{name}", getattr(j, name)))
+            clock = [0.0]
+            stack.enter_context(mock.patch("vault_gc.time.sleep", lambda n: clock.append(clock.pop() + n)))
+            stack.enter_context(mock.patch("vault_gc.time.monotonic", lambda: clock[0]))
+            stack.enter_context(mock.patch("vault_gc.os.fsync"))
+            with open(d + "/config", "w") as f:
+                json.dump({"days": 4, "units": self.UNITS, "uids": {u: self.OWNER[u] for u in self.UNITS},
+                           "stateDir": d, "metrics": d + "/prom"}, f)
+            open(d + "/key", "w").close()
+
+            def go_on(seconds, what="track", up=9e5):
+                w.now += seconds
+                j.now = w.now
+                j.log("system", "init.service")
+                self.run_program(what, d, up)
+
+            def state():
+                with open(d + "/state.json") as f:
+                    return json.load(f)
+            # the file of the unit that plays is the oldest: it goes first
+            j.files = []
+            for u in sorted(self.UNITS, key=lambda u: u != played_by):
+                self.say(u)
+            go_on(0)
+
+            def day():
+                """The daily run too, which tests the record."""
+                for _ in range(12):
+                    self.say(UNITS[0], thp("f" * 40, bytes_=10**9))
+                    go_on(7200)
+                go_on(0, "gc")
+            for _ in range(3):
+                day()
+            self.assertEqual((state()["restarts"], g.idle(state(), A)), (0, 3 * g.DAY))
+
+            if not quiet:
+                self.say(played_by)
+                go_on(600)
+                self.assertFalse(state()["cursors"][played_by].startswith("@"))
+
+            # the boot: what was written since the last run is unread
+            if not down:
+                self.say(played_by, self.PLAYS[played_by])
+                at = w.now
+            j.rotate()
+            j.log("system", "init.service", "boot")
+            if down:
+                self.say(played_by, self.PLAYS[played_by])
+                at = w.now
+                j.rotate()          # the clock is set back
+                j.log("system", "init.service")
+            self.say(UNITS[0])
+            j.vacuum(deleted)
+            w.down = g.NotYet("Webtor answered 502 to GET vault")
+            before = state()
+            for n in range(late):       # the grace time ends with the third
+                with contextlib.suppress(SystemExit) if n == 3 else contextlib.nullcontext():
+                    go_on(240, up=240 * (n + 1))
+                    self.assertLess(n, 3)
+                self.assertEqual(state(), before)
+            w.down = False
+            for _ in range(3):
+                go_on(600)
+                self.assertLessEqual(g.idle(state(), A), w.now - at, (played_by, deleted, late, down, quiet))
+            for _ in range(2):
+                day()
+                self.assertLessEqual(g.idle(state(), A), w.now - at, (played_by, deleted, late, down, quiet))
+            self.assertNotIn(A, w.released)     # due a day after the boot by its old clock
+            return state()
+
+    def test_no_film_is_older_than_its_last_playback(self):
+        for played_by in self.UNITS:
+            for down in (False, True):
+                for late in (0, 3, 4):
+                    for deleted in (0, 1, 2, 3, 4, 9):
+                        for quiet in (True, False):
+                            st = self.boots(played_by, deleted, late, down, quiet)
+                            if deleted == 0:    # nothing lost, nothing restarted
+                                self.assertEqual(st["restarts"], 0)
 
 
 class Headers(unittest.TestCase):
