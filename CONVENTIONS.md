@@ -73,6 +73,15 @@ of today's debt: new violations fail, old ones are paid down.
 A retired id, port or index is listed as retired where it was claimed
 and never reused. Paste no ssh key or uid literal outside its registry.
 
+## Signals
+
+- Never signal processes picked by name (`pkill <pattern>`, `pkill -f`,
+  `killall`, `kill $(pgrep ...)`): agents share one user, so the pattern
+  hits everybody's processes. Note the pid you start and signal that, or
+  stop its unit. `pkill -u` only for a user that is not the agents'. The
+  hygiene check flags it (`killname`); a VM test that does it inside its
+  VM is allowlisted by file.
+
 ## When the hygiene check fails
 
 Fix the violation. If it is deliberate and permanent, add a line with a

@@ -65,3 +65,13 @@ dangling hyperhermes/checks/software/default.nix ../../own.sh
 py-path modules/nixos/niri-spaces/niri.nix ./niri-render-binds.py
 py-path modules/nixos/cooler-lcd/default.nix ./render.py
 py-path modules/nixos/pebble-link/apps/buildPebbleApp.nix ./normalize.py
+
+# killname: where the processes are not ours to share.
+killname modules/nixos/nix-daemon-reaper/test.nix *          # inside the test's VM
+killname modules/nixos/residential-proxy/test.nix *          # inside the test's VM
+killname hyperhermes/checks/core/default.nix *               # inside the test's VM
+killname modules/nixos/webtor/default.nix pkill_-TERM_-x_web-ui;_pkill_-TERM_-x_vault                  # inside webtor's own container (podman exec)
+killname modules/nixos/tv-remote/tv_play.py pkill_-f_*PointerServic*                # on the TV (Android)
+killname modules/nixos/tv-remote/test_tv_play.py *           # that command's text, runs nothing
+killname modules/nixos/pebble-link/e2e/adb.py *              # inside the Android emulator
+killname modules/nixos/packages.nix killall_file_pv_*                        # the package killall, for people

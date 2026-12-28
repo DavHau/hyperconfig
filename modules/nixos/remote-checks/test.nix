@@ -17,6 +17,7 @@ pkgs.runCommand "remote-checks-test"
   {
     nativeBuildInputs = [
       pkgs.git
+      pkgs.jq
       pkgs.procps
       pkgs.util-linux
       server
@@ -24,8 +25,12 @@ pkgs.runCommand "remote-checks-test"
     ];
   }
   ''
-    export HOME=/build REMOTE_CHECKS_STATE=/build/state REMOTE_CHECKS_PROC=/build/proc REMOTE_CHECKS_DISK=/build/disk REMOTE_CHECKS_DAEMON=/build/daemon
-    export SETTLE_SECONDS=0 ABANDONED_SECONDS=3 NO_ROOM_SECONDS=1000 REMOTE_POLL=0.2 REMOTE_CHECK_REPO=/build/src CALLS=/build/calls
+    # The state is in memory: the server syncs each change to disk, and holds its
+    # lock meanwhile. On 2026-12-28 som stood still for 66 s, and "ord2 does not
+    # wait" was all this test had to say; its limits are for hangs only now.
+    state=$(mktemp -d /dev/shm/remote-checks.XXXXXX); ln -s $state state
+    export HOME=/build REMOTE_CHECKS_STATE=$state REMOTE_CHECKS_PROC=/build/proc REMOTE_CHECKS_DISK=/build/disk REMOTE_CHECKS_DAEMON=/build/daemon
+    export SETTLE_SECONDS=0 ABANDONED_SECONDS=8 NO_ROOM_SECONDS=1000 REMOTE_POLL=0.2 REMOTE_CHECK_REPO=/build/src CALLS=/build/calls
     mkdir -p bin proc/pressure proc/sys/kernel/random go; touch calls
     echo b0 > proc/sys/kernel/random/boot_id
     free_() { echo "MemAvailable: $(($1 * 1048576)) kB" > proc/meminfo; echo "$2" > disk.new; mv disk.new disk; }
@@ -36,6 +41,7 @@ pkgs.runCommand "remote-checks-test"
     cat > bin/nix <<'E'
     #!${pkgs.runtimeShell}
     for a; do :; done
+    echo $$ >> /build/nix-pids
     echo "''${WHERE:-here} ''${a#*#}" >> $CALLS
     case ''${a#*#} in
       *wait-*) while [ ! -e /build/go/''${a##*wait-} ]; do sleep 0.1; done ;;
@@ -60,11 +66,29 @@ pkgs.runCommand "remote-checks-test"
 
     git init -q src; git -C src -c user.name=t -c user.email=t@t commit -q --allow-empty -m one
     rev=$(git -C src rev-parse HEAD)
+    # run outside the sandbox it must not reach the real nix, nor stay behind
+    export REMOTE_CHECKS_NIX=$PWD/bin/nix
+    cleanup() {
+      local rc=$? p
+      set +e
+      for p in ''${pid:-} $(jobs -pr); do kill $p 2>/dev/null; done
+      [ ! -e nix-pids ] || kill_nix
+      rm -rf "$state"
+      exit $rc
+    }
+    trap cleanup EXIT
     serve() { WHERE=there setsid remote-checks serve & pid=$!; }
     fail() { echo "FAILED: $1"; tail -n 30 *.log calls state/jobs/*/log; exit 1; }
-    until_() { for _ in $(seq 300); do if eval "$1"; then return 0; fi; sleep 0.1; done; return 1; }
+    until_() { local end=$((SECONDS + 240)); while [ $SECONDS -lt $end ]; do if eval "$1"; then return 0; fi; sleep 0.1; done; return 1; }
     # the machine goes down: everything dies at once, another boot id
-    crash() { echo b$RANDOM$RANDOM > proc/sys/kernel/random/boot_id; kill -9 $pid; pkill -9 -f bin/nix || :; wait $pid 2>/dev/null || :; }
+    # by the pids the stub noted, never by name: this text gets run outside
+    # the sandbox too, where "bin/nix" is every agent's nix
+    kill_nix() {
+      local p; for p in $(cat nix-pids); do
+        if tr '\0' ' ' 2>/dev/null < /proc/$p/cmdline | grep -qF "$PWD/bin/nix "; then kill -9 $p; fi
+      done
+    }
+    crash() { echo b$RANDOM$RANDOM > proc/sys/kernel/random/boot_id; kill -9 $pid; kill_nix; wait $pid 2>/dev/null || :; }
     serve
     until_ 'ssh x ping | grep -q ^ok' || fail "no service"
 
@@ -109,7 +133,8 @@ pkgs.runCommand "remote-checks-test"
     until_ 'grep -q "^there .*small" calls' || fail "an abandoned run holds up the line"
     ! grep -q "full3" calls || fail "an abandoned run ran"
     free_ 60 200; wait $d4 "''${q[@]}" || fail "the line"
-    [ "$(grep -o "^there .*ord[1-7]" calls | grep -o '.$' | tr -d '\n')" = 1234567 ] || fail "not in order"
+    # (by the server's own times: they start at once, and the stubs race)
+    [ "$(jq -rs 'map(select(.items[0] | startswith("ord"))) | sort_by(.started) | map(.items[0][3:]) | add' state/jobs/*/job.json)" = 1234567 ] || fail "not in order"
     # killed there: says nothing about the commit, so here, and not kept
     free_ 60 200
     for i in 1 2; do remote-check o.log $rev oom || fail "killed there"; done
@@ -221,7 +246,7 @@ pkgs.runCommand "remote-checks-test"
     remote-check g.log $rev wait-g & g=$!
     # (the service alone dying is no such try)
     until_ 'grep -q "there .*wait-g" calls' || fail "g did not start"
-    kill -9 $pid; pkill -9 -f bin/nix || :; wait $pid 2>/dev/null || :; serve
+    kill -9 $pid; kill_nix; wait $pid 2>/dev/null || :; serve
     for i in 2 3 4; do until_ "[ \"\$(grep -c 'there .*wait-g' calls)\" = $i ]" || fail "try $i"; crash; serve; done
     rc=0; wait $g || rc=$?
     [ $rc = 1 ] && [ "$(tail -n1 g.log)" = exit=gave-up ] || fail "not given up"

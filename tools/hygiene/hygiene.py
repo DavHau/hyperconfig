@@ -18,6 +18,13 @@ Finds the drift CONVENTIONS.md describes:
                the script's directory is then /nix/store itself, which
                python lists whole at its first import (seconds of CPU)
                (not seen: a script behind a variable, `python3 ${script}`)
+  killname     a signal to processes picked by name (pkill <pattern>,
+               pkill -f, killall, kill $(pgrep ...)). All agents are one
+               user: run outside its sandbox, a test that did this killed
+               every agent's nix (2026-12-28). Signal the pid you started;
+               pkill -P <pid>, -g, and -u for another user than the
+               agents' own are fine. Not seen: os.kill over a /proc scan,
+               psutil, fuser -k, systemctl kill with a glob
 
 Default (the flake check `hygiene`): fail only on violations that are
 neither in tools/hygiene/baseline.txt nor allowed by
@@ -64,6 +71,47 @@ PY_SCRIPT = r"\"?\$\{(\.\.?/[^}\s]+\.py)\}"
 PY_RE = re.compile(rf"python[\w.]*\)?\}}?\"?((?:[\s\\]+\"?-(?:[XW]\"?\s+(?!-))?[^\s\"]+\"?)*)[\s\\]+{PY_SCRIPT}")
 WRAP_RE = re.compile(rf"python[\w.]*\}}?\s+\$out/\S+[\s\\]+--add-flags\s+[\"']?((?:-\S+\s+)*){PY_SCRIPT}")
 PY_SAFE = re.compile(r"(?:^|[\s\"])-[A-Za-z]*[PI]")
+
+
+SCRIPT_EXT = (".nix", ".sh", ".bash", ".fish", ".py", ".js", ".mjs", ".ts", ".yaml", ".yml")
+KILL_RE = re.compile(r"(?<![\w.-])(pkill|killall)(?![\w-])(.*)")
+# what may follow pkill without picking by name: signals, flags, and
+# selections by parent, group, session, user or terminal
+KILL_SAFE = re.compile(
+    r"(?:\s+(?:--signal[= ]\S+|(?:-[PgsuUGt]|--(?:parent|pgroup|session|euid|uid|group|terminal))[= ]*(?:\"[^\"]*\"|'[^']*'|[^\s;|&)\"'`]+)"
+    r"|-(?!-)[A-Z0-9]+|-[exnoc]+))*(?:[\"']|\s*(?:$|[;|&)`>]|\d>))"
+)
+KILL_OWN = re.compile(r"\s-[a-zA-Z]*[uU]\s*[\"']?(?:\$\{?(?:USER|UID|EUID|LOGNAME)\b|\$\((?:id|whoami)\b|infra\b)")
+PICK = r"(?:[\w${}./-]*/)?(?:pgrep|pidof)\b(?!\s+-P)|\bps\s+-?[a-zA-Z]"
+KILL_LOOP = re.compile(rf"\bfor\s+\w+\s+in\s+(?:\$\(|`)\s*(?:{PICK}).*\bkill\s.*")
+KILL_VAR = re.compile(rf"\b(\w+)=\"?(?:\$\(|`)\s*(?:{PICK})")
+KILL_PS = re.compile(
+    rf"\bkill\b[^|;&]*(?:\$\(|`)\s*(?:{PICK}).*|(?:{PICK})[^;&]*\|\s*(?:xargs\b[^|;&]*\bkill\b|while\b.*\bkill\s).*"
+)
+KILL_PIPE = re.compile(r"\bkill\b[^|;&]*(?:\$\(|`)\s*(?:pgrep|pidof)\b(?!\s+-P).*|(?<![\w-])(?:pgrep|pidof)\b(?!\s+-P)[^;&]*\|[^;&]*\bkill\b.*")
+
+
+def kills_by_name(text):
+    """The commands in it that signal processes picked by name."""
+    text = re.sub(r"\|[ \t]*\n", "| ", text.replace("\\\n", " "))
+    text = re.sub(r"([\"'](?:pkill|killall)[\"'],)\s*\n\s*", r"\1 ", text)
+    # (without the comments first: one that ends in "do" would hide the next line)
+    text = re.sub(r"\bdo[ \t]*\n\s*", "do ", "\n".join(map(code_part, text.splitlines())))
+    code = "\n".join(code_part(x) for x in text.splitlines())
+    for m in KILL_VAR.finditer(code):
+        k = re.search(rf"\bkill\s+(?:-(?!0\b)\w+\s+)*\"?\$\{{?{m[1]}\b.*", code[m.end() :])
+        if k:
+            yield k.group(0)
+    for line in text.splitlines():
+        # ["pkill", "-f", x] reads like a command line
+        code = re.sub(r"[\"']\s*,\s*f?[\"']?", " ", code_part(line))
+        for m in KILL_RE.finditer(code):
+            if m.group(1) == "killall" or not KILL_SAFE.match(m.group(2)) or KILL_OWN.search(m.group(2)):
+                yield m.group(0)
+        for m in [*KILL_LOOP.finditer(code), *KILL_PS.finditer(code)]:
+            yield m.group(0)
+        for m in KILL_PIPE.finditer(code):
+            yield m.group(0)
 
 
 def walk(root):
@@ -167,6 +215,19 @@ def collect(root):
                     out.append(("sshkey-admin", r, keyid(blob), note + " (copy of an admin-ssh-keys.nix key)"))
                 else:
                     out.append(("sshkey", r, keyid(blob), note))
+
+    # --- signals by process name
+    for r in files:
+        if r.startswith(HERE) or not os.path.isfile(os.path.join(root, r)):
+            continue
+        if not r.endswith(SCRIPT_EXT):
+            if "." in os.path.basename(r):
+                continue
+            with open(os.path.join(root, r), "rb") as f:
+                if f.read(2) != b"#!":
+                    continue
+        for cmd in kills_by_name(texts.get(r) or read(os.path.join(root, r))):
+            out.append(("killname", r, re.sub(r"[\s#]+", "_", cmd.strip())[:60], ""))
 
     # --- machine file size
     for r, t in texts.items():

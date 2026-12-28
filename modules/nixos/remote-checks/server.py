@@ -245,10 +245,11 @@ class Service:
         self.no_room = ("", 0.0)  # job, since when
 
     def start_item(self, job):
+        kills = daemon_kills()  # before the build can lose anything
         with open(f"{JOBS}/{job['id']}/log", "a") as log:
             p = subprocess.Popen(command(job, job["items"][len(job["results"])]), stdin=subprocess.DEVNULL,
                                  stdout=log, stderr=log, start_new_session=True, preexec_fn=expendable)
-        self.children[job["id"]] = (p, time.time() + ITEM_SECONDS, daemon_kills())
+        self.children[job["id"]] = (p, time.time() + ITEM_SECONDS, kills)
 
     def end(self, job, how, text=""):
         job.update(state="done", exit=how, ended=time.time())
