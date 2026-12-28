@@ -304,6 +304,9 @@
         # Offline: a subagent continued after its 5 minute cache expired asks
         # for 1 hour; every other session keeps its tier.
         continued-subagent-cache = import ./checks/continued-subagent-cache { inherit pkgs hermesPackage hermes-agent; };
+        # Offline: tool_describe and tool_call take the tool names an
+        # Anthropic OAuth prompt shows.
+        bridge-oauth-names = import ./checks/bridge-oauth-names { inherit pkgs hermesPackage hermes-agent; };
         # Offline: a gateway stop during a system shutdown fits the unit's
         # budget; a deploy restart keeps the full drain.
         system-shutdown-stop = import ./checks/system-shutdown-stop { inherit pkgs hermesPackage hermes-agent; };

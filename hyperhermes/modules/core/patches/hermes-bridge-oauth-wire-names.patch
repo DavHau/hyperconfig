@@ -1,0 +1,172 @@
+tool_call and tool_describe take the tool names an Anthropic OAuth prompt shows.
+
+On the OAuth route Hermes sends session_search as chat_history_lookup and memory
+as context_notes, in the tool list and (session_search) in all prose. The
+transport maps a direct call back. With session_search deferred behind the tool
+bridge, the model passes the name it read as an argument of tool_describe or
+tool_call, where nobody mapped it: "not a known tool name", every time
+(tool-health 2026-12-29: 18 of 18 describes, 5 of 5 calls in a week, seven
+agents), and the model went on without the chat history (upstream #120858).
+
+The bridge's parser now maps the two names back before any scope or approval
+check looks at them. A test keeps its table equal to the adapter's.
+
+diff --git a/session_rules/tool_call_entries.py b/session_rules/tool_call_entries.py
+index d8c2048d..fdd1ae17 100644
+--- a/session_rules/tool_call_entries.py
++++ b/session_rules/tool_call_entries.py
+@@ -16,6 +16,17 @@ LEGACY_TOOL_ALIASES: dict[str, str] = {
+     "todo": "todo_list", "cronjob": "cronjob_manage", "process": "process_manage",
+     "tour": "gui_tour", "tip": "show_tip",
+ }
++# Names a model on the Anthropic OAuth wire reads in its prompt instead of the registered ones
++# (agent/anthropic_adapter.py _OAUTH_TOOL_NAME_ALIASES; a test keeps the two equal). The transport maps
++# them back on a direct call only; inside the bridge's arguments they arrive as the model read them.
++# A plugin tool registered under one of these bare names would not be reachable through the bridge.
++WIRE_TOOL_ALIASES: dict[str, str] = {"chat_history_lookup": "session_search", "context_notes": "memory"}
++
++
++def bridge_tool_name(name: str) -> str:
++    """The registered name for a tool name given to ``tool_call`` / ``tool_describe``."""
++    bare = name.removeprefix("mcp__")
++    return WIRE_TOOL_ALIASES.get(bare, name)
+ 
+ 
+ def normalize_tool_call_entries(args: dict) -> tuple[list[dict], str | None]:
+@@ -49,7 +60,7 @@ def normalize_tool_call_entries(args: dict) -> tuple[list[dict], str | None]:
+     for position, raw in enumerate(raw_calls):
+         if not isinstance(raw, dict):
+             return [], f"tool_call calls[{position}] must be an object with 'name' and 'arguments'"
+-        name = str(raw.get("name") or "").strip()
++        name = bridge_tool_name(str(raw.get("name") or "").strip())
+         if not name:
+             return [], f"tool_call calls[{position}] requires a 'name'"
+         if name in BRIDGE_TOOL_NAMES:
+diff --git a/tests/e2e/core/providers/test_anthropic_discovery_and_aliases.py b/tests/e2e/core/providers/test_anthropic_discovery_and_aliases.py
+index ba94c595..0517948c 100644
+--- a/tests/e2e/core/providers/test_anthropic_discovery_and_aliases.py
++++ b/tests/e2e/core/providers/test_anthropic_discovery_and_aliases.py
+@@ -41,8 +41,6 @@ class AliasNotReverseMapped(AssertionError):
+ KNOWN: dict[str, tuple[str, str]] = {
+     "discovery_env": (r"configured endpoint probed=False \(native host saw \d+ GETs\); relay catalog served=False",
+                       "#120844 Anthropic model discovery ignores ANTHROPIC_BASE_URL"),
+-    "alias_describe": (r"tool_describe did not resolve the advertised alias: .*not_found.*chat_history_lookup",
+-                       "#120858 wire alias chat_history_lookup not reverse-mapped in tool_describe args"),
+ }
+ RELAY_ONLY_MODEL = "claude-e2e-relay-only-7"
+ OAUTH_TOKEN = "sk-ant-oat01-e2e-fake-oauth-token"
+@@ -164,7 +162,6 @@ def test_oauth_deferred_alias_resolves_through_tool_describe(rig) -> None:
+     assert "chat_history_lookup" in catalog["description"], "precondition: alias advertised in the catalog"
+     (result,) = _tool_results(mains[1]["body"])
+     not_found = "not_found" in result and "chat_history_lookup" in result.split("not_found", 1)[1][:80]
+-    described = "chat_history_lookup" in result and ("parameters" in result or "input_schema" in result)
+-    with known_gate(KNOWN, "alias_describe", raises=AliasNotReverseMapped):
+-        if not_found or not described:
+-            raise AliasNotReverseMapped(f"tool_describe did not resolve the advertised alias: {result[:600]}")
++    described = ("chat_history_lookup" in result or "session_search" in result) and ("parameters" in result or "input_schema" in result)
++    if not_found or not described:
++        raise AliasNotReverseMapped(f"tool_describe did not resolve the advertised alias: {result[:600]}")
+diff --git a/tests/tools/test_bridge_oauth_wire_names.py b/tests/tools/test_bridge_oauth_wire_names.py
+new file mode 100644
+index 00000000..a42dbf25
+--- /dev/null
++++ b/tests/tools/test_bridge_oauth_wire_names.py
+@@ -0,0 +1,55 @@
++"""The tool bridge takes the names an Anthropic OAuth prompt shows.
++
++On that route ``session_search`` reads ``chat_history_lookup`` in the prompt. The transport maps the name back
++on a direct call, but the bridge got it as it stood and answered "not a known tool name" every time
++(tool-health 2026-12-29: 18 of 18 tool_describe, 5 of 5 tool_call in a week).
++"""
++
++import json
++
++from agent.anthropic_adapter import _OAUTH_TOOL_NAME_REVERSE_ALIASES
++from session_rules.tool_call_entries import WIRE_TOOL_ALIASES, normalize_tool_call_entries
++from tools import deferral
++
++
++def _defer_session_search(monkeypatch):
++    import tools.session_search_tool  # noqa: F401 -- registers the tool
++    from tools.registry import registry
++
++    monkeypatch.setattr(deferral, "is_deferrable_tool_name", lambda name, *a, **k: name == "session_search")
++    return [{"type": "function", "function": dict(registry.get_entry("session_search").schema, name="session_search")}]
++
++
++def test_the_two_alias_tables_agree():
++    assert WIRE_TOOL_ALIASES == _OAUTH_TOOL_NAME_REVERSE_ALIASES
++
++
++def test_tool_call_resolves_the_wire_name(monkeypatch):
++    defs = _defer_session_search(monkeypatch)
++    for name in ("chat_history_lookup", "mcp__chat_history_lookup", "session_search"):
++        got = deferral.resolve_underlying_call({"calls": [{"name": name, "arguments": {"query": "x"}}]},
++                                               deferral.session_tool_names(defs))
++        assert got == ("session_search", {"query": "x"}, None), name
++
++
++def test_tool_describe_resolves_the_wire_name(monkeypatch):
++    defs = _defer_session_search(monkeypatch)
++    out = json.loads(deferral.dispatch_tool_describe({"names": ["chat_history_lookup", "session_search"]},
++                                                     current_tool_defs=defs))
++    assert list(out["tools"]) == ["session_search"] and "not_found" not in out, out
++
++
++def test_other_names_are_untouched():
++    for name in ("mcp__github__context_notes", "chat_history_lookup_v2", "mcp__linear__get_issue"):
++        entries, err = normalize_tool_call_entries({"calls": [{"name": name, "arguments": {}}]})
++        assert err is None and entries[0]["name"] == name
++
++
++def test_a_recall_through_the_bridge_is_a_search_echo_under_either_name():
++    from tools.session_search_tool import _is_recall_only_call
++
++    def stored(name):
++        return {"function": {"name": "tool_call", "arguments": json.dumps({"calls": [{"name": name, "arguments": {}}]})}}
++
++    assert _is_recall_only_call(stored("chat_history_lookup")) and _is_recall_only_call(stored("session_search"))
++    assert not _is_recall_only_call(stored("context_notes"))
+diff --git a/tools/deferral.py b/tools/deferral.py
+index 8ca0ea07..0521b9b7 100644
+--- a/tools/deferral.py
++++ b/tools/deferral.py
+@@ -31,7 +31,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
+ from hermes_cli import config as hermes_config
+ from hermes_cli.config_defaults import DEFAULT_CONFIG
+ from session_rules.tool_call_entries import (
+-    BRIDGE_TOOL_NAMES, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME, normalize_tool_call_entries,
++    BRIDGE_TOOL_NAMES, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME, bridge_tool_name,
++    normalize_tool_call_entries,
+ )
+ from tools.registry import tool_error
+ from tools.toolsets import _HERMES_CORE_TOOLS, CLIENT_SURFACE_TOOLSETS, TOOLSET_SESSION_PLATFORMS
+@@ -806,6 +807,7 @@ def dispatch_tool_describe(args: dict[str, Any], *, current_tool_defs: list[dict
+         retry_hint="Retry with fewer names per call.")
+     if err or names is None:
+         return err or tool_error("names must be a non-empty list of strings")
++    names = list(dict.fromkeys(bridge_tool_name(name) for name in names))
+     deferrable = _deferrable_in(current_tool_defs)
+     by_name = {name: _fn(td) for td, name in zip(deferrable, _tool_def_names(deferrable)) if name}
+     remote_schemas, hosted_failure = remote_schemas_for(names, current_tool_defs, connector_describe, call=call)
+diff --git a/tools/session_search_tool.py b/tools/session_search_tool.py
+index 3de1aa41..955d49a2 100644
+--- a/tools/session_search_tool.py
++++ b/tools/session_search_tool.py
+@@ -270,6 +270,7 @@ def _is_recall_only_call(call: Any) -> bool:
+     fn = call.get("function") if isinstance(call, dict) else None
+     if not isinstance(fn, dict):
+         return False
++    from session_rules.tool_call_entries import bridge_tool_name
+     name = fn.get("name")
+     if not isinstance(name, str):  # malformed stored call: history, not an echo
+         return False
+@@ -283,7 +284,7 @@ def _is_recall_only_call(call: Any) -> bool:
+     except (TypeError, ValueError):
+         return False
+     return isinstance(nested, list) and bool(nested) and all(
+-        isinstance(inner, dict) and isinstance(inner.get("name"), str) and inner["name"] in _RECALL_TOOL_NAMES
++        isinstance(inner, dict) and isinstance(inner.get("name"), str) and bridge_tool_name(inner["name"]) in _RECALL_TOOL_NAMES
+         for inner in nested)
+ 
+ 

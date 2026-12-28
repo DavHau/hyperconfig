@@ -210,5 +210,9 @@
     # asks for 1 hour from that turn on. Touches prompt_cache_lifecycle/tier.py
     # and two comments (spawn.py, turn_context.py), so after their patches.
     ./patches/hermes-continued-subagent-cache-tier.patch
+    # tool_describe and tool_call take the names an Anthropic OAuth prompt
+    # shows (chat_history_lookup for session_search). Order-free: touches
+    # session_rules/tool_call_entries.py and tools/deferral.py.
+    ./patches/hermes-bridge-oauth-wire-names.patch
   ];
 }
