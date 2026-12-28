@@ -80,6 +80,17 @@ pkgs.testers.runNixOSTest {
         code, out = machine.execute("timeout 20 ssh -n remote-checks@localhost 2>&1")
         assert code == 2 and "remote-checks: commands" in out, (code, out)
 
+    with subtest("a service that does not come back is a failed unit"):
+        machine.succeed("systemctl start remote-checks-alive.service", "systemctl is-active remote-checks-alive.timer")
+        machine.succeed("systemctl stop remote-checks.service", "touch -d '20 minutes ago' /var/lib/remote-checks/alive")
+        # (the VM is up for less than the limit)
+        machine.succeed("systemctl start remote-checks-alive.service")
+        machine.succeed("mkdir -p /run/systemd/system/remote-checks-alive.service.d && printf '[Service]\\nEnvironment=SILENT_SECONDS=5\\n' > /run/systemd/system/remote-checks-alive.service.d/t.conf && systemctl daemon-reload")
+        machine.fail("systemctl start remote-checks-alive.service")
+        machine.succeed("systemctl is-failed remote-checks-alive.service", "journalctl -u remote-checks-alive | grep 'has not worked for'")
+        machine.succeed("systemctl start remote-checks.service")
+        machine.wait_until_succeeds("systemctl start remote-checks-alive.service", timeout=60)
+
     with subtest("a power cut: the job goes on by itself, dead build directories go"):
         machine.succeed("mkdir -p /nix/var/nix/builds/nix-1-1 && touch /nix/var/nix/builds/nix-1-1/disk")
         machine.succeed("systemd-tmpfiles --create --remove; test -e /nix/var/nix/builds/nix-1-1/disk")

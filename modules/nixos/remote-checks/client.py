@@ -8,7 +8,8 @@
 
 It runs on @host@ by default (modules/nixos/remote-checks), where it does
 not wait in this machine's nix line and goes on through restarts here and
-there. When @host@ is unreachable, refuses, or has had no room for
+there. When @host@ is unreachable, refuses, its service has not worked for
+15 min (nothing runs there then, nor will), or it has had no room for
 REMOTE_WAIT seconds (1200, a repair 60), it runs here instead, in the line
 like any other nix run. Once it was started there it never does so for want
 of an answer: the log says since when there is none, and the result is
@@ -49,7 +50,7 @@ WAIT, GONE = int(E("REMOTE_WAIT", "1200")), int(E("REMOTE_GONE", "1800"))
 ANSWER = int(E("REMOTE_ANSWER", "60"))  # one that takes longer is lost
 FAILS = 120  # so long may a command break off there
 # ends that say nothing about the commit: a new start runs it again
-UNKEPT = ("exit=cancelled", "exit=no-result", "exit=no-room", "exit=replaced")
+UNKEPT = ("exit=cancelled", "exit=no-result", "exit=no-room", "exit=no-service", "exit=replaced")
 # starts whose end was not seen yet, one file each
 STARTED = E("REMOTE_CHECK_STARTED") or os.path.expanduser("~/.cache/remote-check")
 OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3",
@@ -386,7 +387,7 @@ class Remote:
             if state not in UNKEPT or state == "exit=replaced" and not self.reused:
                 break
             if not self.reused:
-                raise Here({"exit=cancelled": "the job was taken back", "exit=no-room": "no room on its disk"}.get(state, "no result there, most likely out of memory"))
+                raise Here({"exit=cancelled": "the job was taken back", "exit=no-room": "no room on its disk", "exit=no-service": "the service there has stopped working"}.get(state, "no result there, most likely out of memory"))
             # the earlier call's came to nothing: this one's own
             self.forget()
             self.new_token()

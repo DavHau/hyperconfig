@@ -17,6 +17,10 @@
   machine): the last to get CPU, the first to go when memory runs out.
   Results are garbage at once; how soon that is collected is
   hyper.fastNixGc's (../fast-nix-gc), which should start above keepDiskGiB.
+  When the service has not worked for 15 min, whatever the reason (stopped,
+  hangs, dies at each start), remote-checks-alive.service fails, which the
+  failed-unit alert reports (../monitoring-alerts.nix): with Restart=always
+  the service itself is never `failed`. Its jobs end then.
   Tests: ./test.nix (queue, limits, fallback), ./vm-test.nix.
 */
 {
@@ -119,6 +123,19 @@ in
         ProtectSystem = "strict";
         ProtectHome = true;
         PrivateTmp = true;
+      };
+    };
+
+    systemd.services.remote-checks-alive = {
+      description = "Fails while remote-checks.service does not work";
+      # Each run makes it `activating` for some seconds, and the alert wants
+      # 15 min of `failed` on end: so less often than that.
+      startAt = "*:0/20";
+      serviceConfig = {
+        Type = "oneshot";
+        User = "remote-checks";
+        ExecStart = "${run} alive";
+        TimeoutStartSec = 60;
       };
     };
 

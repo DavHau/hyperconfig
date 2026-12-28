@@ -1,6 +1,7 @@
 """remote-checks: evaluations and checks of pushed commits (./default.nix).
 
   serve   the service: starts queued jobs when the machine has room
+  alive   fails when the service has not worked for SILENT seconds (a timer's)
   ssh     the forced command of the callers' key ($SSH_ORIGINAL_COMMAND):
             git-receive-pack ...            push commits into our repo
             start REV REPAIR RETRY OWNER ITEM...
@@ -25,6 +26,10 @@ the disk is not swamped; no fixed number. Repairs look at the disk space
 only. The oldest job goes first, always: none but a repair passes it, also when
 it needs more room than a younger one (its caller takes it back after a while,
 ./client.py). A job keeps its age between its items and through restarts.
+The service touches the file `alive` after each round that went well, or while
+something runs. Is that
+older than SILENT seconds (and the machine up for as long), nothing runs or will:
+whoever asks for a job then ends it as no-service, for good, and none is taken.
 A waiting job that nobody has asked for in ABANDONED seconds goes, and so does
 any job, running or not, once its OWNER (an agent) starts one for a newer
 version of the same commit (same jj change id).
@@ -68,6 +73,8 @@ SETTLE = float(E("SETTLE_SECONDS", "30"))  # between two starts: see the last on
 MAX_TRIES = int(E("MAX_TRIES", "3"))
 ITEM_SECONDS = int(E("ITEM_SECONDS", str(3 * 3600)))
 ABANDONED = int(E("ABANDONED_SECONDS", "900"))
+SILENT = int(E("SILENT_SECONDS", "900"))  # longer than a deploy stops us, or a slow round
+GRACE = float(E("GRACE_SECONDS", "3"))  # over the 1 s of a round; dead() takes 4 of it, a ping may take 15 s
 MAX_CRASHES = 10  # of the service alone, for one job
 KEEP_DAYS = 14
 ITEM = re.compile(r"(eval:|hh:)?[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -77,6 +84,48 @@ def locked():
     f = open(f"{STATE}/lock", "w")
     fcntl.flock(f, fcntl.LOCK_EX)
     return f
+
+
+def silent():
+    """Seconds since the service last worked, if that is too long; else 0."""
+    try:
+        age = abs(time.time() - os.path.getmtime(f"{STATE}/alive"))  # the clock may have been set back
+    except FileNotFoundError:
+        # counts from now: a service from before this file
+        open(f"{STATE}/alive", "a").close()
+        return 0
+    # it gets as long to come up after a boot
+    with contextlib.suppress(OSError), open(f"{PROC}/uptime") as f:
+        age = min(age, float(f.read().split()[0]))
+    return age if age > SILENT else 0
+
+
+def dead(jid):
+    """Why the service counts as gone, or None. Ends the job then, so that it
+    does not run after all should the service come back."""
+    if not silent():
+        return None
+    time.sleep(GRACE)  # it may be coming up, or the clock was set
+    end = time.time() + 3 * GRACE
+    while time.time() < end:
+        with open(f"{STATE}/lock", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                age = silent()
+                if not age:
+                    return None
+                why = f"the service there has not worked for {age / 60:.0f} min"
+                job = load(jid, strict=True) if jid else None
+                if job and job["state"] != "done":
+                    job.update(state="done", exit="no-service", ended=time.time())
+                    say(job, f"{why}\nexit=no-service")
+                    save(job)
+                return why
+        time.sleep(GRACE / 10)
+    sys.exit("remote-checks: the service there hangs, holding its lock")
 
 
 def load(jid, strict=False):
@@ -283,8 +332,8 @@ class Service:
         for jid, (p, deadline, kills) in list(self.children.items()):
             rc = p.poll()
             job = load(jid)
-            if job["state"] != "running":
-                # replaced meanwhile, and perhaps queued again since
+            if not job or job["state"] != "running":
+                # its directory was deleted; or replaced meanwhile, and perhaps queued again since
                 kill(p)
                 del self.children[jid]
                 continue
@@ -420,15 +469,21 @@ class Service:
                     self.relieve()
                     self.admit()
                     self.prune()
+                    with open(f"{STATE}/alive", "a"):
+                        os.utime(f"{STATE}/alive")
                 except OSError as e:
                     # a full disk: the next round tries again
                     print(f"remote-checks: {e}", flush=True)
+                    if self.children:
+                        # these do run, ITEM_SECONDS at most: not to be cut off
+                        with contextlib.suppress(OSError):
+                            os.utime(f"{STATE}/alive")
             time.sleep(1)
         with locked():
             for jid, (p, *_) in self.children.items():
                 kill(p)
                 job = load(jid)
-                if job["state"] != "running":
+                if not job or job["state"] != "running":
                     continue
                 job["state"] = "waiting"
                 say(job, "the service stopped while this ran; it goes on by itself")
@@ -459,6 +514,9 @@ def front(line):
     words = line.split()
     verb, args = (words[0], words[1:]) if words else ("", [])
     if verb == "ping" and not args:
+        why = dead(None)
+        if why:
+            refuse(why)
         mem, disk, io = free()
         states = [j["state"] for j in jobs()]
         print(f"ok memory={mem:.0f} disk={disk:.0f} io={io:.0f} running={states.count('running')} waiting={states.count('waiting')}")
@@ -477,12 +535,15 @@ def front(line):
             return
         if subprocess.run(["git", "-C", REPO, "cat-file", "-e", f"{rev}^{{commit}}"], stderr=subprocess.DEVNULL).returncode:
             refuse(f"{rev} is not here: push it first")
+        why = dead(jid)
+        if why:
+            refuse(why)
         with locked():
             job = load(jid, strict=True)
             # an end that says nothing about the commit, or a time limit, is not kept
             same = job and retry in job.get("starts", [])
             again = job and job["state"] == "done" and not same and (
-                retry[0] in "1r" or job["exit"] in ("cancelled", "no-result", "no-room", "replaced") or any(rc == 124 for _, rc in job["results"]))
+                retry[0] in "1r" or job["exit"] in ("cancelled", "no-result", "no-room", "no-service", "replaced") or any(rc == 124 for _, rc in job["results"]))
             # (also those that earlier runs have served)
             starts = [*(job or {}).get("starts", []), *([retry] if len(retry) > 1 else [])][-200:]
             if not job or again:
@@ -511,7 +572,9 @@ def front(line):
             return
         if verb == "cancel":
             with locked():
-                job = load(args[0])
+                job = load(args[0], strict=True)
+                if not job:
+                    refuse("no such job")
                 for name in (f"caller-{args[1]}", "caller-start"):
                     if os.path.exists(f"{JOBS}/{job['id']}/{name}"):
                         os.remove(f"{JOBS}/{job['id']}/{name}")
@@ -522,6 +585,10 @@ def front(line):
         if verb == "status":
             with contextlib.suppress(OSError):
                 open(f"{JOBS}/{job['id']}/caller-{args[1]}", "w").close()
+            if job["state"] != "done" and dead(job["id"]):
+                job = load(args[0], strict=True)
+                if not job:
+                    refuse("no such job")
         if job["state"] == "done":
             print(f"exit={job['exit']}")
         elif job["state"] == "running":
@@ -535,6 +602,8 @@ def front(line):
 if __name__ == "__main__":
     if sys.argv[1:] == ["serve"]:
         Service().run()
+    elif sys.argv[1:] == ["alive"]:
+        sys.exit(dead(None))
     elif sys.argv[1:] == ["ssh"]:
         front(E("SSH_ORIGINAL_COMMAND", ""))
     else:

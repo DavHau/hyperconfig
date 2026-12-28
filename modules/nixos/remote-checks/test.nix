@@ -403,6 +403,57 @@ pkgs.runCommand "remote-checks-test"
     sleep 1.5; [ "$(grep -c "wait-g" calls)" = 4 ] || fail "ran again after giving up"
     echo "ok: restarts"
 
+    # the service is gone for good while a job runs and one waits: both end, are
+    # run here, say why, and do not run there once it is back
+    # (it is looked at twice, longer apart than the service's rounds of 1 s)
+    export GRACE_SECONDS=2 REMOTE_ANSWER=20
+    echo "100000.00 1.00" > proc/uptime; old() { touch -d "20 minutes ago" state/alive; }
+    remote-check dr.log $rev wait-dr & dr=$!
+    until_ 'grep -q "^there .*wait-dr" calls && grep -q "^on there" dr.log' || fail "dr did not start"
+    # (a long job: the service goes on saying that it lives, and is believed)
+    old; until_ '[ -n "$(find state/alive -mmin -5)" ]' || fail "no sign of life while a job runs"
+    remote-checks alive || fail "a living service counts as gone"
+    free_ 60 51; remote-check dw.log $rev dw1 & dw=$!
+    until_ 'ssh x ping | grep -q "running=1 waiting=1"' || fail "dw1 does not wait"
+    # its rounds fail (a full disk, a broken job), and what runs is not cut off
+    w=state/jobs/$(sed -n 's/^on there, job //p' dw.log); chmod a-w $w; free_ 60 52; sleep 3; old
+    until_ '[ -n "$(find state/alive -mmin -5)" ]' || fail "a run whose service can't write counts as gone"
+    chmod u+w $w; free_ 60 51
+    kill -9 $pid; kill_nix; wait $pid 2>/dev/null || :
+    # a short stop, and a machine that has just booted, end nothing
+    j=$(sed -n 's/^on there, job //p' dr.log)
+    ssh x status $j aaaaaaaaaaaa | grep -q "^running" && remote-checks alive || fail "a short stop ends a job"
+    old; echo "60.00 1.00" > proc/uptime
+    ssh x status $j aaaaaaaaaaaa | grep -q "^running" && remote-checks alive || fail "a boot ends a job"
+    echo "100000.00 1.00" > proc/uptime; touch go/dr
+    ! remote-checks alive 2> alive.txt && grep -q "has not worked for" alive.txt || fail "nobody is told that the service is gone"
+    until_ 'grep -q "^exit=" dr.log && grep -q "^exit=" dw.log' || fail "the client waits for a service that is gone"
+    wait $dr && wait $dw || fail "not run here instead"
+    [ "$(cat dr.log dw.log | grep -c "^not on there: .*service there has")" = 2 ] || fail "the client does not say why"
+    timeout 60 remote-check dn.log $rev dn1 && grep -q "^not on there: .*service there has not worked" dn.log || fail "a job is given to a service that is gone"
+    # it hangs with its lock: no definite word about the job, but an end
+    ssh x start $rev 0 sdddddddddddd a dh1 > /dev/null 2>&1 || :
+    free_ 60 200; serve; until_ 'remote-checks alive 2>/dev/null' || fail "it is back, and counts as gone"
+    sleep 3; [ "$(grep -cE "^there .*(wait-dr|dw1|dn1|dh1)" calls)" = 1 ] || fail "an ended job ran there after all"
+    remote-check dl.log $rev wait-dl & dl=$!
+    until_ 'grep -q "^there .*wait-dl" calls && grep -q "^on there" dl.log' || fail "dl did not start"
+    kill -9 $pid; kill_nix; wait $pid 2>/dev/null || :; old
+    flock state/lock sleep 1000 & hang=$!
+    j=$(sed -n 's/^on there, job //p' dl.log); rc=0; said=$(ssh x status $j aaaaaaaaaaaa 2>&1) || rc=$?
+    [ $rc = 1 ] && [[ $said == *hangs* ]] || fail "a service that hangs ($rc $said)"
+    pkill -P $hang; wait $hang || :; touch go/dl; until_ 'grep -q "^exit=" dl.log' || fail "dl does not end"; wait $dl || fail "dl"
+    # a job's directory is deleted while it runs: the client is told, its nix ends,
+    # and the service goes on
+    serve; until_ 'remote-checks alive 2>/dev/null' || fail "not back"
+    remote-check dd.log $rev wait-dd & dd=$!
+    until_ 'grep -q "^there .*wait-dd" calls && grep -q "^on there" dd.log' || fail "dd did not start"
+    n=$(tail -n1 nix-pids); rm -rf "state/jobs/$(sed -n 's/^on there, job //p' dd.log)"
+    until_ 'grep -q "^not on there: .*no such job" dd.log' || fail "a deleted job goes on for the client"
+    until_ "! kill -0 $n 2>/dev/null" || fail "a deleted job goes on there"
+    kill -0 $pid || fail "a deleted job ends the service"
+    touch go/dd; wait $dd || fail "dd here"
+    echo "ok: no service"
+
     # the time limit counts from the start: a run that waited longer than it
     # gets all of it, one that runs longer is ended
     kill $pid; wait $pid || :
