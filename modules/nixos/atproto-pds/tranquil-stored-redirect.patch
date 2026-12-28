@@ -1,0 +1,234 @@
+diff --git a/crates/tranquil-oauth-server/src/endpoints/authorize/consent.rs b/crates/tranquil-oauth-server/src/endpoints/authorize/consent.rs
+index f34a70a..0cfaf9c 100644
+--- a/crates/tranquil-oauth-server/src/endpoints/authorize/consent.rs
++++ b/crates/tranquil-oauth-server/src/endpoints/authorize/consent.rs
+@@ -518,16 +518,9 @@ pub async fn consent_post(
+         Ok(code) => code,
+         Err(e) => return e.into_response(),
+     };
+-    let redirect_uri = &request_data.parameters.redirect_uri;
+-    let intermediate_url = build_intermediate_redirect_url(
+-        redirect_uri,
+-        code.as_str(),
+-        request_data.parameters.state.as_deref(),
+-        request_data.parameters.response_mode.map(|m| m.as_str()),
+-    );
++    let intermediate_url = build_intermediate_redirect_url(&form.request_uri, code.as_str());
+     tracing::info!(
+-        intermediate_url = %intermediate_url,
+-        client_redirect = %redirect_uri,
++        client_redirect = %request_data.parameters.redirect_uri,
+         "consent_post returning JSON with intermediate URL (for 303 redirect)"
+     );
+     Json(serde_json::json!({ "redirect_uri": intermediate_url })).into_response()
+diff --git a/crates/tranquil-oauth-server/src/endpoints/authorize/login.rs b/crates/tranquil-oauth-server/src/endpoints/authorize/login.rs
+index 2056e01..a6af8d4 100644
+--- a/crates/tranquil-oauth-server/src/endpoints/authorize/login.rs
++++ b/crates/tranquil-oauth-server/src/endpoints/authorize/login.rs
+@@ -791,12 +791,7 @@ pub async fn authorize_post(
+         Err(e) => return show_login_error(e.description(), json_response),
+     };
+     if json_response {
+-        let redirect_url = build_intermediate_redirect_url(
+-            &request_data.parameters.redirect_uri,
+-            code.as_str(),
+-            request_data.parameters.state.as_deref(),
+-            request_data.parameters.response_mode.map(|m| m.as_str()),
+-        );
++        let redirect_url = build_intermediate_redirect_url(&form.request_uri, code.as_str());
+         if let Some(cookie) = new_cookie {
+             (
+                 StatusCode::OK,
+diff --git a/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs b/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs
+index 8b8ff37..678ec4e 100644
+--- a/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs
++++ b/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs
+@@ -14,7 +14,7 @@ use tranquil_db_traits::{ScopePreference, WebauthnChallengeType};
+ use tranquil_pds::auth::{BareLoginIdentifier, NormalizedLoginIdentifier};
+ use tranquil_pds::comms::{AccountNotice, TwoFactorCode, notify_account};
+ use tranquil_pds::oauth::{
+-    AuthFlow, AuthStage, ClientMetadataCache, DeviceData, DeviceId, OAuthError, Prompt, SessionId,
++    AuthFlow, AuthStage, DeviceData, DeviceId, OAuthError, Prompt, SessionId,
+     db::should_show_consent,
+ };
+ use tranquil_pds::rate_limit::{
+@@ -361,53 +361,70 @@ fn build_success_redirect(
+     redirect_url
+ }
+ 
+-fn build_intermediate_redirect_url(
+-    redirect_uri: &str,
+-    code: &str,
+-    state: Option<&str>,
+-    response_mode: Option<&str>,
+-) -> String {
+-    let pds_host = &tranquil_config::get().server.hostname;
+-    let mut url = format!(
+-        "https://{}/oauth/authorize/redirect?redirect_uri={}&code={}",
+-        pds_host,
+-        url_encode(redirect_uri),
++/// The address, state and response mode stay with the stored request: see
++/// `authorize_redirect`.
++fn build_intermediate_redirect_url(request_uri: &str, code: &str) -> String {
++    format!(
++        "https://{}/oauth/authorize/redirect?request_uri={}&code={}",
++        tranquil_config::get().server.hostname,
++        url_encode(request_uri),
+         url_encode(code)
+-    );
+-    if let Some(s) = state {
+-        url.push_str(&format!("&state={}", url_encode(s)));
+-    }
+-    if let Some(rm) = response_mode {
+-        url.push_str(&format!("&response_mode={}", url_encode(rm)));
+-    }
+-    url
++    )
+ }
+ 
+ #[derive(Debug, Deserialize)]
+ pub struct AuthorizeRedirectParams {
+-    redirect_uri: String,
++    request_uri: String,
+     code: String,
+-    state: Option<String>,
+-    response_mode: Option<String>,
+ }
+ 
+-pub async fn authorize_redirect(Query(params): Query<AuthorizeRedirectParams>) -> Response {
+-    if !ClientMetadataCache::is_redirect_address(&params.redirect_uri) {
+-        return json_error(
+-            StatusCode::BAD_REQUEST,
++/// Sends the browser back to the client, at the redirect_uri that was checked
++/// and stored with the authorization request. Only for the code issued for
++/// that request, until it is exchanged or expires.
++pub async fn authorize_redirect(
++    State(state): State<AppState>,
++    Query(params): Query<AuthorizeRedirectParams>,
++) -> Response {
++    let request_data = match state
++        .repos
++        .oauth
++        .get_authorization_request(&RequestId::from(params.request_uri))
++        .await
++    {
++        Ok(data) => data,
++        Err(e) => {
++            tracing::error!(error = ?e, "Failed to load authorization request");
++            return redirect_to_frontend_error(
++                "server_error",
++                "An error occurred. Please try again.",
++            );
++        }
++    };
++    let authorized = request_data
++        .and_then(|data| AuthFlow::from_request_data(data).ok())
++        .and_then(|flow| flow.require_authorized().ok())
++        .filter(|flow| {
++            flow.code
++                .as_str()
++                .as_bytes()
++                .ct_eq(params.code.as_bytes())
++                .into()
++        });
++    let Some(authorized) = authorized else {
++        return redirect_to_frontend_error(
+             "invalid_request",
+-            "Invalid redirect_uri",
++            "Invalid or expired authorization request. Please start again from the app.",
+         );
+-    }
++    };
++    let parameters = &authorized.parameters;
+     let final_url = build_success_redirect(
+-        &params.redirect_uri,
+-        &params.code,
+-        params.state.as_deref(),
+-        params.response_mode.as_deref(),
++        &parameters.redirect_uri,
++        authorized.code.as_str(),
++        parameters.state.as_deref(),
++        parameters.response_mode.map(|m| m.as_str()),
+     );
+     tracing::info!(
+-        final_url = %final_url,
+-        client_redirect = %params.redirect_uri,
++        client_redirect = %parameters.redirect_uri,
+         "authorize_redirect performing 303 redirect"
+     );
+     (
+diff --git a/crates/tranquil-oauth-server/src/endpoints/authorize/passkey.rs b/crates/tranquil-oauth-server/src/endpoints/authorize/passkey.rs
+index fc3e065..5d9358d 100644
+--- a/crates/tranquil-oauth-server/src/endpoints/authorize/passkey.rs
++++ b/crates/tranquil-oauth-server/src/endpoints/authorize/passkey.rs
+@@ -740,12 +740,7 @@ pub async fn passkey_finish(
+         Err(e) => return e.into_response(),
+     };
+ 
+-    let redirect_url = build_intermediate_redirect_url(
+-        &request_data.parameters.redirect_uri,
+-        code.as_str(),
+-        request_data.parameters.state.as_deref(),
+-        request_data.parameters.response_mode.map(|m| m.as_str()),
+-    );
++    let redirect_url = build_intermediate_redirect_url(&form.request_uri, code.as_str());
+ 
+     Json(serde_json::json!({
+         "redirect_uri": redirect_url
+diff --git a/crates/tranquil-oauth-server/src/endpoints/authorize/registration.rs b/crates/tranquil-oauth-server/src/endpoints/authorize/registration.rs
+index 55e65fe..81e9499 100644
+--- a/crates/tranquil-oauth-server/src/endpoints/authorize/registration.rs
++++ b/crates/tranquil-oauth-server/src/endpoints/authorize/registration.rs
+@@ -276,12 +276,7 @@ pub async fn register_complete(
+         "OAuth registration flow completed successfully"
+     );
+ 
+-    let redirect_url = build_intermediate_redirect_url(
+-        &request_data.parameters.redirect_uri,
+-        code.as_str(),
+-        request_data.parameters.state.as_deref(),
+-        request_data.parameters.response_mode.map(|m| m.as_str()),
+-    );
++    let redirect_url = build_intermediate_redirect_url(&form.request_uri, code.as_str());
+     Json(serde_json::json!({"redirect_uri": redirect_url})).into_response()
+ }
+ 
+diff --git a/crates/tranquil-oauth-server/src/endpoints/authorize/two_factor.rs b/crates/tranquil-oauth-server/src/endpoints/authorize/two_factor.rs
+index 990216f..2f530f5 100644
+--- a/crates/tranquil-oauth-server/src/endpoints/authorize/two_factor.rs
++++ b/crates/tranquil-oauth-server/src/endpoints/authorize/two_factor.rs
+@@ -322,12 +322,7 @@ async fn consent_or_code(
+             Ok(code) => code,
+             Err(e) => return e.into_response(),
+         };
+-        build_intermediate_redirect_url(
+-            &request_data.parameters.redirect_uri,
+-            code.as_str(),
+-            request_data.parameters.state.as_deref(),
+-            request_data.parameters.response_mode.map(|m| m.as_str()),
+-        )
++        build_intermediate_redirect_url(request_uri, code.as_str())
+     };
+     let body = Json(serde_json::json!({"redirect_uri": redirect_url}));
+     match new_cookie {
+diff --git a/crates/tranquil-oauth/src/client.rs b/crates/tranquil-oauth/src/client.rs
+index ce1c11a..8e7f44e 100644
+--- a/crates/tranquil-oauth/src/client.rs
++++ b/crates/tranquil-oauth/src/client.rs
+@@ -355,16 +355,6 @@ impl ClientMetadataCache {
+         Ok(())
+     }
+ 
+-    /// The kinds of address `validate_metadata` lets through: https, http to
+-    /// loopback, or a native app's private-use scheme.
+-    pub fn is_redirect_address(uri: &str) -> bool {
+-        reqwest::Url::parse(uri).is_ok_and(|url| match url.scheme() {
+-            "https" => true,
+-            "http" => is_loopback_redirect(uri),
+-            scheme => scheme.contains('.'),
+-        })
+-    }
+-
+     pub fn validate_redirect_uri(
+         &self,
+         metadata: &ClientMetadata,

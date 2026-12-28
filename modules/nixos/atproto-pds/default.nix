@@ -83,6 +83,14 @@
 # tranquil 0.10.0 knows no tos_uri or policy_uri: check them the same way if
 # a bump starts to show them. Drop each part upstream ships.
 #
+# After consent the browser goes back to the app through
+# /oauth/authorize/redirect. ./tranquil-stored-redirect.patch (applies on top
+# of tranquil-client-links.patch) makes that step take the address, `state`
+# and response mode from the stored authorization request, found by its
+# request_uri and the code issued for it; tranquil 0.10.0 takes them from the
+# link. Not upstream yet (a report to tranquil is pending); drop it once
+# tranquil looks the request up itself.
+#
 # /app/login starts a sign-in by itself. In tranquil 0.10.0 a failed start
 # (server error, rate limit) was repeated at once, without limit;
 # ./tranquil-login-retry.patch shows the error and a retry button instead.
@@ -321,11 +329,13 @@ in
 
     services.tranquil-pds = {
       enable = true;
-      # Login CSRF fix and checked client links, see the header.
+      # Login CSRF fix, checked client links, stored redirect address: see
+      # the header.
       package = pkgs.tranquil-pds.overrideAttrs (old: {
         patches = (old.patches or [ ]) ++ [
           ./tranquil-sso-browser-binding.patch
           ./tranquil-client-links.patch
+          ./tranquil-stored-redirect.patch
         ];
       });
       database.createLocally = true;

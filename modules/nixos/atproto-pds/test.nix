@@ -230,7 +230,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("som's switch to passwordless + SSO keeps a live OAuth grant"):
         out = som.succeed("sso-flow password dave.davhau.com Dave2-NewSecretPassw0rd /root/agave.json")
-        assert "LOGIN did:web:dave.davhau.com" in out, out
+        for how in ("LOGIN", "SAVED-LOGIN", "DIRECT-LOGIN"):
+            assert f"{how} did:web:dave.davhau.com" in out.splitlines(), out
         assert "REFRESHED did:web:dave.davhau.com" in som.succeed("sso-flow refresh /root/agave.json")
         devices = ("runuser -u tranquil-pds -- psql -d tranquil-pds -tAc "
                    "\"SELECT count(*) FROM oauth_account_device WHERE did = 'did:web:dave.davhau.com'\"")

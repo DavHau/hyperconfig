@@ -23,6 +23,9 @@ Modes:
                    the HTTP status and error.
   password <user> <password> <state file>   OAuth sign-in with a password
                    (no SSO); saves tokens and the DPoP key to the file.
+                   Then twice more in the same browser: the remembered
+                   account picked (`SAVED-LOGIN <did>`), and the password
+                   with consent remembered (`DIRECT-LOGIN <did>`).
   refresh <state file>   refresh_token grant with the saved key; prints
                    `REFRESHED <sub>` or `REFRESH-FAILED <status>`.
   no-cookie-callback   PAR + initiate, then call the callback with the
@@ -171,9 +174,9 @@ def callback(b, url):
     return nxt
 
 
-def consent(b, request_uri):
+def consent(b, request_uri, remember=False):
     s, _, raw = b.req("POST", "/oauth/authorize/consent",
-                      {"request_uri": request_uri, "approved_scopes": ["atproto"], "remember": False},
+                      {"request_uri": request_uri, "approved_scopes": ["atproto"], "remember": remember},
                       ctype="json")
     print(f"{b.name}: consent {s} {raw[:200]!r}")
     return s, raw
@@ -200,7 +203,11 @@ def finish(b, consent_raw, verifier, state, key=None):
         "code_verifier": verifier, "client_id": client_id},
         headers={"DPoP": dpop(key, f"{public}/oauth/token")})
     must(s == 200, f"token {s} {raw[:300]}")
-    return json.loads(raw), key
+    tokens = json.loads(raw)
+    # the way back works until the code is used
+    s, h, _ = b.req("GET", json.loads(consent_raw)["redirect_uri"])
+    must(s == 303 and h["Location"].startswith("/app/oauth/error?"), f"used code: {s} {h.get('Location')}")
+    return tokens, key
 
 
 def login():
@@ -279,15 +286,19 @@ def register(token, handle):
     print(f"REGISTER-STATUS {s} {raw[:300].decode(errors='replace')}")
 
 
-def password(user, pw, path):
-    b = Browser("browser")
-    request_uri, verifier, state = par(b)
+def password_page(b, request_uri, user, pw):
     s, _, raw = b.req("POST", "/oauth/authorize",
                       {"request_uri": request_uri, "username": user, "password": pw,
                        "remember_device": True},
                       ctype="json", headers={"Accept": "application/json"})
     must(s == 200, f"authorize {s} {raw[:300]}")
-    nxt = json.loads(raw)["redirect_uri"]
+    return raw, json.loads(raw)["redirect_uri"]
+
+
+def password(user, pw, path):
+    b = Browser("browser")
+    request_uri, verifier, state = par(b)
+    raw, nxt = password_page(b, request_uri, user, pw)
     if "/app/oauth/consent" in nxt:
         s, raw = consent(b, request_uri)
         must(s == 200, f"consent {s} {raw[:200]}")
@@ -299,6 +310,18 @@ def password(user, pw, path):
     with open(path, "w") as f:
         json.dump({"tok": tok, "key": pem}, f)
     print(f"LOGIN {tok['sub']}")
+
+    request_uri, verifier, state = par(b)
+    s, _, raw = b.req("POST", "/oauth/authorize/select", {"request_uri": request_uri, "did": tok["sub"]}, ctype="json")
+    must(s == 200 and "/app/oauth/consent" in json.loads(raw).get("redirect_uri", ""), f"select {s} {raw[:300]}")
+    s, raw = consent(b, request_uri, remember=True)
+    must(s == 200, f"consent {s} {raw[:200]}")
+    print(f"SAVED-LOGIN {finish(b, raw, verifier, state)[0]['sub']}")
+
+    request_uri, verifier, state = par(b)
+    raw, nxt = password_page(b, request_uri, user, pw)
+    must("/oauth/authorize/redirect?" in nxt, f"consent asked again: {nxt}")
+    print(f"DIRECT-LOGIN {finish(b, raw, verifier, state)[0]['sub']}")
 
 
 def refresh(path):
