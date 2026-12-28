@@ -85,7 +85,11 @@ lib.mkMerge [
   {
     environment.systemPackages = [ tool ];
     # /run/agent-jobs itself comes from ./security-jobs.nix
-    systemd.tmpfiles.rules = [ "f ${lock} 0640 infra infra -" ];
+    systemd.tmpfiles.rules = [
+      "f ${lock} 0640 infra infra -"
+      # who deploys at all, shared (./auto-deploy/common.sh, run_enter)
+      "f ${lib.removeSuffix ".lock" lock}.runs 0640 infra infra -"
+    ];
     # A detached som apply (`apply som switch|reboot --detach`, by this
     # job or deploy-parallel.sh) ends before its switch, which may restart
     # this container and kill whoever started it (2026-12-19 22:14: a

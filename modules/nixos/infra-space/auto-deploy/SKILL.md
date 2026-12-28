@@ -97,7 +97,8 @@ when one gets stuck. Your last message is the report.
    runs this main, boots it next and has the same secrets; nothing was
    touched). `AUTO_DEPLOY_FORCE=1` deploys anyway (a repair that must
    re-run the same system); 75 `BUSY`: Agave is deploying that machine right now, or the
-   deploy lock stayed held for an hour (the line names the holder): try
+   deploy lock stayed held for an hour (the line names the holder), or
+   som's deploy would have killed other deploys that still ran: try
    it again after the others,
    11 `BLOCKED-ROLLED-BACK`: its guard rolled a deploy back while this one
    waited; look at the machine first (`selfheal status` there), no som

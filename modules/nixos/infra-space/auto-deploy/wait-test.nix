@@ -5,7 +5,7 @@
 #    machine got this very main meanwhile = exit 10, no claim, no write, and
 #    the lock is free at once; a newer main = exit 10; the wait for the lock
 #    is in the status file with the holder's command line; one place in the
-#    deploys' line for the whole apply.
+#    deploys' line, given back after the build.
 # 2. with a real nix store and real collections (nix's own and, given it,
 #    fast-nix-gc as the hosts run it): the fetched source and the built
 #    system survive a collection between two nix calls while the deploy
@@ -49,29 +49,37 @@ pkgs.runCommand "auto-deploy-wait-test"
       '  *" copy "*) echo copy >> $work/calls ;;' \
       '  *prefetch*) echo "{\"storePath\":\"'"$top"'\"}" ;;' \
       '  *secretLocation*) echo /etc/secret-vars ;;' \
+      '  *unattendedReboot*) if [ -e $work/fail-eval-once ]; then rm $work/fail-eval-once; exit 1; fi; echo 1 ;;' \
+      '  *tangPeers* | *tangClient*) ;;' \
       '  *) exit 1 ;;' 'esac' > bin/nix
     printf '%s\n' '#!${pkgs.runtimeShell}' 'mkdir -p "$5"; echo secret > "$5/key"' > bin/clan
     printf '%s\n' '#!${pkgs.runtimeShell}' \
       'while [ $# -gt 0 ]; do case $1 in -o) shift 2 ;; -*) shift ;; *) break ;; esac; done; shift' \
       'case "$*" in *DEPLOY_KEEPS*) cat >/dev/null; exit 0 ;; esac' \
-      'in="$(cat) $*"' 'case $in in' \
+      'script=$(cat); in="$script $*"' 'case $in in' \
+      '  *goes-down*) [ ! -e $work/som-silent ] || exit 255; [ ! -e $work/going-down ] || exit 3 ;;' \
+      '  *--unit=auto-deploy-reboot*) echo reboot >> $work/calls; touch $work/going-down ;;' \
       '  *boot_id*) cat $work/facts ;;' \
       '  *sha256sum*) cd $work/vars && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256sum | cut -d" " -f1 ;;' \
       '  *--why*) exit 1 ;;' \
-      '  *dry-activate*) echo checked >> $work/calls ;;' \
-      '  *claim*) echo claim >> $work/calls; echo refused; exit 4 ;;' \
+      '  *dry-activate*) echo checked >> $work/calls; T=$work/new-system bash -c "$(sed -n "/^P=/,\$p" <<<"$script")" ;;' \
+      '  *claim*) echo claim >> $work/calls; [ ! -e $work/claim-ok ] || exit 0; echo refused; exit 4 ;;' \
       '  *status*) echo "high-water=$(cat $work/hw)" ;;' \
       '  *) exit 0 ;;' 'esac' > bin/ssh
+    # the plan of the new system, for the script's own end to read
+    mkdir -p new-system/bin
+    printf '%s\n' '#!${pkgs.runtimeShell}' '[ ! -e $work/restarts-us ] || echo "would restart the following units: $(seq -s ", " -f "acme-order-renew-%g.service" 40), container@infra-space.service"' > new-system/bin/switch-to-configuration
+    chmod +x new-system/bin/*
     # nix-slot: its arguments, then the command
     printf '%s\n' '#!${pkgs.runtimeShell}' 'echo "place $*" >> $work/calls' \
-      'while [ "$1" != -- ]; do shift; done; shift; exec "$@"' > bin/nix-slot
+      '[ "$1" != --done ] || exit 0' 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"' > bin/nix-slot
     printf '%s\n' '#!${pkgs.runtimeShell}' > bin/nix-store
     chmod +x bin/*
     export PATH=$PWD/bin:$PATH
     mkdir vars; echo secret > vars/key
     touch lock empty
     sed -e "s|@repo@|$PWD/repo|; s|@remote@|origin|; s|@hostSuffix@||; s|@holder@|hermes|; s|@lock@|$PWD/lock|" \
-      -e "s|@nix@|$PWD/bin/nix|; s|@machines@|sgp|; s|@steps@|$PWD/steps|; s|@clan@|$PWD/bin/clan|; s|@common@|$common|" \
+      -e "s|@nix@|$PWD/bin/nix|; s|@machines@|sgp som|; s|@steps@|$PWD/steps|; s|@clan@|$PWD/bin/clan|; s|@common@|$common|" \
       -e "s|@restartNeeded@|$PWD/empty|; s|@canAutoUnlock@|$PWD/empty|; s|@verifyClosure@|$PWD/empty|" $script > ad.sh
     facts() { printf 'current=%s\nbooted=%s\nprofile=%s\nkernel=x\nboot_id=1\nstate=running\nfailed=\n' "$1" "$1" "$1" > facts; }
     begin() { : > calls; : > status; : > out; facts $other; echo "$old" > hw; }
@@ -87,7 +95,9 @@ pkgs.runCommand "auto-deploy-wait-test"
     [ $rc = 2 ] && grep -q refused out || { cat out; fail "the plain way ended with $rc"; }
     [ "$(grep -vc '^place' calls)" = 4 ] && [ "$(tail -n 1 calls)" = claim ] || { cat calls; fail "not build, copy, check, claim"; }
     [ "$(grep -c '^place --deploy' calls)" = 1 ] || { cat calls; fail "not one place for the apply"; }
-    echo "ok: the lock is free during a build; one place"
+    # and it goes back between the build and the copy
+    [ "$(grep -A1 -x build calls | tail -n 1)" = "place --done" ] && [ "$(grep -A1 -x 'place --done' calls | tail -n 1)" = copy ] || { cat calls; fail "the place is kept after the build"; }
+    echo "ok: the lock is free during a build; one place, until it is built"
 
     # another deploy holds the lock: build, copy and check go on, the wait
     # and its holder are told; that deploy ships this very main meanwhile
@@ -124,6 +134,64 @@ pkgs.runCommand "auto-deploy-wait-test"
     kill $h; wait $h 2>/dev/null
     flock -n lock true || fail "lock CMD leaves the lock"
     echo "ok: a held lock is BUSY, no place under a caller's lock"
+
+    # what takes this container down waits for the other deploy runs,
+    # without the deploy lock
+    apply_reboot() { AUTO_DEPLOY_STATUS=$PWD/status DEPLOY_TELL=1 bash ad.sh apply som reboot "$@" >> out 2>&1; }
+    touch claim-ok fail-eval-once
+    for flag in --detach ""; do
+      rm -f going-down
+      # another run, for as long as we say
+      flock -s lock.runs sleep 600 & h=$!
+      until_ 5 "! flock -n lock.runs true"
+      begin
+      apply_reboot $flag & a=$!
+      until_ 20 "grep -q '^still waiting for other deploy runs to end before som goes down' $work/status" || { cat status out; fail "a reboot does not wait for other deploys ($flag)"; }
+      flock -n lock true || fail "that wait holds the deploy lock"
+      ! grep -q claim calls || fail "that wait comes after the claim"
+      pkill -P $h; wait $h
+      until_ 20 "grep -qx reboot $work/calls" || { cat out calls; fail "no reboot when the others have ended ($flag)"; }
+      # (without --detach it would wait for som to come back)
+      [ -n "$flag" ] || kill $a 2>/dev/null
+      wait $a
+    done
+    # scheduled, and that run has ended: a new deploy and a second reboot
+    # wait until som is back or the reboot is off
+    until_ 5 "flock -n lock.runs true" || fail "an ended run still counts"
+    begin
+    apply & a=$!
+    AUTO_DEPLOY_STATUS=$PWD/status bash ad.sh apply som reboot --detach >> out2 2>&1 & b=$!
+    until_ 20 "[ \"\$(grep -c 'som reboots or switches right now' $work/status)\" = 2 ]" || { cat status out; fail "a deploy starts while som goes down"; }
+    sleep 1; ! grep -qxE 'build|reboot' calls || { cat calls out out2; fail "a deploy goes on while som goes down"; }
+    # nor when som, seen going down, stops answering
+    touch som-silent; sleep 3
+    ! grep -qx build calls || { cat calls out; fail "a deploy goes on when som stops answering"; }
+    rm som-silent going-down claim-ok
+    wait $a; wait $b
+    grep -qx build calls || { cat out; fail "a deploy does not go on when the reboot is off"; }
+    flock -s lock.runs sleep 600 & h=$!
+    until_ 5 "! flock -n lock.runs true"
+    begin; DEPLOY_LOCK_WAIT=2 apply_reboot --detach; rc=$?
+    [ $rc = 75 ] && grep -q "BUSY som: other deploys still run" out || { cat out; fail "a reboot over a running deploy: rc=$rc"; }
+    # a switch that restarts the container: the same; any other: goes on
+    touch restarts-us
+    begin; AUTO_DEPLOY_STATUS=$PWD/status DEPLOY_LOCK_WAIT=2 bash ad.sh apply som switch --detach >> out 2>&1; rc=$?
+    [ $rc = 75 ] || { cat out; fail "a switch that restarts the container over a running deploy: rc=$rc"; }
+    rm restarts-us
+    begin; AUTO_DEPLOY_STATUS=$PWD/status DEPLOY_LOCK_WAIT=2 bash ad.sh apply som switch --detach >> out 2>&1
+    grep -q claim calls || { cat out; fail "a plain switch of som waits for other deploys"; }
+    pkill -P $h; wait $h
+    # som away from the start is no reason to wait
+    touch som-silent; begin; apply; rm som-silent
+    grep -qx build calls || { cat out; fail "a deploy waits for a som that is away"; }
+    # a run counts from its start to its end
+    begin; touch hold-build
+    apply & a=$!
+    until_ 20 "grep -q build $work/calls" || fail "no build"
+    ! flock -n lock.runs true || fail "a deploy does not count as one"
+    rm hold-build; wait $a
+    until_ 5 "flock -n lock.runs true" || fail "an ended deploy still counts"
+    echo "ok: what takes som down waits for the other deploys"
 
     # a newer main came meanwhile
     begin

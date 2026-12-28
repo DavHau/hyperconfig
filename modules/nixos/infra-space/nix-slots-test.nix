@@ -341,6 +341,23 @@ pkgs.runCommand "nix-slots-test"
     wait
     echo "ok: a deploy keeps one place, and a wait names who holds them"
 
+    # --done: the place goes back while the command goes on; what it still
+    # evaluates waits in line, and under the deploy lock it waits for nothing
+    nix-slot --deploy --name done1 -- sh -c 'nix eval dn1; nix-slot --done; echo gave >> $CALLS; until_ "[ -e /build/go/dn ]"; NIX_SLOT_LOCK=7 nix eval dn2; nix eval dn3' 2>/build/dn.err & n1=$!
+    started gave
+    until_ '! nix-slot --list | grep "^deploys runs" | grep done1 > /dev/null' || { echo "FAILED: --done keeps the place"; nix-slot --list; exit 1; }
+    kill -0 $n1 || { echo "FAILED: --done ends the command"; exit 1; }
+    NIX_PLACE= nix-slot --deploy --name full1 -- nix build long-dn1 & n2=$!
+    NIX_PLACE= nix-slot --deploy --name full2 -- nix build long-dn2 & n3=$!
+    started "build long-dn1"; started "build long-dn2"
+    touch /build/go/dn
+    started "eval dn2" || { echo "FAILED: under the deploy lock it waits for a place"; exit 1; }
+    go long-dn1 long-dn2
+    wait $n1 $n2 $n3
+    grep -qx "eval dn3" $CALLS || { echo "FAILED: nothing runs after --done"; exit 1; }
+    ls /build/slots/deploys | grep . && { echo "FAILED: --done leaves something behind"; exit 1; }
+    nix-slot --done || { echo "FAILED: --done outside a place"; exit 1; }
+    echo "ok: a place given back early"
     # every file and directory of a running deploy's place flocked by a
     # script: its next run starts at once
     nix-slot --deploy -- sh -c 'nix eval dg1; echo first >> $CALLS; until_ "[ -e /build/go/dg ]"; nix eval dg2; echo second >> $CALLS' & d1=$!

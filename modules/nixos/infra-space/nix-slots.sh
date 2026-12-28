@@ -24,7 +24,8 @@
 #       It holds for everything CMD starts, also what goes on after it. Two
 #       locks can still make a repair wait: the deploy lock, and in `clan`
 #       the secrets store's. So who has that one never waits for a place:
-#   NIX_SLOT_LOCK=<pid of who has it> (the `clan` wrapper, ../guest.nix, only)
+#   NIX_SLOT_LOCK=<pid of who has it> (the `clan` wrapper, ../guest.nix, and
+#       the deploy tools under the deploy lock, only)
 #       a line for each holder, in @slotDir@/locks, 3 runs at once and no look
 #       at the memory: its runs wait only for each other (clan starts a build
 #       per machine), not for those a killed holder left behind.
@@ -445,7 +446,7 @@ NIX_SLOT_LOCK=${NIX_SLOT_LOCK//[!0-9]/}
 if [ "$cmd" = nix-slot ]; then
   line=agents max=@maxAgent@ name='' want=''
   usage() {
-    echo "usage: nix-slot [--deploy | --repair WHY] [--max <n>[s|m|h]] [--name TEXT] -- CMD... | nix-slot --list" >&2
+    echo "usage: nix-slot [--deploy | --repair WHY] [--max <n>[s|m|h]] [--name TEXT] -- CMD... | nix-slot --done | nix-slot --list" >&2
     exit 2
   }
   while [ $# -gt 0 ]; do
@@ -454,6 +455,12 @@ if [ "$cmd" = nix-slot ]; then
       --max) want=${2:-x}; shift ;;
       --name) name=${2:-}; shift ;;
       --repair) export NIX_SLOT_REPAIR=${2:-}; repair_ok; shift ;;
+      --done)
+        # the place around this goes back, as at its time limit: within a
+        # second, or when the run in progress has ended
+        ! owned "${NIX_PLACE:-}" || : >"$(place_line "$NIX_PLACE")/over"
+        exit 0
+        ;;
       --list)
         for l in repairs locks deploys agents; do
           for t in "$dir/$l"/[rw].*; do
@@ -504,7 +511,8 @@ if [ "$cmd" = nix-slot ]; then
   (
     end=$((SECONDS + max))
     while owned "$ticket"; do
-      if [ "$SECONDS" -ge "$end" ]; then
+      # over: the limit, or nix-slot --done
+      if [ "$SECONDS" -ge "$end" ] || [ -e "$inner/over" ]; then
         if [ ! -e "$inner/over" ]; then
           : >"$inner/over"
           echo "nix-slot: its $max s are over: the place goes to the next; further nix runs wait in line one by one" >&2

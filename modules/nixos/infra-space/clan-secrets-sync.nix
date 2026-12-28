@@ -47,7 +47,8 @@ pkgs.writeShellApplication {
         fi
         # No `+`: a rewritten upstream main fails here instead of
         # being followed.
-        git fetch --quiet origin refs/heads/main:refs/remotes/origin/main
+        # (no background maintenance: it would keep a deploy's locks open)
+        git -c maintenance.auto=false fetch --quiet origin refs/heads/main:refs/remotes/origin/main
         if ! git rev-parse -q --verify refs/heads/main >/dev/null; then
           # cloned while GitHub had no main: take it as it is now
           git merge --quiet --ff-only refs/remotes/origin/main

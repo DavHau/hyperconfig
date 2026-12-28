@@ -9,9 +9,10 @@
 # to, if any.
 #
 # The order is always: a place in the deploys' line (../nix-slots.sh), kept
-# for the whole deploy; build, copy and check; only then the deploy lock.
-# So a wait or a long build never keeps the lock from another deploy, and
-# whoever has the lock never waits for a place.
+# until all is evaluated and built (place_done); copy and check; only then
+# the deploy lock. So a wait or a long build never keeps the lock from
+# another deploy, a copy or a switch never keeps a place, and whoever has
+# the lock never waits for a place (NIX_SLOT_LOCK).
 
 deploy_tell() {
   echo "$1" >&2
@@ -28,6 +29,13 @@ in_place() {
   if [ "$placed" = 1 ] || ! command -v nix-slot >/dev/null; then return 0; fi
   export DEPLOY_PLACED=1
   NIX_SLOT_STATUS=${AUTO_DEPLOY_STATUS:-} exec nix-slot --deploy --name "$name" -- "$BASH" "$@"
+}
+
+# place_done: the builds are done, the place is for the next deploy. What
+# nix still runs before the lock waits in the deploys' line by itself.
+place_done() {
+  # an older nix-slot doesn't know it and keeps the place, as before
+  [ "$placed" != 1 ] || nix-slot --done >/dev/null 2>&1 || :
 }
 
 # lock_holder FILE: "pid 12: <command line>" of the process whose open FILE
@@ -47,9 +55,69 @@ lock_holder() {
   echo "pid ${best#* }: $args"
 }
 
-# take_lock FD FILE SECONDS: flock on the open FD of FILE. Says who has it
-# after DEPLOY_TELL seconds (180), then every 10 min. 1: not in SECONDS.
+# take_lock FD FILE SECONDS: the deploy lock, FILE open as FD
 take_lock() {
+  wait_flock "the deploy lock" "$@" || return 1
+  export NIX_SLOT_LOCK=$$
+}
+# run_enter LOCK: from here to its end this process and what it starts are a
+# deploy run: a shared lock on fd 5, beside the deploy lock's file (a caller's
+# is kept). On 2026-12-28 som's reboot killed another machine's deploy.
+# Agave's runs have a file of their own: his reboot of som does not wait for
+# the runs here, nor the other way round; new runs wait for both (som_stays).
+run_enter() {
+  local f=${1%.lock}.runs
+  [ -d "${f%/*}" ] || return 0
+  if [ "$(readlink -f /proc/self/fd/5)" = "$(readlink -f "$f")" ]; then return 0; fi
+  if ! { : >>"$f"; } 2>/dev/null; then
+    deploy_tell "$f can't be opened: a reboot of som would not wait for this deploy"
+    return 0
+  fi
+  exec 5>>"$f"
+  if ! flock -s -w 5 5; then
+    deploy_tell "waiting: som is about to go down, for $(lock_holder "$f")"
+    flock -s 5
+  fi
+  som_stays
+}
+# som_stays: waits while a reboot or switch of som is scheduled or under way
+# (15 min at most), which would end this container and the run with it. The
+# run that scheduled it has ended by then, and its lock with it.
+som_stays() {
+  local end=$((SECONDS + ${DEPLOY_SOM_WAIT:-900})) told='' rc
+  while [ "$SECONDS" -lt "$end" ]; do
+    T=20 r som <<<'# goes-down
+for u in auto-deploy-reboot auto-deploy-switch; do for k in timer service; do
+  case $(systemctl is-active "$u.$k") in active | activating | deactivating) exit 3 ;; esac
+done; done
+[ "$(systemctl is-system-running)" != stopping ] || exit 3' >/dev/null 2>&1
+    rc=$?
+    # no answer: som is down or away, no reason to wait, unless it was just
+    # seen going down (its sshd may stop before this container)
+    if [ "$rc" = 0 ] || { [ "$rc" != 3 ] && [ -z "$told" ]; }; then return 0; fi
+    [ -n "$told" ] || deploy_tell "waiting $(date +%T): som reboots or switches right now"
+    told=1
+    sleep 1
+  done
+  deploy_tell "going on $(date +%T) although som may still go down: waited long enough"
+}
+# run_alone LOCK SECONDS: no other deploy run goes, and none starts until
+# this one ends (after that: som_stays). For what takes this container down,
+# before the deploy lock, which the others still need. While it waits it does
+# not count as a run itself, so two of them don't block each other; runs that
+# start meanwhile go first. 1: not in SECONDS.
+run_alone() {
+  [ -d "${1%/*}" ] || return 0
+  [ "$(readlink -f /proc/self/fd/5)" = "$(readlink -f "${1%.lock}.runs")" ] || return 1
+  wait_flock "other deploy runs to end before som goes down" 5 "${1%.lock}.runs" "$2" || return 1
+  som_stays
+}
+
+# wait_flock WHAT FD FILE SECONDS: flock on the open FD of FILE. Says who has
+# it after DEPLOY_TELL seconds (180), then every 10 min. 1: not in SECONDS.
+wait_flock() {
+  local what=$1
+  shift
   local start=$SECONDS next=${DEPLOY_TELL:-180} left step
   while :; do
     left=$(($3 - (SECONDS - start)))
@@ -60,7 +128,7 @@ take_lock() {
     if flock -w "$step" "$1"; then return 0; fi
     if [ $((SECONDS - start)) -ge "$next" ]; then
       next=$((SECONDS - start + 600))
-      deploy_tell "still waiting for the deploy lock $(date +%T), $(((SECONDS - start) / 60)) min by now; held by $(lock_holder "$2")"
+      deploy_tell "still waiting for $what $(date +%T), $(((SECONDS - start) / 60)) min by now; held by $(lock_holder "$2")"
     fi
   done
 }
@@ -72,7 +140,7 @@ take_lock() {
 # in any case. Nothing is written to gcroots/. 1: one is gone already.
 keep() {
   local pid
-  DEPLOY_KEEPS="$*" timeout 86400 tail --pid=$$ -f /dev/null </dev/null >/dev/null 2>&1 7>&- 8>&- 9>&- &
+  DEPLOY_KEEPS="$*" timeout 86400 tail --pid=$$ -f /dev/null </dev/null >/dev/null 2>&1 5>&- 7>&- 8>&- 9>&- &
   pid=$!
   disown "$pid"
   # only its environment counts, which it has once it runs `timeout`
@@ -85,8 +153,8 @@ keep() {
 # keep_on SSH-HOST PATH: the same on the machine that gets the system. It
 # ends with this script (the pipe) or with the connection.
 keep_on() {
-  (timeout 86400 tail --pid=$$ -f /dev/null 7>&- 8>&- 9>&- |
-    "${keep_ssh[@]}" "$1" env DEPLOY_KEEPS="$2" timeout 86400 cat >/dev/null 2>&1 7>&- 8>&- 9>&- &)
+  (timeout 86400 tail --pid=$$ -f /dev/null 5>&- 7>&- 8>&- 9>&- |
+    "${keep_ssh[@]}" "$1" env DEPLOY_KEEPS="$2" timeout 86400 cat >/dev/null 2>&1 5>&- 7>&- 8>&- 9>&- &)
 }
 
 # kept_on MACHINE PATH: after the copy, the same handover to a collection

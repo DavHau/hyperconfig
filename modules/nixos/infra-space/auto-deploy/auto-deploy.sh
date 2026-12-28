@@ -68,7 +68,7 @@
 # with @repo@ its fleet, @remote@ its git remote, @hostSuffix@ empty (its
 # ssh reaches `<m>` through the tunnels) and @holder@ agave.
 
-# A whole apply runs in one place of the deploys' line (in_place); what
+# An apply evaluates and builds in one place of the deploys' line (in_place); what
 # else clan's nix (../nix-slots.sh) does here goes in that line too, never
 # behind the agents' builds.
 export NIX_SLOT_DEPLOY=1
@@ -133,7 +133,7 @@ trap cleanup EXIT
 newer_there() {
   local m=$1 want hw
   [ "${AUTO_DEPLOY_FORCE:-}" != 1 ] || return 0
-  git -C "$repo" fetch -q "$gitremote" "+refs/heads/main:refs/remotes/$gitremote/main" 2>/dev/null || return 0
+  git -c maintenance.auto=false -C "$repo" fetch -q "$gitremote" "+refs/heads/main:refs/remotes/$gitremote/main" 2>/dev/null || return 0
   want=$(git -C "$repo" rev-parse -q --verify "refs/remotes/$gitremote/main^{commit}") || return 0
   if [ -n "${AUTO_DEPLOY_REV:-}" ]; then
     want=$(git -C "$repo" rev-parse -q --verify "$AUTO_DEPLOY_REV^{commit}") || return 0
@@ -145,8 +145,9 @@ newer_there() {
   echo "auto-deploy: SKIPPED-NEWER $m: a deploy of main ${hw:0:12} (which contains ${want:0:12}) was claimed there already; nothing to deploy, nothing changed on $m" >&2
   exit 10
 }
+# (no background maintenance in a fetch: it would keep this run's locks)
 worktree() { # origin/main in a throwaway worktree: sets wt and rev
-  git -C "$repo" fetch -q "$gitremote" "+refs/heads/main:refs/remotes/$gitremote/main" || die "git fetch failed"
+  git -c maintenance.auto=false -C "$repo" fetch -q "$gitremote" "+refs/heads/main:refs/remotes/$gitremote/main" || die "git fetch failed"
   rev=$(git -C "$repo" rev-parse "refs/remotes/$gitremote/main") || die "no $gitremote/main"
   if [ -n "${AUTO_DEPLOY_REV:-}" ]; then
     # deploy-parallel.sh pins the main it decided on; only main's history
@@ -203,7 +204,10 @@ for f in $(cd "$T/etc/systemd/system" && ls -d zfs-import* *.mount 2>/dev/null) 
 done | sort -u
 cmp -s "$C/switch-inhibitors" "$T/switch-inhibitors" 2>/dev/null || echo "CHANGE switch-inhibitors (systemd/dbus: a live switch is refused)"
 echo "--- dry-activate"
-"$T/bin/switch-to-configuration" dry-activate 2>&1 | grep -E "^would (stop|restart|start|reload)|NOT" | cut -c1-400 | head -n 40'
+P=$("$T/bin/switch-to-configuration" dry-activate 2>&1)
+grep -E "^would (stop|restart|start|reload)|NOT" <<<"$P" | cut -c1-400 | head -n 40
+# its own line: the lists above are cut
+! grep -qE "^would (stop|restart) .*container@infra-space[.]service" <<<"$P" || echo "RESTARTS-INFRA-SPACE"'
 
 # The fleet's one "reboot needed" rule (../../restart-needed/restart-needed.sh,
 # the taskbar badge's and the alert's): MACHINE TOPLEVEL -> one
@@ -229,10 +233,13 @@ unlock_script=@canAutoUnlock@
 verify_script=@verifyClosure@
 # Exit 3 + the unit name when a reboot is pending on this machine.
 pending_q='for u in auto-deploy-reboot.timer auto-deploy-reboot.service; do systemctl is-active --quiet "$u" && { echo "$u"; exit 3; }; done; exit 0'
+# eval_raw ARG...: tried twice, its errors shown (a reboot or a collection can
+# cut one off)
+eval_raw() { "${nixc[@]}" eval --raw "$@" || "${nixc[@]}" eval --raw "$@"; }
 can_auto_unlock() {
   local peers v
-  peers=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$1.config.hyper.selfHeal.bootHealth.tangPeers" \
-    --apply 'ps: builtins.concatStringsSep " " (map (p: p.address + "%" + p.dev) ps)' 2>/dev/null) ||
+  peers=$(eval_raw "$wt#nixosConfigurations.$1.config.hyper.selfHeal.bootHealth.tangPeers" \
+    --apply 'ps: builtins.concatStringsSep " " (map (p: p.address + "%" + p.dev) ps)') ||
     { echo "no: evaluating $1's Tang peers failed"; return 1; }
   # shellcheck disable=SC2086 # one word per peer
   v=$(T=60 r "$1" $peers <"$unlock_script") || { echo "${v:-no: the unlock check on $1 failed}"; return 1; }
@@ -245,8 +252,8 @@ can_auto_unlock() {
   # Unreachable: retried for ~1 min (a mesh path re-converging after a
   # switch or reboot), then fail closed.
   local servers s out rc i
-  servers=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$1.config" \
-    --apply 'c: toString (c.hyper.tangClient.servers or [ ])' 2>/dev/null) ||
+  servers=$(eval_raw "$wt#nixosConfigurations.$1.config" \
+    --apply 'c: toString (c.hyper.tangClient.servers or [ ])') ||
     { echo "no: evaluating $1's Tang servers failed"; return 1; }
   for s in $servers; do
     [ "$s" != "$1" ] || continue
@@ -671,6 +678,7 @@ case "$cmd" in
     # it calls this, and those with a place may be waiting for it. (The
     # current one has a place, which clan's nix finds by itself.)
     [ -n "${AUTO_DEPLOY_LOCK_FD:-}" ] || in_place "auto-deploy apply $m $action" "$0" apply "$@"
+    run_enter "$lock"
     worktree
     keep_source
     before=$(T=30 r "$m" <<<"$facts") || die "$m unreachable"
@@ -687,6 +695,7 @@ case "$cmd" in
     # confirm card, a deploy of commits the nightly run already shipped)
     # is a clean no-op.
     if up_to_date "$m" "$out" "$rev" "$before" "$action"; then echo "auto-deploy: $said" >&2; exit 10; fi
+    place_done
     keep_on "$m$hs" "$out"
     copy_to "$m" "$out"
     kept_on "$m" "$out" || copy_to "$m" "$out"
@@ -697,6 +706,14 @@ case "$cmd" in
     # Ready: from here on one deploy at a time.
     wait=${DEPLOY_LOCK_WAIT:-3600}
     locked_out() { echo "auto-deploy: BUSY $m: the deploy lock $lock is still held after $wait s by $(lock_holder "$lock"); nothing changed on $m, try again later" >&2; exit 75; }
+    # som's reboot takes this container down, and so does a switch that
+    # restarts it
+    alone=''
+    if [ "$m" = som ] && { [ "$action" = reboot ] || grep -qx RESTARTS-INFRA-SPACE <<<"$changes"; }; then alone=1; fi
+    if [ -n "$alone" ] && ! run_alone "$lock" "$wait"; then
+      echo "auto-deploy: BUSY $m: other deploys still run after $wait s, by $(lock_holder "${lock%.lock}.runs"); this one would kill them; nothing changed on $m, try again later" >&2
+      exit 75
+    fi
     if [ -n "${AUTO_DEPLOY_LOCK_FD:-}" ]; then
       take_lock "$AUTO_DEPLOY_LOCK_FD" "$lock" "$wait" || locked_out
     else
@@ -721,11 +738,16 @@ case "$cmd" in
       changes=$(boot_changes "$m" "$out"; T=300 r "$m" "$out" <<<"$compare")
       echo "$changes"
       [ "$action" != switch ] || may_switch "$m" "$changes"
+      # no wait for the other runs under the lock, which they need
+      if [ "$m" = som ] && [ -z "$alone" ] && grep -qx RESTARTS-INFRA-SPACE <<<"$changes"; then
+        echo "auto-deploy: BUSY $m: other deploys may run, and this switch now restarts infra-space under them; nothing changed on $m, try again later" >&2
+        exit 75
+      fi
     fi
     before=$now
     if [ "$action" = reboot ]; then
       # self-heal's flag for "may reboot unattended" (off on laptops) wins too
-      ur=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$m.config.hyper.selfHeal.unattendedReboot" --apply 'b: if b then "1" else "0"' 2>/dev/null)
+      ur=$(eval_raw "$wt#nixosConfigurations.$m.config.hyper.selfHeal.unattendedReboot" --apply 'b: if b then "1" else "0"')
       [ "$ur" = 1 ] || die "$m has hyper.selfHeal.unattendedReboot off (or it did not evaluate): never rebooted by a job"
       # never reboot a server that would wait for a passphrase
       unlock=$(can_auto_unlock "$m") || {
@@ -771,8 +793,8 @@ case "$cmd" in
       # The Tang peers checked above must still answer when the reboot
       # finally runs (the wait can be long): none answers by the deadline
       # means no reboot (the boot entry stays; the next deploy reboots).
-      tang=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$m.config.hyper.selfHeal.bootHealth.tangPeers" \
-        --apply 'ps: builtins.concatStringsSep "," (map (p: p.address + "%" + p.dev) ps)' 2>/dev/null) ||
+      tang=$(eval_raw "$wt#nixosConfigurations.$m.config.hyper.selfHeal.bootHealth.tangPeers" \
+        --apply 'ps: builtins.concatStringsSep "," (map (p: p.address + "%" + p.dev) ps)') ||
         die "evaluating $m's Tang peers failed (boot entry written, no reboot scheduled)"
       if [ "$detach" = --detach ]; then
         start_detached_reboot "$m" "$out" "$before" "$tang" || exit 2
