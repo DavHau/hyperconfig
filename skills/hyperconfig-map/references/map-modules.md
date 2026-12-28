@@ -835,6 +835,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/flake-parts/hermes-onboard.nix — -
 - modules/flake-parts/hermes-one.nix — -
 - modules/flake-parts/hygiene.nix — Repo hygiene lint (../../tools/hygiene, rules in ../../CONVENTIONS.md):
+- modules/flake-parts/land-build.nix — Test of ../../tools/land-build:
 - modules/flake-parts/nixosConfigurations.nix — - <- m/hermes-agents-backup/default.nix, m/recurring-tasks/default.nix
 - modules/flake-parts/pebble-link.nix — packages.pebble-link-apk:
 - modules/flake-parts/porkbun-dns.nix — -

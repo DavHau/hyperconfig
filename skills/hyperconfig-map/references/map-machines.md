@@ -87,5 +87,6 @@ Shared vars generated (vars/shared): agave-geninf-ro clan-secrets-pull esphome-c
 - dns-guard: modules/flake-parts/apps.site-routers-apply.nix
 - remote-building (clan test): modules/flake-parts/clan-tests.nix
 - hygiene: modules/flake-parts/hygiene.nix
+- land-build: modules/flake-parts/land-build.nix
 - repo-map: modules/flake-parts/repo-map.nix
 - router-cm-beryl-dhcp: modules/flake-parts/router-cm-beryl.nix
