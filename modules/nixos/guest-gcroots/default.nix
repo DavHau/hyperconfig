@@ -12,7 +12,8 @@
   container's tree on disk and keeps a root of its own for what the link
   names, /nix/var/nix/gcroots/guest-links/<container>/<hash> -> store path.
   So ordinary out-links and profiles just work, in every container. It runs
-  when gcroots/auto changes (the path unit) and before both GCs of
+  when gcroots/auto changes (the path unit, and guest-gcroots-again.service
+  for what came in at the end of a run) and before both GCs of
   ../fast-nix-gc, which don't start without it (../fast-nix-gc/guest-roots.sh);
   removing the link in the guest releases the path at the next run.
 
@@ -71,11 +72,20 @@
   Not covered: links below a symlinked directory (`refused` in the list), in
   a guest's /tmp, /etc, /run or
   another system directory (SYSTEM_DIRS; so not profiles below the guest's
-  /nix/var), a link in a flood of 100000 newer registrations, and a link to an old path made in the seconds between the
+  /nix/var), and a link to an old path made in the seconds between the
   run before a GC and that GC's own scan by a client that is gone by then (a
-  connected one holds a temporary root). Nor new links that were not read yet
-  when guest-gcroots.service was stopped as stuck and a GC on a nearly full
-  disk went on without it: that GC drops their registrations.
+  connected one holds a temporary root). Nor new links that could not be
+  read, or were not read yet, when guest-gcroots.service failed or was
+  stopped and a GC on a nearly full disk went on without them: that GC drops
+  their registrations. (Up to 50 per container that failed to be read, and
+  the newest 100000 while the service runs on, are remembered.)
+
+  A flood of registrations costs the container it comes from: every one is
+  read, however many there are, 100000 held in memory at most, and each
+  container has a bounded number of records (8 * `maxLinks`), each with one
+  root, or two while its directory may not be mounted. Its own newer links
+  push out the older ones. For the others the run only takes longer, unless
+  a GC on a nearly full disk does not wait for it (above).
 
   Why not something else: symlinks from the guests' paths to their trees
   here would have host root follow whatever a guest puts there, without a
@@ -190,7 +200,7 @@ let
     StateDirectoryMode = "0700";
     Nice = 10;
     CPUWeight = 20;
-    # a guest registering roots in a loop keeps one core busy at most
+    # a guest registering roots in a loop keeps one core busy at most, per unit
     CPUQuota = "100%";
     MemoryMax = "1G";
     ProtectSystem = "strict";
@@ -311,7 +321,14 @@ in
     systemd.services.guest-gcroots = {
       description = "Keep what the containers' GC roots name";
       startLimitIntervalSec = 0;
-      onSuccess = [ "guest-gcroots-account.service" ];
+      onSuccess = [
+        "guest-gcroots-account.service"
+        "guest-gcroots-again.service"
+      ];
+      # A start while -again is active would only join it: no look after this
+      # run. (-again starts this one without waiting for it.)
+      after = [ "guest-gcroots-again.service" ];
+      # not -again: with a lasting failure that would loop
       onFailure = [
         # the other containers' new links
         "guest-gcroots-account.service"
@@ -325,6 +342,22 @@ in
         TimeoutStartSec = cfg.stallTimeout;
         # into the guests' 0700 directories, to read
         CapabilityBoundingSet = [ "CAP_DAC_READ_SEARCH" ];
+      };
+    };
+    # The path unit sees no change while guest-gcroots.service is still
+    # active: a link registered between its last look and its end would wait
+    # for the next trigger.
+    systemd.services.guest-gcroots-again = {
+      description = "Read the containers' GC roots again if some came in at the end";
+      startLimitIntervalSec = 0;
+      serviceConfig = sandbox // {
+        ExecCondition = "${lib.getExe tool} changed";
+        # as root, past the sandbox
+        ExecStart = "+${config.systemd.package}/bin/systemctl start --no-block guest-gcroots.service";
+        CapabilityBoundingSet = "";
+        # guest-gcroots.service waits for its end, and a GC on a nearly full
+        # disk for both, 2 min in all
+        TimeoutStartSec = 30;
       };
     };
     systemd.services.guest-gcroots-account = {

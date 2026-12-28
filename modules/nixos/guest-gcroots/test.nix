@@ -220,7 +220,7 @@ pkgs.testers.runNixOSTest {
         gen1 = build("one", "gen1", "--no-link --profile /home/alice/prof")
         gen2 = build("one", "gen2", "--no-link --profile /home/alice/prof")
         # the path unit alone has them, before any GC
-        host.wait_until_succeeds(f"grep -q prof-2-link {STATE}", timeout=30)
+        host.wait_until_succeeds(f"grep -q prof-2-link {STATE}", timeout=120)
         gc()
         assert not valid(loose), loose
         for p in (link, other, pinned, gen1, gen2):
@@ -357,6 +357,29 @@ pkgs.testers.runNixOSTest {
         host.succeed(f"printf %s {shlex.quote(json.dumps(s))} > {STATE}")
         gc()
         assert valid(repl)
+
+    with subtest("a link registered at the very end of a run is not left to the next trigger"):
+        late = build("one", "late")
+        user("one", f"ln -s {late} late")
+        sync()
+        host.succeed(
+            "mkdir -p /run/systemd/system/guest-gcroots.service.d; "
+            "printf '[Service]\nExecStartPost=/run/current-system/sw/bin/sleep 10\n' > /run/systemd/system/guest-gcroots.service.d/end.conf; "
+            "systemctl daemon-reload; systemctl start --no-block guest-gcroots.service; "
+            "timeout 60 bash -c 'until [ $(systemctl show -p SubState --value guest-gcroots.service) = start-post ]; do sleep 0.1; done'; "
+            "ln -s /home/alice/late /nix/var/nix/gcroots/auto/late; "
+            "[ $(systemctl show -p SubState --value guest-gcroots.service) = start-post ]"
+        )
+        # (no daemon-reload before: it could make the path unit look again)
+        host.wait_until_succeeds(f"readlink {ROOTS}/one/* | grep -qx {late}", timeout=120)
+        host.succeed("rm /run/systemd/system/guest-gcroots.service.d/end.conf; systemctl daemon-reload")
+        # and it comes to rest
+        host.wait_until_succeeds(
+            "sleep 3; [ \"$(systemctl show -p ActiveState --value guest-gcroots.service guest-gcroots-again.service | xargs)\" = 'inactive inactive' ] && "
+            "n=$(systemctl show -p InvocationID guest-gcroots.service); sleep 5; [ \"$n\" = \"$(systemctl show -p InvocationID guest-gcroots.service)\" ]",
+            timeout=120,
+        )
+        user("one", "rm late")
 
     with subtest("the limits take for ever: a GC neither waits for them nor loses a new link"):
         slow("closure")
@@ -514,7 +537,8 @@ pkgs.testers.runNixOSTest {
                     if path == "/h/prof":
                         raise OSError(5, "Input/output error")
                     return "/nix/store/" + "a" * 32 + "-x"
-            roots.conf = {"pinDays": 90, "linkDays": 7}
+            import tempfile
+            roots.conf, roots.known = {"pinDays": 90, "linkDays": 7, "rootsDir": tempfile.mkdtemp()}, {}
             roots.records = {"c": {"/h/prof-1-link": {"store": "x", "kind": "profile", "age": 30 * g.DAY, "registered": 1}}}
             roots.check(Broken("c", {"mounts": [{"guest": "/", "host": "/"}], "maxLinks": 5}, {}))
             assert roots.records["c"], "the profile is gone"
@@ -536,8 +560,14 @@ pkgs.testers.runNixOSTest {
                     "pinDays": 90, "stallSeconds": 300, "tightBytes": 0, "keepDerivations": False, "keepOutputs": False,
                     "default": limits, "maxTotalBytes": 1000,
                     "containers": {"c": {**limits, "mounts": [{"guest": "/", "host": f"{top}/c"}], "statusFile": None}}}
-            def make(name, i):
-                time.sleep(0.02)
+            def edit_state(f):
+                with open(f"{top}/state/state.json") as h:
+                    s = g.json.load(h)
+                f(s)
+                with open(f"{top}/state/state.json", "w") as h:
+                    g.json.dump(s, h)
+            def make(name, i, wait=0.02):
+                time.sleep(wait)
                 for p, t in ((f"{top}/c/{name}", P(i)), (f"{top}/auto/{name}", f"/{name}")):
                     if os.path.lexists(p):
                         os.unlink(p)
@@ -550,6 +580,48 @@ pkgs.testers.runNixOSTest {
                 make(f"l{i}", i)
             assert g.register(conf) and rooted() == [1, 2, 3], rooted()
             assert g.account(conf) and rooted() == [2, 3], rooted()
+            # links registered after register()'s last look
+            time.sleep(0.05)
+            assert g.register(conf) and not g.changed(conf)
+            make("l9", 9)
+            assert g.changed(conf)
+            for d in ("auto", "c"):
+                os.unlink(f"{top}/{d}/l9")
+            time.sleep(0.05)
+            assert g.changed(conf) and g.register(conf) and not g.changed(conf)
+            # a link after the reading in every round, so also after the last
+            once, n = g.Roots.register, iter(range(9))
+            def then_a_link(self, progress):
+                ok = once(self, progress)
+                make(f"tail{next(n)}", 9)
+                time.sleep(0.05)  # old enough for version() to tell
+                return ok
+            g.Roots.register = then_a_link
+            assert g.register(conf) and next(n) == 3 and g.changed(conf)
+            g.Roots.register = once
+            for i in range(3):
+                for d in ("auto", "c"):
+                    os.unlink(f"{top}/{d}/tail{i}")
+            # so fresh a change that another could have the same mtime: once more, then rest
+            real = g.version
+            def fresh(d):
+                os.utime(d)
+                return real(d)
+            g.version = fresh
+            assert g.register(conf) and g.changed(conf)
+            g.version = real
+            time.sleep(0.05)
+            assert g.register(conf) and not g.changed(conf)
+            # in doubt: yes
+            for damaged in ("{", "[]"):
+                with open(f"{top}/state/state.json") as h:
+                    sound = h.read()
+                with open(f"{top}/state/state.json", "w") as h:
+                    h.write(damaged)
+                assert g.changed(conf), damaged
+                with open(f"{top}/state/state.json", "w") as h:
+                    h.write(sound)
+            assert not g.changed(conf)
             # repointed only, over the limit before: a new verdict
             os.unlink(f"{top}/c/l1")
             os.symlink(P(4), f"{top}/c/l1")
@@ -592,19 +664,79 @@ pkgs.testers.runNixOSTest {
                 return take_up_in(self, c, path, *a)
             g.Roots.take_up_in = drop
             assert g.register(conf) and {5, 6, 7, 8} <= set(rooted()), rooted()
-            # a flood ends
+            # Floods from one container, with room for 30 in memory. The other one's link is the
+            # oldest of all and still counts; the flooder keeps its newest, and never more roots
+            # than its bound.
             most, g.MAX_ENTRIES = g.MAX_ENTRIES, 30
-            flood = iter(range(10 ** 6))
-            def more(self, c, path, *a):
+            other = {**conf, "containers": {**conf["containers"], "d": {
+                **limits, "mounts": [{"guest": "/", "host": f"{top}/d"}], "statusFile": None}}}
+            os.mkdir(f"{top}/d")
+            def fresh_victim():
+                # its registration only: no record, no root
+                for n in os.listdir(f"{top}/roots/d") if os.path.isdir(f"{top}/roots/d") else []:
+                    os.unlink(f"{top}/roots/d/{n}")
+                edit_state(lambda s: s["containers"].pop("d", None))
+                for p, t in ((f"{top}/d/victim", P(2)), (f"{top}/auto/victim", "/victim")):
+                    if os.path.lexists(p):
+                        os.unlink(p)
+                    os.symlink(t, p)
+                os.utime(f"{top}/auto/victim", (time.time() - 3600,) * 2, follow_symlinks=False)
+            def victim_rooted():
+                d = f"{top}/roots/d"
+                return os.path.isdir(d) and [os.readlink(f"{d}/{n}") for n in os.listdir(d)] == [P(2)]
+            for i in range(200):
+                make(f"flood{i}", 1, wait=0)
+            fresh_victim()
+            held = []
+            def count_roots(self, c, path, *a):
+                take_up_in(self, c, path, *a)
+                held.append(len(os.listdir(f"{top}/roots/c")))
+            g.Roots.take_up_in = count_roots
+            assert g.register(other)
+            assert victim_rooted(), "crowded out"
+            assert max(held) <= 8 * 5 + 4, max(held)  # 4: older roots without a record
+            assert g.link_name("/flood199") in os.listdir(f"{top}/roots/c")
+            # 20 links registered again on every read: it ends all the same
+            for i in range(20, 200):
+                for d in ("auto", "c"):
+                    os.unlink(f"{top}/{d}/flood{i}")
+            fresh_victim()
+            asked = []
+            def renew(self, c, path, *a):
                 asked.append(path)
-                make(f"flood{next(flood)}", 77)
-            g.Roots.take_up_in, asked = more, []
-            assert g.register(conf) and len(asked) <= 180, len(asked)
-            g.Roots.take_up_in, g.RESCAN, g.MAX_ENTRIES = take_up_in, rescan, most
+                assert len(asked) < 5000, "does not end"
+                if c.name == "c":
+                    for i in range(20):
+                        make(f"flood{i}", 1, wait=0)
+                    time.sleep(0.01)
+                return take_up_in(self, c, path, *a)
+            g.Roots.take_up_in = renew
+            assert g.register(other)
+            assert victim_rooted() and len(asked) > 60, len(asked)
+            g.Roots.take_up_in, g.RESCAN = take_up_in, rescan
+            # memory: 2000 of 8000 long paths, one odd character in each, 1 KiB apiece
+            import tracemalloc
+            g.MAX_ENTRIES = 2000
+            os.mkdir(f"{top}/many")
+            for i in range(8000):
+                os.symlink("/\U0001F600" + "p" * 1000 + str(i), f"{top}/many/{i}")
+            roots = g.Roots({**conf, "autoDir": f"{top}/many"})
+            tracemalloc.start()
+            read_all = sum(1 for _ in roots.registered(lambda: None))
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+            roots.lock.close()
+            assert read_all == 8000 and peak < 5_000_000, (read_all, peak)
+            g.MAX_ENTRIES = most
+            os.unlink(f"{top}/auto/victim")
+            edit_state(lambda s: s["containers"].pop("d", None))
             for d in ("auto", "c"):
                 for n in os.listdir(f"{top}/{d}"):
                     if n.startswith(("flood", "none", "late")):
                         os.unlink(f"{top}/{d}/{n}")
+            # what the flood pushed out, registered again
+            make("l3", 3)
+            make("l5", 5)
             assert g.register(conf) and g.account(conf) and rooted() == [3, 5], rooted()
             # stopped after a link was repointed: account() doesn't take that back
             check = g.Roots.check
@@ -632,12 +764,6 @@ pkgs.testers.runNixOSTest {
 
             # a directory that was a mount lately and is none now: a repointed link counts beside
             # what it named, also after a run that could not read it
-            def edit_state(f):
-                with open(f"{top}/state/state.json") as h:
-                    s = g.json.load(h)
-                f(s)
-                with open(f"{top}/state/state.json", "w") as h:
-                    g.json.dump(s, h)
             edit_state(lambda s: s["mounted"].update({f"{top}/c": time.time()}))
             make("l5", 8)
             def broken(fd, rel):
@@ -652,6 +778,161 @@ pkgs.testers.runNixOSTest {
             assert g.register(conf)
             with open(f"{top}/state/state.json") as h:
                 assert g.json.load(h)["containers"]["c"]["/l5"]["store"] == P(8)
+            # and forgetting a link forgets its second root
+            edit_state(lambda s: s["mounted"].update({f"{top}/c": time.time()}))
+            make("l5", 4)
+            assert g.register(conf) and {4, 8} <= set(rooted()), rooted()
+            with open(f"{top}/conf.json", "w") as h:
+                g.json.dump(conf, h)
+            os.environ["GUEST_GCROOTS_CONFIG"] = f"{top}/conf.json"
+            g.sys.argv = ["guest-gcroots", "forget", "c", "/l5"]
+            g.main()
+            assert not {4, 8} & set(rooted()), rooted()
+            # for good, though the daemon's entry is still there, until it is registered anew
+            assert g.register(conf) and not {4, 8} & set(rooted()), rooted()
+            edit_state(lambda s: s["mounted"].clear())
+            assert g.register(conf) and not {4, 8} & set(rooted()), rooted()
+            make("l5", 4)
+            assert g.register(conf) and 4 in rooted(), rooted()
+
+            # A forgotten link, registered anew while its old entry waits to be read; then a GC
+            # drops the entries: the new one counts.
+            g.main()
+            assert 4 not in rooted(), rooted()
+            os.utime(f"{top}/auto/l5", (time.time() - 3600,) * 2, follow_symlinks=False)
+            def at_old(s):
+                r = s["containers"]["c"]["/l5"]
+                r["registered"] = r["forgotten"] = os.lstat(f"{top}/auto/l5").st_mtime
+            edit_state(at_old)
+            for i in range(3):
+                make(f"none{i}", 1)
+                os.unlink(f"{top}/c/none{i}")
+            asked = []
+            def anew(self, c, path, *a):
+                asked.append(path)
+                if len(asked) == 1:
+                    make("l5", 4)
+                    time.sleep(2)  # past the next look, also on a slow host
+                take_up_in(self, c, path, *a)
+                if asked.count("/l5") == 1 and path == "/l5":
+                    for n in os.listdir(f"{top}/auto"):
+                        os.unlink(f"{top}/auto/{n}")
+            g.Roots.take_up_in, g.RESCAN = anew, 0
+            assert g.register(conf) and 4 in rooted(), (rooted(), asked)
+            g.Roots.take_up_in, g.RESCAN = take_up_in, rescan
+
+            # a new link that can't be read at first, in a directory that may not be mounted
+            edit_state(lambda s: s["mounted"].update({f"{top}/c": time.time()}))
+            make("doubt", 2)
+            g.read_link = broken
+            assert not g.register(conf)
+            g.read_link = read
+            assert g.register(conf) and 2 in rooted(), rooted()
+            edit_state(lambda s: s["mounted"].clear())
+            for d in ("auto", "c"):
+                os.unlink(f"{top}/{d}/doubt")
+            # a bounded number of such records
+            most, g.MAX_REFUSED = g.MAX_REFUSED, 3
+            for i in range(9):
+                make(f"dark{i}", 1)
+            g.read_link = broken
+            assert not g.register(conf)
+            with open(f"{top}/state/state.json") as h:
+                unread = [r for r in g.json.load(h)["containers"]["c"].values() if not r["store"]]
+            assert len(unread) == 3, unread
+            g.read_link, g.MAX_REFUSED = read, most
+            for i in range(9):
+                for d in ("auto", "c"):
+                    os.unlink(f"{top}/{d}/dark{i}")
+            assert g.register(conf)
+
+            # a new link that can't be read, then a GC that did not wait and dropped its entry
+            make("unread", 5)
+            g.read_link = broken
+            assert not g.register(conf)
+            g.read_link = read
+            os.unlink(f"{top}/auto/unread")
+            assert g.register(conf) and 5 in rooted(), rooted()
+
+            # the state can't be written after a link was repointed: account() goes by the old one
+            # and leaves the new root alone; the next good run is back to normal
+            write_file = g.write_file
+            def full(path, data):
+                raise OSError(28, "No space left on device")
+            make("unread", 6)
+            g.write_file = full
+            try:
+                g.register(conf)
+                raise AssertionError
+            except OSError:
+                pass
+            g.write_file = write_file
+            assert g.account(conf) and 6 in rooted() and 5 not in rooted(), rooted()
+            os.unlink(f"{top}/c/unread")
+            os.unlink(f"{top}/auto/unread")
+            assert g.register(conf) and not {5, 6} & set(rooted()), rooted()
+            # the same for one that was over the limit, so that account() would have it go
+            for i in (1, 2, 3):
+                make(f"over{i}", i)
+            assert g.register(conf) and g.account(conf)
+            over = f"{top}/roots/c/{g.link_name('/over1')}"
+            assert not os.path.lexists(over)
+            make("over1", 6)
+            g.write_file = full
+            try:
+                g.register(conf)
+                raise AssertionError
+            except OSError:
+                pass
+            g.write_file = write_file
+            assert g.account(conf) and os.readlink(over) == P(6)
+            assert g.register(conf) and os.readlink(over) == P(6)
+
+            # stopped late in a run after a link was only repointed: its root is there already, and
+            # account() doesn't call one kept that is not
+            os.unlink(f"{top}/c/over1")
+            os.symlink(P(7), f"{top}/c/over1")
+            check = g.Roots.check
+            def late(self, *a):
+                check(self, *a)
+                raise SystemExit
+            g.Roots.check = late
+            try:
+                g.register(conf)
+                raise AssertionError
+            except SystemExit:
+                pass
+            g.Roots.check = check
+            assert os.readlink(over) == P(7)
+            assert g.account(conf) and os.readlink(over) == P(7)
+
+            # a new link that can't be read, then its directory not mounted and its entry dropped
+            make("away", 8)
+            g.read_link = broken
+            assert not g.register(conf)
+            g.read_link = read
+            os.unlink(f"{top}/auto/away")
+            os.rename(f"{top}/c", f"{top}/c.away")
+            os.mkdir(f"{top}/c")
+            assert g.register(conf)
+            os.rmdir(f"{top}/c")
+            os.rename(f"{top}/c.away", f"{top}/c")
+            assert g.register(conf)
+            assert os.readlink(f"{top}/roots/c/{g.link_name('/away')}") == P(8)
+
+            # a container's own flood pushes out its older plain links, not its pins and profiles
+            os.mkdir(f"{top}/c/gcroots")
+            os.symlink(P(1), f"{top}/c/gcroots/pin")
+            os.symlink("/gcroots/pin", f"{top}/auto/pin")
+            make("prof-1-link", 2)
+            os.symlink("prof-1-link", f"{top}/c/prof")
+            assert g.register(conf)
+            for i in range(60):
+                make(f"own{i}", 3, wait=0)
+            assert g.register(conf)
+            names = os.listdir(f"{top}/roots/c")
+            assert g.link_name("/gcroots/pin") in names and g.link_name("/prof-1-link") in names, names
+            assert g.link_name("/away") not in names, names
         """) + "\nEOF")
         host.succeed("PYTHONDONTWRITEBYTECODE=1 ${pkgs.python3}/bin/python3 /tmp/unit.py")
 
