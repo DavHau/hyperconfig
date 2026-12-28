@@ -122,6 +122,9 @@
 # no-transit node also answers "path broken" when nobody is nearer to the
 # coordinates than itself. Nothing changes on the wire.
 #
+# Who may peer (./yggdrasil-peer-keys.patch, ./allowed-keys.nix): fleet keys
+# only, on every interface.
+#
 # Transport (measured 2026-11-28 in VMs, two nodes, one link, this
 # package; idle = tcpdump bytes on the link per peering at rest, both
 # directions):
@@ -185,11 +188,13 @@ in
       passthru = (old.passthru or { }) // {
         hyperNoTransit = true;
         hyperPeerTimeout = true;
+        hyperPeerKeys = true;
       };
       postPatch = (old.postPatch or "") + ''
         patch -p1 --fuzz=0 --forward < ${./yggdrasil-no-transit.patch}
         patch -p1 --fuzz=0 --forward < ${./yggdrasil-peer-timeout.patch}
         patch -p1 --fuzz=0 --forward < ${./yggdrasil-multicast-one-peering.patch}
+        patch -p1 --fuzz=0 --forward < ${./yggdrasil-peer-keys.patch}
       '';
       # The vendor dir is copied from goModules in configurePhase.
       postConfigure = (old.postConfigure or "") + ''

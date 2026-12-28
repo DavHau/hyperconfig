@@ -1,0 +1,123 @@
+diff -ru a/src/core/link.go b/src/core/link.go
+--- a/src/core/link.go
++++ b/src/core/link.go
+@@ -3,6 +3,8 @@
+ import (
+ 	"bytes"
+ 	"context"
++	"crypto/ed25519"
++	"crypto/tls"
+ 	"encoding/hex"
+ 	"errors"
+ 	"fmt"
+@@ -665,22 +667,16 @@
+ 			return fmt.Errorf("node public key that does not match pinned keys")
+ 		}
+ 	}
+-	// Check if we're authorized to connect to this key / IP
+-	if !local {
+-		var allowed map[[32]byte]struct{}
+-		phony.Block(l.core, func() {
+-			allowed = l.core.config._allowedPublicKeys
+-		})
+-		isallowed := len(allowed) == 0
+-		for k := range allowed {
+-			if bytes.Equal(k[:], meta.publicKey) {
+-				isallowed = true
+-				break
+-			}
+-		}
+-		if linkType == linkTypeIncoming && !isallowed {
+-			return fmt.Errorf("node public key %q is not in AllowedPublicKeys", hex.EncodeToString(meta.publicKey))
+-		}
++	// hyperconfig: the handshake above is signed but carries nothing fresh, so
++	// a third node can repeat one it was sent. On TLS the certificate proves
++	// that the other end holds the key.
++	if err := verifyTLSKey(conn, meta.publicKey); err != nil {
++		return err
++	}
++	// hyperconfig: every peering, not only incoming ones on configured
++	// listeners: a multicast neighbour is anybody on the same network.
++	if !l.core.PeerAllowed(meta.publicKey) {
++		return fmt.Errorf("node public key %q is not in AllowedPublicKeys", hex.EncodeToString(meta.publicKey))
+ 	}
+ 
+ 	dir := "outbound"
+@@ -709,6 +705,50 @@
+ 	return err
+ }
+ 
++// PeerAllowed reports whether a node with this key may be a peer (hyperconfig):
++// it is in AllowedPublicKeys, or that is empty.
++func (c *Core) PeerAllowed(key ed25519.PublicKey) bool {
++	var allowed map[[32]byte]struct{}
++	phony.Block(c, func() {
++		allowed = c.config._allowedPublicKeys
++	})
++	if len(allowed) == 0 {
++		return true
++	}
++	for k := range allowed {
++		if bytes.Equal(k[:], key) {
++			return true
++		}
++	}
++	return false
++}
++
++// verifyTLSKey checks that the other end of a TLS link has shown a certificate
++// for key (every node's certificate is made from its node key). Plain tcp and
++// unix links have no such proof and pass (who reaches those is the firewall's
++// business); any other kind of link is refused.
++func verifyTLSKey(conn net.Conn, key ed25519.PublicKey) error {
++	if lc, ok := conn.(*linkConn); ok {
++		conn = lc.Conn
++	}
++	switch conn.(type) {
++	case *net.TCPConn, *net.UnixConn:
++		return nil
++	}
++	tc, ok := conn.(*tls.Conn)
++	if !ok {
++		return fmt.Errorf("a %T link cannot prove the key of node %q", conn, hex.EncodeToString(key))
++	}
++	certs := tc.ConnectionState().PeerCertificates
++	if len(certs) == 0 {
++		return fmt.Errorf("no TLS certificate from node %q", hex.EncodeToString(key))
++	}
++	if pk, ok := certs[0].PublicKey.(ed25519.PublicKey); !ok || !pk.Equal(key) {
++		return fmt.Errorf("TLS certificate is not that of node %q", hex.EncodeToString(key))
++	}
++	return nil
++}
++
+ func (l *links) findSuitableIP(url *url.URL, fn func(hostname string, ip net.IP, port int) (net.Conn, error)) (net.Conn, error) {
+ 	host, p, err := net.SplitHostPort(url.Host)
+ 	if err != nil {
+diff -ru a/src/core/link_tls.go b/src/core/link_tls.go
+--- a/src/core/link_tls.go
++++ b/src/core/link_tls.go
+@@ -28,6 +28,9 @@
+ 		},
+ 		config: l.core.config.tls.Clone(),
+ 	}
++	// hyperconfig: ask callers for their certificate too, see verifyTLSKey.
++	// Nodes without this patch send it when asked.
++	lt.config.ClientAuth = tls.RequireAnyClientCert
+ 	return lt
+ }
+ 
+diff -ru a/src/multicast/multicast.go b/src/multicast/multicast.go
+--- a/src/multicast/multicast.go
++++ b/src/multicast/multicast.go
+@@ -455,6 +455,10 @@
+ 			if !bytes.Equal(hasher.Sum(hb[:0]), adv.Hash) {
+ 				continue
+ 			}
++			// hyperconfig: never call a node that may not be a peer
++			if !m.core.PeerAllowed(adv.PublicKey) {
++				continue
++			}
+ 			if !m.shouldCall(heard, adv.PublicKey, from.Zone) {
+ 				continue
+ 			}

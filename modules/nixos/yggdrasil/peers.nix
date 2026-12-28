@@ -201,7 +201,9 @@ in
       ];
       services.yggdrasil.settings.Peers = lib.mkForce (map withBackoff (builtins.filter keep clanPeers));
       services.yggdrasil.settings.Listen = lib.mkForce (
-        builtins.filter (l: !(lib.hasPrefix "tls://" l)) (defined "Listen")
+        lib.optionals (cfg.staticInterfaces != [ ]) (
+          builtins.filter (l: !(lib.hasPrefix "tls://" l)) (defined "Listen")
+        )
       );
     })
   ];

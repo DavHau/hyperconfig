@@ -1,4 +1,4 @@
-# Inbound peerings only from fleet machines (security-audit 2026-12-13).
+# Peerings only with fleet machines (security-audit 2026-12-13).
 #
 # yggdrasil listens on tcp://[::]:6443 on every machine, which is open to
 # the internet on edi and sgp. clan-core's yggdrasil service means to
@@ -11,11 +11,37 @@
 #
 # Here: `AllowedPublicKeys` = every machine's vars/per-machine/<m>/
 # yggdrasil/publicKey (hex, or the PEM SubjectPublicKeyInfo older vars
-# hold, decoded here). Only affects incoming non-multicast peerings:
-# outgoing dials and multicast (link-local) peerings are not checked by
-# yggdrasil. Undo: hyper.yggdrasil.restrictInboundPeers = false.
-# A new machine (or a regenerated key) can dial in only once the others
-# are redeployed with its key; multicast peerings work meanwhile.
+# hold, decoded here). Undo: hyper.yggdrasil.restrictPeers = false and
+# staticInterfaces = null (the certificate check below stays).
+# A new machine (or a regenerated key) can peer only once the others are
+# redeployed with its key.
+#
+# Upstream checks that list on incoming peerings of configured listeners
+# only: over multicast anybody on the same LAN or ZeroTier network became
+# a peer (one of those lets anybody join, ../vpn.nix), and with a low key
+# the root of our tree. ./yggdrasil-peer-keys.patch checks it on every
+# peering, either direction, and does not call other nodes' beacons.
+#
+# The handshake alone does not prove the key: a node sends its signed one
+# to every caller, nothing in it is fresh, so a stranger can repeat a fleet
+# machine's (a multicast password would not help, it is in the same
+# signature). Hence, in the same patch, on TLS links (all multicast ones)
+# both ends must show the TLS certificate of the key they claim. Plain tcp
+# cannot do that: `staticInterfaces` takes it from wireguard only, whose own
+# keys say which machine sends. Left open: not which program there, so a
+# local user of a wg-edi machine (or a wg-casa device, which nas
+# masquerades) could repeat a handshake over it and pose as another
+# machine. Closing that needs tls for the static peers, once every machine
+# has this patch.
+#
+# Mixed fleet: a machine without this patch sends its certificate when asked
+# and is in the list, so old and new peer both ways. But it still takes a
+# stranger as a peer, also under another fleet machine's key, and passes his
+# announcements on, so he can be the root
+# of EVERY machine's tree until the last one is patched (or shares no
+# network with strangers).
+#
+# Tested by the `yggdrasil-peer-keys` flake check (./test-peer-keys.nix).
 {
   config,
   lib,
@@ -83,15 +109,31 @@ let
 in
 {
   options.hyper.yggdrasil = {
-    restrictInboundPeers = lib.mkOption {
+    restrictPeers = lib.mkOption {
       type = lib.types.bool;
       default = clanDir != null;
-      description = "Accept incoming (non-multicast) yggdrasil peerings only from the fleet's keys (modules/nixos/yggdrasil/allowed-keys.nix).";
+      description = "Peer only with the fleet's yggdrasil keys (modules/nixos/yggdrasil/allowed-keys.nix).";
+    };
+    staticInterfaces = lib.mkOption {
+      type = lib.types.nullOr (lib.types.listOf lib.types.str);
+      default =
+        if clanDir == null then
+          null
+        else
+          lib.filter (
+            n: config.networking.wireguard.interfaces ? ${n} || config.systemd.network.netdevs ? "40-${n}"
+          ) [ "wg-edi" ];
+      defaultText = lib.literalMD "wg-edi where this machine is in it";
+      description = ''
+        The interfaces on which yggdrasil's plain tcp listener may be reached
+        (wireguard only, see this file's header); the firewall drops the rest.
+        Empty: no such listener. null: no restriction.
+      '';
     };
     extraAllowedPublicKeys = lib.mkOption {
       type = lib.types.listOf (lib.types.strMatching "[0-9a-f]{64}");
       default = [ ];
-      description = "Hex public keys of non-fleet nodes that may peer in.";
+      description = "Hex public keys of non-fleet nodes that may peer.";
     };
     fleetPublicKeys = lib.mkOption {
       type = lib.types.listOf lib.types.str;
@@ -101,7 +143,37 @@ in
     };
   };
 
-  config = lib.mkIf (cfg.restrictInboundPeers && fleetKeys != [ ]) {
-    services.yggdrasil.settings.AllowedPublicKeys = lib.unique (fleetKeys ++ cfg.extraAllowedPublicKeys);
-  };
+  config = lib.mkMerge [
+    (lib.mkIf (cfg.restrictPeers && fleetKeys != [ ]) {
+      services.yggdrasil.settings.AllowedPublicKeys = lib.unique (fleetKeys ++ cfg.extraAllowedPublicKeys);
+      assertions = [
+        {
+          assertion = config.services.yggdrasil.package.hyperPeerKeys or false;
+          message = "hyper.yggdrasil.restrictPeers needs the patched yggdrasil package (modules/nixos/yggdrasil)";
+        }
+      ];
+    })
+    (lib.mkIf (cfg.staticInterfaces != null) {
+      networking.nftables.tables.yggdrasil-static = lib.mkIf config.networking.nftables.enable {
+        family = "inet";
+        content = ''
+          chain input {
+            type filter hook input priority filter - 10; policy accept;
+            ${
+              lib.optionalString (cfg.staticInterfaces != [ ])
+                "iifname { ${lib.concatMapStringsSep ", " (i: "\"${i}\"") cfg.staticInterfaces} } return"
+            }
+            tcp dport 6443 counter drop
+          }
+        '';
+      };
+      # first in nixos-fw, before clan's accept (inserted in reverse)
+      networking.firewall.extraCommands = lib.mkIf (!config.networking.nftables.enable) ''
+        ip46tables -I nixos-fw 1 -p tcp --dport 6443 -j DROP
+        ${lib.concatMapStringsSep "\n" (
+          i: "ip46tables -I nixos-fw 1 -i ${i} -p tcp --dport 6443 -j nixos-fw-accept"
+        ) cfg.staticInterfaces}
+      '';
+    })
+  ];
 }

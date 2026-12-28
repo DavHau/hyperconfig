@@ -13,6 +13,10 @@
 # priority at random. Hence two disjoint entries: the overlays, and a
 # regex for "starts with none of these prefixes" built below.
 #
+# Of the zerotier networks only the two that are ours (zt-eu, home): a
+# desktop is also in networks of other people, one of them open to anybody
+# (../vpn.nix).
+#
 # Note: yggdrasil ignores point-to-point interfaces for multicast
 # (tailscale0, hyprspace, wg-*), so of the overlays only zerotier (zt*)
 # carries multicast peerings; the others are listed for completeness.
@@ -21,8 +25,22 @@
 # interface into the underlay entry).
 { lib }:
 let
+  # ZeroTier's name for a network's interface (LinuxEthernetTap.cpp): the
+  # id's upper 40 bits xor its lower 40, in base32.
+  ztName =
+    id:
+    let
+      half = start: lib.fromHexString (lib.substring start 10 id);
+      n = builtins.bitXor (half 0) (half 6);
+      digit = i: lib.substring (lib.mod (n / pow32 (7 - i)) 32) 1 "abcdefghijklmnopqrstuvwxyz234567";
+      pow32 = e: if e == 0 then 1 else 32 * pow32 (e - 1);
+    in
+    "zt" + lib.concatStrings (lib.genList digit 8);
+  ztInterfaces = map ztName [
+    (lib.trim (builtins.readFile ../../../vars/shared/zerotier-network-zt-eu/network-id/value))
+    "af415e486f4514ce" # home
+  ];
   overlays = [
-    "zt"
     "wg"
     "tailscale"
     "hyprspace"
@@ -68,8 +86,8 @@ let
     in
     "^" + node "";
 
-  overlayRegex = "^(${lib.concatStringsSep "|" overlays})";
-  otherRegex = notStartingWith (never ++ overlays);
+  overlayRegex = "^(${lib.concatStringsSep "|" (map (i: i + "$") ztInterfaces ++ overlays)})";
+  otherRegex = notStartingWith (never ++ [ "zt" ] ++ overlays);
 
   # Evaluated once: the regexes behave on real interface names (POSIX ERE
   # here; the constructs used are the same in RE2).
@@ -96,6 +114,7 @@ let
       "t"
     ];
     overlay = [
+      # zt-eu's name today; a new network id needs it changed here, too
       "ztxwywyczu"
       "zt44xbwxfb"
       "tailscale0"
@@ -104,6 +123,8 @@ let
       "wg-vault"
     ];
     none = [
+      (ztName "a0cbf4b62a5113d8") # public
+      "ztbto7uwxr"
       "ve-infra-space"
       "vb-asof"
       "vnet0"

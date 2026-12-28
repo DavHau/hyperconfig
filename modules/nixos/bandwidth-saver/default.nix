@@ -26,7 +26,8 @@
 #     zerotierone start or reboot) and rejoins them on `off`.
 #   - yggdrasil: restarts it (same key, same address) with a runtime
 #     config that keeps only the static peerings to
-#     `yggdrasil.keepMachines` (default edi, over wg-edi and zt-eu), no
+#     `yggdrasil.keepMachines` (default edi, over wg-edi only: edi takes
+#     no plain tcp from zt-eu, ../yggdrasil/allowed-keys.nix), no
 #     multicast beacons and no listener (so the fleet's static peerings
 #     to this machine stay closed). The overlay stays up: everything
 #     still reaches this machine and the fleet over edi. If no kept peer
