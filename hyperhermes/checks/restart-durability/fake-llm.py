@@ -47,6 +47,12 @@ def decide(body):
         return {"tool": ("delegate_task", {"tasks": [
             {"goal": "WORKER-1: run the long command, then the check, then report"},
             {"goal": "WORKER-2: run the long command, then the check, then report"}], "background": True})}
+    # DELEGATE-ERR-<n> (subtest j): WORKER-4 ends as an error through the shutdown, WORKER-5 through its own (both raised
+    # by shutdown-error.py inside the gateway; WORKER-5 never gets as far as a request). Two calls: a shared unit's
+    # notice would carry the texts of both.
+    for n, goal in (("4", "WORKER-4: run the long command, then the check, then report"), ("5", "WORKER-5: fail at once")):
+        if f"DELEGATE-ERR-{n}" in u and "delegate_task" in names and last.get("role") != "tool":
+            return {"tool": ("delegate_task", {"goal": goal, "background": True})}
     import re
     # CONTINUE-BY-HAND <subagent id> (subtest i): the parent continues a finished child with a new long command.
     # That child's messages before the new brief belong to its first run and are left out.

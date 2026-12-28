@@ -217,5 +217,8 @@
     # shows (chat_history_lookup for session_search). Order-free: touches
     # session_rules/tool_call_entries.py and tools/deferral.py.
     ./patches/hermes-bridge-oauth-wire-names.patch
+    # After resume-busy-credentials (resumable.py, spawn.py): a subagent whose
+    # run ends as an error because of the shutdown is resumed, too.
+    ./patches/hermes-subagent-shutdown-error.patch
   ];
 }

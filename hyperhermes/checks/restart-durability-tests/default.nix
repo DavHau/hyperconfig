@@ -73,6 +73,8 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/tools/test_auto_resume_times.py"
     # hermes-resume-busy-credentials.patch, and upstream's tests of the pool and of the refusals it changes
     "tests/tools/test_auto_resume_busy_credentials.py"
+    # hermes-subagent-shutdown-error.patch
+    "tests/tools/test_subagent_shutdown_error.py"
     "tests/tools/test_delegate_auto_resume_route.py"
     "tests/tools/test_dashboard_subagent_auto_resume.py"
     "tests/agent/test_credential_pool.py"

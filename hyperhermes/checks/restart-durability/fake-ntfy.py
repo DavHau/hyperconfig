@@ -5,12 +5,22 @@ GET  /<topic>/json?poll=false  -> streams JSON lines; messages POSTed to /inject
 POST /<topic>                  -> a reply from hermes; appended to $LIVE/ntfy-out.log
 POST /inject/<topic>           -> body = text of a user message to stream to subscribers.
 """
-import json, os, queue, sys, threading, time, uuid
+import json, os, queue, socket, sys, threading, time, uuid
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 LIVE = os.environ.get("LIVE", ".")
-subs = []  # list of queue.Queue
+subs = []  # list of (queue.Queue, connection)
 lock = threading.Lock()
+
+
+def alive(conn):
+    """False once the subscriber hung up: a stopped gateway must neither count nor swallow a message."""
+    try:
+        return conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) != b""
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
 
 
 class H(BaseHTTPRequestHandler):
@@ -26,7 +36,7 @@ class H(BaseHTTPRequestHandler):
         topic = parts[0]
         q = queue.Queue()
         with lock:
-            subs.append(q)
+            subs.append((q, self.connection))
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
         self.send_header("Transfer-Encoding", "chunked")
@@ -48,8 +58,7 @@ class H(BaseHTTPRequestHandler):
             pass
         finally:
             with lock:
-                if q in subs:
-                    subs.remove(q)
+                subs[:] = [s for s in subs if s[0] is not q]
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -57,8 +66,9 @@ class H(BaseHTTPRequestHandler):
         parts = self.path.strip("/").split("/")
         if parts[0] == "inject":
             with lock:
-                k = len(subs)
-                for q in subs:
+                live = [q for q, conn in subs if alive(conn)]
+                k = len(live)
+                for q in live:
                     q.put(body)
             out = json.dumps({"subscribers": k}).encode()
         else:

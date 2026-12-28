@@ -82,6 +82,7 @@ pkgs.testers.runNixOSTest {
           plugins.enabled = [
             "ntfy-platform"
             "ntfy"
+            "shutdown-error" # put in place by subtest (j)
           ];
           agent.restart_drain_timeout = 10;
         };
@@ -456,6 +457,48 @@ pkgs.testers.runNixOSTest {
             print(machine.succeed("tail -n 200 ${hermesHome}/logs/agent.log | cut -c1-400 || true"))
             print(machine.succeed(db + "\"select subagent_id, state, stop_cause, substr(record_json, 1, 1500) from resumable_subagents\" || true"))
             print(machine.succeed("grep WORKER-3 ${llmDir}/requests.log | cut -c1-900 || true"))
+            raise
+
+    with subtest("(j) a child that ends as an error through the shutdown is resumed; one that failed by itself is not"):
+        machine.succeed(f"rm -f ${llmDir}/release-fg {effects}/side-4")
+        machine.succeed(
+            "runuser -u ${user} -- mkdir -p ${hermesHome}/plugins/shutdown-error",
+            "ln -s ${./shutdown-error.py} ${hermesHome}/plugins/shutdown-error/__init__.py",
+            "ln -s ${pkgs.writeText "plugin.yaml" "name: shutdown-error\nversion: 1.0.0\ndescription: test\n"} "
+            "${hermesHome}/plugins/shutdown-error/plugin.yaml",
+            f"systemctl restart {unit}")
+        machine.wait_for_unit(unit)
+        subscribed()
+
+        def told(text):
+            # the parent's messages that carry *text*
+            return int(machine.succeed(
+                db + f"\"select count(*) from messages m join sessions s on s.id = m.session_id "
+                     f"where s.source != 'subagent' and m.role = 'user' and m.content like '%{text}%'\"").strip() or 0)
+
+        try:
+            inject("DELEGATE-ERR-4")
+            machine.wait_until_succeeds(f"grep -qx side-4 {effects}/side-4", timeout=180)
+            inject("DELEGATE-ERR-5")
+            # its own failure reaches the parent at once
+            retry(lambda _last: told("after shutdown (WORKER-5)") > 0, timeout=datetime.timedelta(seconds=180))
+            machine.succeed(f"systemctl restart {unit}")
+            machine.wait_for_unit(unit)
+            subscribed()
+            machine.succeed(f"grep -qx raised {effects}/raised-4")  # the run did end as an error
+            machine.succeed("touch ${llmDir}/release-fg")
+            retry(lambda _last: parent_results(4) > 0, timeout=datetime.timedelta(seconds=600))
+            machine.succeed("sleep 1")
+            # one result, no error report beside it, nothing done twice
+            assert parent_results(4) == 1, parent_results(4)
+            assert told("after shutdown (WORKER-4)") == 0, "the parent got an error report, too"
+            assert side_effects(4) == ["side-4"], side_effects(4)
+            # the same text, but its own failure: told once, run once
+            assert told("after shutdown (WORKER-5)") == 1, told("after shutdown (WORKER-5)")
+            assert machine.succeed(f"cat {effects}/runs-5").split() == ["run"]
+        except Exception:
+            print(machine.succeed("tail -n 200 ${hermesHome}/logs/agent.log | cut -c1-400 || true"))
+            print(machine.succeed(db + "\"select subagent_id, state, stop_cause, substr(record_json, 1, 1500) from resumable_subagents\" || true"))
             raise
   '';
 }

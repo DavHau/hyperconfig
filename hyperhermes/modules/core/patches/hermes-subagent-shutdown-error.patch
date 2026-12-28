@@ -1,0 +1,490 @@
+hermes v1.1.0: a subagent whose run ends as an error because the gateway
+shuts down is resumed, like one the shutdown interrupts.
+
+Symptom: only a run that returned "interrupted" was resumed after a restart.
+One that raised or failed instead, because an executor, a connection or a
+store went away under it, was reported to its parent as failed and stayed
+stopped until somebody continued it by hand.
+
+How the shutdown is told apart from a real error: by state, not by the error
+text. The shutdown marks every running child in memory, now before it takes
+anything away from them. The thread that runs the child reads that mark at
+the moment the run ends:
+- not marked: the child failed first. Its own failure, reported as before,
+  also when the report is still on its way while the shutdown begins.
+- marked: the shutdown was already stopping it. An exception or a failure
+  code that a vanishing process can cause (none, unknown, timeout, a lost
+  connection or store) counts as interrupted. Any other code is an answer to
+  the child's own request (credentials, billing, a limit, a refused prompt)
+  and stays its own failure.
+
+A real bug that raises in the seconds of a shutdown cannot be told apart. It
+is resumed, raises again without a shutdown, and is then reported: the
+attempt limit, the refunds and the give-up time are unchanged.
+
+One report per run: the stop that promises the resume tells the parent
+nothing. And at boot a child whose own end is already on the unit's row is
+reported from there and no longer resumed as well, when the exit could not
+write the child's own row.
+
+diff --git a/agent/subagents/background.py b/agent/subagents/background.py
+index b16bbf56..8f4a8253 100644
+--- a/agent/subagents/background.py
++++ b/agent/subagents/background.py
+@@ -342,7 +342,12 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str,
+             continuable = list(records)
+             diagnostics["resumable_subagent_ids"] = continuable
+             from agent.subagents.auto_resume import boot_notice
+-            notice, promised = boot_notice(records, recovered)
++            # hyperhermes: the exiting process saved this child's end here but not on its own row (a busy store). It
++            # finished or failed for a reason of its own and is reported below: never resumed on top of that.
++            ended = {r["task_index"] for r in recovered_results or ()
++                     if r.get("status") != "unknown" and not waiting_on_resume(r)}
++            notice, promised = boot_notice(
++                {sid: r for sid, r in records.items() if sid not in recovered or r.get("task_index") not in ended}, recovered)
+             promised_ids.update(promised)
+             error += notice or (
+                 " Its subagents can be continued on their own conversation and worktree: "
+diff --git a/agent/subagents/child_run.py b/agent/subagents/child_run.py
+index 7a30108a..92402716 100644
+--- a/agent/subagents/child_run.py
++++ b/agent/subagents/child_run.py
+@@ -995,10 +995,12 @@ class _ChildRun:
+     deferred_future: Any = None
+     turn_exit_reason: Optional[str] = None  # the child turn's own exit reason (who stopped it)
+     final_entry: Optional[dict[str, Any]] = None
++    ended_in_shutdown: bool = False  # hyperhermes: the shutdown was stopping this child when its run ended
+ 
+     def settle(self, entry: dict[str, Any]) -> dict[str, Any]:
+         """The run's result entry, with how this stopped child may resume; kept for the durable record."""
+-        from agent.subagents.resumable import stamp_entry
++        from agent.subagents.resumable import mark_shutdown_error, stamp_entry
++        mark_shutdown_error(self, entry)
+         with _quiet("Could not classify subagent outcome: %s"):
+             stamp_entry(self, entry)
+         self.final_entry = entry
+@@ -1082,6 +1084,9 @@ class _ChildRun:
+     ) -> dict[str, Any]:
+         """Shared tail of every failure path: emit ``subagent.complete`` (``status`` defaults to the entry's), note
+         the steer text that won the race with the failure, report the worktree."""
++        from agent.subagents.resumable import shown_as_interrupted
++        if shown_as_interrupted(self, entry):
++            status = "interrupted"
+         _safe_progress(
+             self.child_progress_cb, "subagent.complete", preview=redact_child_text(preview, force=False), status=status or entry["status"],
+             duration_seconds=entry["duration_seconds"],
+@@ -1171,6 +1176,8 @@ class _ChildRun:
+             from agent.subagents.resume_in_place import apply_to_child
+             resume, user_message = apply_to_child(child, {**_in_place, "history": _history})
+ 
++        verdict = threading.Event()  # hyperhermes: the wait gave up on the run; how it unwinds says nothing any more
++
+         def _run_with_thread_capture():
+             worker_thread_holder["t"] = threading.current_thread()
+             from agent.delegation_context import delegated_child_context
+@@ -1179,9 +1186,14 @@ class _ChildRun:
+             with child_profile_scope(child), delegated_child_context(
+                 str(getattr(child, "session_id", "") or ""), delegation_id=_kernel_owner_session_id(child),
+             ):
+-                return child.run_conversation(
+-                    user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
+-                )
++                try:
++                    return child.run_conversation(
++                        user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
++                    )
++                finally:
++                    if not verdict.is_set():
++                        from agent.subagents.resumable import note_run_end
++                        note_run_end(self)
+ 
+         future = executor.submit(contextvars.copy_context().run, _run_with_thread_capture)
+         # One wait covers both ways out: the worker finishing, or the heartbeat's stale verdict.
+@@ -1210,6 +1222,7 @@ class _ChildRun:
+                 # here on purpose: the success path's `_merge_late_steer` (or the failure
+                 # path below) is the linearization boundary, so a concurrent steer is never
+                 # lost either way.
++                verdict.set()
+                 _signal_child_stop(child)
+                 grace = _STALE_RESULT_GRACE_SECONDS
+                 grace_done = threading.Event()
+@@ -1232,6 +1245,8 @@ class _ChildRun:
+             # Shut down without waiting — a child stuck on blocking I/O would hang wait=True forever.
+             executor.shutdown(wait=False)
+ 
++        if not future.done():
++            verdict.set()
+         _late_pending_steer = self.close_steering()
+         _signal_child_stop(child)
+         is_timeout = isinstance(exc, (FuturesTimeoutError, TimeoutError))
+@@ -1351,9 +1366,10 @@ class _ChildRun:
+         _files_written_map: dict = {}
+         with _quiet(None):
+             _files_written_map = file_state.writes_since("", self.wall_start, [])  # all writes since wall_start
++        from agent.subagents.resumable import shown_as_interrupted
+         complete_kwargs: dict[str, Any] = {
+             "preview": summary[:160] if summary else entry.get("error", ""),
+-            "status": entry["status"],
++            "status": "interrupted" if shown_as_interrupted(self, entry) else entry["status"],
+             "duration_seconds": duration,
+             "summary": summary[:500] if summary else entry.get("error", ""),
+             "input_tokens": _num(getattr(child, "session_prompt_tokens", 0)),
+diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
+index f9b70655..3b16e1ad 100644
+--- a/agent/subagents/resumable.py
++++ b/agent/subagents/resumable.py
+@@ -48,6 +48,41 @@ _MODE_BY_REASON: dict[str, tuple[str, Optional[float]]] = {
+ }
+ 
+ 
++# hyperhermes: the failure codes (never the error text) a run can end with because its process is going away: none at all
++# (an exception), or one for a connection, executor or store that went under it. Any other code is an answer to this
++# child's own request (credentials, billing, a limit, a refused prompt, ...) and stays its own failure in a shutdown too.
++_SHUTDOWN_CAN_CAUSE = frozenset({"", "unknown", "timeout", "interpreter_shutdown", "loop_error", "host_error",
++                                 "gateway_connection", "empty_response", "invalid_response", "truncated",
++                                 "server_error"})
++
++
++def note_run_end(run: Any) -> None:
++    """hyperhermes: the run is over now; was this process's shutdown already stopping it (``note_gateway_shutdown``)?
++    Read at this moment, not when the result is classified: a child that failed first and is still being reported when
++    the shutdown begins failed for a reason of its own."""
++    run.ended_in_shutdown = getattr(run.child, "_delegate_stop_cause", None) == GATEWAY_SHUTDOWN
++
++
++def mark_shutdown_error(run: Any, entry: dict[str, Any]) -> bool:
++    """hyperhermes: whether *entry* is a failure the shutdown caused; it then carries ``stopped_by_shutdown``, which
++    makes it an interrupted run for ``classify``. A failure of its own that falls into the same seconds is resumed once
++    at most: it fails again without a shutdown, and that is reported."""
++    reason = str(entry.get("failure_reason") or "")
++    if (run.ended_in_shutdown and entry.get("status") in ("error", "failed", "timeout")
++            and (reason in _SHUTDOWN_CAN_CAUSE or reason.startswith("session_persistence_failed"))
++            and getattr(run.child, "_delegate_stop_requested", False) is not True):
++        entry["stopped_by_shutdown"] = True
++    return bool(entry.get("stopped_by_shutdown"))
++
++
++def shown_as_interrupted(run: Any, entry: dict[str, Any]) -> bool:
++    """hyperhermes: whether the live view shows this failure as an interruption: the shutdown caused it and a scheduler
++    looks after the child (a background unit's, with automatic resume on). Else its failure is shown as one."""
++    from agent.subagents.auto_resume import enabled
++    return (mark_shutdown_error(run, entry) and isinstance(getattr(run.child, "_delegation_unit_id", None), str)
++            and enabled())
++
++
+ def _settings() -> tuple[float, int]:
+     from agent.subagents.config import _load_config
+     cfg = _load_config()
+@@ -67,7 +102,7 @@ def classify(entry: dict[str, Any], stop_cause: Optional[str]) -> tuple[str, Opt
+         return "completed", None, None
+     if status == "interrupted":
+         return ("resumable", AUTO_ON_BOOT, None) if stop_cause == GATEWAY_SHUTDOWN else ("stopped", None, None)
+-    if status == "unknown":
++    if status == "unknown" or entry.get("stopped_by_shutdown"):
+         return "resumable", AUTO_ON_BOOT, None
+     reason = str(entry.get("failure_reason") or "")
+     resets_at = entry.get("failure_resets_at")
+@@ -792,18 +827,23 @@ def _stopped(record: dict[str, Any], entry: dict[str, Any], cause: Optional[str]
+                     "expires_at": time.time() + ttl * 3600, "stop_cause": cause}
+ 
+ 
+-def note_gateway_shutdown() -> int:
+-    """Gateway shutdown is about to stop this process's children: mark them first (in memory and on every profile's
+-    running records), so each reads as a restart (resumable) rather than a user stop however its run ends, a
+-    SIGKILL mid-unwind included. Returns how many records were marked."""
+-    from agent.subagents.auto_resume import note_served_at_shutdown
+-    note_served_at_shutdown()  # hyperhermes: before any child unwinds
++def mark_running_children() -> None:
++    """hyperhermes: the in-memory half of ``note_gateway_shutdown``: it waits for no store, so it can come first."""
+     from agent.subagents.registry import _active_subagents, _active_subagents_lock
+     with _active_subagents_lock:
+         live = [r.get("agent") for r in _active_subagents.values()]
+     for agent in live:
+         if agent is not None:
+             agent._delegate_stop_cause = GATEWAY_SHUTDOWN
++
++
++def note_gateway_shutdown() -> int:
++    """Gateway shutdown is about to stop this process's children: mark them first (in memory and on every profile's
++    running records), so each reads as a restart (resumable) rather than a user stop however its run ends, a
++    SIGKILL mid-unwind included. Returns how many records were marked."""
++    from agent.subagents.auto_resume import note_served_at_shutdown
++    note_served_at_shutdown()  # hyperhermes: before any child unwinds
++    mark_running_children()
+     marked = 0
+     for db in _profile_dbs():
+         marked += _write(db, lambda ledger: ledger.mark_subagents_gateway_shutdown(owner_pid=os.getpid())) or 0
+diff --git a/agent/subagents/spawn.py b/agent/subagents/spawn.py
+index 783aae27..ca88b563 100644
+--- a/agent/subagents/spawn.py
++++ b/agent/subagents/spawn.py
+@@ -503,6 +503,8 @@ def _run_single_child(
+         # Close steer acceptance before any completion callback (see _merge_late_steer).
+         _late_pending_steer = run.close_steering()
+         logging.exception(f"[subagent-{task_index}] failed")
++        from agent.subagents.resumable import note_run_end
++        note_run_end(run)  # hyperhermes: it failed here, after the child's turn
+         # Entry status "error" (contract), progress event status "failed" (UI vocabulary).
+         return run.settle(run.finish_failed(
+             _fabricated_entry(task_index, "error", str(exc), child, run.elapsed()), _late_pending_steer,
+diff --git a/gateway/run_shutdown.py b/gateway/run_shutdown.py
+index dbfa0c5c..343b627e 100644
+--- a/gateway/run_shutdown.py
++++ b/gateway/run_shutdown.py
+@@ -1561,6 +1561,13 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
+                 lambda: _interrupt_async(reason=f"gateway shutdown ({phase})", resumable=True),
+             )
+ 
++        def _mark_subagents() -> None:
++            from agent.subagents.resumable import mark_running_children
++            mark_running_children()
++
++        # hyperhermes: before anything is taken away from them, so a child that fails over it is known to be stopped
++        # by this shutdown.
++        _step("mark subagents", _mark_subagents)
+         _step("process_registry.kill_all", _kill_processes)
+         _marked_cron_jobs = _step("mark_running_jobs_interrupted", _mark_cron_interrupted) or []
+         _step("async interrupt_all", _interrupt_delegations)
+diff --git a/tests/tools/test_subagent_shutdown_error.py b/tests/tools/test_subagent_shutdown_error.py
+new file mode 100644
+index 00000000..85f41b1f
+--- /dev/null
++++ b/tests/tools/test_subagent_shutdown_error.py
+@@ -0,0 +1,237 @@
++"""hyperhermes: a child whose run ends as an ERROR because the gateway shuts down is resumed like an interrupted one; a
++child that failed for a reason of its own is reported once and never resumed.
++
++What tells them apart is the mark the shutdown puts on every running child, read at the moment the child's run ends;
++the error text is the same in both cases here. Only the model is scripted (as in test_subagent_restart_durability.py)."""
++import json
++import sqlite3
++import threading
++from unittest.mock import patch
++
++import pytest
++
++from tests.tools.test_delegate_auto_resume import _enable, _repo, _scheduler, _settled
++from tests.tools.test_delegate_continue import _parent
++from tests.tools.test_delegate_resumable import _db_rows
++from tests.tools.test_subagent_restart_durability import _foreign_owner, _StoppedByRestarts
++
++TEXT = "cannot schedule new futures after shutdown"
++
++
++class _Fails(_StoppedByRestarts):
++    """Runs before number ``finish`` end the way *how* says once they are released."""
++
++    def __init__(self, how, finish=2, **kw):
++        super().__init__(finish=finish, **kw)
++        self.how = how
++
++    def __call__(self, **kw):
++        child = super().__call__(**kw)
++        inner = child.run_conversation.side_effect
++
++        def run_conversation(*args, **rest):
++            result = inner(*args, **rest)
++            if not result.get("interrupted"):
++                return result
++            if isinstance(self.how, Exception):
++                raise self.how
++            return {"final_response": TEXT, "completed": False, "failed": True, "error": TEXT, **self.how}
++        child.run_conversation.side_effect = run_conversation
++        return child
++
++
++def _start(tmp_path, model, goals=("long refactor",)):
++    from agent.subagents.spawn import delegate_task
++    from tools.terminal_tool import record_session_cwd
++    _enable()
++    parent = _parent()
++    parent._current_task_id = "parent-task"
++    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
++    out = json.loads(delegate_task(tasks=[{"goal": g} for g in goals], background=True, parent_agent=parent))
++    assert model.running.wait(20)
++    return parent, out["subagent_ids"], out["delegation_id"]
++
++
++def _reports():
++    """Every completion the ledger owes the parent, of all units (a silent one is stored as ``delivered``)."""
++    from persistence_assembly import profile_scope, store_location
++    conn = sqlite3.connect(store_location(profile_scope()))  # health: allow HX015 -- test reads a temp-home store
++    try:
++        return [json.loads(event) for (event,) in conn.execute(
++            "SELECT event_json FROM async_delegations WHERE state != 'running' AND delivery_state = 'pending'")]
++    finally:
++        conn.close()
++
++
++def _shutdown():
++    from agent.subagents.background import interrupt_all
++    interrupt_all(reason="gateway shutdown (test)", resumable=True)
++
++
++@pytest.mark.parametrize("how", [
++    RuntimeError(TEXT), TimeoutError("Timed out waiting for a store"), {}, {"failure_reason": "unknown"},
++    {"failure_reason": "interpreter_shutdown"}, {"failure_reason": "session_persistence_failed:closed"},
++    {"failure_reason": "truncated"}, {"failure_reason": "server_error"}],
++    ids=["raises", "raises-timeout", "failed", "unknown", "interpreter", "store-closed", "stream-cut", "no-response"])
++def test_an_error_through_the_shutdown_is_resumed_and_reported_once(tmp_path, how):
++    from agent.subagents.auto_resume import tick
++    model, dispatched = _Fails(how), []
++    with patch("run_agent.AIAgent", side_effect=model):
++        parent, (sid,), unit = _start(tmp_path, model)
++        _shutdown()
++        model.release.set()
++        entry = _settled(unit)["results"][0]
++        state, _pinned, record = _db_rows(parent)[sid]
++        assert (state, record["auto_promised"], record["resume_mode"]) == ("resumable", True, "AUTO_ON_BOOT"), entry
++        assert _reports() == []  # no error report: the child goes on
++        _foreign_owner(parent)
++        assert tick(_scheduler(parent, dispatched), capacity=3) == [sid]
++        _settled(dispatched[-1])
++    (event,) = _reports()  # the result, and no error report beside it
++    assert event["results"][0]["status"] == "completed"
++    assert {t["session_id"] for t in model.turns} == {model.turns[0]["session_id"]}
++
++
++def test_a_failure_before_the_shutdown_is_its_own_even_when_it_is_reported_during_it(tmp_path):
++    """Same exception, same text: only the moment differs. The shutdown begins between the failure and its report."""
++    from agent.subagents import child_run
++    from agent.subagents.auto_resume import tick
++    model, real = _Fails(RuntimeError(TEXT)), child_run._ChildRun.finish_failed
++
++    def finish_failed(self, *args, **kw):
++        _shutdown()
++        return real(self, *args, **kw)
++    with patch("run_agent.AIAgent", side_effect=model), patch.object(child_run._ChildRun, "finish_failed", finish_failed):
++        parent, (sid,), unit = _start(tmp_path, model)
++        model.release.set()
++        entry = _settled(unit)["results"][0]
++        assert entry["status"] == "error" and TEXT in entry["error"] and "auto_resume" not in entry
++        _foreign_owner(parent)
++        assert tick(_scheduler(parent, []), capacity=3) == []
++    (event,) = _reports()
++    assert TEXT in event["results"][0]["error"]
++    assert len(model.turns) == 1
++
++
++@pytest.mark.parametrize("unit, enabled, shown", [("deleg_1", True, True), (None, True, False), ("deleg_1", False, False)])
++def test_a_failure_is_shown_as_an_interruption_only_when_a_scheduler_looks_after_the_child(unit, enabled, shown):
++    from types import SimpleNamespace
++    from agent.subagents.resumable import shown_as_interrupted
++    _enable(**({} if enabled else {"auto_resume": False}))
++    run = SimpleNamespace(child=SimpleNamespace(_delegation_unit_id=unit), ended_in_shutdown=True)
++    assert shown_as_interrupted(run, {"status": "error"}) is shown
++
++
++@pytest.mark.parametrize("reason", ["billing", "auth_permanent", "content_policy_blocked", "context_overflow", "model_not_found"])
++def test_a_providers_verdict_during_the_shutdown_stays_the_childs_own_failure(tmp_path, reason):
++    from agent.subagents.auto_resume import tick
++    model = _Fails({"failure_reason": reason})
++    with patch("run_agent.AIAgent", side_effect=model):
++        parent, _sids, unit = _start(tmp_path, model)
++        _shutdown()
++        model.release.set()
++        _settled(unit)
++        _foreign_owner(parent)
++        assert tick(_scheduler(parent, []), capacity=3) == []
++    (event,) = _reports()
++    assert event["results"][0]["failure_reason"] == reason and len(model.turns) == 1
++
++
++def test_a_real_error_that_met_a_shutdown_is_resumed_once_then_reported(tmp_path):
++    """The child's own bug raised in the seconds of a shutdown: it raises again without one, and that is the end."""
++    from agent.subagents.auto_resume import tick
++    model, dispatched = _Fails(KeyError("own bug"), finish=9), []
++    with patch("run_agent.AIAgent", side_effect=model):
++        parent, (sid,), _unit = _start(tmp_path, model)
++        _shutdown()
++        model.release.set()
++        _settled(_unit)
++        _foreign_owner(parent)
++        model.running.clear()
++        assert tick(_scheduler(parent, dispatched), capacity=3) == [sid]
++        assert model.running.wait(20)
++        model.release.set()
++        _settled(dispatched[-1])
++        _foreign_owner(parent)
++        for _ in range(3):
++            assert tick(_scheduler(parent, dispatched), capacity=3) == []
++    (event,) = _reports()
++    assert "own bug" in event["results"][0]["error"] and len(model.turns) == 2
++
++
++def test_errors_through_shutdowns_without_progress_use_up_the_attempts(tmp_path):
++    from agent.subagents.auto_resume import MAX_AUTO_ATTEMPTS, tick
++    model, units = _Fails(RuntimeError(TEXT), finish=99, calls=0), []
++    with patch("run_agent.AIAgent", side_effect=model):
++        parent, (sid,), unit = _start(tmp_path, model)
++        units.append(unit)
++        for _ in range(MAX_AUTO_ATTEMPTS + 2):
++            _shutdown()
++            model.release.set()
++            _settled(units[-1])
++            _foreign_owner(parent)
++            model.running.clear()
++            if tick(_scheduler(parent, units), capacity=3) != [sid]:
++                break
++            assert model.running.wait(20)
++    assert len(model.turns) == 1 + MAX_AUTO_ATTEMPTS
++    assert len(_reports()) == 1  # that it gave up
++
++
++def test_a_stop_by_a_person_wins_over_an_error_through_the_shutdown(tmp_path):
++    from agent.subagents.auto_resume import tick
++    from agent.subagents.spawn import delegate_task
++    model = _Fails(RuntimeError(TEXT))
++    with patch("run_agent.AIAgent", side_effect=model):
++        parent, (sid,), unit = _start(tmp_path, model)
++        json.loads(delegate_task(action="stop", subagent_id=sid, parent_agent=parent))
++        _shutdown()
++        model.release.set()
++        _settled(unit)
++        _foreign_owner(parent)
++        assert tick(_scheduler(parent, []), capacity=3) == []
++    assert _db_rows(parent)[sid][0] == "stopped" and len(model.turns) == 1
++
++
++def test_an_own_failure_saved_only_on_the_unit_is_reported_at_boot_not_resumed(tmp_path):
++    """The store was busy at the exit: the unit has the child's error, the child's own row still reads as running."""
++    from agent.subagents.auto_resume import tick
++    from agent.subagents.background import record_unit_child, recover_abandoned_delegations
++    from persistence_assembly import profile_scope, store_location
++    model = _Fails(RuntimeError(TEXT))
++    with patch("run_agent.AIAgent", side_effect=model):
++        parent, (sid,), unit = _start(tmp_path, model)
++        record_unit_child(unit, {"task_index": 0, "status": "error", "summary": None, "error": "KeyError: own bug"})
++        _foreign_owner(parent)
++        conn = sqlite3.connect(store_location(profile_scope()))  # health: allow HX015 -- test edits a temp-home store
++        try:
++            conn.execute("UPDATE resumable_subagents SET stop_cause='gateway_shutdown'")
++            conn.execute("UPDATE async_delegations SET owner_pid=1, owner_started_at=1")
++            conn.commit()
++        finally:
++            conn.close()
++        assert recover_abandoned_delegations() == 1
++        assert not _db_rows(parent)[sid][2].get("auto_promised")
++        assert tick(_scheduler(parent, []), capacity=3) == []
++        (event,) = _reports()  # replayed to the parent
++        assert "own bug" in event["results"][0]["error"]
++        model.release.set()
++
++
++def test_the_shutdown_marks_the_children_before_it_kills_their_tools(tmp_path):
++    from gateway.run_shutdown import GatewayShutdownMixin
++    from terminal_backends.process_registry import process_registry
++    model, seen = _Fails(RuntimeError(TEXT)), []
++    from agent.subagents.registry import _active_subagents
++    ready = threading.Event()
++
++    def kill_all(**kw):
++        seen.extend(getattr(r["agent"], "_delegate_stop_cause", None) for r in _active_subagents.values())
++        ready.set()
++        return 0
++    with patch("run_agent.AIAgent", side_effect=model), patch.object(process_registry, "kill_all", kill_all):
++        _parent_agent, _sids, unit = _start(tmp_path, model)
++        GatewayShutdownMixin._stop_kill_tool_subprocesses("test")
++        model.release.set()
++        _settled(unit)
++    assert ready.is_set() and seen == ["gateway_shutdown"]
