@@ -10,6 +10,8 @@
   # Its deploys build here, on som, and upload the closures to the
   # targets (som offloads nothing: no nix.buildMachines).
   hyper.infraSpace.buildOnHost = true;
+  # set by ./memory-priorities.nix
+  hyper.infraSpace.memoryLimitGiB = 34;
   # the emulated phone of the companion-app tests needs hardware
   # virtualisation
   hyper.infraSpace.kvm = true;

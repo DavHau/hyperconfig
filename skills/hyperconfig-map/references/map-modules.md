@@ -328,7 +328,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/members.nix — The machines that run an infra-space container (./default.nix), and the port on the machine's yggdrasil address that re… <- m/infra-space/default.nix, m/infra-space/public-members.nix
 - modules/nixos/infra-space/nix-slots-test.nix — ./nix-slots.nix with a stub nix and 3 places, no VM: <- flake.nix
 - modules/nixos/infra-space/nix-slots.nix — The `nix` on infra-space's PATH: <- m/infra-space/guest.nix, m/infra-space/nix-slots-test.nix
-- modules/nixos/infra-space/nix-slots.sh — `nix` and `nix-slot` of infra-space (../nix-slots.nix sets $cmd to the name): <- m/infra-space/nix-slots.nix
+- modules/nixos/infra-space/nix-slots.sh — `nix` and `nix-slot` of infra-space (../nix-slots.nix sets $cmd to the name): <- m/infra-space/default.nix, m/infra-space/nix-slots.nix
 - modules/nixos/infra-space/nixpkgs-bump.nix — The nightly nixpkgs-unstable bump, run by the infra-space agent itself (./nixpkgs-bump/SKILL.md says what it does: <- m/infra-space/agent-job.nix, m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/inputs-bump.nix, m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/patch-watch.nix — patch-watch: a half-hourly check, without an LLM, whether any host we operate runs a kernel with a known exploit or lag… <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/infra-space/security-jobs.nix, m/infra-space/test.nix
 - modules/nixos/infra-space/public-members.nix — Every member of ./members.nix with its mesh address and its container's pinned host key, from the members' public clan… <- m/infra-space/default.nix, m/spaces/public.nix

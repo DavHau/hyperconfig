@@ -203,6 +203,11 @@ in
       description = "Bind this host's /dev/kvm into the guest, for emulators in its tests (../spaces/host.nix, kvm).";
     };
 
+    memoryLimitGiB = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 0;
+      description = "The memory limit this host sets on the container, in GiB; its agents' heavy nix runs wait for room below it (./nix-slots.sh). 0: none. Setting the limit itself is the host's (som: machines/som/memory-priorities.nix).";
+    };
     buildOnHost = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -527,6 +532,7 @@ in
           member
           fleetCertAuthority
           buildOnHost
+          memoryLimitGiB
           ;
         members = lib.mapAttrs (_: m: { inherit (m) address sshPort hostKey; }) cfg.members;
       };

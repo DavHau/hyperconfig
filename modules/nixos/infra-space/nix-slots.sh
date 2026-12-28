@@ -32,6 +32,17 @@
 # are busy: at most the @maxDeploys@ + 1 of the deploys beside the agents' one, or
 # beside the agents' @slots@ - 1 until those that were there first end.
 #
+# Memory: places count runs, but one `nix build` of five systems took 17 GB
+# on 2026-12-28 and the container hit its limit. So an agent's heavy run
+# also waits until what the container can't give back (anonymous, shared and
+# kernel memory) plus @runGiB@ GiB for itself, and as much again for each run
+# that started under 2 min ago and has not grown yet, fits its limit of
+# @limitGiB@ GiB (0: no limit known, no check). Deploys never look at it. Not
+# for ever: after @tightMax@ s a run starts all the same once no other agent's
+# heavy run goes (emulators and VMs may keep the memory; a nix-slot that runs
+# no nix right now holds nobody up). It is an estimate: a run
+# that grows beyond it can still end in the OOM killer, which says so.
+#
 # What this does not hold against (all agents are the same user): a script
 # that sets NIX_SLOT_HELD, calls the real nix by its store path or claims
 # to be a deploy gets past the limit; one that means harm can delete
@@ -45,6 +56,7 @@
 # every 10 min), and one when it goes on.
 real=@nix@/bin/nix
 dir=@slotDir@
+limit_gib=@limitGiB@
 
 # started PID: sets $since to its start time and $state (T: stopped); 1: no
 # such process (any more)
@@ -91,17 +103,54 @@ running() {
   done
   echo "$n"
 }
+# room: memory for one more heavy run (header). Else 1, and $tight says why.
+room() {
+  local key value used=0 need=1 t now born
+  tight=
+  [ "$limit_gib" -gt 0 ] || return 0
+  while read -r key value; do
+    case $key in anon | shmem | kernel) used=$((used + value)) ;; esac
+  done 2>/dev/null <@memStat@
+  [ "$used" -gt 0 ] || return 0
+  printf -v now '%(%s)T' -1
+  for t in "$dir"/{agents,deploys}/r.* "$dir"/{agents,deploys}/p.*/r.*; do
+    # a nix-slot is no run itself: those inside it count
+    if [ "$t" = "$ticket" ] || [ -d "$(place_line "$t")" ] || ! owned "$t"; then continue; fi
+    # renamed when it started
+    born=$(stat -c %Z "$t" 2>/dev/null) || continue
+    [ $((now - born)) -ge 120 ] || need=$((need + 1))
+  done
+  [ $((used / 1048576 + need * @runGiB@ * 1024)) -gt $((limit_gib * 1024)) ] || return 0
+  tight="$((used / 1073741824)) of $limit_gib GiB memory in use, a run needs @runGiB@ free ($((need - 1)) others just started)"
+  return 1
+}
+# others_run: another agent's heavy nix goes, in a nix-slot or not
+others_run() {
+  local t
+  for t in "$dir"/agents/r.* "$dir"/agents/p.*/r.*; do
+    if [ "$t" != "$ticket" ] && [ ! -d "$(place_line "$t")" ] && owned "$t"; then return 0; fi
+  done
+  return 1
+}
+# roomy LINE: room, or waited for it long enough
+roomy() {
+  case $1 in deploys*) return 0 ;; esac
+  if room; then return 0; fi
+  [ -n "$tight_since" ] || tight_since=$SECONDS
+  [ $((SECONDS - tight_since)) -ge @tightMax@ ] && ! others_run
+}
 fits() { # LINE
   local d
   case $1 in
-    */p.*) [ "$(running "$1")" = 0 ] ;;
+    */p.*) [ "$(running "$1")" = 0 ] && roomy "$1" ;;
     deploys) [ "$(running deploys)" -lt $((@maxDeploys@ + single)) ] ;;
     *)
       d=$(running deploys)
       [ "$d" -ge 1 ] || d=1
       d=$((@slots@ - d))
       [ "$d" -ge 1 ] || d=1
-      [ "$(running agents)" -lt "$d" ]
+      # a nix-slot takes its place now, its runs look for memory themselves
+      [ "$(running agents)" -lt "$d" ] && { [ "$cmd" = nix-slot ] || roomy agents; }
       ;;
   esac
 }
@@ -165,7 +214,7 @@ take() {
       *)
         if [ $((SECONDS - start)) -ge "$next" ]; then
           next=$((SECONDS - start + 600))
-          tell "still waiting for an eval slot $(date +%T), $(((SECONDS - start) / 60)) min by now; held by: $(holders "$line")"
+          tell "still waiting for an eval slot $(date +%T), $(((SECONDS - start) / 60)) min by now; ${tight:+$tight; }held by: $(holders "$line")"
         fi
         ;;
     esac
@@ -223,6 +272,9 @@ heavy_run() {
 
 ticket=
 state=
+# why there is no room, and since when we are next without it
+tight=
+tight_since=
 single=0
 
 if [ "$cmd" = nix-slot ]; then

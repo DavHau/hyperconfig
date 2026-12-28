@@ -18,6 +18,14 @@
   # seconds a nix-slot keeps its place at most
   maxAgent ? 2 * 3600,
   maxDeploy ? 8 * 3600,
+  # The container's memory limit in GiB (0: none known; the guest can't read
+  # it, its own cgroup shows "max") and what one more run is expected to
+  # take: evals of som take 6-12 GiB. A bigger one has the swap as its margin.
+  limitGiB ? 0,
+  runGiB ? 12,
+  # seconds a run waits for memory at most
+  tightMax ? 600,
+  memStat ? "/sys/fs/cgroup/memory.stat",
   # oom_score_adj of a running heavy nix
   oomAdj ? 700,
 }:
@@ -44,6 +52,10 @@ let
               "@maxAgent@"
               "@maxDeploy@"
               "@oomAdj@"
+              "@limitGiB@"
+              "@runGiB@"
+              "@tightMax@"
+              "@memStat@"
             ]
             (
               [
@@ -56,6 +68,10 @@ let
                 maxAgent
                 maxDeploy
                 oomAdj
+                limitGiB
+                runGiB
+                tightMax
+                memStat
               ]
             )
             (builtins.readFile ./nix-slots.sh);

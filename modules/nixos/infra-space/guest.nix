@@ -98,6 +98,7 @@ let
     inherit pkgs;
     nix = config.nix.package;
     slots = nixSlots;
+    limitGiB = cfg.memoryLimitGiB;
   };
   pushUnit = "infra-space-secrets-push.service";
   runbook = ''the infra-space skill (modules/nixos/infra-space/hermes-skill/SKILL.md), section "Secrets store conflict"'';
@@ -416,6 +417,11 @@ in
       };
       defaultText = lib.literalExpression "inputs.clan-core.packages.\${system}.clan-cli.override { nix = config.infraSpace.slotNix; includedRuntimeDeps = [ \"age\" \"git\" \"nix\" \"age-plugin-tpm\" ]; }";
       description = "The real clan-cli the `clan` wrapper runs (a stub in ./test.nix).";
+    };
+    memoryLimitGiB = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 0;
+      description = "This container's memory limit on its host, in GiB (the host's hyper.infraSpace.memoryLimitGiB); 0: none.";
     };
     slotNix = lib.mkOption {
       type = lib.types.package;

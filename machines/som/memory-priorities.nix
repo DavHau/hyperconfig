@@ -80,7 +80,12 @@
   `cat /proc/$(systemctl show <u> -p MainPID --value)/oom_score_adj`,
   `oomctl` (monitored cgroups).
 */
-{ lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   # Unit -> extra `systemctl set-property` properties.
   essential = {
@@ -133,7 +138,8 @@ let
   capped = {
     "container@infra-space.service" = [
       "MemoryHigh=infinity"
-      "MemoryMax=34G"
+      # its nix wrapper keeps the agents' runs below it
+      "MemoryMax=${toString config.hyper.infraSpace.memoryLimitGiB}G"
       "MemorySwapMax=8G"
     ];
     "nix-daemon.service" = [

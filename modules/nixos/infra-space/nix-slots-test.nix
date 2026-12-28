@@ -15,6 +15,8 @@
 # name. nix-slot: a sequence waits once and keeps one place, its runs one
 # at a time; past its limit others get their turn and it waits in line
 # again; killed, it frees the place; inside a deploy's, no nix call waits.
+# Memory: an agent's run waits for room below the container's limit, says
+# so, and starts after a while all the same; a deploy's never waits for it.
 #
 # Nothing here depends on how fast the builder is: a `long` run lasts until
 # `go NAME`, so what must not wait for it is given 60 s, and what must wait
@@ -54,6 +56,15 @@ let
     slotDir = "/build/slots";
     maxAgent = 600;
     oomAdj = 1000;
+  };
+  # the same line with a memory limit: 34 GiB, 12 for a run
+  memSlots = tightMax: import ./nix-slots.nix {
+    inherit pkgs;
+    nix = stub;
+    slotDir = "/build/slots";
+    limitGiB = 34;
+    inherit tightMax;
+    memStat = "/build/memory.stat";
   };
 in
 pkgs.runCommand "nix-slots-test"
@@ -370,5 +381,61 @@ pkgs.runCommand "nix-slots-test"
     kill -CONT $w; wait $w || { echo "FAILED: the woken waiter did not run"; exit 1; }
     wait
     echo "ok: a stopped waiter holds nobody up"
+
+    # memory: with 25 of 34 GiB in use an agent's run waits, says why, and
+    # starts when there is room; a deploy's starts at once
+    # (without any patience first: only memory can end these waits)
+    base_path=$PATH
+    export PATH=${memSlots 100000}/bin:$base_path
+    hash -r
+    gib() { printf 'anon %s\nfile 99999999999\nkernel %s\nshmem 0\n' $(($1 * 1073741824)) 1048576 > /build/mem.new; mv /build/mem.new /build/memory.stat; }
+    : > $CALLS; : > $LOG
+    gib 25
+    NIX_SLOT_TELL=1 nix eval tight1 2>/build/tight.err & w=$!
+    until_ 'grep -q "^still waiting .*25 of 34 GiB memory in use" /build/tight.err' || { echo "FAILED: a run starts without memory for it, or does not say why it waits"; cat /build/tight.err; exit 1; }
+    timeout 60 nix-slot --deploy -- nix eval tight-deploy || { echo "FAILED: a deploy waits for memory"; exit 1; }
+    if timeout 2 nix-slot -- nix eval tight-seq 2>/dev/null || grep -qx "eval tight-seq" $CALLS; then echo "FAILED: a run in a sequence starts without memory"; exit 1; fi
+    gib 3
+    started "eval tight1" || { echo "FAILED: a run waits although there is room"; exit 1; }
+    wait $w
+    # two that would fit one by one don't start together: the first has not
+    # grown yet
+    gib 11
+    nix build long-y1 & started "build long-y1"
+    if timeout 2 nix eval y2 2>/dev/null; then echo "FAILED: a fresh run's memory is not reserved"; exit 1; fi
+    go long-y1
+    wait
+    # no numbers, no check
+    rm /build/memory.stat
+    timeout 60 nix eval nostat || { echo "FAILED: waits without numbers"; exit 1; }
+
+    # not for ever: alone, a run starts after its patience (3 s)
+    export PATH=${memSlots 3}/bin:$base_path
+    hash -r
+    gib 30
+    timeout 60 nix eval patient 2>/dev/null || { echo "FAILED: a run waits for memory for ever"; exit 1; }
+    timeout 60 nix-slot -- nix eval patient-seq 2>/dev/null || { echo "FAILED: a sequence waits for memory for ever"; exit 1; }
+    # but not beside another agent's run
+    gib 3; nix build long-z1 & started "build long-z1"
+    gib 30
+    nix eval beside 2>/dev/null & w=$!
+    sleep 6
+    ! grep -qx "eval beside" $CALLS || { echo "FAILED: a run started beside another without memory"; exit 1; }
+    go long-z1
+    started "eval beside" || { echo "FAILED: a run waits for memory for ever"; exit 1; }
+    wait
+    # a sequence that runs no nix right now holds nobody up
+    nix-slot -- sh -c 'echo idle >> $CALLS; until_ "[ -e /build/go/idle ]"' & w=$!
+    started idle
+    timeout 40 nix eval past-idle 2>/dev/null || { echo "FAILED: an idle sequence blocks the line"; exit 1; }
+    go idle
+    wait $w
+    # two sequences out of patience go one after the other
+    : > $LOG
+    nix-slot -- nix build hold-v1 2>/dev/null & nix-slot -- nix build hold-v2 2>/dev/null &
+    started "build hold-v1" && started "build hold-v2" || { echo "FAILED: a sequence never starts"; exit 1; }
+    wait
+    [ "$(sort -n $LOG | tail -1)" = 1 ] || { echo "FAILED: two sequences start together without memory"; exit 1; }
+    echo "ok: agents' runs wait for memory, deploys don't, nobody for ever"
     touch $out
   ''
