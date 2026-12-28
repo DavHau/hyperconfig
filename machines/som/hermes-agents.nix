@@ -221,6 +221,7 @@ in
         settings.plugins.enabled = [ "conduit_push" ];
         sshKeys = [
           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICwDM+8310VQgkMpUu1Oz+ihDBBfCZ/akKMmUIPLgevR adambartnik@Adams-MacBook-Pro-2"
+          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPNDA04oPyLd5jYK5FYYYYDYwC9vlvToqgcEIusyI/Fb MacBook-Air"
         ];
       };
 
