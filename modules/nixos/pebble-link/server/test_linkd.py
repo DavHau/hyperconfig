@@ -707,7 +707,8 @@ class AdbReportTest(unittest.TestCase):
             ("never", [(yes, "device", "")] * adb_recover.LOGINS, adb_recover.LOGINS, "no lasting login"),
             ("another phone", [(yes, "device", dump.replace("a", "b"))], 1, "is not the phone"),
             ("another phone without the app", [(yes, "device", f"{adb_recover.WHOLE}\nNo services match: x")], 1, "is not the phone"),
-            ("key refused", [(no, "error: device not found", "")], 1, "does not accept"),
+            ("connection broke", [(no, "error: device not found", ""), (yes, "device", dump)], 2, "did not open"),
+            ("key refused", [("", "error: device not found", "")], 1, "does not know this server's adb key"),
         ):
             with self.subTest(name):
                 done, asked = [], []
@@ -719,8 +720,12 @@ class AdbReportTest(unittest.TestCase):
                     if args[0] == "disconnect":
                         return ""
                     asked.append(args[2])
+                    if "adb_allowed_connection_time" in args[-1]:
+                        asked.append("expiry")
+                        return "0\n"
                     return {"get-state": done[-1][1], "shell": done[-1][2]}.get(args[2], "")
 
+                adb.key_refused = lambda: name == "key refused"
                 phone = unittest.mock.Mock(tls=True, serial="x")
                 with (
                     unittest.mock.patch.object(adb_recover, "reachable", return_value=True),
@@ -731,7 +736,62 @@ class AdbReportTest(unittest.TestCase):
                     adb_recover.recover(adb, ["127.0.0.1"], 40000, nonce)
                 self.assertEqual(len(done), tries)
                 # Nothing is changed on a phone that has not shown the nonce.
-                self.assertEqual("tcpip" in asked, error == "did not open")
+                self.assertEqual([x for x in asked if x in ("expiry", "tcpip")], ["expiry", "tcpip"] if error == "did not open" else [])
+
+    def test_tells_a_refused_key_from_a_broken_connection(self):
+        start = "12-29 00:01:04.803 1 2 E adb     : tls_connection.cpp:299 [client]: "
+        for line, refused in (
+            ("Post-handshake SSL_peek failed [SSLV3_ALERT_CERTIFICATE_UNKNOWN]", True),
+            ("Handshake failed in SSL_accept/SSL_connect [TLSV1_CERTIFICATE_REQUIRED]", True),
+            ("Handshake failed in SSL_accept/SSL_connect [invalid library (0)]", False),
+            ("SSL_read failed [bytes_read=0, io_error=SSL_ERROR_SYSCALL: 'Success']", False),
+        ):
+            with self.subTest(line):
+                self.assertEqual(adb_recover.REFUSED.search(start + line) is not None, refused)
+
+    def test_finds_the_one_phone_to_pair(self):
+        def offer(where, service="_adb-tls-pairing._tcp", name="adb-A-b"):
+            return f"{name}\t{service}\t{where}"
+
+        phone = offer("10.194.0.201:37000")
+        others = [offer("10.194.0.201:40000", "_adb-tls-connect._tcp"), offer("8.8.8.8:37000"), offer("10.194.0.9:x"), offer("evil.example:37000"), "junk"]
+        for lines, found in (
+            ([phone, *others], "10.194.0.201:37000"),
+            ([phone, offer("10.194.0.201:37000", name="again")], "10.194.0.201:37000"),
+            ([phone, offer("10.194.0.66:37000")], None),
+            (others, None),
+        ):
+            with self.subTest(lines), unittest.mock.patch.object(adb_recover, "until", lambda _, probe: probe()), unittest.mock.patch("time.sleep"):
+                def adb(*args):
+                    self.assertEqual(args, ("mdns", "services"))
+                    return "\n".join(lines)
+
+                if found:
+                    self.assertEqual(adb_recover.find(adb, self.nets), found)
+                else:
+                    self.assertRaises(adb_recover.Refused, adb_recover.find, adb, self.nets)
+
+    def test_a_signal_during_the_start_leaves_nothing(self):
+        server = unittest.mock.Mock()
+        with (
+            tempfile.NamedTemporaryFile() as key,
+            unittest.mock.patch.object(adb_recover.subprocess, "Popen", return_value=server),
+            unittest.mock.patch.object(adb_recover, "until", side_effect=SystemExit(1)),
+        ):
+            adb = adb_recover.Adb("adb", key.name)
+            self.assertRaises(SystemExit, adb.__enter__)
+        server.terminate.assert_called_once()
+        self.assertFalse(adb.home.exists())
+
+    def test_pairing_code_stays_off_the_command_line(self):
+        calls = []
+
+        def adb(*args, **kw):
+            calls.append((args, kw["text"]))
+            return "Successfully paired to x [guid=y]"
+
+        adb_recover.pair(adb, "10.194.0.201:37000", "012345")
+        self.assertEqual(calls, [(("pair", "10.194.0.201:37000"), "012345\n")])
 
     def test_puts_the_stls_first(self):
         hello, tls = b"CNXN" + bytes(20), b"\x16\x03\x01\x00\x05hello"

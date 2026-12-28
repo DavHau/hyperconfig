@@ -157,9 +157,15 @@ app switches Wireless debugging off again. Then `adb connect <address>:5555` wor
 - Developer options off: the app does nothing. USB debugging off: the recovery works all the same, but Wireless debugging
   stays on, as switching it off would end adb altogether, 5555 included. Whatever is on after an interrupted attempt
   goes off at the next event, also if someone switched it on by hand in between.
-- Android forgets an adb key that was not used for 7 days, and with it the pairing; then only pairing again helps. As far as
-  its source tells, a login over Wireless debugging, so a recovery too, does not count as use, a login on 5555 does. Developer
-  options, "Disable adb authorization timeout" (`settings put global adb_allowed_connection_time 0`) ends that for all keys.
+- Android forgets an adb key that was not used for 7 days. A login over Wireless debugging, so a recovery too, does not count
+  as use, one on 5555 does. So a recovery sets `adb_allowed_connection_time` to 0 ("Disable adb authorization timeout"): no
+  key expires any more, those of other computers included. Each stays good until it is removed on the phone (Wireless
+  debugging, Paired devices, or "Revoke USB debugging authorizations" for all).
+- "does not know this server's adb key" in the result: pair again. On the phone Developer options, Wireless debugging, "Pair
+  device with pairing code"; while that window is open, as root here: `pebble-link-adb-pair`, the code on stdin. It finds the
+  phone by its announcement if it is the only one in the home network that offers to be paired, otherwise give it the
+  window's `address:port`. Not `adb pair`: that pairs the
+  key of whoever runs the adb server on this host.
 - The server believes no address: it dials only `adb.networks`, logs in only over TLS, and before it changes anything the
   other end must show the random number that the app sent over the link and that only the phone's adb shell can read.
 

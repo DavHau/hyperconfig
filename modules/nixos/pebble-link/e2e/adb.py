@@ -40,6 +40,11 @@ class Env(run.Env):
         # starts: cleared now, it does not get in the way of `tcpip`, and no phone has it.
         self.shell("setprop service.adb.listen_addrs ''")
 
+    def keep_closed(self, on):
+        """While logins are refused: adbd may abort then, and without USB, as here, it starts again with 5555 open.
+        With USB (/dev/usb-ffs/adb/ep0) it does not, see read_listen_addrs in adbd's main.cpp."""
+        self.shell(f"setprop service.adb.listen_addrs '{'vsock:5555' if on else ''}'")
+
     def reboot(self):
         before = self.shell("cat /proc/sys/kernel/random/boot_id")
         self.adb("reboot")
@@ -188,6 +193,7 @@ def test(e):
 
     def asks():
         """A Wi-Fi network Android has not been told about, and a server whose key it does not know."""
+        e.keep_closed(True)
         t = time.monotonic()
         early = e.recovery("now")
         seconds = time.monotonic() - t
@@ -196,7 +202,7 @@ def test(e):
         e.tap("android:id/alwaysUse")
         e.tap("android:id/button1")
         out = until("result of the server", 120, lambda: (r := e.recovery())["server"] and "server: " in r["phone"]["last"] and r)
-        assert "does not accept this server's adb key" in out["server"]["text"], out
+        assert "does not know this server's adb key" in out["server"]["text"], out
         # Android 17's adbd now and then aborts on a refused login (a destroyed mutex) and is started again.
         until("adb back", 30, lambda: e.shell("echo up", timeout=10) == "up")
         assert not e.open5555() and e.setting("adb_wifi_enabled") == "0"
@@ -204,6 +210,7 @@ def test(e):
         again = e.recovery("now")
         assert "server: " in again["phone"]["last"] and again["phone"]["last"] != out["phone"]["last"], again
         until("adb back", 30, lambda: e.shell("echo up", timeout=10) == "up")
+        e.keep_closed(False)
         return f"answer after {seconds:.0f} s: {early['phone']['last']}; then {out['phone']['last']}"
 
     def wrong_phone():
@@ -219,11 +226,68 @@ def test(e):
         e.lie = False
         assert "is not the phone that sent the report" in r["text"], r
         assert not e.open5555() and e.setting("adb_wifi_enabled") == "0"
+        assert e.setting("adb_allowed_connection_time") == "null", "changed a phone that did not show the secret"
         return r["text"]
 
     def linked():
         """After a reboot the server may hold the old connection for a while."""
         until("this boot's app", 300, lambda: e.recovery()["phone"] != "not connected")
+
+    def forgotten():
+        """Android drops a key by itself; logins over TLS do not keep it. Said as such, and a recovery ends the expiry."""
+        def known():
+            return pub.split()[0] in e.shell("cat /data/misc/adb/adb_keys")
+
+        pub = (e.dir / "adbkey.pub").read_text().strip()
+        assert e.setting("adb_allowed_connection_time") == "0" and known()
+        e.shell("settings put global adb_allowed_connection_time 1000")
+        until("the key forgotten", 90, lambda: not known())
+        e.shell("setprop service.adb.tcp.port 0; setprop service.adb.listen_addrs vsock:5555; setprop ctl.restart adbd", check=False)
+        until("5555 closed", 60, lambda: e.shell("echo up", timeout=10) == "up" and not e.open5555())
+        s = e.recovery("now")
+        assert "does not know this server's adb key" in s["server"]["text"], s
+        until("adb back", 30, lambda: e.shell("echo up", timeout=10) == "up")  # as in asks()
+        assert not e.open5555()
+        e.keep_closed(False)
+        return s["server"]["text"]
+
+    def paired():
+        """By hand on the phone, with the command for root here; then the next recovery works again."""
+        def screen():
+            e.shell("uiautomator dump /sdcard/u.xml")
+            return e.shell("cat /sdcard/u.xml")
+
+        def tap(text):
+            def there():
+                if m := re.search(rf'text="{text}"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', screen()):
+                    return m
+                e.shell("input swipe 360 900 360 500 500")
+
+            x1, y1, x2, y2 = map(int, until(text, 120, there).groups())
+            e.shell(f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}")
+
+        def pair(code):
+            return subprocess.run(
+                [sys.executable, E["ADB_RECOVER"], "--adb", SDK / "platform-tools/adb", "--key", e.dir / "adbkey", "--network", "127.0.0.0/8", "--pair", f"127.0.0.1:{port}"],
+                input=code + "\n", capture_output=True, text=True, timeout=120,
+            )
+
+        e.shell("settings put global adb_wifi_enabled 1; input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start -a android.settings.APPLICATION_DEVELOPMENT_SETTINGS")
+        tap("Wireless debugging")
+        tap("Pair device with pairing code")
+        code = until("the code", 30, lambda: re.search(r'text="(\d{6})"', screen()))[1]
+        port = re.search(r'text="[\d.]+:(\d+)"', screen())[1]
+        e.forward(port)
+        r = pair(code)
+        assert r.returncode == 0 and code not in r.stdout + r.stderr, r
+        assert pair(code).returncode, "the window is gone, the code still worked"
+        e.shell("input keyevent KEYCODE_HOME; settings put global adb_wifi_enabled 0")
+        until("wireless debugging off", 30, lambda: e.tls_port() == 0)
+        s = e.recovery("now")
+        assert s["server"]["ok"], s
+        until("adb back", 30, lambda: e.shell("echo up", timeout=10) == "up")  # `tcpip` restarts adbd
+        assert e.open5555() and e.setting("adb_allowed_connection_time") == "0", s
+        return r.stdout.strip()
 
     def back(since, usb=True):
         until("port 5555 open", 240, e.open5555)
@@ -238,6 +302,7 @@ def test(e):
         assert re.search(r"inet ([0-9.]+)", e.shell("ip -4 addr show wlan0"))[1] in e.reports[-1]["addresses"], e.reports[-1]
         s = e.recovery()
         assert s["server"]["ok"] and s["phone"]["port5555"] and s["phone"]["wirelessDebugging"] != usb, s
+        assert e.setting("adb_allowed_connection_time") == "0", "the key would expire"
         # The dump line is gone with the attempt.
         assert "adb nonce" not in e.shell(f"dumpsys activity service {run.SERVICE}")
         return f"{seconds:.0f} s; phone: {s['phone']['last']}; server: {s['server']['text']}"
@@ -361,6 +426,8 @@ done"""
     step("restart without Wi-Fi, Wi-Fi later", later_wifi)
     step("app killed during an attempt", interrupted)
     step("switched off", switched_off)
+    step("a forgotten key is named", forgotten)
+    step("paired again, recovery works", paired)
     print(f"{count} steps passed", flush=True)
 
 

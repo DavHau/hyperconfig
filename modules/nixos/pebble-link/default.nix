@@ -49,6 +49,26 @@ let
     python3 test_release_app.py
     install -Dt $out/lib pebble_linkd.py pebblectl.py declared.py preset.py adb_recover.py
   '';
+  adbRecover =
+    key:
+    lib.escapeShellArgs (
+      [
+        "${pkgs.python3}/bin/python3"
+        "${server}/lib/adb_recover.py"
+        "--adb"
+        "${pkgs.android-tools}/bin/adb"
+        "--key"
+        key
+      ]
+      ++ lib.concatMap (n: [
+        "--network"
+        n
+      ]) cfg.adb.networks
+    );
+  # For root, who may read the key: `adb pair` itself would pair the key of whoever runs the adb server on this host.
+  adbPair = pkgs.writeShellScriptBin "pebble-link-adb-pair" ''
+    exec ${adbRecover cfg.adb.key} --pair "$@"
+  '';
   pebblectl = pkgs.writeShellScriptBin "pebblectl" ''
     ${lib.optionalString (cfg.watch != null) "export PEBBLE_WATCH=\"\${PEBBLE_WATCH-${cfg.watch}}\""}
     exec ${pkgs.python3}/bin/python3 ${server}/lib/pebblectl.py "$@"
@@ -294,20 +314,7 @@ in
     systemd.services."pebble-link-adb@" = lib.mkIf adb {
       description = "Open adb on the phone's port 5555 again";
       serviceConfig = {
-        ExecStart = lib.escapeShellArgs (
-          [
-            "${pkgs.python3}/bin/python3"
-            "${server}/lib/adb_recover.py"
-            "--adb"
-            "${pkgs.android-tools}/bin/adb"
-            "--key"
-            "%d/adbkey"
-          ]
-          ++ lib.concatMap (n: [
-            "--network"
-            n
-          ]) cfg.adb.networks
-        );
+        ExecStart = adbRecover "%d/adbkey";
         StandardInput = "socket";
         StandardOutput = "socket";
         StandardError = "journal";
@@ -380,7 +387,7 @@ in
     # next app change would build all of upstream again. 1.2 GiB.
     system.extraDependencies = [ unstamped.base ];
 
-    environment.systemPackages = [ pebblectl ];
+    environment.systemPackages = [ pebblectl ] ++ lib.optional adb adbPair;
     hyper.infraSpace.agentTools.sockets.pebble-link = {
       port = 9145;
       inherit user;
