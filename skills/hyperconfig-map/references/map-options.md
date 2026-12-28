@@ -264,6 +264,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - openrouter-api-key: modules/nixos/pi-chat-openrouter.nix
 - owntracks-phone: modules/nixos/owntracks/edi.nix
 - owntracks-secrets: modules/nixos/owntracks/vars.nix
+- pebble-home-assistant: machines/som/pebble-link.nix
 - pebble-link-tls: modules/nixos/pebble-link/default.nix
 - porkbun-api: modules/nixos/dyndns-porkbun.nix, modules/nixos/porkbun-records/default.nix
 - protonvpn-wg: modules/nixos/mullvad-egress/default.nix

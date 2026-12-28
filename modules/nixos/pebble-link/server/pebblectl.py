@@ -490,7 +490,7 @@ def main():
     cmd("swipe", "swipe across the watch's screen", swipe, arg("direction", choices=SWIPES))
     cmd("touch", "tap the watch's screen", touch, arg("x", type=number(0, 199)), arg("y", type=number(0, 227)),
         arg("--hold", type=number(20, MAX_HOLD_MS), default=100, metavar="MS"))
-    cmd("private", "body data and notification apps of the declared watch: show, or replace from a JSON file",
+    cmd("private", "body data, notification apps and first rows of apps with a preset: show, or replace from a JSON file",
         private, arg("file", nargs="?", help="{\"health\": {...}, \"notifications\": {\"package\": \"always\"}}, - for stdin"))
 
     a = p.parse_args()

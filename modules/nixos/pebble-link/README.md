@@ -5,7 +5,7 @@
 The phone app dials out and stays connected, so nothing on the phone listens. `pebblectl --help` lists the commands.
 
 - `default.nix`: service, nginx, certificate, APK for `/apps/`, the agent's access. som: `machines/som/pebble-link.nix`.
-- `server/`: daemon, CLI, `adb_recover.py`, `declared.py` (the declared watch) and their tests (run in the package build).
+- `server/`: daemon, CLI, `adb_recover.py`, `declared.py` (the declared watch), `preset.py` (address and token for an app) and their tests (run in the package build).
 - `android/package.nix`: Gravel at a release tag + `android/patches` + the gradle module `android/link`, which holds
   all of our code. Upstream code is patched only where the module cannot reach.
 - `apps/`: faces and apps for the watch, built from pinned sources.
@@ -84,6 +84,15 @@ Test: `e2e/run.py --reconnect` (40 minutes, no watch).
 - **Not in the file, because the repository is public:** body data and notification apps. `pebblectl private FILE` stores
   `{"health": {"heightMm": ...}, "notifications": {"<package>": "always"}}` on som (`/var/lib/pebble-link/private.json`,
   0600). `plan` and `apply` include them and print neither values nor packages (`notifications.#1`).
+- **An app that needs an address and a token** has `preset = "NAME"`, defined in `hyper.pebbleLink.presets` (default.nix).
+  The daemon puts both into the app while it is installed, together with the rows of its first screen from
+  `pebblectl private`: `{"presets": {"home-assistant": {"favourites": [{"entity_id": "light.x", "name": "X"}]}}}`, in the
+  order of the screen. `pebblectl private` replaces the whole document, so change it with
+  `pebblectl private | jq '...' | pebblectl private -`. A new list or token shows up in `plan` as a change
+  of the app. Only the build in the host's configuration gets the token, so a new build is deployed first and applied then.
+  pebblectl never shows the token, but the control socket is no barrier against its holder: they can approve a phone key of
+  their own and fetch the app. On som that is root and the infra agent, who can read the clan var anyway. The token also
+  lies in the phone app's storage of installed apps.
 - **Changed by hand:** what differs from the last apply although the file did not change was changed on the watch or in the
   app. It is reported and left alone. Put it into the file, or take it back with `--overwrite ITEM` (or `all`).
 - Exit codes: 0 in sync, 1 an item failed (each has its own `error`), 3 only changes by hand are left, 4 (`plan`)

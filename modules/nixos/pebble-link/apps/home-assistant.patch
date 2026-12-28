@@ -1,0 +1,1174 @@
+diff --git a/appinfo.json b/appinfo.json
+index f134040..a1607ac 100644
+--- a/appinfo.json
++++ b/appinfo.json
+@@ -1,21 +1,8 @@
+ {
+   "appKeys": {},
+-  "capabilities": [
+-    "configurable"
+-  ],
+-  "companionApp": {
+-    "android": {
+-      "apps": [
+-        {
+-          "package": "tech.skylar.pebbleha"
+-        }
+-      ],
+-      "required": false
+-    }
+-  },
++  "capabilities": [],
+   "companyName": "skylar.tech",
+-  "configPage": "config.html",
+-  "longName": "Home Assistant WS",
++  "longName": "Home Assistant",
+   "manifestVersion": 2,
+   "resources": {
+     "media": [
+@@ -215,46 +202,20 @@
+   "sdkVersion": "3",
+   "shortName": "Home Assistant",
+   "targetPlatforms": [
+-    "aplite",
+-    "basalt",
+-    "chalk",
+-    "diorite",
+-    "emery",
+-    "flint",
+-    "gabbro"
++    "emery"
+   ],
+   "usesPermissions": [
+     {
+       "name": "Internet",
+-      "reason": "To reach your Home Assistant when it is outside your home network",
+-      "required": true
+-    },
+-    {
+-      "name": "LocalNetwork",
+-      "reason": "To reach your Home Assistant on your home network",
++      "reason": "To reach Home Assistant",
+       "required": true
+-    },
+-    {
+-      "name": "Location",
+-      "reason": "So Home Assistant can give the watch its weather, for the places saved in the Pebble app",
+-      "required": false
+-    },
+-    {
+-      "name": "Timeline",
+-      "reason": "So Home Assistant can put pins on your watch's timeline",
+-      "required": false
+-    },
+-    {
+-      "name": "WatchMicrophone",
+-      "reason": "To send your voice straight to Home Assistant's speech-to-text",
+-      "required": false
+     }
+   ],
+-  "uuid": "61ae3254-ce00-49db-aad8-23143f649b90",
++  "uuid": "d75f6046-9504-4d50-ad01-8d7ec23a6138",
+   "versionCode": 1,
+   "versionLabel": "5.0",
+   "watchapp": {
+     "hiddenApp": false,
+     "watchface": false
+   }
+-}
+\ No newline at end of file
++}
+diff --git a/src/js/app.js b/src/js/app.js
+index 2d8bf8c..1c9d98c 100644
+--- a/src/js/app.js
++++ b/src/js/app.js
+@@ -24,7 +24,6 @@ var SettingsManager = require('app/SettingsManager');
+ var CacheManager = require('app/CacheManager');
+ var StateService = require('app/StateService');
+ var ConnectionService = require('app/ConnectionService');
+-var ConfigBridge = require('app/ConfigBridge');
+ var EntityService = require('app/EntityService');
+ var NavRoute = require('app/NavRoute');
+ 
+@@ -157,30 +156,6 @@ var loadingCard = require('app/ui/SplashScreen');
+ 
+ // === Logging ===
+ helpers.log_message('Started! v' + Constants.appVersion);
+-var accountToken = (Pebble.getAccountToken && typeof Pebble.getAccountToken === 'function')
+-    ? Pebble.getAccountToken()
+-    : 'unavailable';
+-// Identifies the user's account, so it stays out of the shareable log
+-require('app/LogBuffer').addSecret(accountToken);
+-helpers.log_message('AccountToken: ' + accountToken);
+-
+-// === Settings Config Handler ===
+-function onSettingsChanged() {
+-    ConnectionService.restart();
+-}
+-
+-// The hosted page, opened by every phone app that does not know about pages
+-// bundled in the pbw
+-SettingsManager.initConfigHandler({
+-    configPageUrl: Constants.configPageUrl,
+-    onSettingsChanged: onSettingsChanged
+-});
+-
+-// The bundled page, which talks to this JS while it is open. Registers
+-// nothing on a phone app that cannot open one.
+-ConfigBridge.init({
+-    onSettingsChanged: onSettingsChanged
+-});
+ 
+ // === Home Assistant core state gate ===
+ //
+@@ -530,9 +505,6 @@ function start_data_fetch() {
+ 
+             CacheManager.save();
+             watchRegistries(haws);
+-            // Pipelines and calendars are published now; an open config page
+-            // can fill its lists
+-            ConfigBridge.notifyStatus();
+ 
+             if (isFetchingInBackground && fetchFailed) {
+                 log("Background fetch failed: " + fetchError);
+@@ -553,8 +525,6 @@ function start_data_fetch() {
+     StateService.getStates(function() {
+         loaded.states = true;
+         settleStates();
+-        // Entity search on the config page can start
+-        ConfigBridge.notifyStatus();
+         checkAllLoaded();
+     }, function(err) {
+         fetchFailed = true;
+diff --git a/src/js/app/ConnectionService.js b/src/js/app/ConnectionService.js
+index c9a8429..3fcf090 100644
+--- a/src/js/app/ConnectionService.js
++++ b/src/js/app/ConnectionService.js
+@@ -9,7 +9,6 @@ var Constants = require('app/Constants');
+ var helpers = require('app/helpers');
+ var Theme = require('app/ui/Theme');
+ var Assist = require('ui/assist');
+-var ConfigBridge = require('app/ConfigBridge');
+ 
+ var ConnectionService = {
+     // Reference to loading card (set by app.js)
+@@ -36,14 +35,10 @@ var ConnectionService = {
+     lastError: null,
+     restartTimer: null,
+ 
+-    // How long a connection test waits for Home Assistant before giving up
+-    TEST_TIMEOUT_MS: 15000,
+-
+     // From 2.0 (or with its Plugins preview on before that), the Pebble app
+     // only lets the app reach the internet and the local network once the
+     // wearer allows them
+-    BLOCKED_MESSAGE: 'The Pebble app has not allowed Home Assistant WS to reach Home Assistant yet. ' +
+-        'Allow it the internet and local network in the Pebble app.',
++    BLOCKED_MESSAGE: 'The phone app does not let this app use the network',
+ 
+     /**
+      * Initialize the connection service
+@@ -152,10 +147,9 @@ var ConnectionService = {
+ 
+         // Check if configured
+         if (!appState.ha_url || !appState.ha_password) {
+-            this.loadingCard.subtitle('Setup required');
+-            this.loadingCard.body("Configure from the Pebble app");
++            this.loadingCard.subtitle('Not set up');
++            this.loadingCard.body('Installed without address and token');
+             this.loadingCard.setup();
+-            ConfigBridge.notifyStatus();
+             return;
+         }
+ 
+@@ -206,20 +200,21 @@ var ConnectionService = {
+                     ? { code: 'disconnected', message: 'Lost the connection to Home Assistant, reconnecting' }
+                     : { code: 'unreachable', message: 'Could not reach ' + appState.ha_url + ', retrying' };
+             }
+-            self.handleDisconnect();
++            self.handleDisconnect(everAuthenticated);
++            everAuthenticated = false;
+         });
+ 
+         haws.on('error', function(evt) {
+             if (!current()) { return; }
+-            self.loadingCard.subtitle('Error');
++            log('Socket error');
+         });
+ 
+         haws.on('blocked', function() {
+             if (!current()) { return; }
+             self.lastError = { code: 'blocked', message: ConnectionService.BLOCKED_MESSAGE };
+-            self.loadingCard.subtitle('Not allowed');
+-            self.loadingCard.body('Allow Home Assistant WS the internet and local network in the Pebble app');
+-            ConfigBridge.notifyStatus();
++            self.loadingCard.subtitle('No network permission');
++            self.loadingCard.body(ConnectionService.BLOCKED_MESSAGE);
++            self.loadingCard.error();
+         });
+ 
+         haws.on('auth_invalid', function(evt) {
+@@ -229,13 +224,9 @@ var ConnectionService = {
+                 code: 'auth_invalid',
+                 message: (evt.detail && evt.detail.message) || 'Home Assistant refused the access token'
+             };
+-            self.loadingCard.title('Auth Failure');
+-            self.loadingCard.subtitle('Check your access token');
+-            // The full message from Home Assistant can be long; the detail
+-            // line wraps while the status line would cut it off
+-            self.loadingCard.body(evt.detail.message || 'Unknown error');
++            self.loadingCard.subtitle('Access refused');
++            self.loadingCard.body('Home Assistant does not accept this watch\'s token');
+             self.loadingCard.error();
+-            ConfigBridge.notifyStatus();
+         });
+ 
+         haws.on('auth_ok', function(evt) {
+@@ -244,8 +235,6 @@ var ConnectionService = {
+             appState.ha_version = (evt.detail && evt.detail.ha_version) || null;
+             everAuthenticated = true;
+             self.lastError = null;
+-            ConfigBridge.notifyStatus();
+-
+             // Clear pending reconnect dialog if connection recovered before dictation completed.
+             // This prevents showing the reconnecting dialog when the connection is already active.
+             if (self.pendingReconnectDialog) {
+@@ -266,95 +255,13 @@ var ConnectionService = {
+         haws.connect();
+     },
+ 
+-    /**
+-     * Try a URL and token on a connection of their own, without touching the
+-     * app's. The answer says whether Home Assistant accepted them, and if not,
+-     * why, in words a settings page can show.
+-     *
+-     * The connection is torn down whatever happens. A refused token would
+-     * otherwise be retried, and a dead address retried forever.
+-     *
+-     * @param {string} url - Home Assistant base URL, scheme included
+-     * @param {string} token - Long-lived access token
+-     * @param {Function} done - Called once with { ok: true, ha_version } or
+-     *     { ok: false, error: { code, message } }
+-     */
+-    test: function(url, token, done) {
+-        var log = helpers.log_message;
+-        var haws = new HAWS(url, token, false, false);
+-        var settled = false;
+-        var sawError = false;
+-
+-        var timer = setTimeout(function() {
+-            finish({ ok: false, error: {
+-                code: 'timeout',
+-                message: 'Home Assistant did not answer within ' +
+-                    Math.round(ConnectionService.TEST_TIMEOUT_MS / 1000) + ' seconds'
+-            } });
+-        }, this.TEST_TIMEOUT_MS);
+-
+-        function finish(result) {
+-            if (settled) { return; }
+-            settled = true;
+-            clearTimeout(timer);
+-            // disconnect() closes the socket, and that close lands back here
+-            // as a 'close' event, which the settled flag now swallows
+-            try { haws.disconnect(); } catch (e) { /* nothing left to close */ }
+-            log('Connection test ' + (result.ok ? 'succeeded' : 'failed: ' + result.error.message));
+-            done(result);
+-        }
+-
+-        haws.on('auth_ok', function(evt) {
+-            finish({ ok: true, ha_version: (evt.detail && evt.detail.ha_version) || null });
+-        });
+-
+-        haws.on('auth_invalid', function(evt) {
+-            finish({ ok: false, error: {
+-                code: 'auth_invalid',
+-                message: (evt.detail && evt.detail.message) || 'Home Assistant refused the access token'
+-            } });
+-        });
+-
+-        haws.on('blocked', function() {
+-            finish({ ok: false, error: { code: 'blocked', message: ConnectionService.BLOCKED_MESSAGE } });
+-        });
+-
+-        haws.on('error', function() {
+-            // The close that follows carries the outcome; this only says the
+-            // socket itself failed rather than Home Assistant hanging up
+-            sawError = true;
+-        });
+-
+-        haws.on('close', function() {
+-            finish({ ok: false, error: {
+-                code: 'unreachable',
+-                message: sawError
+-                    ? 'Could not reach ' + url + '. Check the address, and that this phone can reach Home Assistant from where it is.'
+-                    : 'Home Assistant closed the connection before authenticating'
+-            } });
+-        });
+-
+-        log('Testing a connection');
+-        try {
+-            haws.connect();
+-        } catch (err) {
+-            // new WebSocket() throws on an address it cannot make sense of
+-            finish({ ok: false, error: {
+-                code: 'bad_url',
+-                message: 'That does not look like a usable URL: ' + ((err && err.message) || err)
+-            } });
+-        }
+-    },
+-
+     /**
+      * Handle disconnection
+      */
+-    handleDisconnect: function() {
++    handleDisconnect: function(wasUp) {
+         var self = this;
+         var log = helpers.log_message;
+ 
+-        ConfigBridge.notifyStatus();
+-
+         // If we're restarting, don't try to save/restore windows
+         if (this.isRestarting) {
+             log('Connection closed during restart - skipping window save');
+@@ -382,8 +289,19 @@ var ConnectionService = {
+             return;
+         }
+ 
+-        this.loadingCard.subtitle('Reconnecting');
+-        this.loadingCard.show();
++        // Only the first attempt after a lost connection is a matter of
++        // seconds. After a failed one say so; the attempts go on.
++        if (wasUp || !this.loadingCard.isShown()) {
++            this.loadingCard.body('');
++            this.loadingCard.subtitle('Reconnecting');
++            this.loadingCard.show();
++        }
++        if (!wasUp) {
++            var offline = typeof navigator !== 'undefined' && navigator.onLine === false;
++            this.loadingCard.subtitle(offline ? 'Phone has no internet' : 'Not reachable');
++            this.loadingCard.body(offline ? 'Trying again' : 'No answer from Home Assistant. Trying again');
++            this.loadingCard.error();
++        }
+         this.reconnecting = true;
+         this.hadWindowsBeforeDisconnect = WindowStack._items.some(function(window) {
+             return window._id() !== self.loadingCard._id();
+diff --git a/src/js/app/Constants.js b/src/js/app/Constants.js
+index 1aa67e6..c649b3a 100644
+--- a/src/js/app/Constants.js
++++ b/src/js/app/Constants.js
+@@ -7,7 +7,6 @@ const Constants = {
+     // App versioning
+     appVersion: '5.0',
+     confVersion: '1.8',
+-    configPageUrl: 'https://skylord123.github.io/pebble-home-assistant-ws/config/v1.8.html',
+ 
+     // Debug settings
+     debugMode: true,
+diff --git a/src/js/app/EntityService.js b/src/js/app/EntityService.js
+index ce24795..89491e6 100644
+--- a/src/js/app/EntityService.js
++++ b/src/js/app/EntityService.js
+@@ -6,6 +6,18 @@ var Vibe = require('ui/vibe');
+ var AppState = require('app/AppState');
+ var helpers = require('app/helpers');
+ var NavRoute = require('app/NavRoute');
++var Preset = require('app/Preset');
++
++// 27.4000015258789 -> 27.4, 491.0 -> 491
++function readable(state) {
++    if (!/^-?\d+\.\d+$/.test(state)) { return state; }
++    var value = Number(state);
++    return String(Math.abs(value) >= 100 ? Math.round(value) : Math.round(value * 10) / 10);
++}
++
++function capital(text) {
++    return typeof text === 'string' ? text.charAt(0).toUpperCase() + text.substring(1).replace(/_/g, ' ') : text;
++}
+ 
+ /**
+  * Whether a button has ever been pressed. Its state is an ISO timestamp of
+@@ -62,6 +74,8 @@ var EntityService = {
+      */
+     getTitle: function(entity) {
+         if (!entity) return 'Unknown';
++        var declared = Preset.nameOf(entity.entity_id);
++        if (declared) { return declared; }
+         return entity.attributes && entity.attributes.friendly_name
+             ? entity.attributes.friendly_name
+             : entity.entity_id;
+@@ -94,10 +108,12 @@ var EntityService = {
+                 ? attrs.current_temperature + '°'
+                 : null;
+ 
+-            if (target && current) {
+-                text += ' ' + target + '/' + current;
+-            } else if (target || current) {
+-                text += ' ' + (target || current);
++            text = capital(entity.state);
++            if (target && entity.state !== 'off' && entity.state !== 'unavailable') {
++                text += ' ' + target;
++            }
++            if (current) {
++                text += ', room ' + current;
+             }
+         } else if (domain === 'timer') {
+             // Countdown rather than the bare state, e.g. "Running 4:32"
+@@ -140,7 +156,9 @@ var EntityService = {
+             // Readable local value rather than a raw ISO string
+             text = require('app/pages/entity/DateTimePage').displayValue(entity);
+         } else if (attrs.unit_of_measurement) {
+-            text += ' ' + attrs.unit_of_measurement;
++            text = readable(entity.state) + ' ' + attrs.unit_of_measurement;
++        } else {
++            text = capital(readable(entity.state));
+         }
+ 
+         return text;
+@@ -675,6 +693,27 @@ var EntityService = {
+                     Vibe.vibrate('double');
+                 }
+             );
++        } else if (domain === "climate") {
++            // Never climate.turn_on: it lets the integration pick the mode,
++            // and an air conditioner may pick heating
++            var modes = current.attributes.hvac_modes || [];
++            var mode = current.state !== 'off' ? 'off' : 'cool';
++            if (modes.indexOf(mode) === -1) {
++                return false;
++            }
++            appState.haws.callService(
++                domain,
++                'set_hvac_mode',
++                { hvac_mode: mode },
++                { entity_id: entity_id },
++                function(data) {
++                    Vibe.vibrate('short');
++                },
++                function(error) {
++                    log('set_hvac_mode failed: ' + JSON.stringify(error));
++                    Vibe.vibrate('double');
++                }
++            );
+         } else if (domain === "lock") {
+             // Locks at once, but asks before unlocking, and handles any code
+             return require('app/pages/entity/LockPage').quickAction(entity_id);
+diff --git a/src/js/app/LocationService.js b/src/js/app/LocationService.js
+index 41b3b5f..1721cf3 100644
+--- a/src/js/app/LocationService.js
++++ b/src/js/app/LocationService.js
+@@ -82,43 +82,8 @@ var LocationService = {
+             }
+         }
+ 
+-        // A fix this recent tells us nothing new
+-        if (current && current.source === 'gps' &&
+-            Date.now() - current.time < GPS_MAX_AGE_MS) {
+-            return done();
+-        }
+-
+-        if (asking || !navigator.geolocation) {
+-            return done();
+-        }
+-
+-        asking = true;
+-        navigator.geolocation.getCurrentPosition(function(position) {
+-            asking = false;
+-            var coords = position && position.coords;
+-            if (!coords) { return done(); }
+-
+-            var fix = {
+-                latitude: coords.latitude,
+-                longitude: coords.longitude,
+-                source: 'gps',
+-                time: Date.now()
+-            };
+-            if (!isUsable(fix)) { return done(); }
+-
+-            current = fix;
+-            store(fix);
+-            log('fixed at ' + fix.latitude.toFixed(3) + ', ' + fix.longitude.toFixed(3));
+-            done();
+-        }, function(error) {
+-            asking = false;
+-            log('no fix from the phone: ' + (error && error.message ? error.message : error));
+-            done();
+-        }, {
+-            enableHighAccuracy: false,
+-            maximumAge: GPS_MAX_AGE_MS,
+-            timeout: GPS_TIMEOUT_MS
+-        });
++        // The phone's position is not asked for
++        done();
+     },
+ 
+     /**
+diff --git a/src/js/app/Preset.js b/src/js/app/Preset.js
+new file mode 100644
+index 0000000..aecd62f
+--- /dev/null
++++ b/src/js/app/Preset.js
+@@ -0,0 +1,22 @@
++/**
++ * Preset - address, token and first rows of this watch.
++ *
++ * The mark is replaced with a JSON object when the app is installed:
++ * { url, token, favourites: [{ entity_id, name }] }. The token stays in memory;
++ * it is never written to localStorage or to the log.
++ */
++var STAMP = "@WATCH_PRESET@";
++var preset = typeof STAMP === 'object' ? STAMP : {};
++
++module.exports = {
++    url: preset.url || null,
++    token: preset.token || null,
++    favourites: preset.favourites || [],
++
++    /** The declared name of an entity, or undefined */
++    nameOf: function(entity_id) {
++        for (var i = 0; i < this.favourites.length; i++) {
++            if (this.favourites[i].entity_id === entity_id) { return this.favourites[i].name; }
++        }
++    }
++};
+diff --git a/src/js/app/SettingsManager.js b/src/js/app/SettingsManager.js
+index c059a73..3b58842 100644
+--- a/src/js/app/SettingsManager.js
++++ b/src/js/app/SettingsManager.js
+@@ -13,6 +13,7 @@ var Constants = require('app/Constants');
+ var helpers = require('app/helpers');
+ var Theme = require('app/ui/Theme');
+ var LogBuffer = require('app/LogBuffer');
++var Preset = require('app/Preset');
+ 
+ /**
+  * Read one of the background settings, falling back to black for anything
+@@ -33,8 +34,8 @@ var SettingsManager = {
+         var log = helpers.log_message;
+ 
+         // Core settings
+-        appState.ha_url = Settings.option('ha_url');
+-        appState.ha_password = Settings.option('token');
++        appState.ha_url = Preset.url;
++        appState.ha_password = Preset.token;
+         // Neither may ever show up in the log
+         LogBuffer.setSecrets([appState.ha_url, appState.ha_password]);
+         appState.ha_refresh_interval = Settings.option('refreshTime') ? Settings.option('refreshTime') : 15;
+@@ -42,7 +43,7 @@ var SettingsManager = {
+         appState.ha_order_dir = Settings.option('order_dir') || 'asc';
+ 
+         // Voice settings
+-        appState.voice_enabled = Feature.microphone(true, false) && Settings.option('voice_enabled') !== false;
++        appState.voice_enabled = false; // the watch has an assistant of its own
+         appState.voice_confirm = Settings.option('voice_confirm') === true;
+         appState.voice_backlight_trigger = Settings.option('voice_backlight_trigger') !== false;
+         appState.voice_backlight_hold = Settings.option('voice_backlight_hold') === true;
+@@ -227,19 +228,6 @@ var SettingsManager = {
+ 
+         // Update Voice Pipeline handling
+         appState.selected_pipeline = Settings.option('selected_pipeline');
+-
+-        // Get timeline token
+-        if (Pebble.getTimelineToken && typeof Pebble.getTimelineToken === 'function') {
+-            Pebble.getTimelineToken(function(token) {
+-                log('Timeline token: ' + token);
+-                appState.timeline_token = token;
+-                Settings.option("timeline_token", token);
+-            }, function(error) {
+-                log('Error getting timeline token: ' + error);
+-            });
+-        } else {
+-            log('Timeline token API unavailable');
+-        }
+     },
+ 
+     /**
+@@ -258,47 +246,6 @@ var SettingsManager = {
+      */
+     set: function(key, value) {
+         Settings.option(key, value);
+-    },
+-
+-    /**
+-     * Initialize the settings config page handler
+-     * @param {Object} options - Configuration options
+-     * @param {string} options.configPageUrl - URL of the config page
+-     * @param {Function} options.onSettingsChanged - Callback when settings change
+-     */
+-    initConfigHandler: function(options) {
+-        var self = this;
+-        var log = helpers.log_message;
+-
+-        Settings.config({
+-            url: options.configPageUrl
+-        },
+-        function(e) {
+-            log('opened configurable');
+-        },
+-        function(e) {
+-            log('closed configurable');
+-
+-            // Android fires an extra "cancelled" webviewclosed event after a
+-            // normal close, and the user can also genuinely cancel. In both
+-            // cases the underlying options weren't touched, so we must not
+-            // reload or restart — doing so during a flaky connection just
+-            // adds churn.
+-            if (e.failed) {
+-                log('Config close failed/cancelled, ignoring: ' + e.response);
+-                return;
+-            }
+-
+-            log('returned_settings: ' + Object.keys(e.options || {}).length + ' keys');
+-            // Settings.onCloseConfig has already merged and persisted the new
+-            // options via autoSave, so no second Settings.option() call here.
+-
+-            self.load();
+-
+-            if (options.onSettingsChanged) {
+-                options.onSettingsChanged();
+-            }
+-        });
+     }
+ };
+ 
+diff --git a/src/js/app/pages/CalendarPage.js b/src/js/app/pages/CalendarPage.js
+index c043bf9..4b7d32c 100644
+--- a/src/js/app/pages/CalendarPage.js
++++ b/src/js/app/pages/CalendarPage.js
+@@ -405,24 +405,6 @@ function showCalendarEvents(title, entityIds) {
+         }]
+     });
+ 
+-    // A single calendar can be shared with other apps from here, as any
+-    // other entity can from its own page
+-    var shareId = entityIds.length === 1 ? entityIds[0] : null;
+-    function shareItem() {
+-        var EntityService = require('app/EntityService');
+-        var exposed = EntityService.isPluginExposed(shareId);
+-        return {
+-            title: exposed ? 'Hide from Plugins' : 'Expose to Plugins',
+-            subtitle: exposed ? 'Shared with other apps' : '',
+-            on_click: function(e) {
+-                var entity = AppState.getInstance().ha_state_dict[shareId] ||
+-                    { entity_id: shareId, attributes: { friendly_name: title } };
+-                EntityService.togglePluginExposed(entity);
+-                eventsMenu.item(e.sectionIndex, e.itemIndex, shareItem());
+-            }
+-        };
+-    }
+-
+     // In the aggregated view with several writable calendars, ask which
+     // calendar the new event belongs to first
+     function startCreateEvent() {
+@@ -484,9 +466,6 @@ function showCalendarEvents(title, entityIds) {
+                 on_click: startCreateEvent
+             });
+         }
+-        if (shareId) {
+-            header.push(shareItem());
+-        }
+         if (header.length) {
+             eventsMenu.section(0, { title: title });
+             eventsMenu.items(0, header);
+diff --git a/src/js/app/pages/MainMenuPage.js b/src/js/app/pages/MainMenuPage.js
+index de89f07..68a6767 100644
+--- a/src/js/app/pages/MainMenuPage.js
++++ b/src/js/app/pages/MainMenuPage.js
+@@ -2,6 +2,7 @@
+  * MainMenuPage - Home Assistant main menu
+  */
+ var UI = require('ui');
++var Vibe = require('ui/vibe');
+ var BasePage = require('app/pages/BasePage');
+ var AppState = require('app/AppState');
+ var Constants = require('app/Constants');
+@@ -23,17 +24,31 @@ function getSettingsMenuPage() { return require('app/pages/SettingsMenuPage'); }
+ 
+ // Default order for main menu items
+ var DEFAULT_MAIN_MENU_ORDER = [
+-    'assistant',
+     'favorites',
+     'areas',
+-    'labels',
+-    'calendars',
+     'todo_lists',
+-    'people',
+-    'all_entities',
+-    'settings'
++    'all_entities'
+ ];
+ 
++// Nothing can be done to a device that is away, and its details say no more
++function act(entity_id) {
++    var entity = AppState.getInstance().getEntity(entity_id);
++    if (entity && entity.state === 'unavailable') {
++        Vibe.vibrate('double');
++    } else {
++        EntityService.actOrShow(entity_id);
++    }
++}
++
++// Rows of the first screen: a press acts, a long press opens the details. No
++// "changed 5 s ago": it would send a message to the watch every second.
++function rowOptions(entity_id) {
++    return {
++        includeRelativeTime: false,
++        on_click: function() { act(entity_id); }
++    };
++}
++
+ class MainMenuPage extends BasePage {
+     constructor() {
+         super();
+@@ -125,7 +140,7 @@ class MainMenuPage extends BasePage {
+ 
+     onLongSelect(e) {
+         if (e.item && e.item.entity_id) {
+-            EntityService.longPress(e.item.entity_id);
++            EntityService.show(e.item.entity_id);
+         }
+     }
+ 
+@@ -216,10 +231,10 @@ class MainMenuPage extends BasePage {
+         }
+         return {
+             title: name,
+-            subtitle: 'Loading',
++            subtitle: this.appState.ha_state_dict ? 'Not in Home Assistant' : 'Loading',
+             entity_id: entityId,
+             on_click: function() {
+-                EntityService.press(entityId);
++                act(entityId);
+             }
+         };
+     }
+@@ -253,7 +268,7 @@ class MainMenuPage extends BasePage {
+             var entity = this.appState.getEntity(entityId);
+             var menuItem;
+             if (entity) {
+-                menuItem = EntityService.getMenuItem(entity);
++                menuItem = EntityService.getMenuItem(entity, rowOptions(entityId));
+             } else {
+                 // No state yet. Dropping the row here used to lose it for the
+                 // whole session: the id never reached pinnedEntityIds, so
+@@ -388,12 +403,8 @@ class MainMenuPage extends BasePage {
+                         EntityService.updateMenuItem(
+                             self.menu, 0,
+                             self.pinnedEntityIndexes[entity_id],
+-                            entityData
++                            entityData, rowOptions(entity_id)
+                         );
+-
+-                        if (self.relativeTimeUpdater) {
+-                            self.relativeTimeUpdater.register(entity_id, entityData.last_changed);
+-                        }
+                     }
+                 }
+             }
+@@ -410,12 +421,8 @@ class MainMenuPage extends BasePage {
+                         EntityService.updateMenuItem(
+                             self.menu, 0,
+                             self.pinnedEntityIndexes[entity_id],
+-                            entityData
++                            entityData, rowOptions(entity_id)
+                         );
+-
+-                        if (self.relativeTimeUpdater) {
+-                            self.relativeTimeUpdater.update(entity_id, entityData.last_changed);
+-                        }
+                     }
+                 }
+             }
+diff --git a/src/js/app/pages/ToDoListPage.js b/src/js/app/pages/ToDoListPage.js
+index 485c820..0089688 100644
+--- a/src/js/app/pages/ToDoListPage.js
++++ b/src/js/app/pages/ToDoListPage.js
+@@ -180,19 +180,6 @@ function showToDoList(entity_id) {
+         ]
+     });
+ 
+-    function shareListItem() {
+-        var EntityService = require('app/EntityService');
+-        var exposed = EntityService.isPluginExposed(entity_id);
+-        return {
+-            title: exposed ? 'Hide from Plugins' : 'Expose to Plugins',
+-            subtitle: exposed ? 'Shared with other apps' : '',
+-            on_click: function(e) {
+-                EntityService.togglePluginExposed(appState.ha_state_dict[entity_id] || todoList);
+-                todoListMenu.item(e.sectionIndex, e.itemIndex, shareListItem());
+-            }
+-        };
+-    }
+-
+     // Track the currently selected item by UID and section
+     let selectedItemUid = null;
+     let selectedSectionIndex = 0;
+@@ -409,9 +396,6 @@ function showToDoList(entity_id) {
+             });
+         }
+ 
+-        // Share the list with other apps, as any other entity can be from
+-        // its own page
+-        todoListMenu.item(2, actionIndex++, shareListItem());
+ 
+         // Add "Add Item" action if microphone is available
+         if (Feature.microphone(true, false) &&
+diff --git a/src/js/app/pages/entity/BaseEntityPage.js b/src/js/app/pages/entity/BaseEntityPage.js
+index 70bb2a5..647b8fc 100644
+--- a/src/js/app/pages/entity/BaseEntityPage.js
++++ b/src/js/app/pages/entity/BaseEntityPage.js
+@@ -231,10 +231,8 @@ class BaseEntityPage extends BasePage {
+         this.setupFavoriteButton(sectionIndex, index++);
+ 
+         // Pinned button
+-        this.setupPinnedButton(sectionIndex, index++);
+ 
+         // Shared with other apps through the plugin
+-        this.setupPluginButton(sectionIndex, index++);
+ 
+         return index;
+     }
+diff --git a/src/js/app/pages/entity/GenericEntityPage.js b/src/js/app/pages/entity/GenericEntityPage.js
+index 6cd21b1..13bf723 100644
+--- a/src/js/app/pages/entity/GenericEntityPage.js
++++ b/src/js/app/pages/entity/GenericEntityPage.js
+@@ -532,37 +532,6 @@ function showEntityMenu(entity_id) {
+     }
+     _renderFavoriteBtn();
+ 
+-    function _renderPinnedBtn() {
+-        showEntityMenu.item(2, 1, {
+-            title: (pinnedEntityStore.has(entity.entity_id) ? 'Unpin from' : 'Pin to') + ' Main Menu',
+-            on_click: function(e) {
+-                EntityService.togglePinned(entity);
+-                _renderPinnedBtn();
+-            }
+-        });
+-    }
+-    _renderPinnedBtn();
+-
+-    function _renderPluginBtn() {
+-        if (EntityService.isAlwaysPluginExposed(entity.entity_id)) {
+-            showEntityMenu.item(2, 2, {
+-                title: 'Plugin Exposed',
+-                subtitle: 'Weather is always'
+-            });
+-            return;
+-        }
+-        var exposed = EntityService.isPluginExposed(entity.entity_id);
+-        showEntityMenu.item(2, 2, {
+-            title: exposed ? 'Hide from Plugins' : 'Expose to Plugins',
+-            subtitle: exposed ? 'Shared with other apps' : '',
+-            on_click: function(e) {
+-                EntityService.togglePluginExposed(entity);
+-                _renderPluginBtn();
+-            }
+-        });
+-    }
+-    _renderPluginBtn();
+-
+     // Releases the subscription and the timer. Every trip into a child page
+     // comes back through 'show', so this runs first there too: without it the
+     // old subscription is only overwritten, and the server keeps sending on it
+diff --git a/src/js/settings/settings.js b/src/js/settings/settings.js
+index 358b663..a0fb354 100644
+--- a/src/js/settings/settings.js
++++ b/src/js/settings/settings.js
+@@ -23,10 +23,6 @@ Settings.init = function() {
+ 
+   Settings._loadOptions();
+   Settings._loadData();
+-
+-  // Register listeners for the Settings
+-  Pebble.addEventListener('showConfiguration', Settings.onOpenConfig);
+-  Pebble.addEventListener('webviewclosed', Settings.onCloseConfig);
+ };
+ 
+ Settings.reset = function() {
+diff --git a/src/js/vendor/PinnedEntityStore.js b/src/js/vendor/PinnedEntityStore.js
+index 4736c9b..933b014 100644
+--- a/src/js/vendor/PinnedEntityStore.js
++++ b/src/js/vendor/PinnedEntityStore.js
+@@ -1,126 +1,25 @@
+-const Settings = require('settings');
++const Preset = require('app/Preset');
+ 
+ /**
+- * Store for managing entities pinned to the Main Menu
+- * Similar to FavoriteEntityStore but for pinned entities
++ * The entities on the first screen. They are declared (app/Preset.js), so
++ * nothing here can change them.
+  */
+ class PinnedEntityStore {
+-    constructor() {
+-        this.pinnedEntities = [];
+-        this.load();
+-    }
+-
+-    load() {
+-        let stored = Settings.option('pinned_entities');
+-        if (!stored) {
+-            this.pinnedEntities = [];
+-            return;
+-        }
+-
+-        // Normalize: convert old string format to new object format
+-        this.pinnedEntities = stored.map(pinned => {
+-            if (typeof pinned === 'string') {
+-                // Old format: just entity_id string
+-                return { entity_id: pinned };
+-            }
+-            // New format: object with entity_id and optional name
+-            return pinned;
+-        });
+-    }
+-
+-    save() {
+-        Settings.option('pinned_entities', this.pinnedEntities);
+-    }
+-
+-    /**
+-     * Add a pinned entity
+-     * @param {string} id - The entity_id
+-     * @param {string} [name] - Optional friendly name
+-     */
+-    add(id, name) {
+-        if (!this.has(id)) {
+-            let entry = { entity_id: id };
+-            if (name) {
+-                entry.name = name;
+-            }
+-            this.pinnedEntities.push(entry);
+-        }
+-        this.save();
+-    }
+-
+-    /**
+-     * Remove a pinned entity by entity_id
+-     * @param {string} id - The entity_id to remove
+-     */
+-    remove(id) {
+-        let index = this._findIndex(id);
+-        if (index > -1) {
+-            this.pinnedEntities.splice(index, 1);
+-        }
+-        this.save();
+-    }
++    load() {}
+ 
+-    /**
+-     * Check if an entity_id is pinned
+-     * @param {string} id - The entity_id to check
+-     * @returns {boolean}
+-     */
+     has(id) {
+-        return this._findIndex(id) > -1;
++        return this.all().indexOf(id) > -1;
+     }
+ 
+-    /**
+-     * Get all pinned entity_ids
+-     * @returns {string[]} Array of entity_id strings
+-     */
+     all() {
+-        return this.pinnedEntities.map(pinned => pinned.entity_id);
++        return Preset.favourites.map(favourite => favourite.entity_id);
+     }
+ 
+-    /**
+-     * Get all pinned entities with full data (entity_id and name)
+-     * @returns {Array<{entity_id: string, name?: string}>}
+-     */
+     allWithNames() {
+-        return this.pinnedEntities;
++        return Preset.favourites;
+     }
+ 
+-    /**
+-     * Update friendly names for pinned entities based on current entity states
+-     * @param {Object} stateDict - Dictionary of entity states keyed by entity_id
+-     */
+-    updateFriendlyNames(stateDict) {
+-        let updated = false;
+-        for (let pinned of this.pinnedEntities) {
+-            let entity = stateDict[pinned.entity_id];
+-            if (entity && entity.attributes && entity.attributes.friendly_name) {
+-                let newName = entity.attributes.friendly_name;
+-                if (pinned.name !== newName) {
+-                    pinned.name = newName;
+-                    updated = true;
+-                }
+-            }
+-        }
+-        if (updated) {
+-            this.save();
+-        }
+-    }
+-
+-    /**
+-     * Find the index of a pinned entity by entity_id
+-     * @private
+-     * @param {string} id - The entity_id to find
+-     * @returns {number} Index or -1 if not found
+-     */
+-    _findIndex(id) {
+-        for (let i = 0; i < this.pinnedEntities.length; i++) {
+-            if (this.pinnedEntities[i].entity_id === id) {
+-                return i;
+-            }
+-        }
+-        return -1;
+-    }
++    updateFriendlyNames() {}
+ }
+ 
+ module.exports = PinnedEntityStore;
+-
+diff --git a/src/js/vendor/haws.js b/src/js/vendor/haws.js
+index 2edf5cf..619bf24 100644
+--- a/src/js/vendor/haws.js
++++ b/src/js/vendor/haws.js
+@@ -42,6 +42,10 @@ class HAWS {
+         this._heartbeatTimer = null;
+         this._pongTimer = null;
+         this._pendingPingId = null;
++        // A phone in a network that swallows packets gets neither an answer
++        // nor an error for minutes
++        this.connectTimeout = 12000;
++        this._connectTimer = null;
+     }
+ 
+     startHeartbeat() {
+@@ -208,6 +212,13 @@ class HAWS {
+         }
+         this.ws = socket;
+ 
++        clearTimeout(this._connectTimer);
++        this._connectTimer = setTimeout(function() {
++            if (that.ws === socket && !that.authenticated && !that.selfDisconnect) {
++                that._handleConnectionLost('no answer within ' + (that.connectTimeout / 1000) + 's');
++            }
++        }, this.connectTimeout);
++
+         // Anything arriving from a socket we have already replaced is ignored
+         function isCurrent() {
+             return that.ws === socket;
+diff --git a/src/simply/simply.c b/src/simply/simply.c
+index c69bef3..ab33192 100644
+--- a/src/simply/simply.c
++++ b/src/simply/simply.c
+@@ -33,6 +33,9 @@ Simply *simply_init(void) {
+ 
+   bool animated = false;
+   window_stack_push(simply->splash->window, animated);
++  if (!connection_service_peek_pebble_app_connection()) {
++    simply_msg_show_disconnected(simply->msg);
++  }
+ 
+   return simply;
+ }
+diff --git a/src/simply/simply_splash.c b/src/simply/simply_splash.c
+index b410916..dab032f 100644
+--- a/src/simply/simply_splash.c
++++ b/src/simply/simply_splash.c
+@@ -39,6 +39,10 @@
+ #define PULSE_PERIOD_TICKS 45
+ #define PULSE_TRAVEL_TICKS 38
+ 
++// The pulse says something is under way. After this long without a word from
++// the phone it stops, and the screen says what is missing.
++#define QUIET_LIMIT_TICKS (20000 / PULSE_TICK_MS)
++
+ typedef enum SplashMode {
+   SplashModeConnecting = 0,
+   SplashModeError = 1,
+@@ -271,12 +275,22 @@ static void prv_layer_update(Layer *layer, GContext *ctx) {
+       GTextAlignmentCenter, NULL);
+ }
+ 
++static void prv_say(SimplySplash *self, const char *status, const char *body, uint8_t mode);
++
+ #if defined(SPLASH_FANCY)
+ static void prv_timer_callback(void *data) {
+   SimplySplash *self = data;
+   self->timer = NULL;
+   if (self->mode != SplashModeConnecting) { return; }
+   self->tick++;
++  if (++self->quiet_ticks > QUIET_LIMIT_TICKS) {
++    if (simply_msg_has_communicated()) {
++      prv_say(self, "This takes long", "Home Assistant has not sent its data yet", SplashModeError);
++    } else {
++      prv_say(self, "No answer from the phone", "The Pebble app does not react", SplashModeError);
++    }
++    return;
++  }
+   layer_mark_dirty(window_get_root_layer(self->window));
+   self->timer = app_timer_register(PULSE_TICK_MS, prv_timer_callback, self);
+ }
+@@ -442,6 +456,7 @@ static SimplySplash *prv_ensure(Simply *simply) {
+ 
+ static void prv_set_mode(SimplySplash *self, uint8_t mode) {
+   self->mode = mode;
++  self->quiet_ticks = 0;
+ #if defined(SPLASH_FANCY)
+   if (self->mode == SplashModeConnecting) {
+     if (!self->timer) {
+@@ -466,6 +481,7 @@ static void prv_copy_string(char *out, size_t out_size, const char *in, const Pa
+ static void prv_handle_status_packet(Simply *simply, Packet *data) {
+   SimplySplash *self = simply->splash;
+   if (!self) { return; }
++  self->quiet_ticks = 0;
+   SplashStatusPacket *packet = (SplashStatusPacket *)data;
+   const char *title = packet->buffer;
+   const char *status = title + packet->title_length + 1;
+diff --git a/src/simply/simply_splash.h b/src/simply/simply_splash.h
+index 7133cff..5f5a14c 100644
+--- a/src/simply/simply_splash.h
++++ b/src/simply/simply_splash.h
+@@ -13,6 +13,7 @@ struct SimplySplash {
+   Window *window;
+   AppTimer *timer;
+   uint16_t tick;
++  uint16_t quiet_ticks;
+   int16_t ring_r0;
+   int16_t ring_r1;
+   uint8_t mode;
+diff --git a/wscript b/wscript
+index bd47978..0cc9feb 100644
+--- a/wscript
++++ b/wscript
+@@ -34,24 +34,12 @@ def configure(ctx):
+ 
+ def build(ctx):
+     ctx.load('pebble_sdk')
+-    ctx.load('bundle_config_page', tooldir='waftools')
+ 
+     binaries = []
+     # The speech kit's phone side is the one other apps copy, and the app's
+     # own spoken answers play through it too
+     js_target = ctx.concat_javascript(js_path='src/js',
+                                       extra={'ha_speech': 'sdk/speech/ha_speech.js'})
+-    # The plugin other apps read Home Assistant through: its own bundle, built
+-    # with the same module loader, added to the pbw after it is zipped. It
+-    # also takes the modules plugin/bundle.json names from the app, so there
+-    # is one copy of each (tests/plugin/harness.js reads the same file).
+-    with open('plugin/bundle.json', 'r') as f:
+-        plugin_modules = json.load(f)['modules']
+-    plugin_target = ctx.concat_javascript(js_path='plugin/js',
+-                                          loader_path='src/js/loader.js',
+-                                          target='build/plugin/plugin.js',
+-                                          extra=plugin_modules)
+-
+     if ctx.env.TARGET_PLATFORMS:
+         for platform in ctx.env.TARGET_PLATFORMS:
+             ctx.build_platform(platform, binaries=binaries)
+@@ -67,10 +55,6 @@ def build(ctx):
+                        worker_elf=elfs['worker_elf'] if 'worker_elf' in elfs else None,
+                        js=js_target)
+ 
+-    # The settings page and the plugin go into the pbw once it has been zipped
+-    ctx.add_post_fun(lambda bld: bld.bundle_config_page())
+-    ctx.add_post_fun(lambda bld: bld.bundle_plugin(plugin_target.abspath()))
+-
+ 
+ @conf
+ def configure_platform(ctx, platform=None):

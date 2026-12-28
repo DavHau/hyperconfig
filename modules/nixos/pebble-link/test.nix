@@ -113,6 +113,9 @@ let
     ''} $out/flake.nix
   '';
   password = "test-store-pass";
+  presetApp = pkgs.runCommand "app.pbw" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+    python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1], "w").writestr("pebble-js-app.js", "\"@WATCH_PRESET@\"")' $out
+  '';
   tls = pkgs.runCommand "tls" { nativeBuildInputs = [ pkgs.openssl ]; } ''
     mkdir $out
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 36500 \
@@ -162,6 +165,12 @@ pkgs.testers.runNixOSTest {
           enable = true;
           inherit (stamp) host;
           release.signer = lib.fileContents ./release/test-key.sha256;
+          # Without its token file the daemon starts all the same.
+          presets.home = {
+            url = "https://home.test";
+            tokenFile = "/run/test-secrets/missing";
+            pbw = "${presetApp}";
+          };
         };
         # Switches here are the test's own.
         system.preSwitchChecks.fleet-deploy-guard = lib.mkForce "";
@@ -239,6 +248,11 @@ pkgs.testers.runNixOSTest {
     som.wait_for_unit("android-apps-sign.service")
     som.wait_for_unit("pebble-release.socket")
     som.wait_for_unit("git-daemon.service")
+
+    # The token's file is missing: the daemon runs, only this app is refused.
+    som.wait_for_unit("pebble-link.service")
+    out = som.succeed("curl -s --unix-socket /run/pebble-link/control/control.sock -X POST http://x/preset/home")
+    assert "no long-lived access token" in out, out
 
     som.succeed(
         "git config --system user.email t@t", "git config --system user.name t",

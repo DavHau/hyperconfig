@@ -32,6 +32,7 @@ class Fake:
         self.fail = {}
         self.lose_mark_reply = self.no_marks = False
         self.ignore = set()
+        self.token = "one"
 
     def wipe(self):
         """A factory reset: libpebble3 puts apps and settings back, not the face and not app settings."""
@@ -42,6 +43,8 @@ class Fake:
     def api(self, method, path, body=None):
         if path == "/devices":
             return {"connected": self.online, "key": "K1"}
+        if path.startswith("/preset/"):
+            return self.preset(path.removeprefix("/preset/").removesuffix("?hash"))
         name = path[1:]
         if method == "GET":
             return copy.deepcopy(self.documents[name])
@@ -55,6 +58,17 @@ class Fake:
 
     def upload(self, path):
         return {"path": path}
+
+    def preset(self, name):
+        """The daemon's part: the host's build, with a hash that depends on the token and the private rows."""
+        if self.token is None:
+            raise SystemExit("/preset: no preset on this host")
+        out = f"{self.host_app}.{name}"
+        with zipfile.ZipFile(self.host_app) as src, zipfile.ZipFile(out, "w") as dst:
+            dst.writestr(zipfile.ZipInfo("appinfo.json"), src.read("appinfo.json"))
+            dst.writestr(zipfile.ZipInfo("preset"), self.token + json.dumps(self.documents["private"].get("presets", {}).get(name)))
+        sha = lambda p: declared.hashlib.sha256(Path(p).read_bytes()).hexdigest()
+        return {"id": out, "size": 1, "sha256": sha(out), "source": sha(self.host_app)}
 
     def call(self, cmd, timeout=0, **a):
         if cmd in self.fail:
@@ -74,8 +88,9 @@ class Fake:
         return [{"uuid": u, **a} for u, a in self.apps.items()]
 
     def do_app_install(self, blob, **permissions):
-        info = json.loads(zipfile.ZipFile(blob["path"]).read("appinfo.json"))
-        sha = declared.hashlib.sha256(Path(blob["path"]).read_bytes()).hexdigest()
+        path = blob.get("path") or blob["id"]
+        info = json.loads(zipfile.ZipFile(path).read("appinfo.json"))
+        sha = declared.hashlib.sha256(Path(path).read_bytes()).hexdigest()
         self.apps[info["uuid"]] = {"name": info["displayName"], "type": "watchface", "developer": "x", "sha256": sha}
         self.permissions[info["uuid"]] = {"network": False, "location": False, **permissions}
         self.running = self.active = info["uuid"]
@@ -156,7 +171,7 @@ class DeclaredTest(unittest.TestCase):
     def pbw(self, file, uuid, name, note=""):
         path = self.dir / f"{file}.pbw"
         with zipfile.ZipFile(path, "w") as z:
-            z.writestr("appinfo.json", json.dumps({"uuid": uuid, "displayName": name, "appKeys": {"Colour": 1, "Name": 2, "On": 3}, "note": note}))
+            z.writestr(zipfile.ZipInfo("appinfo.json"), json.dumps({"uuid": uuid, "displayName": name, "appKeys": {"Colour": 1, "Name": 2, "On": 3}, "note": note}))
         return str(path)
 
     def load(self, doc=None):
@@ -230,6 +245,111 @@ class DeclaredTest(unittest.TestCase):
         items, code, _ = self.run_(declared.apply)
         self.assertEqual((items, code), ({"apps.face": "change"}, declared.OK))
         self.assertEqual(self.fake.writes, ["app.install", "face.set"])
+
+    def test_an_app_with_a_preset(self):
+        self.doc["apps"]["other"] = {"pbw": self.pbw("other", OTHER, "Other"), "preset": "home", "network": True}
+        self.fake.host_app = self.pbw("host", OTHER, "Other")
+        self.assertEqual(self.run_(declared.apply)[1], declared.OK)
+        self.assertEqual(self.run_(declared.plan)[:2], ({}, declared.OK))
+        # Another token or other rows are another app, and nothing else is touched.
+        self.fake.token = "two"
+        self.assertEqual(self.run_(declared.plan)[0], {"apps.other": "change"})
+        self.assertEqual(self.run_(declared.apply)[:2], ({"apps.other": "change"}, declared.OK))
+        rows = [{"entity_id": "light.secret_room", "name": "Secret room"}]
+        self.fake.documents["private"] = {"presets": {"home": {"favourites": rows}}}
+        items, code, report = self.run_(declared.apply)
+        self.assertEqual((items, code), ({"apps.other": "change"}, declared.OK))
+        self.assertNotIn("ecret", json.dumps(report))
+        self.assertEqual(self.run_(declared.plan)[:2], ({}, declared.OK))
+        # A build the host does not have yet is refused, not silently replaced by the host's.
+        self.pbw("host", OTHER, "Other", note="new")
+        items, code, report = self.run_(declared.apply)
+        self.assertEqual((items, code), ({"apps.other": "error"}, declared.FAILED))
+        self.assertIn("deploy it first", report["items"][0]["error"])
+        # After a reset the host's build does, also when the declared file is gone.
+        Path(self.doc["apps"]["other"]["pbw"]).unlink()
+        self.fake.wipe()
+        del self.fake.apps[OTHER]
+        result, code = self.reapply()
+        self.assertEqual((code, result["reset"], result["failed"]), (declared.OK, True, 0))
+        self.assertIn(OTHER, self.fake.apps)
+        self.doc["apps"]["other"]["pbw"] = self.pbw("other", OTHER, "Other", note="new")
+        self.assertEqual(self.run_(declared.apply)[:2], ({}, declared.OK))
+        # A host without it: this app fails, the rest goes on.
+        self.fake.token = None
+        self.doc["settings"]["clock24h"] = False
+        items, code, _ = self.run_(declared.apply)
+        self.assertEqual((items, code), ({"apps.other": "error", "settings.clock24h": "change"}, declared.FAILED))
+
+    def with_preset(self):
+        self.doc["apps"]["other"] = {"pbw": self.pbw("other", OTHER, "Other"), "preset": "home", "network": True}
+        self.fake.host_app = self.pbw("host", OTHER, "Other")
+        self.assertEqual(self.run_(declared.apply)[1], declared.OK)
+        return self.fake.apps[OTHER]["sha256"]
+
+    def test_a_preset_after_a_reset(self):
+        before = self.with_preset()
+        # The phone puts the app back itself: a newer build of the host or a bad token are no reason to touch it.
+        for broken in (False, True):
+            self.pbw("host", OTHER, "Other", note="new")
+            self.fake.token = None if broken else "one"
+            self.fake.wipe()
+            result, code = self.reapply()
+            self.assertEqual((code, result["reset"], result["failed"]), (declared.OK, True, 0))
+            self.assertNotIn("app.install", self.fake.writes)
+            self.assertEqual(self.fake.apps[OTHER]["sha256"], before)
+
+    def test_a_preset_and_other_leftovers(self):
+        before = self.with_preset()
+        self.fake.documents["declared"]["unfinished"] = ["settings.clock24h"]
+        self.pbw("host", OTHER, "Other", note="new")
+        self.reapply()
+        self.assertEqual(self.fake.apps[OTHER]["sha256"], before)
+
+    def test_a_preset_whose_installation_was_not_read_back(self):
+        """The link drops right after the installation: the next look finds the app and leaves it alone."""
+        for by_hand in (False, True):
+            self.setUp()
+            self.with_preset()
+            self.pbw("host", OTHER, "Other", note="new")
+            self.fake.wipe()
+            install = self.fake.do_app_install
+
+            def drop(blob, **permissions):
+                install(blob, **permissions)
+                self.fake.fail["apps"] = "the phone is not connected"
+
+            self.fake.do_app_install = drop
+            if by_hand:
+                self.pbw("other", OTHER, "Other", note="new")
+                self.run_(declared.apply)
+            else:
+                del self.fake.apps[OTHER]
+                self.reapply()
+            self.assertIn("app.install", self.fake.writes)
+            self.fake.do_app_install = install
+            self.fake.fail.clear()
+            self.fake.connection += 1000
+            result, code = self.reapply(now=2e6)
+            self.assertEqual((code, result.get("failed", 0)), (declared.OK, 0), result)
+            self.assertNotIn("app.install", self.fake.writes)
+
+    def test_apply_after_a_reset_wants_the_declared_build(self):
+        self.with_preset()
+        self.pbw("other", OTHER, "Other", note="new")  # not deployed
+        self.fake.wipe()
+        items, code, _ = self.run_(declared.apply)
+        self.assertEqual((items["apps.other"], code), ("error", declared.FAILED))
+
+    def test_rows_of_a_preset(self):
+        good = {"entity_id": "light.x", "name": "X"}
+        declared.check_private({"presets": {"home": {"favourites": [good]}}})
+        with self.assertRaises(declared.Wrong):
+            declared.check_private({"presets": []})
+        for bad in (None, {}, {"favourites": [{"entity_id": "light.x"}]}, {"favourites": [{**good, "entity_id": "Light X"}]},
+                    {"favourites": good}, {"favourites": [{**good, "name": 1}]}, {"favourites": [], "url": "https://x"}):
+            with self.assertRaises(declared.Wrong):
+                declared.check_private({"presets": {"home": bad}})
 
     def test_installing_an_app_keeps_the_face(self):
         self.run_(declared.apply)

@@ -34,6 +34,9 @@ let
   tls = config.clan.core.vars.generators.pebble-link-tls.files;
 
   adb = cfg.adb.key != null;
+  presets = pkgs.writeText "pebble-presets.json" (
+    builtins.toJSON (lib.mapAttrs (_: p: { inherit (p) url pbw; }) cfg.presets)
+  );
 
   python = pkgs.python3.withPackages (p: [
     p.aiohttp
@@ -44,7 +47,7 @@ let
     python3 -W ignore test_linkd.py
     python3 test_declared.py
     python3 test_release_app.py
-    install -Dt $out/lib pebble_linkd.py pebblectl.py declared.py adb_recover.py
+    install -Dt $out/lib pebble_linkd.py pebblectl.py declared.py preset.py adb_recover.py
   '';
   pebblectl = pkgs.writeShellScriptBin "pebblectl" ''
     ${lib.optionalString (cfg.watch != null) "export PEBBLE_WATCH=\"\${PEBBLE_WATCH-${cfg.watch}}\""}
@@ -92,6 +95,31 @@ in
         plan` and `apply` take without a file name. A deploy does not apply
         it. It also keeps the .pbw files from garbage collection.
       '';
+    };
+    presets = lib.mkOption {
+      default = { };
+      description = ''
+        Address and token that a declared app with `preset = "<name>"` gets
+        when it is installed (./server/preset.py). The token reaches the
+        daemon as a systemd credential and the phone inside the app;
+        pebblectl does not see it. Without the token's file only this app
+        fails, not the daemon.
+      '';
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            url = lib.mkOption {
+              type = lib.types.str;
+              example = "https://home.example.com";
+            };
+            tokenFile = lib.mkOption { type = lib.types.str; };
+            pbw = lib.mkOption {
+              type = lib.types.str;
+              description = "The app. No other one gets the token, so a new build needs a deploy before `pebblectl apply`.";
+            };
+          };
+        }
+      );
     };
     voiceSocket = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -164,7 +192,9 @@ in
         TimeoutStartSec = 120;
         RestartSteps = 5;
         RestartMaxDelaySec = 45;
-        ExecStart = "${python}/bin/python3 ${server}/lib/pebble_linkd.py --state /var/lib/pebble-link --phone-socket ${run}/phone/phone.sock --control-socket ${run}/control/control.sock${lib.optionalString adb " --adb-socket ${run}/adb/adb.sock"}${lib.optionalString (cfg.voiceSocket != null) " --voice-socket ${cfg.voiceSocket}"}";
+        ExecStart = "${python}/bin/python3 ${server}/lib/pebble_linkd.py --state /var/lib/pebble-link --phone-socket ${run}/phone/phone.sock --control-socket ${run}/control/control.sock${lib.optionalString adb " --adb-socket ${run}/adb/adb.sock"}${lib.optionalString (cfg.voiceSocket != null) " --voice-socket ${cfg.voiceSocket}"}${lib.optionalString (cfg.presets != { }) " --presets ${presets}"}";
+        LoadCredential = lib.mapAttrsToList (n: p: "preset-${n}:${p.tokenFile}") cfg.presets;
+        SetCredential = map (n: "preset-${n}:none") (lib.attrNames cfg.presets); # when the file is missing
         User = user;
         Group = user;
         StateDirectory = "pebble-link";

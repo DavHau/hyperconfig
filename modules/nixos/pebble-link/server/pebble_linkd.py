@@ -22,17 +22,22 @@ import secrets
 import socket
 import time
 import urllib.parse
+import zipfile
 from pathlib import Path
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, UnixConnector, WSMsgType, web
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+import preset
+
 log = logging.getLogger("pebble-link")
 
 MAX_BLOB = 400 * 1024 * 1024
 MAX_PENDING = 20
 BLOB_TTL = 3600
+# An app with a token in it (preset.py) goes when its installation ends, or after this time without one.
+PRESET_TTL = 600
 # An incoming packet wakes a dozing phone, its own timers do not run. The app gives up on a silent
 # link after 9 minutes (Link.kt), so this must stay below half of that.
 PING_SECONDS = 240
@@ -112,13 +117,27 @@ class Blobs:
         self.meta.pop(blob_id, None)
         (self.dir / blob_id).unlink(missing_ok=True)
 
+    def preset(self, source, *values):
+        """A copy of the host's app with address and token in it."""
+        blob_id = secrets.token_hex(16)
+        path = self.dir / blob_id
+        try:
+            preset.stamp(source, path, *values)
+            data = path.read_bytes()
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        self.meta[blob_id] = {"direction": "to-phone", "size": len(data), "time": time.monotonic(), "ttl": PRESET_TTL}
+        return {"id": blob_id, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
     def expire(self):
-        for blob_id in [b for b, m in self.meta.items() if time.monotonic() - m["time"] > BLOB_TTL]:
+        for blob_id in [b for b, m in self.meta.items() if time.monotonic() - m["time"] > m.get("ttl", BLOB_TTL)]:
             self.remove(blob_id)
 
 
 class Server:
-    def __init__(self, state: Path, adb_socket: Path | None = None, voice_socket: Path | None = None):
+    def __init__(self, state: Path, adb_socket: Path | None = None, voice_socket: Path | None = None, presets: dict | None = None):
+        self.presets = presets or {}
         self.adb_socket = adb_socket
         self.voice_socket = voice_socket
         self.voices = {}
@@ -372,6 +391,9 @@ class Server:
                     return
         finally:
             del self.calls[call.id]
+            blob = args.get("blob")
+            if isinstance(blob, dict) and "ttl" in self.blobs.meta.get(blob.get("id"), {}):
+                self.blobs.remove(blob["id"])  # it carries a token
 
     def last_seen(self):
         seen = max((d.get("lastSeen", 0) for d in self.devices.values()), default=0)
@@ -456,6 +478,8 @@ class Server:
     async def control_put_document(self, request):
         body = await request.json()
         path, old = self.document(request)
+        if path.name == "private.json" and (unknown := set(body.get("presets", {})) - set(self.presets)):
+            raise web.HTTPBadRequest(text=f"no preset {sorted(unknown)} on this host; it has {sorted(self.presets)}")
         if path.name == "declared.json":
             if body.get("revision", 0) != old.get("revision", 0):
                 raise web.HTTPConflict(text="another apply ran meanwhile; run pebblectl plan")
@@ -481,6 +505,25 @@ class Server:
     async def control_put_blob(self, request):
         return web.json_response(await self.blobs.receive(request, "to-phone"))
 
+    async def control_preset(self, request):
+        """The host's own app with its address and token, ready for the phone; the client only learns the hashes.
+
+        Never an uploaded app: that one could send the token anywhere. ?hash: keep no file.
+        """
+        name = request.match_info["name"]
+        if name not in self.presets:
+            raise web.HTTPBadRequest(text=f"no preset {name} on this host; it has {sorted(self.presets)}")
+        p, path = self.presets[name], self.state / "private.json"
+        private = json.loads(path.read_text()) if path.exists() else {}
+        rows = private.get("presets", {}).get(name, {}).get("favourites", [])
+        try:
+            blob = self.blobs.preset(p["pbw"], p["url"], p["token"], rows)
+        except (OSError, ValueError, zipfile.BadZipFile) as e:
+            raise web.HTTPBadRequest(text=f"preset {name}: {e}")
+        if "hash" in request.query:
+            self.blobs.remove(blob["id"])
+        return web.json_response({**blob, "source": hashlib.sha256(Path(p["pbw"]).read_bytes()).hexdigest()})
+
     async def control_get_blob(self, request):
         """Once: health data and screenshots do not stay here after they were fetched."""
         blob_id = request.match_info["id"]
@@ -495,6 +538,14 @@ class Server:
         return response
 
 
+def read_presets(path):
+    """{name: {"url": ..., "pbw": ...}} from the file, each token from the service's credentials."""
+    if path is None:
+        return {}
+    credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
+    return {k: {**v, "token": (credentials / f"preset-{k}").read_text().strip()} for k, v in json.loads(path.read_text()).items()}
+
+
 def ready():
     """Tells systemd (Type=notify) that both sockets listen."""
     if path := os.environ.get("NOTIFY_SOCKET"):
@@ -504,7 +555,7 @@ def ready():
 
 
 async def serve(args):
-    server = Server(args.state, args.adb_socket, args.voice_socket)
+    server = Server(args.state, args.adb_socket, args.voice_socket, read_presets(args.presets))
     phone = web.Application(client_max_size=MAX_BLOB)
     phone.add_routes(
         [
@@ -526,6 +577,7 @@ async def serve(args):
             web.put("/{name:declared|private}", server.control_put_document),
             web.post("/lock", server.control_lock),
             web.post("/blob", server.control_put_blob),
+            web.post("/preset/{name:[a-z0-9-]+}", server.control_preset),
             web.get("/blob/{id:[0-9a-f]{32}}", server.control_get_blob),
         ]
     )
@@ -554,6 +606,7 @@ def main():
     p.add_argument("--phone-socket", type=Path, required=True)
     p.add_argument("--control-socket", type=Path, required=True)
     p.add_argument("--adb-socket", type=Path, help="where reports for adb_recover.py go")
+    p.add_argument("--presets", type=Path, help="JSON: apps with the address they get along with a token (preset.py)")
     p.add_argument("--voice-socket", type=Path, help="the voice assistant's (../../voice-sophon/watch.py)")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     asyncio.run(serve(p.parse_args()))

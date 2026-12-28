@@ -18,9 +18,11 @@ import time
 import zipfile
 from pathlib import Path
 
+import preset
+
 SECTIONS = {"apps", "face", "settings", "health", "healthConnect", "phone"}
-APP_KEYS = {"pbw", "network", "location", "settings"}
-PRIVATE_SECTIONS = {"health", "notifications"}
+APP_KEYS = {"pbw", "network", "location", "settings", "preset"}
+PRIVATE_SECTIONS = {"health", "notifications", "presets"}
 # Any other health setting counts as body data: a misspelt one must not slip through.
 PUBLIC_HEALTH = {
     "imperialUnits", "trackingEnabled", "activityInsightsEnabled", "sleepInsightsEnabled",
@@ -75,7 +77,7 @@ def load(path):
         if uuid in uuids:
             raise Wrong(f"apps.{name} and apps.{uuids[uuid]} have the same uuid: only one can be installed")
         uuids[uuid] = name
-        out = {k: app[k] for k in ("pbw", "network", "location") if k in app}
+        out = {k: app[k] for k in ("pbw", "network", "location", "preset") if k in app}
         out |= {"uuid": uuid, "sha256": hashlib.sha256(Path(app["pbw"]).read_bytes()).hexdigest()}
         if app.get("settings"):
             ids = info.get("appKeys", {})
@@ -95,6 +97,16 @@ def check_private(doc):
         raise Wrong(f"unknown section {sorted(unknown)}; known: {sorted(PRIVATE_SECTIONS)}")
     if unknown := set(doc.get("health", {})) - PRIVATE_HEALTH:
         raise Wrong(f"unknown body data {sorted(unknown)}; known: {sorted(PRIVATE_HEALTH)}")
+    presets = doc.get("presets", {})
+    if not isinstance(presets, dict):
+        raise Wrong("presets: {name: {...}} expected")
+    for name, values in presets.items():
+        if not isinstance(values, dict) or set(values) != {"favourites"}:
+            raise Wrong(f"presets.{name}: only `favourites` is known")
+        try:
+            preset.check_favourites(values["favourites"])
+        except ValueError as e:
+            raise Wrong(f"presets.{name}: {e}")
 
 
 def flat(prefix, value):
@@ -161,6 +173,7 @@ class Watch:
         self.written = self.state.setdefault("written", {})
         # What a reset wiped and is still to be put back: True for everything, or a list of items.
         self.reset = False
+        self.restoring = False  # the timer's reapply, not an apply by hand
 
     def lost(self, key):
         return self.reset is True or bool(self.reset) and key in self.reset
@@ -182,7 +195,7 @@ class Watch:
     def wanted(self, doc):
         out, self.referred = {}, {a["uuid"] for a in doc["apps"].values()}
         for name, app in doc["apps"].items():
-            out[f"apps.{name}"] = app["sha256"]
+            out[f"apps.{name}"] = self.digest(name, app)
             for p in ("network", "location"):
                 if p in app:
                     out[f"apps.{name}.{p}"] = app[p]
@@ -335,6 +348,41 @@ class Watch:
                 out[key] = ("by hand" if moved else "change", want)
         return out
 
+    def digest(self, name, app):
+        """The hash the app has on the watch. With a preset it is made by the daemon, from the build of its host."""
+        if "preset" not in app:
+            return app["sha256"]
+        key = f"apps.{name}"
+        now = next((a["sha256"] for a in self.apps if a["uuid"].lower() == app["uuid"]), None)
+        if self.restoring and now and now in (self.base.get(key), *self.written.get(key, [])):
+            return now  # it is there, put back by the phone or by us; a newer build waits for an apply
+        try:
+            made = self.made(app, "?hash")
+        except SystemExit as e:
+            if out_of_reach(e):
+                raise
+            return "refused"  # one bad app must not stop the others: writing it says why
+        # A lost app comes back as the host's build, because the applied one may be gone.
+        return made["sha256"] if self.restoring or made["source"] == app["sha256"] else "another build"
+
+    def made(self, app, query=""):
+        return self.api("POST", f"/preset/{app['preset']}{query}")
+
+    def blob(self, app):
+        if "preset" not in app:
+            return self.upload(self.there(app))
+        # Asked first, so that no file with a token is left behind.
+        if not self.restoring and self.made(app, "?hash")["source"] != app["sha256"]:
+            raise Wrong("the host has another build of this app with a preset: deploy it first")
+        made = self.made(app)
+        return {k: made[k] for k in ("id", "size", "sha256")}
+
+    @staticmethod
+    def there(app):
+        if not Path(app["pbw"]).exists():
+            raise Wrong(f"{app['pbw']} is gone: build the declaration again and apply it")
+        return app["pbw"]
+
     def write(self, doc, key, want):
         section, _, rest = key.partition(".")
         call = self.call
@@ -346,10 +394,8 @@ class Watch:
             elif what:
                 call("app.permissions", uuid=app["uuid"], **{what: want})
             else:
-                if not Path(app["pbw"]).exists():
-                    raise Wrong(f"{app['pbw']} is gone: build the declaration again and apply it")
                 extra = {p: app[p] for p in ("network", "location") if p in app}
-                call("app.install", timeout=300, blob=self.upload(app["pbw"]), **extra)
+                call("app.install", timeout=300, blob=self.blob(app), **extra)
         elif section == "settings":
             text = str(want).lower() if isinstance(want, bool) else str(want)
             if not call("settings.set", values={rest: text})["onWatch"]:
@@ -590,7 +636,7 @@ def reapply(make_watch, api, now=time.time):
         return {"reset": False, "byHand": len(state["byHand"])}, OK
     state |= {"reapplies": [*recent, int(now())]}
     watch.save()
-    watch.reset = state["unfinished"]
+    watch.reset, watch.restoring = state["unfinished"], True
     _, errors, out = watch.apply(state["applied"])
     # Counts per section: this goes to the journal and to the watch, app names of notifications do not.
     counts = {}

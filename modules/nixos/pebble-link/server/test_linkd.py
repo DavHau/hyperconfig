@@ -3,6 +3,8 @@
 import asyncio
 import contextlib
 import datetime
+import hashlib
+import io
 import ipaddress
 import json
 import socket
@@ -11,6 +13,7 @@ import tempfile
 import unittest
 import unittest.mock
 import urllib.parse
+import zipfile
 from pathlib import Path
 
 import aiohttp
@@ -52,7 +55,13 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         class Args:
             state, phone_socket, control_socket, adb_socket = d, d / "p", d / "c", d / "a"
             voice_socket = d / "v"
+            presets = d / "presets.json"
 
+        Args.presets.write_text(json.dumps({"home": {"url": "https://home.example", "pbw": str(d / "home.pbw")}}))
+        (d / "preset-home").write_text("aa.bb.cc\n")
+        credentials = unittest.mock.patch.dict("os.environ", {"CREDENTIALS_DIRECTORY": str(d)})
+        credentials.start()
+        self.addCleanup(credentials.stop)
         self.task = asyncio.create_task(linkd.serve(Args))
 
     async def asyncTearDown(self):
@@ -234,6 +243,70 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         await ws.send_json({"type": "result", "id": msg["id"], "ok": True, "result": {"blob": blob}})
         self.assertEqual((await ctl)[0], 0)
         self.assertEqual(shot.read_bytes(), b"png")
+
+    async def test_preset(self):
+        await self.approve()
+        control = aiohttp.ClientSession(connector=aiohttp.UnixConnector(str(self.control)))
+        self.addAsyncCleanup(control.close)
+
+        def app(script):
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as z:
+                z.writestr(zipfile.ZipInfo("pebble-js-app.js"), script)
+            return data.getvalue()
+
+        async def post(name):
+            async with control.post("http://x/preset/" + name) as r:
+                return r.status, await (r.json() if r.status == 200 else r.text())
+
+        rows = [{"entity_id": "light.x", "name": 'K\u00fcche "1"'}]
+        async with control.put("http://x/private", json={"presets": {"home": {"favourites": rows}}}) as r:
+            self.assertEqual(r.status, 200)
+        host = Path(self.tmp.name) / "home.pbw"
+        host.write_bytes(app('var P = "@WATCH_PRESET@";'))
+        status, blob = await post("home")
+        self.assertEqual(status, 200)
+        async with self.http.get("http://x/v1/blob/" + blob["id"], headers=self.headers()) as r:
+            data = await r.read()
+        self.assertEqual((hashlib.sha256(data).hexdigest(), len(data)), (blob["sha256"], blob["size"]))
+        script = zipfile.ZipFile(io.BytesIO(data)).read("pebble-js-app.js").decode()
+        self.assertEqual(json.loads(script.removeprefix("var P = ").removesuffix(";")), {"url": "https://home.example", "token": "aa.bb.cc", "favourites": rows})
+        # Not for the side that asked, nor for a phone without a key
+        async with control.get("http://x/blob/" + blob["id"]) as r:
+            self.assertEqual(r.status, 404)
+        async with self.http.get("http://x/v1/blob/" + blob["id"], headers=self.headers(certificate())) as r:
+            self.assertEqual(r.status, 403)
+        blobs = Path(self.tmp.name) / "blobs"
+        self.assertEqual([f.stat().st_mode & 0o777 for f in blobs.iterdir()], [0o600])
+        # Only the hash, which is the same every time; no file stays
+        self.assertEqual(blob["source"], hashlib.sha256(host.read_bytes()).hexdigest())
+        status, again = await post("home?hash")
+        self.assertEqual((status, again["sha256"]), (200, blob["sha256"]))
+        async with self.http.get("http://x/v1/blob/" + again["id"], headers=self.headers()) as r:
+            self.assertEqual(r.status, 404)
+        for name, data in (("other", None), ("home", app("nothing")), ("home", b"no zip"), ("home", None)):
+            host.unlink(missing_ok=True) if data is None else host.write_bytes(data)
+            status, text = await post(name)
+            self.assertEqual(status, 400, text)
+            self.assertNotIn("aa.bb.cc", text)
+        self.assertEqual(len(list(blobs.iterdir())), 1)
+        async with control.put("http://x/private", json={"presets": {"typo": {"favourites": rows}}}) as r:
+            self.assertEqual(r.status, 400)
+        # An uploaded app never gets the token
+        async with control.post("http://x/blob?preset=home", data=app('var P = "@WATCH_PRESET@";')) as r:
+            other = await r.json()
+        async with self.http.get("http://x/v1/blob/" + other["id"], headers=self.headers()) as r:
+            self.assertNotIn(b"aa.bb.cc", await r.read())
+        (blobs / other["id"]).unlink()
+        # Gone as soon as the installation has ended
+        ws = await self.phone()
+        call = asyncio.create_task(control.post("http://x/call", json={"cmd": "app.install", "args": {"blob": blob}}))
+        msg = await ws.receive_json()
+        await ws.send_json({"type": "ack", "id": msg["id"]})
+        self.assertEqual(len(list(blobs.iterdir())), 1)
+        await ws.send_json({"type": "result", "id": msg["id"], "ok": True, "result": {}})
+        self.assertIn('"ok": true', await (await call).text())
+        self.assertEqual(list(blobs.iterdir()), [])
 
     async def test_documents_and_lock(self):
         control = aiohttp.ClientSession(connector=aiohttp.UnixConnector(str(self.control)))

@@ -493,6 +493,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/pebble-link/server/declared.py — -
 - modules/nixos/pebble-link/server/pebble_linkd.py — -
 - modules/nixos/pebble-link/server/pebblectl.py — -
+- modules/nixos/pebble-link/server/preset.py — - <- m/pebble-link/default.nix
 - modules/nixos/pebble-link/server/test_declared.py — -
 - modules/nixos/pebble-link/server/test_linkd.py — -
 - modules/nixos/pebble-link/server/test_release_app.py — -

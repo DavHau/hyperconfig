@@ -10,6 +10,22 @@ in
     # the watch app TV Mouse reaches its relay on cm-pi through som
     ../../modules/nixos/tv-remote/mouse-front.nix
   ];
+  # The watch app Home Assistant (./pebble-watch.nix): cm-pi's Home Assistant
+  # through its public name, as its own non-admin user `pebble-watch`. Its
+  # long-lived token, made on cm-pi; deleting the user there shuts the watch out.
+  clan.core.vars.generators.pebble-home-assistant = {
+    prompts.token = {
+      type = "hidden";
+      persist = true;
+      description = "long-lived access token of the Home Assistant user pebble-watch";
+    };
+    files.token.restartUnits = [ "pebble-link.service" ];
+  };
+  hyper.pebbleLink.presets.home-assistant = {
+    url = "https://bearhouse.davhau.com";
+    pbw = "${inputs.self.legacyPackages.${pkgs.stdenv.hostPlatform.system}.pebble-apps.home-assistant}/home-assistant.pbw";
+    tokenFile = config.clan.core.vars.generators.pebble-home-assistant.files.token.path;
+  };
   # a double tap on the watch talks to the voice assistant
   hyper.voiceSophon.watch = {
     enable = true;

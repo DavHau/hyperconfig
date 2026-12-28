@@ -4,7 +4,8 @@
 #
 # Only what stands here is managed. This repository is public: body data
 # (size, weight, age, sex, heart rate zones) and the list of notification
-# apps go into `pebblectl private`, which keeps them on som.
+# apps go into `pebblectl private`, which keeps them on som, and so do the
+# rows of the app Home Assistant.
 { apps }:
 {
   apps.sliding-text.pbw = "${apps.sliding-text}/sliding-text.pbw";
@@ -12,6 +13,14 @@
     pbw = "${apps.ahead}/ahead.pbw";
     network = true; # weather
     location = true;
+  };
+  # Address and token come from ./pebble-link.nix, the entities on its first
+  # screen from `pebblectl private` (presets.home-assistant.favourites).
+  apps.home-assistant = {
+    pbw = "${apps.home-assistant}/home-assistant.pbw";
+    preset = "home-assistant";
+    network = true;
+    location = false;
   };
   face = "ahead";
   settings.lightTouch = "Tap"; # one tap turns the light on
