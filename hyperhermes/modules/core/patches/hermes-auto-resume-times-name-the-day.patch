@@ -1,0 +1,75 @@
+hermes v1.1.0: the times in the texts about an automatic resume name their
+day when it is not today.
+
+Symptom: with auto_resume_deadline_minutes 1440 a subagent stopped at 07:37
+was listed at 07:41 as "gives up at 07:37", which read as a deadline already
+passed. It was the next day's; the child resumed as it should.
+
+Fix: HH:MM gets the date when it is not today's (auto_resume._hhmm).
+
+diff --git a/agent/subagents/auto_resume.py b/agent/subagents/auto_resume.py
+index 1ada47a2..8617fa5e 100644
+--- a/agent/subagents/auto_resume.py
++++ b/agent/subagents/auto_resume.py
+@@ -74,7 +74,9 @@ def _first_stopped_at(record: dict[str, Any]) -> float:
+ 
+ 
+ def _hhmm(ts: float) -> str:
+-    return time.strftime("%H:%M", time.localtime(ts))
++    """``HH:MM``; with the day when that is not today (hyperhermes: a deadline a day ahead read as one just passed)."""
++    then = time.localtime(ts)
++    return time.strftime("%H:%M" if then[:3] == time.localtime()[:3] else "%H:%M on %Y-%m-%d", then)
+ 
+ 
+ def give_up_reason(record: dict[str, Any], now: Optional[float] = None, *, at: Optional[float] = None) -> Optional[str]:
+@@ -145,7 +147,7 @@ def scheduler_kind() -> Optional[str]:
+ 
+ 
+ def waiting_text(auto: dict[str, Any]) -> str:
+-    """``waiting to resume at HH:MM (attempt n of 2)``."""
++    """``waiting to resume at HH:MM (attempt n of 2)``, a time that is not today with its day."""
+     when = f"at {_hhmm(auto['at'])}" if auto.get("at") else "once the gateway is back up"
+     out = f"waiting to resume {when} (attempt {auto.get('attempt') or 1} of {MAX_AUTO_ATTEMPTS})"
+     return out + (f"; gives up at {_hhmm(auto['gives_up_at'])}" if auto.get("gives_up_at") else "")
+diff --git a/tests/tools/test_auto_resume_times.py b/tests/tools/test_auto_resume_times.py
+new file mode 100644
+index 00000000..3d4e6e61
+--- /dev/null
++++ b/tests/tools/test_auto_resume_times.py
+@@ -0,0 +1,36 @@
++"""hyperhermes: the times in the texts about an automatic resume name their day when it is not today."""
++import time
++
++from agent.subagents import auto_resume
++
++
++def _at(hour, minute, day=28):
++    return time.mktime((2026, 12, day, hour, minute, 0, 0, 0, -1))
++
++
++def test_a_deadline_a_day_ahead_does_not_read_as_passed(monkeypatch):
++    """Stopped at 07:37 with a 24 h deadline, listed at 07:41."""
++    now = _at(7, 41)
++    real = time.localtime
++    monkeypatch.setattr(auto_resume.time, "localtime", lambda ts=None: real(now if ts is None else ts))
++    text = auto_resume.waiting_text({"attempt": 1, "gives_up_at": _at(7, 37, day=29)})
++    assert text.endswith("gives up at 07:37 on 2026-12-29"), text
++
++
++def test_a_time_today_stays_short(monkeypatch):
++    now = _at(7, 41)
++    real = time.localtime
++    monkeypatch.setattr(auto_resume.time, "localtime", lambda ts=None: real(now if ts is None else ts))
++    text = auto_resume.waiting_text({"at": _at(9, 5), "attempt": 1, "gives_up_at": _at(13, 37)})
++    assert text == "waiting to resume at 09:05 (attempt 1 of 2); gives up at 13:37"
++
++
++def test_a_child_is_not_given_up_before_its_first_attempt(monkeypatch):
++    """The text aside: four minutes after the stop the scheduler still resumes it."""
++    monkeypatch.setattr(auto_resume, "_deadline_s", lambda: 1440 * 60.0)
++    now = _at(7, 41)
++    real = time.localtime
++    monkeypatch.setattr(auto_resume.time, "localtime", lambda ts=None: real(now if ts is None else ts))
++    record = {"auto_first_stopped_at": _at(7, 37), "stopped_at": _at(7, 37), "auto_attempts": 0}
++    assert auto_resume.give_up_reason(record, now) is None
++    assert "on 2026-12-29) passed" in auto_resume.give_up_reason(record, _at(7, 38, day=29))

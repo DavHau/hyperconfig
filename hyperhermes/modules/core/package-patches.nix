@@ -173,5 +173,7 @@
     # session_reaper.py): the exit waits for a running command's hand-over,
     # and only the kind of host that ran a command adopts it.
     ./patches/hermes-restart-handover-settle.patch
+    # auto_resume.py only: a deadline that is not today names its day.
+    ./patches/hermes-auto-resume-times-name-the-day.patch
   ];
 }
