@@ -198,5 +198,7 @@
     ./patches/hermes-mcp-reconnect-interval.patch
     # The answer of a streamed turn, apart from what was said between its tools.
     ./patches/hermes-stream-final-response.patch
+    # Leases and the runtime status, rewritten in every turn, without an fsync.
+    ./patches/hermes-process-state-no-fsync.patch
   ];
 }

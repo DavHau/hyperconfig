@@ -1,0 +1,160 @@
+hyperhermes: bookkeeping about running processes is written without an fsync.
+
+Every gateway turn rewrites runtime/active_sessions.json (twice) and
+gateway_state.json several times, each with an fsync. On a busy disk one took
+up to 3.2 s, on the turn's own path. The files describe live processes only,
+which a power cut ends too; the rename keeps readers from ever seeing a part.
+An empty or zeroed registry (a power cut before the data was on disk) reads as
+no lease. gateway_state.json is still synced while it carries the operator's
+desired_state.
+
+diff --git a/gateway/status.py b/gateway/status.py
+--- a/gateway/status.py
++++ b/gateway/status.py
+@@ -130,7 +130,7 @@
+                 self._writing_generation = generation
+             error: Optional[BaseException] = None
+             try:
+-                (self._write_fn or _write_json_file)(path, _merge_over_on_disk(path, payload))
++                (self._write_fn or _write_status_file)(path, _merge_over_on_disk(path, payload))
+             except BaseException as exc:
+                 error = exc
+             with self._condition:
+@@ -839,6 +839,12 @@
+     atomic_json_write(path, payload, indent=None, separators=(",", ":"))
+ 
+ 
++def _write_status_file(path: Path, payload: dict[str, Any]) -> None:
++    """The runtime status, renewed several times per turn: no fsync, except while the file carries
++    the operator's ``desired_state``, which has to outlive a power cut."""
++    atomic_json_write(path, payload, indent=None, separators=(",", ":"), durable=payload.get("desired_state") is not None)
++
++
+ def _unlink_quietly(path: Path) -> None:
+     with contextlib.suppress(OSError):
+         path.unlink(missing_ok=True)
+diff --git a/hermes_cli/active_sessions.py b/hermes_cli/active_sessions.py
+--- a/hermes_cli/active_sessions.py
++++ b/hermes_cli/active_sessions.py
+@@ -269,7 +269,10 @@
+ 
+     try:
+         with open(path, "r", encoding="utf-8-sig") as fh:
+-            data = json.load(fh)
++            text = fh.read()
++        if not text.strip("\0"):  # a power cut before the data reached the disk; it ended every lease too
++            return []
++        data = json.loads(text)
+     except FileNotFoundError:
+         return []
+     except Exception as exc:
+@@ -389,7 +392,8 @@
+         base = stat.S_IMODE(path.stat().st_mode)
+     except OSError:
+         base = default_new_file_mode() or 0o600
+-    atomic_json_write(path, {"entries": entries}, indent=None, sort_keys=True, mode=base & 0o770)
++    # Leases of live processes only, written in every turn: an fsync on a busy disk held turns for seconds.
++    atomic_json_write(path, {"entries": entries}, indent=None, sort_keys=True, mode=base & 0o770, durable=False)
+     _strip_other_access(path.parent)
+ 
+ 
+diff --git a/tests/gateway/test_process_state_without_fsync.py b/tests/gateway/test_process_state_without_fsync.py
+--- /dev/null
++++ b/tests/gateway/test_process_state_without_fsync.py
+@@ -0,0 +1,51 @@
++"""Files that only describe running processes are written without an fsync; what must last keeps it."""
++
++import json
++import os
++
++import pytest
++
++from gateway import status
++from hermes_cli import active_sessions
++from utils import atomic_json_write
++
++
++@pytest.fixture
++def synced(tmp_path, monkeypatch):
++    """the syncs of this test's own files; other threads of the test process sync theirs"""
++    calls = []
++    monkeypatch.setattr("os.fsync", lambda fd: calls.append(fd) if os.readlink(f"/proc/self/fd/{fd}").startswith(str(tmp_path)) else None)
++    return calls
++
++
++def test_default_stays_durable(tmp_path, synced):
++    atomic_json_write(tmp_path / "a.json", {"a": 1})
++    assert len(synced) == 1
++
++
++def test_leases(tmp_path, synced):
++    path = tmp_path / "active_sessions.json"
++    active_sessions._write_entries(path, [])
++    assert json.loads(path.read_text()) == {"entries": []} and not synced
++
++
++@pytest.mark.parametrize("left", ["", "\0" * 64])
++def test_a_registry_emptied_by_a_power_cut_holds_no_lease(tmp_path, left):
++    path = tmp_path / "active_sessions.json"
++    path.write_text(left)
++    assert active_sessions._read_entries(path, strict=True) == []
++
++
++def test_a_damaged_registry_is_still_refused(tmp_path):
++    path = tmp_path / "active_sessions.json"
++    path.write_text('{"entries": [')
++    with pytest.raises(active_sessions.ActiveSessionRegistryError):
++        active_sessions._read_entries(path, strict=True)
++
++
++def test_status_is_synced_only_with_the_operators_intent(tmp_path, synced):
++    path = tmp_path / "gateway_state.json"
++    status._write_status_file(path, {"gateway_state": "running"})
++    assert not synced
++    status._write_status_file(path, {"gateway_state": "running", "desired_state": "stopped"})
++    assert len(synced) == 1 and json.loads(path.read_text())["desired_state"] == "stopped"
+diff --git a/utils/files.py b/utils/files.py
+--- a/utils/files.py
++++ b/utils/files.py
+@@ -420,9 +420,12 @@
+ 
+ def _atomic_write(path: Path, write, *, prefix: str, encoding: str = "utf-8", mode: int | None = None,
+                   preserve_owner: bool = True, binary: bool = False, fsync_dir: bool = False,
+-                  before_replace=None) -> None:
++                  before_replace=None, durable: bool = True) -> None:
+     """Temp file + fsync + :func:`atomic_replace`, then re-apply owner/mode.
+ 
++    ``durable=False`` leaves the fsync out: for a file that only describes running processes, which
++    a power cut ends too. Every reader still sees the old or the new file, never a part.
++
+     *write(f)* emits the payload into the open handle (text, or bytes when *binary*). The temp file
+     is created by ``mkstemp`` — ``O_CREAT|O_EXCL`` at 0600 regardless of umask — so a secret is
+     never readable at process umask, not even between create and chmod. *mode* is fchmod'd onto
+@@ -451,7 +454,8 @@
+                 os.fchmod(f.fileno(), mode)
+             write(f)
+             f.flush()
+-            os.fsync(f.fileno())
++            if durable:
++                os.fsync(f.fileno())
+         if before_replace is not None:
+             before_replace()
+         replaced = Path(atomic_replace(tmp_path, path))  # symlink-preserving actual destination
+@@ -515,7 +519,7 @@
+ 
+ def atomic_json_write(
+     path: str | Path, data: Any, *, indent: int | None = 2, mode: int | None = None,
+-    ensure_ascii: bool = False, fsync_dir: bool = False, **dump_kwargs: Any,
++    ensure_ascii: bool = False, fsync_dir: bool = False, durable: bool = True, **dump_kwargs: Any,
+ ) -> None:
+     """Write JSON to *path* atomically (temp file + fsync + replace).
+ 
+@@ -527,7 +531,7 @@
+     path = Path(path)
+     _atomic_write(path, lambda f: _dump_json(data, f, indent=indent, ensure_ascii=ensure_ascii, dump_kwargs=dump_kwargs),
+                   prefix=f".{path.stem}_", mode=mode if mode is not None else preserve_file_mode(path),
+-                  fsync_dir=fsync_dir)
++                  fsync_dir=fsync_dir, durable=durable)
+ 
+ 
+ def read_json_or_empty(path: str | Path) -> dict:
