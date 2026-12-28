@@ -15,28 +15,42 @@
 #        deployer (Hermes' nightly deploy) that offered deploys of what the
 #        fleet already ran. It now defers to the repository's own rules
 #        (AGENTS.md, skills/fleet-deploy: "After a merge").
-#   sync-while-a-card-waits-test.patch: its tests (internal/web), run by
-#     the check `agave-patches` (the server build itself has no tests).
+#   any-login-shell.patch
+#     Agave asks a computer (facts, usage, tasks, Wi-Fi, a liquify run's
+#     restart) by handing POSIX scripts to root's login shell. Root's is
+#     fish on our desktops (../../../shell-profile.nix), which refuses them
+#     (status 127, every 15 s): each script now runs in `/bin/sh -c '...'`,
+#     quoted so that sh, bash and fish read the same. Its test runs every
+#     one of these commands through a real fish. Not covered, as they come
+#     with a connector and not with the server: the ssh commands of
+#     git-repo's bring.sh and of the icloud-photos skill (upstream's
+#     catalogue/), which still need a POSIX login shell; nor agave-recipes'
+#     status script for Macs, whose root has one by default.
+#   *-test.patch: their tests (internal/web, internal/priv), run with the
+#     rest of upstream's Go suite by the check `agave-patches` (the server
+#     build itself has no tests).
 { inputs, system }:
 let
   upstream = inputs.agave;
   pkgs = upstream.inputs.nixpkgs.legacyPackages.${system};
-  patches = [ ./sync-while-a-card-waits.patch ];
+  patches = [
+    ./sync-while-a-card-waits.patch
+    ./any-login-shell.patch
+  ];
+  tests = [
+    ./sync-while-a-card-waits-test.patch
+    ./any-login-shell-test.patch
+  ];
 in
 {
   # services.agave.package (and privPackage, its default) of agave-fleet
   package = upstream.packages.${system}.agave.overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ patches;
   });
-  # the upstream suite's remote tests on the patched source
-  check =
-    (pkgs.callPackage "${upstream}/package.nix" {
-      doCheck = true;
-      assets = upstream.inputs.agave-assets;
-    }).overrideAttrs
-      (old: {
-        pname = "agave-patches-check";
-        patches = (old.patches or [ ]) ++ patches ++ [ ./sync-while-a-card-waits-test.patch ];
-        checkFlags = [ "-run=^TestRemote" ];
-      });
+  # upstream's own check of its Go suite, on the patched source
+  check = upstream.checks.${system}.agave.overrideAttrs (old: {
+    pname = "agave-patches-check";
+    patches = (old.patches or [ ]) ++ patches ++ tests;
+    nativeCheckInputs = old.nativeCheckInputs ++ [ pkgs.fish ];
+  });
 }

@@ -163,10 +163,12 @@ tags exist upstream: the lock pins the commit and the weekly inputs bump
 moves it. Never lock an older commit: a server refuses a database newer
 than itself. Patched in one place (`modules/nixos/spaces/agave/patches`,
 the server package of every instance; check `agave-patches` runs upstream's
-remote tests on it): the repository sync no longer waits for a turn that
+Go suite on it): the repository sync no longer waits for a turn that
 only waits on a member's card (one unanswered confirm card stopped the
-sync from 2026-12-18 03:40 for two days), and the merged-commits notice
-defers deploy offers to the repository's rules. A bump that conflicts
+sync from 2026-12-18 03:40 for two days), the merged-commits notice
+defers deploy offers to the repository's rules, and what Agave asks a
+computer over ssh runs in `/bin/sh` whatever root's login shell is (fish on
+amy, som and vit: no facts and no usage from them before). A bump that conflicts
 with the patch fails the build: re-cut or drop it (upstream may have
 fixed it). Sources: `SELF-HOSTING.md`, `module.nix`,
 `template/modules/agave-tunnel.nix`, `internal/priv/remote.go`,
@@ -316,5 +318,6 @@ role stays for now; moving its nightly jobs to Agave routines is open.
   a real pre-switch check), `agave-fleet-sync` (force-push gate,
   follow-main, the deploy's push-first step, the no-op deploy of a
   machine that has main, `agave-fleet-behind`, the sync probe),
-  `agave-patches` (upstream's remote tests on the patched server: sync
-  while a card waits, not while the agent works).
+  `agave-patches` (upstream's Go suite on the patched server: sync while a
+  card waits, not while the agent works; every remote command through
+  fish).

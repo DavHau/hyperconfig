@@ -135,7 +135,7 @@
     nix-housing.inputs.nixpkgs.follows = "nixpkgs";
 
     # The self-hosted Agaves (docs/agave.md, docs/agave-roman.md): upstream
-    # agave (one patch:
+    # agave (our patches:
     # modules/nixos/spaces/agave/patches),
     # from its public read-only mirror of `main` (no key needed: every
     # evaluator, joy's clone included, fetches it). The lock pins the
@@ -622,8 +622,9 @@
           agave-fleet-sync = import ./modules/nixos/spaces/agave-fleet-sync-test.nix {
             pkgs = checkPkgs;
           };
-          # Our patches on upstream Agave, by upstream's own remote tests
-          # (the sync while a card waits, the merge notice).
+          # Our patches on upstream Agave, by upstream's own Go suite and
+          # their tests (the sync while a card waits, the merge notice, a
+          # computer whose root has fish as login shell).
           agave-patches =
             (import ./modules/nixos/spaces/agave/patches {
               inherit inputs;

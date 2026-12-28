@@ -1,0 +1,193 @@
+diff --git a/internal/priv/loginshell_test.go b/internal/priv/loginshell_test.go
+new file mode 100644
+index 0000000..83ab85c
+--- /dev/null
++++ b/internal/priv/loginshell_test.go
+@@ -0,0 +1,121 @@
++package priv
++
++import (
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++// loginShell runs command as sshd does for a root whose login shell is
++// shell, with stand-ins for the programs the scripts call: each prints its
++// name and arguments, so a word the shell read differently shows.
++func loginShell(t *testing.T, shell, command string) string {
++	t.Helper()
++	bin, home := t.TempDir(), t.TempDir()
++	for name, end := range map[string]string{
++		"agave-instant": "", "agave-wifi-networks": "", "df": "", "head": "", "ls": "", "readlink": "", "stat": "",
++		"systemctl": "", "tail": "", "uname": "", "grep": "exit 1\n",
++	} {
++		script := "#!/bin/sh\nprintf '<%s>' " + name + " \"$@\"\necho\n" + end
++		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
++			t.Fatal(err)
++		}
++	}
++	path, err := exec.LookPath(shell)
++	if err != nil {
++		t.Fatal(err)
++	}
++	args := []string{"-c", command}
++	if shell == "fish" {
++		// The host's /etc/fish may set a PATH of its own.
++		args = []string{"--no-config", "-c", command}
++	}
++	cmd := exec.CommandContext(t.Context(), path, args...)
++	cmd.Env = []string{"PATH=" + bin, "HOME=" + home}
++	out, err := cmd.CombinedOutput()
++	if err != nil {
++		t.Errorf("%s: %v\n%s\n%s", shell, err, command, out)
++	}
++	return string(out)
++}
++
++// sent is the command line of the last ssh to computer-a.
++func sent(t *testing.T, box *fakeSandbox) string {
++	t.Helper()
++	if len(box.ran) == 0 {
++		t.Fatal("nothing ran")
++	}
++	_, command, ok := strings.Cut(box.ran[len(box.ran)-1], " computer-a ")
++	if !ok {
++		t.Fatalf("ran %q", box.ran)
++	}
++	return command
++}
++
++func TestRemoteCommandsRunUnderAnyLoginShell(t *testing.T) {
++	for name, row := range map[string]struct {
++		script, says string
++		ask          func(Machines) error
++	}{
++		"facts": {factsScript, "screen=no", func(m Machines) error { _, err := m.Facts("computer-a"); return err }},
++		"usage": {usageScript, "<tail><-n><1>", func(m Machines) error { _, err := m.Usage("computer-a"); return err }},
++		"instant report": {"agave-instant report", "<agave-instant><report>",
++			func(m Machines) error { _, err := m.InstantReport("computer-a"); return err }},
++		"task": {taskScript("copy"), "\n--\n", func(m Machines) error { _, err := m.Task("computer-a", "copy"); return err }},
++		"wifi radio": {wifiRadio, "<agave-wifi-networks><radio>",
++			func(m Machines) error { return m.WiFi("computer-a", strings.NewReader("[]")) }},
++		"wifi list": {"agave-wifi-networks >&2", "<agave-wifi-networks>", func(m Machines) error {
++			m.Sandbox.(*fakeSandbox).out = "yes\n"
++			return m.WiFi("computer-a", strings.NewReader("[]"))
++		}},
++		"restart": {"mac=" + leaseMAC + "\nserial=" + dongleID + "\n" + dongleSeen + restartScripts["firmware-setup"], "no-dongle",
++			func(m Machines) error {
++				_, err := m.Restart("computer-a", leaseMAC, dongleID, "firmware-setup")
++				return err
++			}},
++	} {
++		t.Run(name, func(t *testing.T) {
++			m, box, _ := machines(t)
++			// The stand-in's empty answer is an error to most of them.
++			_ = row.ask(m)
++			command, want := sent(t, box), loginShell(t, "sh", row.script)
++			if !strings.Contains(want, row.says) {
++				t.Fatalf("sh answers %q, want %q in it", want, row.says)
++			}
++			for _, shell := range []string{"sh", "bash", "fish"} {
++				if got := loginShell(t, shell, command); got != want {
++					t.Errorf("with %s as login shell %q, want %q", shell, got, want)
++				}
++			}
++		})
++	}
++}
++
++func TestRemoteScriptsKeepEveryCharacter(t *testing.T) {
++	for _, text := range []string{`'`, `\`, `\'`, `'\`, `\\`, `a\nb`, `"$HOME" $(uname) *`, "two\nlines", `end\`} {
++		script := "while IFS= read -r l; do printf '%s\\n' \"$l\"; done <<'EOT'\n" + text + "\nEOT\n"
++		want := loginShell(t, "sh", script)
++		if !strings.Contains(want, text) {
++			t.Fatalf("sh prints %q for %q", want, text)
++		}
++		for _, shell := range []string{"sh", "bash", "fish"} {
++			if got := loginShell(t, shell, posix(script)); got != want {
++				t.Errorf("%q through %s: %q, want %q", text, shell, got, want)
++			}
++		}
++	}
++}
++
++func TestRemoteWindowsCommandsStayAsTheyAre(t *testing.T) {
++	m, box, _ := machines(t)
++	_, _ = m.WindowsFacts("computer-a")
++	if got := sent(t, box); got != powershell(windowsFactsScript) {
++		t.Errorf("sent %q", got)
++	}
++	_, _ = m.WindowsUsage("computer-a")
++	if got := sent(t, box); got != powershell(windowsUsageScript) {
++		t.Errorf("sent %q", got)
++	}
++}
+diff --git a/internal/priv/machine_test.go b/internal/priv/machine_test.go
+index 10c4213..08daf9a 100644
+--- a/internal/priv/machine_test.go
++++ b/internal/priv/machine_test.go
+@@ -492,7 +492,7 @@ func TestFactsAndUsageAskTheMachineAndParseTheReply(t *testing.T) {
+ 	if len(box.ran) != 1 || !strings.HasPrefix(box.ran[0], "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 computer-a ") {
+ 		t.Errorf("facts ran %v", box.ran)
+ 	}
+-	if !strings.HasSuffix(box.ran[0], factsScript) {
++	if !strings.HasSuffix(box.ran[0], posix(factsScript)) {
+ 		t.Errorf("facts asked %q", box.ran[0])
+ 	}
+ 
+@@ -504,7 +504,7 @@ func TestFactsAndUsageAskTheMachineAndParseTheReply(t *testing.T) {
+ 	if !strings.Contains(string(out), `"diskTotal":1000000,"diskUsed":400000`) {
+ 		t.Errorf("usage answered %s", out)
+ 	}
+-	if len(box.ran) != 1 || !strings.HasSuffix(box.ran[0], usageScript) {
++	if len(box.ran) != 1 || !strings.HasSuffix(box.ran[0], posix(usageScript)) {
+ 		t.Errorf("usage ran %v", box.ran)
+ 	}
+ }
+@@ -527,7 +527,7 @@ func TestInstantReportPassesOnOneJSONObject(t *testing.T) {
+ 	if err != nil || string(out) != `{"copied":3}` {
+ 		t.Errorf("the report answered %q, %v", out, err)
+ 	}
+-	if len(box.ran) != 1 || !strings.HasSuffix(box.ran[0], " computer-a agave-instant report") {
++	if len(box.ran) != 1 || !strings.HasSuffix(box.ran[0], " computer-a "+posix("agave-instant report")) {
+ 		t.Errorf("the report ran %v", box.ran)
+ 	}
+ 
+@@ -597,7 +597,7 @@ func TestTaskReadsTheUnitAndTheJobsFile(t *testing.T) {
+ 		if string(out) != reply.want {
+ 			t.Errorf("%s: %s, want %s", reply.name, out, reply.want)
+ 		}
+-		if len(box.ran) != 1 || !strings.HasSuffix(box.ran[0], taskScript("icloud-photos-anna")) {
++		if len(box.ran) != 1 || !strings.HasSuffix(box.ran[0], posix(taskScript("icloud-photos-anna"))) {
+ 			t.Errorf("%s: ran %v", reply.name, box.ran)
+ 		}
+ 	}
+diff --git a/internal/priv/restart_test.go b/internal/priv/restart_test.go
+index 8826a69..f3bcebf 100644
+--- a/internal/priv/restart_test.go
++++ b/internal/priv/restart_test.go
+@@ -31,7 +31,7 @@ func TestRestartRunsTheFixedScript(t *testing.T) {
+ 		if reply, err := m.Restart("laptop", leaseMAC, dongleID, row.how); reply != row.reply || !errors.Is(err, row.want) {
+ 			t.Errorf("%s: %q, %v, want %q, %v", row.name, reply, err, row.reply, row.want)
+ 		}
+-		want := "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 laptop mac=" + leaseMAC + "\nserial=" + dongleID + "\n" + dongleSeen + restartScripts[row.how]
++		want := "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 laptop " + posix("mac="+leaseMAC+"\nserial="+dongleID+"\n"+dongleSeen+restartScripts[row.how])
+ 		if len(box.ran) != 1 || box.ran[0] != want {
+ 			t.Errorf("%s: ran %q", row.name, box.ran)
+ 		}
+diff --git a/internal/priv/wifi_test.go b/internal/priv/wifi_test.go
+index 719cc35..2706576 100644
+--- a/internal/priv/wifi_test.go
++++ b/internal/priv/wifi_test.go
+@@ -15,7 +15,7 @@ func TestWiFiHandsTheListToAComputerWithARadioOnStdin(t *testing.T) {
+ 	if err := arms.WiFi("computer-a", strings.NewReader(wifiList)); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if len(box.ran) != 2 || !strings.HasSuffix(box.ran[0], " computer-a "+wifiRadio) ||
++	if len(box.ran) != 2 || !strings.HasSuffix(box.ran[0], " computer-a "+posix(wifiRadio)) ||
+ 		!strings.HasPrefix(box.ran[1], "ssh ") || !strings.HasSuffix(box.ran[1], " computer-a agave-wifi-networks >&2") {
+ 		t.Fatalf("ran %q", box.ran)
+ 	}

@@ -1,0 +1,64 @@
+diff --git a/internal/priv/machine.go b/internal/priv/machine.go
+index aee402b..e781662 100644
+--- a/internal/priv/machine.go
++++ b/internal/priv/machine.go
+@@ -230,8 +230,24 @@ func (m Machines) Shell(machine, socat string) error {
+ 		"-tt", "-e", "none", "root@"+machine)
+ }
+ 
++// ask runs a POSIX sh script on the machine and answers its output.
+ func (m Machines) ask(machine, script string) ([]byte, error) {
+-	return m.Sandbox.Output(m.tenant(m.Dirs.Home(), ""), m.ssh(machine, script)...)
++	return m.askAsIs(machine, posix(script))
++}
++
++// askAsIs leaves the command to the login shell: a Windows computer's.
++func (m Machines) askAsIs(machine, command string) ([]byte, error) {
++	return m.Sandbox.Output(m.tenant(m.Dirs.Home(), ""), m.ssh(machine, command)...)
++}
++
++// posix is the command line that runs script in /bin/sh whatever root's
++// login shell is, which sshd hands every command to: a fleet with a
++// repository of its own may give root fish, which knows no `os=$(uname)`,
++// `if ...; then` or `case`. A quote and a backslash stand outside the
++// single quotes, where sh and fish read them alike; inside, fish takes a
++// backslash before either for an escape.
++func posix(script string) string {
++	return "/bin/sh -c '" + strings.NewReplacer("'", `'\''`, `\`, `'\\'`).Replace(script) + "'"
+ }
+ 
+ // ConnectTimeout ends at the banner. The keepalives end a session whose
+@@ -241,9 +257,8 @@ func (Machines) ssh(machine, script string) []string {
+ 		"-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", machine, script}
+ }
+ 
+-// The root login shell is bash on NixOS and /bin/sh on a Mac, so the script
+-// keeps to POSIX sh. A container has no /sys/class/drm. A Mac's sysctl
+-// counts memory in bytes.
++// The script runs in /bin/sh, on a Mac too, so it keeps to POSIX sh. A
++// container has no /sys/class/drm. A Mac's sysctl counts memory in bytes.
+ const factsScript = `os=$(uname -s)
+ echo "$os"
+ readlink /nix/var/nix/profiles/system
+diff --git a/internal/priv/windows.go b/internal/priv/windows.go
+index cee0d35..36a4088 100644
+--- a/internal/priv/windows.go
++++ b/internal/priv/windows.go
+@@ -49,7 +49,7 @@ func (m Machines) WindowsFacts(machine string) ([]byte, error) {
+ 	if err := CheckMachine(machine); err != nil {
+ 		return nil, err
+ 	}
+-	out, err := m.ask(machine, powershell(windowsFactsScript))
++	out, err := m.askAsIs(machine, powershell(windowsFactsScript))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -60,7 +60,7 @@ func (m Machines) WindowsUsage(machine string) ([]byte, error) {
+ 	if err := CheckMachine(machine); err != nil {
+ 		return nil, err
+ 	}
+-	out, err := m.ask(machine, powershell(windowsUsageScript))
++	out, err := m.askAsIs(machine, powershell(windowsUsageScript))
+ 	if err != nil {
+ 		return nil, err
+ 	}
