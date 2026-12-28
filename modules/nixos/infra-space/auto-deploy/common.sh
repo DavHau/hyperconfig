@@ -134,6 +134,106 @@ run_alone() {
   som_stays
 }
 
+# activation_over MACHINE SECONDS, under the deploy lock: waits until no switch
+# or reboot goes on there any more. A detached switch outlives the run that
+# scheduled it, and that run's lock; so does one whose run was killed. On
+# 2026-12-29 the next deploy got the lock meanwhile, and its look failed on
+# switch-to-configuration's own lock. Then up to DEPLOY_CONFIRM_WAIT seconds
+# (300) for the confirm of what was switched: nothing is stacked onto an
+# unconfirmed system (after that the full way confirms or refuses).
+# 1: it still goes on after SECONDS; $activating says what.
+# The lock is only looked up: taking it, even shared, would fail a switch.
+# shellcheck disable=SC2016 # expands on the target
+activating_q='# still-activating
+for u in auto-deploy-switch auto-deploy-reboot; do for k in service timer; do
+  case $(systemctl is-active "$u.$k" 2>/dev/null) in active | activating | deactivating) echo "$u.$k"; exit 3 ;; "") exit 255 ;; esac
+done; done
+case $(systemctl is-system-running 2>/dev/null) in stopping) echo "it is going down"; exit 3 ;; "") exit 255 ;; esac
+f=/run/nixos/switch-to-configuration.lock
+if [ -e "$f" ]; then
+  read -r major minor inode < <(stat -c "%Hd %Ld %i" "$f")
+  ! grep -q "FLOCK .* $(printf "%02x:%02x:%s" "$major" "$minor" "$inode") " /proc/locks || { echo switch-to-configuration; exit 3; }
+fi
+command -v selfheal >/dev/null || exit 0
+case $(selfheal status --json 2>/dev/null | tr -d " \\n") in "{\"pending\":{"*) echo "the confirm of its last switch"; exit 4 ;; esac
+exit 0'
+activation_over() {
+  local start=$SECONDS told='' confirm='' rc
+  activating=''
+  while :; do
+    # (deploy-parallel.sh: this run was stopped, so it keeps the lock from no one)
+    ! declare -F stopped >/dev/null || ! stopped || return 1
+    activating=$(T=20 r "$1" <<<"$activating_q" 2>/dev/null)
+    rc=$?
+    case $rc in
+      3) confirm='' ;;
+      4)
+        : "${confirm:=$SECONDS}"
+        [ $((SECONDS - confirm)) -lt "${DEPLOY_CONFIRM_WAIT:-300}" ] || return 0
+        ;;
+      0) return 0 ;;
+      # no answer is not "nothing goes on": asked again, for a minute if
+      # nothing was seen before
+      *)
+        activating="no answer from $1"
+        [ -n "$told" ] || [ $((SECONDS - start)) -lt "${DEPLOY_LOOK_WAIT:-60}" ] || return 1
+        [ $((SECONDS - start)) -lt "$2" ] || return 1
+        sleep 1
+        continue
+        ;;
+    esac
+    [ $((SECONDS - start)) -lt "$2" ] || return 1
+    [ -n "$told" ] || deploy_tell "waiting $(date +%T): another deploy of $1 is not over yet ($activating)"
+    told=1
+    sleep 1
+  done
+}
+
+# ask MACHINE [ARG...]: r, asked again for DEPLOY_LOOK_WAIT seconds (60) while
+# there is no answer (255 ssh, 124 timeout), which is never an answer of its own
+ask() {
+  local in got rc end=$((SECONDS + ${DEPLOY_LOOK_WAIT:-60}))
+  in=$(cat)
+  while :; do
+    got=$(r "$@" <<<"$in")
+    rc=$?
+    case $rc in 255 | 124) ;; *) break ;; esac
+    [ "$SECONDS" -lt "$end" ] || break
+    sleep 1
+  done
+  printf '%s\n' "$got"
+  return "$rc"
+}
+
+# claimed_runs MACHINE REV: MACHINE runs the system that was claimed for REV
+# (its guard's high-water mark). A claim comes before the switch, so it alone
+# does not prove one: 1 = it runs something else, or that is not known (no
+# answer, or no record of its system: they end with a reboot). The next try
+# takes the newest main, which settles it. Also 1 while its switch still goes
+# on or is not confirmed.
+claimed_runs() {
+  local got
+  [ -n "$2" ] || return 1
+  # shellcheck disable=SC2016 # expands on the target
+  got=$(T=30 r "$1" "$2" <<<'# runs-its-main
+g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || exit 0
+c=$(basename "$(readlink -f /run/current-system)")
+"$g" status | while read -r k top rev _; do
+  [ "$k" = intent ] && [ "$rev" = "$1" ] || continue
+  if [ "$top" = "$c" ]; then echo runs; else echo other; fi
+done' 2>/dev/null) || return 1
+  case $got in *runs*) ;; *) return 1 ;; esac
+  T=20 r "$1" <<<"$activating_q" >/dev/null 2>&1
+}
+# newer_runs MACHINE: the same for what its guard has claimed last (it refused
+# this run's claim for that)
+newer_runs() {
+  local hw
+  hw=$(T=30 ask "$1" <<<'# newest-there
+/run/current-system/sw/bin/fleet-deploy-guard status' 2>/dev/null | sed -n 's/^high-water=//p')
+  claimed_runs "$1" "$hw"
+}
+
 # wait_flock WHAT FD FILE SECONDS: flock on the open FD of FILE. Says who has
 # it after DEPLOY_TELL seconds (180), then every 10 min. 1: not in SECONDS.
 wait_flock() {

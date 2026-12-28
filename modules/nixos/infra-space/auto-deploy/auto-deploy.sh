@@ -97,6 +97,8 @@ check_machine() { case "$machines" in *" $1 "*) ;; *) die "not a fleet machine: 
 # shellcheck source=/dev/null
 . "@common@"
 said=''
+# what activation_over (./common.sh) saw
+activating=''
 wt=''
 rev=''
 vd=''
@@ -142,6 +144,8 @@ newer_there() {
   [[ $hw =~ ^[0-9a-f]{40}$ ]] && [ "$hw" != "$want" ] || return 0
   git -C "$repo" merge-base --is-ancestor "$hw" "refs/remotes/$gitremote/main" 2>/dev/null || return 0
   git -C "$repo" merge-base --is-ancestor "$want" "$hw" 2>/dev/null || return 0
+  # (that deploy goes on or failed; the next try takes the newest main)
+  claimed_runs "$m" "$hw" || { echo "auto-deploy: BUSY $m: the newer main ${hw:0:12} was claimed there, but it does not run it (yet); nothing changed on $m, try again later" >&2; exit 75; }
   echo "auto-deploy: SKIPPED-NEWER $m: a deploy of main ${hw:0:12} (which contains ${want:0:12}) was claimed there already; nothing to deploy, nothing changed on $m" >&2
   exit 10
 }
@@ -216,7 +220,11 @@ for f in $(cd "$T/etc/systemd/system" && ls -d zfs-import* *.mount 2>/dev/null) 
 done | sort -u
 cmp -s "$C/switch-inhibitors" "$T/switch-inhibitors" 2>/dev/null || echo "CHANGE switch-inhibitors (systemd/dbus: a live switch is refused)"
 echo "--- dry-activate"
-P=$("$T/bin/switch-to-configuration" dry-activate 2>&1); rc=$?
+# with a /run/nixos of its own: a look takes the lock of a switch,
+# and a switch that starts meanwhile would end with "Could not acquire lock"
+mkdir -p /run/nixos; D=$(mktemp -d /run/deploy-look.XXXXXX) && cp -a /run/nixos/. "$D"
+P=$(unshare -m bash -c "mount --bind \"\$1\" /run/nixos && exec \"\$2/bin/switch-to-configuration\" dry-activate" - "$D" "$T" 2>&1); rc=$?
+[ -z "$D" ] || rm -rf "$D"
 # in full: may_switch and restarts_us look for units in these lists
 grep -E "^would (stop|restart|start|reload)|NOT" <<<"$P"
 case $rc in
@@ -233,16 +241,22 @@ restarts_us() { grep -qE '^would (stop|restart) .*container@infra-space[.]servic
 # the taskbar badge's and the alert's): MACHINE TOPLEVEL -> one
 # "CHANGE <part>" line per differing boot part of the booted system vs
 # TOPLEVEL (present on MACHINE), then "REBOOT-NEEDED". Nothing when no
-# reboot is owed; exit 2 when the check itself fails (judge it owed).
+# reboot is owed. No answer: asked again for DEPLOY_LOOK_WAIT s (60), then
+# "CHANGE unknown" alone and exit 2: never a reason to reboot, nor to switch.
 rn_script=@restartNeeded@
 boot_changes() {
-  local why rc
-  why=$(T=60 r "$1" --why /run/booted-system "$2" <"$rn_script")
-  rc=$?
+  local why rc end=$((SECONDS + ${DEPLOY_LOOK_WAIT:-60}))
+  while :; do
+    why=$(T=60 r "$1" --why /run/booted-system "$2" <"$rn_script")
+    rc=$?
+    case $rc in 255 | 124) ;; *) break ;; esac
+    [ "$SECONDS" -lt "$end" ] || break
+    sleep 1
+  done
   case $rc in
     0) while read -r p; do echo "CHANGE $p"; done <<<"$why"; echo "REBOOT-NEEDED" ;;
     1) ;;
-    *) echo "CHANGE unknown (restart-needed check failed on $1, rc=$rc)"; echo "REBOOT-NEEDED"; return 2 ;;
+    *) echo "CHANGE unknown (restart-needed check failed on $1, rc=$rc): not known whether a reboot is owed"; return 2 ;;
   esac
 }
 # Will MACHINE's root unlock on its own after a reboot (Tang peers from
@@ -405,7 +419,7 @@ verify_after() {
   fi
   new_failed=$(comm -13 <(echo "$before" | sed -n 's/^failed=//p' | tr ' ' '\n' | sort -u) <(echo "$after" | sed -n 's/^failed=//p' | tr ' ' '\n' | sort -u) | grep . | tr '\n' ' ')
   echo "new-failed=${new_failed:-none}"
-  T=200 r "$m" <<<'command -v selfheal >/dev/null || exit 0; for i in $(seq 90); do selfheal confirm >/dev/null 2>&1 && { echo confirm=ok; exit 0; }; sleep 1; done; echo confirm=FAILED; exit 1'
+  T=200 r "$m" <<<'command -v selfheal >/dev/null || exit 0; for i in $(seq 90); do selfheal confirm >/dev/null 2>&1 && { echo confirm=ok; exit 0; }; sleep 1; done; echo confirm=FAILED; exit 1' || [ $? = 1 ] || echo "confirm=UNKNOWN(no answer)"
   # Every hermes agent process on the new package (hyperhermes'
   # runtime-check.nix); a unit mid-restart is skipped, so a miss is real.
   stale=$(T=60 r "$m" <<<'command -v hermes-runtime-check >/dev/null || { echo hermes-runtime=n/a; exit 0; }; hermes-runtime-check 2>&1 && echo hermes-runtime=ok; exit 0') || stale="hermes-runtime=unknown (hermes-runtime-check on $m did not answer)"
@@ -668,7 +682,10 @@ case "$cmd" in
       if [ "${cb%% *}" = "$out" ]; then
         # runs main, booted an older generation: owed only if its boot parts differ
         bc=$(boot_changes "$m" "$out")
-        if [ -n "$bc" ]; then
+        if grep -q '^CHANGE unknown' <<<"$bc"; then
+          echo "reboot-unknown (no answer: run plan $m again, no reason to reboot)"
+          echo "$bc"
+        elif [ -n "$bc" ]; then
           if is_laptop "$m"; then echo "reboot-pending (laptop: Dave's, its taskbar shows Restart Needed)"; else echo "reboot-pending (server: apply $m reboot)"; fi
           echo "$bc"
         else
@@ -714,7 +731,7 @@ case "$cmd" in
     run_enter "$lock"
     worktree
     keep_source
-    before=$(T=30 r "$m" <<<"$facts") || die "$m unreachable"
+    before=$(T=30 ask "$m" <<<"$facts") || die "$m offline (no answer): nothing changed"
     echo "$before" | grep -E '^(current|kernel|state|failed)='
     if [ "$m" = cm-pi ]; then
       # never start its ~6 h cross build here: only what the bump built
@@ -759,6 +776,9 @@ case "$cmd" in
       exec 7>>"$lock"
       take_lock 7 "$lock" "$wait" || locked_out
     fi
+    # A switch that outlived its deploy has no lock any more (som's detached one)
+    activation_over "$m" "${DEPLOY_ACTIVATION_WAIT:-1200}" ||
+      { echo "auto-deploy: BUSY $m: another deploy of it is still not over after ${DEPLOY_ACTIVATION_WAIT:-1200} s ($activating); nothing changed on $m, try again later" >&2; exit 75; }
     # A caller killed during the wait wanted no deploy any more.
     [ -z "${AUTO_DEPLOY_LOCK_FD:-}" ] || kill -0 "$PPID" 2>/dev/null || die "the caller is gone: nothing changed on $m"
     # Another deploy may have been here meanwhile: of a newer main than this
@@ -767,9 +787,11 @@ case "$cmd" in
     AUTO_DEPLOY_REV=$rev newer_there "$m"
     # or its self-heal guard rolled one back: exit 11 before any write (its
     # pre-switch check would refuse too, but only after vars and profile)
-    said=$(T=30 r "$m" <<<'command -v selfheal >/dev/null || exit 0; selfheal status --blocked' 2>&1)
-    [ $? != 3 ] || { echo "auto-deploy: BLOCKED-ROLLED-BACK $m: ${said#selfheal: }; nothing changed on $m (after looking: selfheal clear there)" >&2; exit 11; }
-    now=$(T=30 r "$m" <<<"$facts") || die "$m unreachable"
+    said=$(T=30 ask "$m" <<<'command -v selfheal >/dev/null || exit 0; selfheal status --blocked' 2>&1)
+    brc=$?
+    case $brc in 255 | 124) die "$m offline (no answer to whether a deploy was rolled back): nothing changed" ;; esac
+    [ $brc != 3 ] || { echo "auto-deploy: BLOCKED-ROLLED-BACK $m: ${said#selfheal: }; nothing changed on $m (after looking: selfheal clear there)" >&2; exit 11; }
+    now=$(T=30 ask "$m" <<<"$facts") || die "$m offline (no answer): nothing changed"
     if up_to_date "$m" "$out" "$rev" "$now" "$action"; then echo "auto-deploy: $said" >&2; exit 10; fi
     again=''
     if [ "$(grep -E '^(current|booted|profile)=' <<<"$now")" != "$(grep -E '^(current|booted|profile)=' <<<"$before")" ]; then
@@ -785,6 +807,10 @@ case "$cmd" in
         if [ "$action" != switch ] || planned "$changes"; then break; fi
       done
       if [ "$action" = switch ]; then
+        # an answer that the look failed there: the next one fails, too
+        if grep -qE '^dry-activate failed|^CHANGE unknown .*rc=[0-9]+[)]' <<<"$changes" && ! grep -qE '^Could not acquire lock|^CHANGE unknown .*rc=(255|124)[)]' <<<"$changes"; then
+          die "the look at what a live switch would stop on $m fails there (see above): nothing changed"
+        fi
         # no answer is not "stops nothing", nor a reason to reboot
         planned "$changes" || { echo "auto-deploy: BUSY $m: no answer to what a live switch would stop there (a look at it failed, see above); nothing changed on $m, try again later" >&2; exit 75; }
         may_switch "$m" "$changes"
@@ -818,8 +844,16 @@ case "$cmd" in
     echo "$claim_out" | tail -n 3
     case $crc in
       0) claimed=$m ;;
-      3) echo "auto-deploy: SKIPPED-NEWER $m: it already runs or was given a newer main than $rev (another deployer came first); nothing changed on $m" >&2; exit 10 ;;
+      3)
+        # claimed is not switched: that deploy may have failed
+        newer_runs "$m" || { echo "auto-deploy: BUSY $m: a newer main was claimed there, but it does not run it (yet); nothing changed on $m, try again later" >&2; exit 75; }
+        echo "auto-deploy: SKIPPED-NEWER $m: it already runs or was given a newer main than $rev (another deployer came first); nothing changed on $m" >&2; exit 10 ;;
       75) echo "auto-deploy: BUSY $m: another deployer holds it right now; nothing changed on $m, try again later" >&2; exit 75 ;;
+      255 | 124)
+        claimed=$m
+        echo "auto-deploy: BUSY $m: no answer to the claim; nothing changed on $m, try again later" >&2
+        exit 75
+        ;;
       *)
         # the claim may have gone through before ssh failed: give the lease
         # back (holder-checked, harmless otherwise)
@@ -902,5 +936,5 @@ case "$cmd" in
     collect_one "$1"
     exit $?
     ;;
-  *) die "usage: auto-deploy plan [MACHINE...] | apply MACHINE switch|reboot [--detach] | collect RECORD|--pending | lock CMD... (apply exits 10 SKIPPED-NEWER, 11 BLOCKED-ROLLED-BACK, 75 BUSY: another deployer has the machine, or the deploy lock stayed held)" ;;
+  *) die "usage: auto-deploy plan [MACHINE...] | apply MACHINE switch|reboot [--detach] | collect RECORD|--pending | lock CMD... (apply exits 10 SKIPPED-NEWER, 11 BLOCKED-ROLLED-BACK, 75 BUSY: another deploy has the machine, or the deploy lock stayed held)" ;;
 esac

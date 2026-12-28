@@ -39,7 +39,8 @@ when one gets stuck. Your last message is the report.
    `up-to-date` (runs main and its booted kernel, initrd, modules and
    params are main's), `reboot-pending` (runs main, but booted on other
    boot parts: a server gets `apply <m> reboot` tonight; on a laptop
-   that is Dave's, nothing to do), or what main changes: `CHANGE
+   that is Dave's, nothing to do), `reboot-unknown` / `CHANGE unknown` (the
+   machine gave no answer: plan it again, never a reason to reboot), or what main changes: `CHANGE
    kernel|initrd|kernel-modules|kernel-params` + `REBOOT-NEEDED` (the
    fleet's one rule, `restart-needed`: a new NVIDIA driver changes
    kernel-modules only), mount or zfs-import units, switch inhibitors, the dry-activate
@@ -101,7 +102,9 @@ when one gets stuck. Your last message is the report.
    touched). `AUTO_DEPLOY_FORCE=1` deploys anyway (a repair that must
    re-run the same system); 75 `BUSY`: Agave is deploying that machine right now, or the
    deploy lock stayed held for an hour (the line names the holder), or
-   som's deploy would have killed other deploys that still ran, or the
+   som's deploy would have killed other deploys that still ran, or another
+   deploy's switch still ran on the machine after 20 min (`still not over`),
+   or a newer main was claimed there and doesn't run (yet), or the
    look at what a switch would stop got no answer (`no answer to what`):
    try it again after the others. The same twice for want of an answer:
    find out why, never reboot for it,

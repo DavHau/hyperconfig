@@ -49,6 +49,7 @@ pkgs.runCommand "auto-deploy-wait-test"
       '  *" copy "*) echo copy >> $work/calls ;;' \
       '  *prefetch*) echo "{\"storePath\":\"'"$top"'\"}" ;;' \
       '  *secretLocation*) echo /etc/secret-vars ;;' \
+      '  *toplevel.outPath*) echo '"$top"' ;;' \
       '  *unattendedReboot*) if [ -e $work/fail-eval-once ]; then rm $work/fail-eval-once; exit 1; fi; echo 1 ;;' \
       '  *tangPeers* | *tangClient*) ;;' \
       '  *) exit 1 ;;' 'esac' > bin/nix
@@ -59,11 +60,14 @@ pkgs.runCommand "auto-deploy-wait-test"
       'script=$(cat); in="$script $*"' 'case $in in' \
       '  *goes-down*) [ ! -e $work/som-silent ] || exit 255; [ ! -e $work/going-down ] || exit 3 ;;' \
       '  *--unit=auto-deploy-reboot*) echo reboot >> $work/calls; touch $work/going-down ;;' \
-      '  *boot_id*) cat $work/facts ;;' \
+      '  *still-activating*) [ ! -e $work/activation-silent ] || exit 255; [ ! -e $work/activating ] || { echo auto-deploy-switch.service; exit 3; }; [ ! -e $work/unconfirmed ] || exit 4 ;;' \
+      '  *runs-its-main*) cat $work/runs 2>/dev/null || echo runs ;;' \
+      '  *boot_id*) if [ -s $work/miss-facts ]; then sed -i 1d $work/miss-facts; exit 255; fi; cat $work/facts ;;' \
       '  *sha256sum*) bash -c "''${script//"/run/clan-vars-restart-units"/$work/units}" - $work/vars ;;' \
-      '  *--why*) [ ! -e $work/why-fails ] || { rm $work/why-fails; exit 255; }; exit 1 ;;' \
-      '  *dry-activate*) echo checked >> $work/calls; T=$work/new-system bash -c "$(sed -n "/^P=/,\$p" <<<"$script")" ;;' \
-      '  *claim*) echo claim >> $work/calls; [ ! -e $work/claim-ok ] || exit 0; echo refused; exit 4 ;;' \
+      '  *--why*) [ ! -e $work/why-silent ] || exit 255; [ ! -e $work/why-fails ] || { rm $work/why-fails; exit 255; }; exit 1 ;;' \
+      '  *dry-activate*) echo checked >> $work/calls; [ ! -e $work/activating ] || { echo "Could not acquire lock"; echo "dry-activate failed (rc=11)"; exit 0; }; T=$work/new-system bash -c "$(sed -n "/^P=/,\$p" <<<"$script")" ;;' \
+      '  *newest-there*) echo "high-water=$(cat $work/hw)" ;;' \
+      '  *claim*) echo claim >> $work/calls; [ ! -e $work/claim-newer ] || exit 3; [ ! -e $work/claim-mute ] || exit 255; [ ! -e $work/claim-ok ] || exit 0; echo refused; exit 4 ;;' \
       '  *status*) echo "high-water=$(cat $work/hw)" ;;' \
       '  *) exit 0 ;;' 'esac' > bin/ssh
     # the plan of the new system, for the script's own end to read
@@ -73,6 +77,9 @@ pkgs.runCommand "auto-deploy-wait-test"
     plan() { echo "would $1 the following units: $(seq -s ", " -f "acme-order-renew-%g.service" 40), $2" > plan; }
     : > plan; echo 0 > plan-rc
     chmod +x new-system/bin/*
+    # no namespaces in this sandbox: the look must ask for its own /run/nixos
+    printf '%s\n' '#!${pkgs.runtimeShell}' '[ "$1" = -m ] || exit 9; shift; touch $work/own-lock; exec "$@"' > bin/unshare
+    printf '%s\n' '#!${pkgs.runtimeShell}' '[ "$1" = --bind ] && [ "$3" = /run/nixos ]' > bin/mount
     # nix-slot: its arguments, then the command
     printf '%s\n' '#!${pkgs.runtimeShell}' 'echo "place $*" >> $work/calls' \
       '[ "$1" != --done ] || exit 0' 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"' > bin/nix-slot
@@ -95,6 +102,7 @@ pkgs.runCommand "auto-deploy-wait-test"
     flock -n lock true || fail "the lock is held during the build"
     rm hold-build
     wait $a; rc=$?
+    [ -e own-lock ] || fail "a look takes the machine's own switch lock"
     [ $rc = 2 ] && grep -q refused out || { cat out; fail "the plain way ended with $rc"; }
     [ "$(grep -vc '^place' calls)" = 4 ] && [ "$(tail -n 1 calls)" = claim ] || { cat calls; fail "not build, copy, check, claim"; }
     [ "$(grep -c '^place --deploy' calls)" = 1 ] || { cat calls; fail "not one place for the apply"; }
@@ -149,10 +157,11 @@ pkgs.runCommand "auto-deploy-wait-test"
     : > plan; echo 100 > plan-rc
     begin; apply; rc=$?
     [ $rc = 3 ] && ! grep -q claim calls || { cat out; fail "a live switch to another init interface: rc=$rc"; }
-    # a plan that can't be made says nothing about a reboot: later (75)
+    # a plan that fails there, twice, is a failure (2): neither a reason to
+    # reboot nor to try for hours
     echo 1 > plan-rc
     begin; apply; rc=$?
-    [ $rc = 75 ] && grep -q "BUSY sgp: no answer" out && ! grep -q claim calls || { cat out; fail "a live switch without a plan: rc=$rc"; }
+    [ $rc = 2 ] && grep -q "fails there" out && ! grep -q BUSY out && ! grep -q claim calls || { cat out; fail "a live switch without a plan: rc=$rc"; }
     # and one that fails once is made again
     touch plan-once
     begin; apply; grep -q claim calls || { cat out; fail "a plan that fails once ends the deploy"; }
@@ -160,6 +169,23 @@ pkgs.runCommand "auto-deploy-wait-test"
     # the same for the look at the boot parts
     touch why-fails
     begin; apply; grep -q claim calls || { cat out; fail "a failed look at the boot parts asks for a reboot"; }
+    # no answer at all: later, no reboot and no switch
+    touch why-silent
+    begin; DEPLOY_LOOK_WAIT=2 apply; rc=$?
+    [ $rc = 75 ] && ! grep -q claim calls && ! grep -q "needs a reboot" out || { cat out; fail "no answer about the boot parts: rc=$rc"; }
+    # nor does the plan ask for one
+    printf 'current=%s\nbooted=%s\nprofile=%s\n' $top $other $top > facts
+    DEPLOY_LOOK_WAIT=2 bash ad.sh plan sgp > planned 2>&1; rm why-silent
+    grep -q "^reboot-unknown" planned && ! grep -qE "REBOOT-NEEDED|reboot-pending" planned || { cat planned; fail "the plan asks for a reboot without an answer"; }
+    # no answer to whether another switch goes on is not "none does"
+    touch activation-silent
+    begin; DEPLOY_LOOK_WAIT=2 apply; rc=$?; rm activation-silent
+    [ $rc = 75 ] && ! grep -q claim calls || { cat out; fail "goes on without an answer about other switches: rc=$rc"; }
+    # one missed look is not an offline machine, none at all is
+    begin; seq 2 > miss-facts; apply
+    grep -q claim calls || { cat out; fail "two missed looks end the deploy"; }
+    begin; seq 99 > miss-facts; DEPLOY_LOOK_WAIT=2 apply; rc=$?; rm miss-facts
+    [ $rc = 2 ] && grep -q "sgp offline" out && ! grep -q claim calls || { cat out; fail "no answer at all: rc=$rc"; }
     # a restart of ssh keeps the connections
     plan restart sshd.service
     begin; apply; grep -q claim calls || { cat out; fail "a restart of sshd refuses the switch"; }
@@ -262,6 +288,69 @@ pkgs.runCommand "auto-deploy-wait-test"
     rm hold-build; wait $a
     until_ 5 "flock -n lock.runs true" || fail "an ended deploy still counts"
     echo "ok: what takes som down waits for the other deploys"
+
+    # 2026-12-29: another deploy's detached switch still runs, its lock is
+    # free: this one waits for its end and then finds nothing to do
+    begin; touch activating
+    apply & a=$!
+    until_ 20 "grep -q '^waiting .*another deploy of sgp is not over yet (auto-deploy-switch.service)' $work/status" || { cat status out; fail "goes on beside a switch that still runs"; }
+    ! flock -n lock true || fail "waits for that switch without the lock"
+    facts $top; echo "$cur" > hw; rm activating
+    wait $a; rc=$?
+    [ $rc = 10 ] && grep -q "UP-TO-DATE sgp" out && ! grep -q claim calls || { cat out; fail "deployed by a switch that still ran: rc=$rc"; }
+    # one that shipped something older: this deploy goes on after it
+    begin; touch activating
+    apply & a=$!
+    until_ 20 "grep -q '^waiting .*another deploy of sgp' $work/status" || fail "no wait"
+    ! grep -q claim calls || fail "claims a machine that is being switched"
+    rm activating; wait $a
+    grep -q claim calls || { cat out; fail "does not go on after the other switch"; }
+    # one that does not end: later, nothing touched
+    begin; touch activating
+    DEPLOY_ACTIVATION_WAIT=2 apply; rc=$?; rm activating
+    [ $rc = 75 ] && grep -q "BUSY sgp: another deploy of it is still not over" out && ! grep -q claim calls || { cat out; fail "a switch that does not end: rc=$rc"; }
+    # its confirm: waited for, not for ever
+    begin; touch unconfirmed
+    DEPLOY_CONFIRM_WAIT=2 apply; rm unconfirmed
+    grep -q "^waiting .*not over yet" status && grep -q claim calls || { cat status out; fail "an unconfirmed switch"; }
+    # a newer main that is claimed there but not running is no success
+    begin; c newest > hw; echo other > runs
+    AUTO_DEPLOY_REV=$cur apply; rc=$?
+    [ $rc = 75 ] && grep -q "BUSY sgp: the newer main" out && ! grep -q claim calls || { cat out; fail "a claimed main counts as running: rc=$rc"; }
+    # nor one without a record of what runs there (they end with a reboot)
+    begin; git -C repo rev-parse HEAD > hw; : > runs
+    AUTO_DEPLOY_REV=$cur apply; rc=$?
+    [ $rc = 75 ] || { cat out; fail "a claimed main without a record counts as running: rc=$rc"; }
+    begin; git -C repo rev-parse HEAD > hw; printf 'other\nruns\n' > runs
+    AUTO_DEPLOY_REV=$cur apply; rc=$?; rm runs
+    [ $rc = 10 ] && grep -q "SKIPPED-NEWER sgp" out || { cat out; fail "a newer main that runs: rc=$rc"; }
+    # the same when only its guard says so (the look before had no answer)
+    touch claim-newer
+    begin; echo other > runs; apply; rc=$?
+    [ $rc = 75 ] && grep -q "BUSY sgp: a newer main was claimed" out || { cat out; fail "a refused claim counts as running: rc=$rc"; }
+    begin; rm runs; apply; rc=$?
+    [ $rc = 10 ] || { cat out; fail "a refused claim, the newer main runs: rc=$rc"; }
+    rm claim-newer; touch claim-mute
+    begin; apply; rc=$?; rm claim-mute
+    [ $rc = 75 ] && grep -q "no answer to the claim" out || { cat out; fail "a claim without an answer: rc=$rc"; }
+    # what the machine itself is asked: the lock is seen, not taken
+    ( . $common 2>/dev/null; echo "$activating_q" ) | sed "s|/run/nixos/switch-to-configuration.lock|$work/stc.lock|" > q.sh
+    mv bin/systemctl systemctl.off; printf '%s\n' '#!${pkgs.runtimeShell}' 'echo inactive; exit 3' > bin/systemctl; chmod +x bin/systemctl
+    : > stc.lock; bash q.sh; [ $? = 0 ] || fail "a free lock counts as a switch"
+    # (held by a process that lives: in a sandbox /proc/locks has no others)
+    said=$(flock stc.lock bash q.sh); [ $? = 3 ] && [ "$said" = switch-to-configuration ] || { cat /proc/locks; fail "a running switch is not seen"; }
+    sed -i 's/echo inactive/case "$*" in is-system-running) echo stopping ;; *) echo inactive ;; esac/' bin/systemctl
+    bash q.sh; [ $? = 3 ] || fail "a machine that goes down is not seen"
+    sed -i 's/echo stopping/exit 1/' bin/systemctl
+    bash q.sh; [ $? = 255 ] || fail "a systemd that does not answer is an idle one"
+    sed -i 's/) exit 1/) echo running/' bin/systemctl
+    bash q.sh || fail "an ended switch still counts"
+    printf '%s\n' '#!${pkgs.runtimeShell}' 'printf "{\n \"pending\": {\n  \"new\": 1 }, \"rolledBack\": null }\n"' > bin/selfheal; chmod +x bin/selfheal
+    bash q.sh >/dev/null; [ $? = 4 ] || fail "an armed guard is not seen"
+    printf '%s\n' '#!${pkgs.runtimeShell}' 'printf "{\n \"pending\": null,\n \"rolledBack\": null }\n"' > bin/selfheal
+    bash q.sh || fail "a confirmed system counts as unconfirmed"
+    rm bin/selfheal; mv systemctl.off bin/systemctl
+    echo "ok: a switch that outlives its deploy is waited for"
 
     # a newer main came meanwhile
     begin

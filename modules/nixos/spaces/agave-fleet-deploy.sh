@@ -105,29 +105,35 @@ for m in "${ordered[@]}"; do
   detach=()
   [ "$m" = som ] && detach=(--detach)
   echo "=== $m"
-  rc=0
+  rc=0 action=switch
   # another deployer on the machine: wait (cheaply: the lease alone, each
   # second) up to an hour, then deploy
   end=$(($(date +%s) + 3600)) said=''
   while :; do
-    auto-deploy apply "$m" switch "${detach[@]}"
+    auto-deploy apply "$m" "$action" "${detach[@]}"
     rc=$?
+    if [ "$rc" = 3 ] && [ "$action" = switch ] && [ "$m" != amy ] && [ "$m" != joy ]; then
+      echo "agave-fleet-deploy: $m needs a reboot for this change (kernel, initrd, modules or a live switch that would cut it off): rebooting it the safe way"
+      action=reboot
+      continue
+    fi
     [ "$rc" = 75 ] || break
     [ -n "$said" ] || { echo "agave-fleet-deploy: $m is being deployed by another deployer; waiting (up to 1 h)"; said=1; }
     while [ "$(date +%s)" -lt "$end" ] &&
       timeout 20 ssh -n -o BatchMode=yes "$m" fleet-deploy-guard status 2>/dev/null | grep -q '^lease-active=hermes'; do
       sleep 1
     done
+    # busy without a lease (a switch goes on, or a newer main was claimed
+    # there): again after a pause, with main as it is then
+    for _ in $(seq 30); do [ "$(date +%s)" -ge "$end" ] || sleep 1; done
     [ "$(date +%s)" -lt "$end" ] || break
+    ! git fetch -q remote "+refs/heads/main:refs/remotes/remote/main" || AUTO_DEPLOY_REV=$(git rev-parse refs/remotes/remote/main)
+    # which may need no reboot
+    action=switch
   done
   if [ "$rc" = 3 ]; then
     case $m in
       amy | joy) echo "agave-fleet-deploy: $m is a laptop and needs a restart for this change: never rebooted by a deploy; held. Tell Dave." ;;
-      *)
-        echo "agave-fleet-deploy: $m needs a reboot for this change (kernel, initrd, modules or a live switch that would cut it off): rebooting it the safe way"
-        auto-deploy apply "$m" reboot "${detach[@]}"
-        rc=$?
-        ;;
     esac
   fi
   case $rc in
