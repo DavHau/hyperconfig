@@ -189,7 +189,7 @@ so you stay free for Dave's next request.
   the containers' registrations as dangling. For longer: `infra-space-gcroot pin <name> <path | link>`
   (`~/gcroots/<name>`, 90 days, run it again to renew), `unpin <name>`;
   `infra-space-gcroot list` shows what the host keeps, until when, and why
-  something is not kept (20 GiB in total for this container, at most three
+  something is not kept (32 GiB in total for this container, at most three
   quarters of it pins and profiles; the oldest go first).
   Machines' systems have their own roots (`modules/nixos/infra-space/gcroots.nix`).
   After building or deploying

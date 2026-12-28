@@ -287,7 +287,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/fleet-deploy-guard/test.nix — ./fleet-deploy-guard.sh with a local repository standing in for GitHub: <- flake.nix
 - modules/nixos/framework-fan/fan_floor.py — - <- m/framework-fan/test.nix
 - modules/nixos/framework-fan/test.nix — checks.x86_64-linux.framework-fan: <- flake.nix
-- modules/nixos/guest-gcroots/default.nix — GC roots that containers register with this host's nix-daemon (imported by ../fast-nix-gc, so every machine has it; <- m/bandwidth-saver/default.nix, m/fast-nix-gc/default.nix, m/guest-gcroots/sweep.nix, m/infra-space/gcroots.nix, m/spaces/pebble-workshop.nix
+- modules/nixos/guest-gcroots/default.nix — GC roots that containers register with this host's nix-daemon (imported by ../fast-nix-gc, so every machine has it; <- m/bandwidth-saver/default.nix, m/fast-nix-gc/default.nix, m/guest-gcroots/sweep.nix, m/infra-space/flake-inputs.nix, m/infra-space/gcroots.nix, m/spaces/pebble-workshop.nix
 - modules/nixos/guest-gcroots/guest-gcroots.py — - <- m/guest-gcroots/default.nix
 - modules/nixos/guest-gcroots/sweep.nix — No GC root of this machine lasts for ever (imported by ./default.nix, on every machine). <- m/guest-gcroots/default.nix, m/infra-space/gcroots.nix
 - modules/nixos/guest-gcroots/sweep.py — - <- m/guest-gcroots/default.nix, m/guest-gcroots/sweep.nix
@@ -331,10 +331,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/dashboard.nix — The infra-space agent's hermes dashboard, published by this host's nginx (som only: <- m/agent-upload/default.nix, m/infra-space/default.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix
 - modules/nixos/infra-space/decisions.nix — The fleet's decision registry: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/telegram-send/default.nix
 - modules/nixos/infra-space/default.nix — infra-space: a NixOS container on every member machine (./members.nix), identical on each, from which the fleet is mana… <- amy, som, m/infra-space/agent-tools-test.nix, m/infra-space/dashboard.nix, m/infra-space/fleet-access.nix, m/infra-space/gcroots.nix, m/infra-space/guest.nix, m/infra-space/hermes.nix, +11
+- modules/nixos/infra-space/flake-inputs.nix — Every flake input main locks, in som's store, so that no source host has to be up for an evaluation. <- m/infra-space/hermes.nix
 - modules/nixos/infra-space/fleet-access.nix — infra-space's root access on every clan machine (wired via the `sshd` instance's server extraModules in modules/flake-p… <- modules/flake-parts/nixosConfigurations.nix, m/agave-root-access.nix, m/agave-tunnel-test.nix, m/fleet-deploy-guard/access-test.nix, m/infra-space/default.nix, m/infra-space/test.nix, m/telegram-send/default.nix
 - modules/nixos/infra-space/gcroots.nix — GC roots on this host for systems built from the infra-space guest (a host module, imported by ./default.nix; <- m/guest-gcroots/default.nix, m/infra-space/default.nix, m/infra-space/nixpkgs-bump.nix
 - modules/nixos/infra-space/guest.nix — The system inside the infra-space container (./default.nix sets the options below from the host side). <- m/infra-space/default.nix, m/infra-space/gcroots.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix, m/remote-checks/default.nix, m/spaces/client.nix, m/spaces/guest-base.nix
-- modules/nixos/infra-space/hermes.nix — The infra-space's hermes agent, inside the container (./default.nix appends this to the guest's modules on every member… <- m/infra-space/agent-tools-guest.nix, m/infra-space/auto-deploy.nix, m/infra-space/dashboard.nix, m/infra-space/decisions.nix, m/infra-space/default.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/patch-watch.nix, m/infra-space/voice-api.nix
+- modules/nixos/infra-space/hermes.nix — The infra-space's hermes agent, inside the container (./default.nix appends this to the guest's modules on every member… <- m/infra-space/agent-tools-guest.nix, m/infra-space/auto-deploy.nix, m/infra-space/dashboard.nix, m/infra-space/decisions.nix, m/infra-space/default.nix, m/infra-space/flake-inputs.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/patch-watch.nix, +1
 - modules/nixos/infra-space/inputs-bump.nix — The weekly bump of every other flake input and followable pin of hyperconfig, run by the infra-space agent (./inputs-bu… <- m/infra-space/hermes.nix
 - modules/nixos/infra-space/job-doctor.nix — job-doctor: notices automatically that a scheduled job failed and has the infra agent fix it, without Dave (2026-12-11:… <- m/infra-space/agent-job.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/members.nix — The machines that run an infra-space container (./default.nix), and the port on the machine's yggdrasil address that re… <- m/infra-space/default.nix, m/infra-space/public-members.nix
@@ -363,6 +364,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/decisions/decision.py — - <- m/infra-space/decisions.nix, m/infra-space/job-doctor.nix
 - modules/nixos/infra-space/decisions/test_decision.py — - <- m/infra-space/decisions.nix
 - modules/nixos/infra-space/decisions/curate/SKILL.md — The daily 08:00 curation of the decision registry - challenge every open item (does it really need Dave?), hand work ite <- m/infra-space/decisions.nix, m/infra-space/hermes.nix
+- modules/nixos/infra-space/flake-inputs/flake-inputs.py — - <- m/infra-space/flake-inputs.nix, m/infra-space/flake-inputs/test.nix
+- modules/nixos/infra-space/flake-inputs/test.nix — flake-inputs.py with a store, repository and sources of its own: <- flake.nix
 - modules/nixos/infra-space/hermes-skill/SKILL.md — Manage Dave's NixOS fleet from infra-space - change hyperconfig, push it, deploy machines with clan, reach the other inf <- m/infra-space/agent-tools.nix, m/infra-space/guest.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/inputs-bump/SKILL.md — The weekly bump of hyperconfig's other flake inputs (all but nixpkgs and searxng) and its followable pins outside flake. <- m/infra-space/hermes.nix, m/infra-space/inputs-bump.nix
 - modules/nixos/infra-space/inputs-bump/pins.py — - <- m/infra-space/inputs-bump.nix, m/infra-space/inputs-bump/test.nix
@@ -816,7 +819,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/zt-member-api/tokens.nix — The bearer tokens of ./default.nix's clients (./clients.nix), one shared clan var `zt-member-api-<client>` each: <- machines/nas/container-slots.nix, machines/som/roman-zt-member-api.nix, m/zt-member-api/default.nix
 ### modules/clan
 - modules/clan/cctl/default.nix — - <- modules/flake-parts/nixosConfigurations.nix
-- modules/clan/nix-cache/default.nix — Machines substitute from each other before building. <- modules/flake-parts/nixosConfigurations.nix
+- modules/clan/nix-cache/default.nix — Machines substitute from each other before building. <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/flake-inputs.nix
 - modules/clan/oidc/callback-log-check.nix — Assertions: no sign-in code in this host's nginx error log (../../nixos/nginx-log-no-query.nix says why). For every cal… <- modules/clan/oidc/default.nix
 - modules/clan/oidc/default.nix — Pocket ID as the clan's OpenID Connect provider. <- modules/clan/oidc/test.nix, modules/flake-parts/nixosConfigurations.nix
 - modules/clan/oidc/pocket-id-enroll.sh — pocket-id-enroll <username/email> <- modules/clan/oidc/default.nix

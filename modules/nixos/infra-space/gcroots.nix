@@ -242,9 +242,10 @@ in
     ];
 
     # the guest's ordinary links (../guest-gcroots): firmware and Android
-    # toolchains, more than another container needs
+    # toolchains, more than another container needs, and main's flake
+    # inputs of a week (./flake-inputs.nix, about 6 GiB)
     hyper.guestGcroots.containers.infra-space = {
-      maxClosure = 20 * 1024 * 1024 * 1024;
+      maxClosure = 32 * 1024 * 1024 * 1024;
       statusFile = "${socketDir}/links.json";
     };
     # som, 2026-12: 110 GiB, two thirds of it cm-pi's build closure, which

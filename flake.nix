@@ -683,6 +683,10 @@
             pkgs = checkPkgs;
             fastNixGc = inputs.fast-nix-gc.packages.x86_64-linux.default;
           };
+          # main's locked inputs stay available when their source is gone.
+          flake-inputs = import ./modules/nixos/infra-space/flake-inputs/test.nix {
+            pkgs = checkPkgs;
+          };
           # An agent job cut off by a container restart or reboot (a som
           # deploy, never held off for it) resumes its own session.
           agent-job-resume = import ./modules/nixos/infra-space/agent-job-resume-test.nix {

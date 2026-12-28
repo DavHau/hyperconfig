@@ -367,6 +367,7 @@ in
     ./nixpkgs-bump.nix
     ./inputs-bump.nix
     ./auto-deploy.nix
+    ./flake-inputs.nix
     ./decisions.nix
     ./security-jobs.nix
     ./review-jobs.nix
