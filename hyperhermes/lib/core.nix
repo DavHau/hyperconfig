@@ -109,6 +109,15 @@ rec {
   # server's and a gateway connection's OAuth (hermes_cli v1.1.0:
   # dashboard_auth/routes.py, web_routers/mcp.py, gateway_connections_oauth.py).
   signInCallbackLocation = "~ ^/(auth/callback$|api/mcp/oauth/callback/|webapp/gateway-connections/oauth/callback$)";
+  # For the location a sign-in's code arrives at. nginx's error log quotes the
+  # query, and the Referer of the page's next request, which would be the
+  # callback's address. A vhost with add_headers of its own repeats them there:
+  # this one replaces them (`add_header_inherit merge` would keep them, but the
+  # gixy of this flake's nixpkgs does not know it and fails the build).
+  signInCallbackConfig = ''
+    error_log stderr emerg;
+    add_header Referrer-Policy strict-origin always;
+  '';
   # The dashboard REST reads that are big and re-read on every reconnect
   # or session change: a session's history pages, the session lists and the
   # sidebar slices (100-450 KB of JSON each on a long-lived agent, 4-7x

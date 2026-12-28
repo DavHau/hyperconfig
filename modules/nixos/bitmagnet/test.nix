@@ -207,6 +207,9 @@ pkgs.testers.runNixOSTest {
     with subtest("public: the login down, its callback's query is not in the error log"):
         som.succeed("systemctl stop stub-oauth2.service")
         assert code(f"{ph} '{pub}/oauth2/callback?code=marker-code&state=marker-state'") == "502"
+        # nor would the 502 page's next request bring it along
+        head = som.succeed(f"curl -s -o /dev/null -D - {ph} '{pub}/oauth2/callback?code=x'").lower()
+        assert "referrer-policy: strict-origin" in head, f"no Referrer-Policy on the callback: {head}"
         # an app page does log the login's failure
         assert code(f"{ph} '{pub}/webui/?page=marker-page'") == "500"
         som.wait_until_succeeds("journalctl _SYSTEMD_UNIT=nginx.service -o cat --no-pager | grep -F marker-page", timeout=30)

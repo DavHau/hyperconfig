@@ -665,7 +665,7 @@ in
                         proxyPass = "http://${login}";
                         recommendedProxySettings = false;
                         # nginx's error log quotes the query, here the sign-in's code
-                        extraConfig = loginHeaders + "error_log stderr emerg;\n";
+                        extraConfig = loginHeaders + hlib.signInCallbackConfig;
                       };
                       # The 403 page's button (the header, "Wrong account").
                       locations.${switchLocation} = reloginLocations.${switchLocation};

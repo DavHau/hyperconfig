@@ -763,6 +763,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 ### modules/clan
 - modules/clan/cctl/default.nix — - <- modules/flake-parts/nixosConfigurations.nix
 - modules/clan/nix-cache/default.nix — Machines substitute from each other before building. <- modules/flake-parts/nixosConfigurations.nix
+- modules/clan/oidc/callback-log-check.nix — Assertions: no sign-in code in this host's nginx error log (../../nixos/nginx-log-no-query.nix says why). For every cal… <- modules/clan/oidc/default.nix
 - modules/clan/oidc/default.nix — Pocket ID as the clan's OpenID Connect provider. <- modules/clan/oidc/test.nix, modules/flake-parts/nixosConfigurations.nix
 - modules/clan/oidc/pocket-id-enroll.sh — pocket-id-enroll <username/email> <- modules/clan/oidc/default.nix
 - modules/clan/oidc/pocket-id-reconcile.py — - <- modules/clan/oidc/default.nix

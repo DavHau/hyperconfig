@@ -393,10 +393,18 @@ pkgs.testers.runNixOSTest (
           leaks = ["oauth2-proxy"] if "marker-" in journal_of("oauth2-proxy-serve") else []
           # alice's dashboard does not run here; the ports' login is stopped
           machine.succeed("systemctl stop oauth2-proxy-serve.socket oauth2-proxy-serve.service")
+          no_policy = []
           for url in ("${urlOf alicePrivate "alice"}/.hermes-serve-login/callback",
                       *(f"http://alice.${domain}:${toString port}{p}" for p in
                         ("/auth/callback", "/api/mcp/oauth/callback/x", "/webapp/gateway-connections/oauth/callback"))):
               assert curl(url + marked)[0] == "502", url
+              # nor would the 502 page's next request bring the address along
+              head = machine.succeed(f"curl -s -o /dev/null -D - '{url}?code=x'").lower()
+              if "referrer-policy: strict-origin" not in head:
+                  no_policy.append(url)
+              # the dashboards' own headers are still there
+              assert "serve-login" in url or ("frame-ancestors 'self'" in head and "x-frame-options: sameorigin" in head), head
+          assert not no_policy, f"no Referrer-Policy on {len(no_policy)} callbacks"
           # any other page does log its failure
           assert curl("http://alice.${domain}:${toString port}/x?page=marker-page")[0] == "502"
           machine.wait_until_succeeds("journalctl _SYSTEMD_UNIT=nginx.service -o cat --no-pager | grep -F marker-page", timeout=30)

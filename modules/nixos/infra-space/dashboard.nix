@@ -281,7 +281,7 @@ in
         locations."= /auth/login" = signIn;
         # the sign-in's code is in the query (../nginx-log-no-query.nix)
         locations.${inputs.hyperhermes.lib.signInCallbackLocation} = location // {
-          extraConfig = location.extraConfig + "error_log stderr emerg;\n";
+          extraConfig = location.extraConfig + "add_header_inherit merge;\n" + inputs.hyperhermes.lib.signInCallbackConfig;
         };
         # (no `{32}`: a brace would end nginx's location line; the service
         # takes exactly 32)

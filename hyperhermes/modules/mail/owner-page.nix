@@ -47,6 +47,7 @@ let
   host = cfg.ownerPage.host;
   # The front door's client (../../lib/sso.nix).
   ssoLib = import ../../lib/sso.nix { inherit lib; };
+  hlib = import ../../lib/core.nix { inherit lib; };
   clientId = ssoLib.frontDoorClientId;
   socket = "/run/oauth2-proxy-mailgate.sock";
   address = "unix:${socket}:";
@@ -170,8 +171,8 @@ in
           proxy_set_header X-Forwarded-Proto $scheme;
           proxy_set_header X-Forwarded-Host $host;
           # nginx's error log quotes the query, here the sign-in's code
-          error_log stderr emerg;
-        '';
+        ''
+        + hlib.signInCallbackConfig;
       };
       locations."= /.mailgate-auth".extraConfig = ''
         internal;

@@ -501,6 +501,10 @@ in
                     client_body_timeout 10m;
                   '';
                 };
+                securityHeaders = ''
+                  add_header Content-Security-Policy "frame-ancestors 'self'" always;
+                  add_header X-Frame-Options $hermes_dashboard_frame_options always;
+                '';
                 # The two that start a sign-in (the header).
                 signIn = location // {
                   extraConfig = location.extraConfig + ''
@@ -513,15 +517,13 @@ in
                 exposure.virtualHost exposure.certName
                 // {
                   serverName = hostOf agent;
-                  # Server level, so every location inherits them: none adds
-                  # a header of its own, which would drop these (nginx
-                  # add_header). The sign-in locations' own limit_req
-                  # replaces the request limit there (nginx inherits
-                  # limit_req only into a level without one); the stricter
-                  # sign-in limit holds.
-                  extraConfig = ''
-                    add_header Content-Security-Policy "frame-ancestors 'self'" always;
-                    add_header X-Frame-Options $hermes_dashboard_frame_options always;
+                  # Server level, so every location inherits them: one that
+                  # adds a header of its own repeats these, or it would
+                  # drop them (nginx add_header). The sign-in locations'
+                  # own limit_req replaces the request limit there (nginx
+                  # inherits limit_req only into a level without one); the
+                  # stricter sign-in limit holds.
+                  extraConfig = securityHeaders + ''
                     limit_req zone=hermes_agent_requests burst=500 nodelay;
                     limit_conn hermes_agent_conns 128;
                     limit_conn hermes_agent_host_conns 384;
@@ -550,7 +552,7 @@ in
                   locations."= /auth/login" = signIn;
                   # nginx's error log quotes the query, here the sign-in's code
                   locations.${hlib.signInCallbackLocation} = location // {
-                    extraConfig = location.extraConfig + "error_log stderr emerg;\n";
+                    extraConfig = location.extraConfig + securityHeaders + hlib.signInCallbackConfig;
                   };
                   # The app's sign-in always asks again (the header).
                   locations."= /auth/native/authorize" = signIn // {

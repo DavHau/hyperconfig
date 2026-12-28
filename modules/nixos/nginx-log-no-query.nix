@@ -19,11 +19,12 @@
 # request log, which has the full address too, is off. Everything else keeps
 # its error log: the apps' upstream errors (their queries carry no sign-in's
 # code) and the refusals of the rate-limited pages that only start a sign-in.
-# On edi the same holds for each callback registered with Pocket ID that its
-# nginx serves; ../clan/oidc asserts it. The error log quotes the Referer as
-# well, so edi's callback locations also send `Referrer-Policy: strict-origin`:
-# else the 502 page's favicon request would bring the callback's address
-# along. som's do not send it yet. Home Assistant's own sign-in returns its
+# On edi the same holds for each callback its nginx serves. The error log
+# quotes the Referer as well, so these locations also send `Referrer-Policy:
+# strict-origin`: else the 502 page's favicon request would bring the
+# callback's address along (the PDS logs none of its requests' errors).
+# ../clan/oidc/callback-log-check.nix asserts both for each callback registered
+# with Pocket ID, on edi and on som. Home Assistant's own sign-in returns its
 # code to whatever page was open, so no location can be singled out there.
 {
   services.nginx.commonHttpConfig = ''

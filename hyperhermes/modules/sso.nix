@@ -55,6 +55,7 @@ let
   cfg = config.services.hyperhermes.sso;
   exposure = config.services.hyperhermes.exposure;
   ssoLib = import ../lib/sso.nix { inherit lib; };
+  hlib = import ../lib/core.nix { inherit lib; };
   local = exposure.mode == "local";
   dexListen = "127.0.0.1:5556";
   issuerHost = "localhost";
@@ -352,7 +353,7 @@ in
 
       services.nginx.virtualHosts.${frontDoor} = exposure.virtualHost frontDoorCert // {
         # nginx's error log quotes the query, here the sign-in's code
-        locations."/oauth2/".extraConfig = "error_log stderr emerg;";
+        locations."/oauth2/".extraConfig = hlib.signInCallbackConfig;
       };
 
       systemd.sockets.oauth2-proxy = {

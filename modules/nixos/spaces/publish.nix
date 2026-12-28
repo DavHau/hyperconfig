@@ -129,7 +129,7 @@ in
             proxyPass = "http://${login}";
             recommendedProxySettings = false;
             # the sign-in's code is in the query (../nginx-log-no-query.nix)
-            extraConfig = loginHeaders + "error_log stderr emerg;\n";
+            extraConfig = loginHeaders + "error_log stderr emerg; add_header_inherit merge; add_header Referrer-Policy strict-origin always;\n";
           };
           locations."= ${loginPrefix}/switch" = relogin."= ${loginPrefix}/switch";
           locations."= ${loginPrefix}/reselect" = relogin."= ${loginPrefix}/reselect";
