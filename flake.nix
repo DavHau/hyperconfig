@@ -784,6 +784,11 @@
           laptop-health = import ./modules/nixos/laptop-health/test.nix {
             pkgs = checkPkgs;
           };
+          # PostgreSQL's text indexes after a change of the sort order (VM),
+          # and the alert rules (modules/nixos/postgres-collation).
+          postgres-collation = import ./modules/nixos/postgres-collation/test.nix {
+            pkgs = checkPkgs;
+          };
           # Disk health: smartctl JSON of SAS, SATA, NVMe and a failing disk,
           # the self-test scheduler, alert rules (modules/nixos/disk-health).
           disk-health = import ./modules/nixos/disk-health/test.nix {

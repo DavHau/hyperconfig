@@ -98,6 +98,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.pebbleLink.release.signer: modules/nixos/pebble-link/release.nix
 - hyper.perUserTmp: modules/nixos/per-user-tmp/default.nix
 - hyper.porkbunRecords: modules/nixos/porkbun-records/default.nix
+- hyper.postgresCollation: modules/nixos/postgres-collation/default.nix
 - hyper.providerKeyPaths: modules/nixos/provider-keys.nix
 - hyper.providerKeys: modules/nixos/provider-keys.nix
 - hyper.recurringTasks: modules/nixos/recurring-tasks/default.nix

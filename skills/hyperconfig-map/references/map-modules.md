@@ -171,7 +171,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
-- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/infra-space/test.nix, m/laptop-health/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/nix-daemon-reaper/default.nix, +9
+- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/infra-space/test.nix, m/laptop-health/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/nix-daemon-reaper/default.nix, +10
 - modules/nixos/thunderbird.nix — Thunderbird mail client. <- m/dave.nix
 - modules/nixos/timedated-ntp.nix — Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work. <- m/common.nix
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
@@ -524,6 +524,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/porkbun-records/stub.py — A stand-in for porkbun's JSON API v3, for the VM tests: <- m/porkbun-records/test.nix
 - modules/nixos/porkbun-records/sync.sh — porkbun-records-sync [--dry-run] <config.json> <- m/porkbun-records/default.nix
 - modules/nixos/porkbun-records/test.nix — ./default.nix against ./stub.py (porkbun's API on 127.0.0.1:8053): <- flake.nix
+- modules/nixos/postgres-collation/default.nix — PostgreSQL's text indexes, rebuilt after a glibc update changed the sort order. <- modules/flake-parts/slot-module.nix, m/common.nix, m/postgres-collation/test.nix
+- modules/nixos/postgres-collation/postgres-collation.py — - <- m/postgres-collation/default.nix
+- modules/nixos/postgres-collation/rules.nix — Alert rules on the metrics of ./postgres-collation.py, for ../monitoring-alerts.nix (its `rule` function takes these at… <- m/monitoring-alerts.nix, m/postgres-collation/test.nix
+- modules/nixos/postgres-collation/test.nix — checks.x86_64-linux.postgres-collation: <- flake.nix
 - modules/nixos/recurring-tasks/default.nix — Freshness of the fleet's recurring tasks: <- modules/flake-parts/nixosConfigurations.nix, m/herdr-omp-resume/default.nix, m/infra-space/decisions.nix, m/infra-space/job-doctor.nix, m/recurring-tasks/test.nix, m/telegram-send/default.nix
 - modules/nixos/recurring-tasks/promql.nix — The recurring-task SLO checks as PromQL, shared by the Grafana rules (../monitoring-alerts.nix) and the VM test (./test… <- m/monitoring-alerts.nix, m/recurring-tasks/default.nix, m/recurring-tasks/test.nix
 - modules/nixos/recurring-tasks/recurring_tasks.py — - <- m/recurring-tasks/default.nix

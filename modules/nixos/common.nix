@@ -19,6 +19,8 @@
     ./security-fixes.nix
     # hyper.backupDumps: database copies for the borg backup
     ./backup-dumps.nix
+    # PostgreSQL's text indexes rebuilt after a glibc change
+    ./postgres-collation
     # build fixes for what nixpkgs-unstable ships broken
     ./nixpkgs-fixes.nix
     ./self-heal

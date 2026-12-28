@@ -24,6 +24,9 @@
 #     hot, worn, many retries, repaired ZFS errors, scrub overdue, disks
 #     not monitored, a disk over twice as slow as its pool's others, a host
 #     waiting for its disks > 30 % of 6 h (warning)
+#   - PostgreSQL text indexes still in an old glibc's order
+#     (./postgres-collation/rules.nix): duplicates, no space, or not done
+#     after 13 h (critical)
 #   - laptops (./laptop-health/rules.nix): battery losing capacity fast or
 #     kept full on the charger, hot inside for hours, none of it
 #     reported (warning); a sleeping laptop is no alert
@@ -294,6 +297,7 @@ let
   recurring = import ./recurring-tasks/promql.nix { inherit lib; };
   diskHealth = import ./disk-health/rules.nix;
   laptopHealth = import ./laptop-health/rules.nix;
+  postgresCollation = import ./postgres-collation/rules.nix;
   patchWatch = import ./infra-space/patch-watch/promql.nix;
   recurringHosts = lib.unique (lib.mapAttrsToList (_: t: t.host) (import ./recurring-tasks/registry.nix));
 
@@ -984,7 +988,8 @@ in
               })
             ]
             ++ map rule diskHealth.rules
-            ++ map rule laptopHealth;
+            ++ map rule laptopHealth
+            ++ map rule postgresCollation;
           }
         ];
       };
