@@ -45,6 +45,7 @@ pkgs.runCommand "remote-checks-test"
     echo "''${WHERE:-here} ''${a#*#}" >> $CALLS
     case ''${a#*#} in
       *wait-*) while [ ! -e /build/go/''${a##*wait-} ]; do sleep 0.1; done ;;
+      *newdaemon*) [ -z "$WHERE" ] || { echo "oom_kill 0" > /build/daemon; exit 1; } ;;
       *vmkill*) [ -z "$WHERE" ] || { echo "oom_kill $RANDOM$RANDOM" > /build/daemon; exit 1; } ;;
       *oom*) [ -z "$WHERE" ] || kill -9 $$ ;;
       *.drvme.*) echo -n /nix/store/00000000000000000000000000000000-me.drv; exit 0 ;;
@@ -91,7 +92,8 @@ pkgs.runCommand "remote-checks-test"
     }
     crash() { echo b$RANDOM$RANDOM > proc/sys/kernel/random/boot_id; kill -9 $pid; kill_nix; wait $pid 2>/dev/null || :; }
     serve
-    until_ 'ssh x ping | grep -q ^ok' || fail "no service"
+    # (ping answers without the service)
+    until_ '[ -e state/repo.git/refs ] && ssh x ping | grep -q ^ok' || fail "no service"
 
     # there; one bad item fails the run, the others still go
     remote-check a.log $rev eval:som good || fail "a good run"
@@ -293,6 +295,29 @@ pkgs.runCommand "remote-checks-test"
     until_ 'grep -q "^here .*wait-s2" calls' || fail "no build is stopped on a full disk"
     free_ 60 200; touch go/s1 go/s2
     wait $s1 && wait $s2 && ! grep -q "^here .*wait-s1" calls || fail "after a stop for the disk"
+    # nix-daemon goes away during a build: not the commit's fault
+    echo "oom_kill 5" > daemon
+    remote-check nd.log $rev newdaemon || fail "a new nix-daemon counts as the commit's failure"
+    # nor is one killed for memory when the daemon had not run before
+    rm daemon; RETRY=1 remote-check nd2.log $rev vmkill-first || fail "a build killed for memory after a boot counts as the commit's failure"
+    # a wait for disk before the first item does not shorten the second's
+    kill $pid; wait $pid || :
+    NO_ROOM_SECONDS=6 serve
+    free_ 60 51
+    remote-check nc.log $rev wait-nc nc2 & nc=$!
+    until_ 'ssh x ping | grep -q waiting=1' || fail "nc does not wait"
+    sleep 2; free_ 60 200
+    until_ 'grep -q "there .*wait-nc" calls' || fail "nc did not start"
+    sleep 5; free_ 60 51; touch go/nc; sleep 3; free_ 60 200
+    wait $nc && grep -q "^there .*nc2" calls || fail "an old wait for disk counts for the next item"
+    # no room for a whole line, whatever each needs: all go back after one
+    # wait, not one each
+    kill $pid; wait $pid || :
+    NO_ROOM_SECONDS=8 DISK_GIB='{"line2": 32}' serve
+    free_ 60 51
+    s=$(date +%s); for i in 1 2 3; do timeout 60 remote-check l$i.log $rev line$i & l[$i]=$!; done
+    wait ''${l[1]} && wait ''${l[2]} && wait ''${l[3]} && [ $(($(date +%s) - s)) -lt 16 ] || fail "each one in line waits anew for disk"
+    free_ 60 200
     # no room although nothing else runs: handed back soon, not after REMOTE_WAIT
     kill $pid; wait $pid || :
     NO_ROOM_SECONDS=1 serve

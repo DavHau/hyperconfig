@@ -19,8 +19,8 @@ at the item it was at, MAX_TRIES times at most; one that the service's own
 stop ended (a deploy) is not counted. Each item is started when, beside
 what is reserved for those that run, enough memory and disk are free and
 the disk is not swamped; no fixed number. Repairs look at the disk space
-only. The oldest job goes first, always: none passes it, also when it needs
-more room than a younger one (its caller takes it back after a while,
+only. The oldest job goes first, always: none but a repair passes it, also when
+it needs more room than a younger one (its caller takes it back after a while,
 ./client.py). A job keeps its age between its items and through restarts.
 A waiting job that nobody has asked for in ABANDONED seconds goes, and so does
 any job, running or not, once its OWNER (an agent) starts one for a newer
@@ -29,8 +29,8 @@ version of the same commit (same jj change id).
 The disk a check takes is not known before: DISK_GIB names the large ones,
 all others reserve BUILD_DISK. Should the disk still fall below STOP_DISK, the
 build started last is stopped, without a result. A job whose item finds no room
-although nothing else runs is handed back after NO_ROOM seconds, so that
-it does not hold up the line. ITEM_SECONDS, the time limit, counts from an
+although nothing else runs is handed back after NO_ROOM seconds, and those
+behind it that find none either at once, so that they do not hold up the line. ITEM_SECONDS, the time limit, counts from an
 item's start; waiting costs nothing.
 """
 import contextlib
@@ -133,12 +133,12 @@ def replace(owner, rev):
 
 
 def daemon_kills():
-    """Processes of the builds that the kernel killed for want of memory."""
+    """Processes of the builds that the kernel killed for want of memory; None: not known."""
     try:
         with open(DAEMON) as f:
             return int(re.search(r"^oom_kill (\d+)$", f.read(), re.M)[1])
     except (OSError, TypeError):
-        return 0
+        return None
 
 
 def asked(jid, since):
@@ -242,7 +242,7 @@ class Service:
         self.pruned = 0.0
         self.began = time.time()
         self.last_stop = 0.0
-        self.no_room = ("", 0.0)  # job, since when
+        self.no_room = {}  # GiB an item needs -> since when the disk lacks them, no build running
 
     def start_item(self, job):
         kills = daemon_kills()  # before the build can lose anything
@@ -294,9 +294,12 @@ class Service:
             # on a line of its own: eval --raw ends without a newline
             say(job, f"\n{item} rc={rc} {time.strftime('%T')}")
             codes = [c for _, c in job["results"]]
-            short = rc not in (0, 124) and not item.startswith("eval:") and daemon_kills() > kills
+            # fewer than before: nix-daemon itself is a new one; None before:
+            # it was not running yet
+            now = daemon_kills()
+            short = rc not in (0, 124) and not item.startswith("eval:") and now != kills and (kills is not None or bool(now))
             if short:
-                say(job, "the kernel killed a build here for want of memory meanwhile")
+                say(job, "the kernel killed a build here for want of memory meanwhile, or nix-daemon was restarted")
             if rc == 137 or short:
                 # says nothing about the commit
                 self.end(job, "no-result")
@@ -331,6 +334,11 @@ class Service:
         running = [j for j in queue if j["state"] == "running"]
         waiting = sorted((j for j in queue if j["state"] == "waiting"), key=lambda j: (not j["repair"], j["created"]))
         blocked = None
+        room = free()[1] - KEEP_DISK
+        building = any(needs(j)[0] == BUILD_MEM for j in running)
+        # all who lack it wait together; lacking a smaller amount is lacking a larger one
+        lacking = [] if building else [d for d in {needs(j)[1] for j in waiting} | set(self.no_room) if d > room]
+        self.no_room = {d: min([t for n, t in self.no_room.items() if room < n <= d], default=time.time()) for d in lacking}
         for job in waiting:
             # callers get that long to come back after a restart of ours, too
             now = time.time()
@@ -343,14 +351,10 @@ class Service:
                 first = not blocked
                 blocked = blocked or why
                 if first and not running and why.startswith("disk: "):
-                    if self.no_room[0] != job["id"]:
-                        self.no_room = (job["id"], now)
-                    if now - self.no_room[1] >= NO_ROOM:
+                    if now - self.no_room.get(needs(job)[1], now) >= NO_ROOM:
                         self.end(job, "no-room", why + "\n")
                         blocked = None
                         continue
-                elif first:
-                    self.no_room = ("", 0.0)
                 if job.get("why") != why:
                     job["why"] = why
                     save(job)

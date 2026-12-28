@@ -130,15 +130,17 @@ def remote(log, rev, items, repair, retry):
         """Taken back there, so here; False: it runs or has ended there."""
         # (the service may be busy for 20 s, ending a run)
         code, out = ssh("cancel", jid, me, timeout=45)
-        # with RETRY an end may be the old run's
-        if code == 0 and (out.startswith("running") or not retry and re.match("exit=(?!cancelled)", out)):
+        # with RETRY and no answer to the start, an end may be the old run's
+        if code == 0 and (out.startswith("running") or (started or not retry) and re.match("exit=(?!cancelled)", out)):
             return False
         here(why)
         return True
 
+    started = False
     code, out = ssh("start", rev, str(int(repair)), str(int(retry)), owner(), *items)
     if code and gone(out):
         return None
+    started = not code
     log.write(f"on {HOST}, job {jid}\n")
     queued = seen = time.time()
     told = 0.0
