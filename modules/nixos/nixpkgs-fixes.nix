@@ -17,25 +17,6 @@
         );
       in
       {
-        # python 3.14.11's Doc/conf.py names its search scorer relative to
-        # Doc/, nixpkgs' sphinx hook builds from the source root
-        # (https://github.com/NixOS/nixpkgs/issues/607229). `doc` is only a
-        # passthru: python itself is not rebuilt. In every system path with
-        # python3 in it (NixOS installs `doc` outputs).
-        python314 =
-          if prev.python314.version == "3.14.11" then
-            prev.python314.overrideAttrs (old: {
-              passthru = old.passthru // {
-                doc = old.passthru.doc.overrideAttrs {
-                  preBuildSphinx = ''
-                    [ -e tools ] || ln -s Doc/tools tools
-                  '';
-                };
-              };
-            })
-          else
-            prev.python314;
-
         # These two pin flit_core<4, nixpkgs' flit-core is 4.x
         # (https://github.com/NixOS/nixpkgs/issues/607150). marshmallow 3 is
         # made by platformio's own override of marshmallow 4, which itself
@@ -122,20 +103,6 @@
             prev.uefi-firmware-parser.overrideAttrs { dontCheckPythonMetadata = true; }
           else
             prev.uefi-firmware-parser;
-
-        # vmTools' initrd copies kmod but not the zlib it links since
-        # nixpkgs c6886d43, so insmod dies and no disk image builds (the VM
-        # tests with useBootLoader). Its modules are .ko.xz: a kmod without
-        # zlib does. For vmTools only.
-        vmTools =
-          if prev.kmod.version == "34.2" then
-            prev.vmTools.override {
-              kmod = prev.kmod.overrideAttrs (old: {
-                mesonFlags = old.mesonFlags ++ [ (lib.mesonEnable "zlib" false) ];
-              });
-            }
-          else
-            prev.vmTools;
 
         # The Vulkan backend of these llama.cpp versions downloads Shaderc in
         # its build (../../pkgs/ggml-shaderc-sources):
