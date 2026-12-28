@@ -836,6 +836,11 @@
           patch-watch = import ./modules/nixos/infra-space/patch-watch/package.nix {
             pkgs = checkPkgs;
           };
+          # A hung fsync is recorded with who used the disks (VM), and the
+          # alert on som's stalls of 2026-12-28 (modules/nixos/io-stalls).
+          io-stalls = import ./modules/nixos/io-stalls/test.nix {
+            pkgs = checkPkgs;
+          };
           # The alert that names what fills a pool, on test series.
           zfs-growth = import ./modules/nixos/zfs-growth/test.nix {
             pkgs = checkPkgs;

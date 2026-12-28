@@ -228,10 +228,12 @@ def survey():
 
 
 def read_times():
-    """{kernel name: (reads completed, seconds spent on them)} since boot."""
+    """{kernel name: {read, write, flush: (completed, seconds spent)}} since boot."""
     with open(DISKSTATS) as f:
         rows = [line.split() for line in f]
-    return {r[2]: (int(r[3]), int(r[6]) / 1000) for r in rows}
+    columns = {"read": (3, 6), "write": (7, 10), "flush": (18, 19)}
+    return {r[2]: {kind: (int(r[n]), int(r[ms]) / 1000) for kind, (n, ms) in columns.items() if len(r) > ms}
+            for r in rows}
 
 
 def left_pool(known, imported, guids):
@@ -268,9 +270,10 @@ def fast(now):
         m.add("disk_present", int(bool(here)), serial=serial)
         # Only pool members have siblings to compare with (disk-slow).
         if here and here["pool"]:
-            reads, seconds = times.get(os.path.basename(here["path"]), (None, None))
-            m.add("disk_io_reads_total", reads, serial=serial, pool=pool, type=here["type"])
-            m.add("disk_io_read_seconds_total", seconds, serial=serial, pool=pool, type=here["type"])
+            for kind, (done, seconds) in times.get(os.path.basename(here["path"]), {}).items():
+                plural = "flushes" if kind == "flush" else f"{kind}s"
+                m.add(f"disk_io_{plural}_total", done, serial=serial, pool=pool, type=here["type"])
+                m.add(f"disk_io_{kind}_seconds_total", seconds, serial=serial, pool=pool, type=here["type"])
 
     for pool, leaf in members:
         vdev = os.path.basename(leaf.get("path") or leaf["name"])

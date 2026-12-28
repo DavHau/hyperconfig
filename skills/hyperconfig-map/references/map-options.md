@@ -73,6 +73,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.infraSpace.gcRoots: modules/nixos/infra-space/gcroots.nix
 - hyper.initrdSsh.enable: modules/nixos/initrd-ssh.nix
 - hyper.initrdWifi: modules/nixos/initrd-wifi.nix
+- hyper.ioStalls.enable: modules/nixos/io-stalls/default.nix
 - hyper.ipv4Forward: modules/nixos/ipv4-forward.nix
 - hyper.jackett: modules/nixos/jackett/default.nix
 - hyper.lanFront: modules/nixos/lan-front/default.nix

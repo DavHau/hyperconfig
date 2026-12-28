@@ -88,7 +88,7 @@ class Case(unittest.TestCase):
         dh.STATE = self.tmp.name
         dh.DISKSTATS = f"{self.tmp.name}/diskstats"
         with open(dh.DISKSTATS, "w") as f:  # bam's sdc
-            f.write("   8  0 sda 646625 12 51449528 94407250 480798 0 12460912 30001795 0 20606092 0\n"
+            f.write("   8  0 sda 646625 12 51449528 94407250 480798 0 12460912 30001795 0 20606092 0 0 0 0 0 812 9500\n"
                     "   8  1 sda1 1 0 1 1 1 0 1 1 0 1 0\n")
 
     def host(self, **disks):
@@ -181,6 +181,9 @@ class Metrics(Case):
         f = series(dh.fast(NOW))
         self.assertEqual(f['disk_io_reads_total{serial="A",pool="tank",type="hdd"}'], "646625")
         self.assertEqual(f['disk_io_read_seconds_total{serial="A",pool="tank",type="hdd"}'], "94407.25")
+        for kind, value in (("writes_total", "480798"), ("write_seconds_total", "30001.795"),
+                            ("flushes_total", "812"), ("flush_seconds_total", "9.5")):
+            self.assertEqual(f['disk_io_%s{serial="A",pool="tank",type="hdd"}' % kind], value)
         self.assertFalse([k for k in f if k.startswith("disk_io_") and 'serial="A"' not in k])  # B: no line, C: no pool
 
     def test_offline_and_gone(self):

@@ -171,7 +171,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
-- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/guest-gcroots/sweep.nix, m/infra-space/test.nix, m/laptop-health/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, +12
+- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/guest-gcroots/sweep.nix, m/infra-space/test.nix, m/io-stalls/default.nix, m/laptop-health/default.nix, m/monitoring-lan-dns.nix, +13
 - modules/nixos/thunderbird.nix — Thunderbird mail client. <- m/dave.nix
 - modules/nixos/timedated-ntp.nix — Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work. <- m/common.nix
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
@@ -396,6 +396,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/security-jobs/SKILL.md — The fleet's unattended security nights - cve-watch (daily), hygiene-report (Saturday), security-audit (Sunday), and patc <- m/infra-space/hermes.nix, m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/security-jobs/collect.sh — sec-collect: read-only collectors of the security nights (../security-jobs.nix), a plain helper the infra agent runs it… <- m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/security-jobs/cve_feeds.py — !/usr/bin/env python3 <- m/infra-space/security-jobs.nix
+- modules/nixos/io-stalls/default.nix — Records who used the disks while an fsync hung, so a host that stood still has a named suspect afterwards. <- modules/flake-parts/nixosConfigurations.nix, m/io-stalls/test.nix
+- modules/nixos/io-stalls/io_stalls.py — - <- m/io-stalls/default.nix, m/io-stalls/test.nix
+- modules/nixos/io-stalls/rule.nix — "Services stood still": a digest line for a host whose fsyncs hung for more than a minute in total within an hour, or t… <- m/io-stalls/default.nix, m/io-stalls/test.nix, m/monitoring-alerts.nix
+- modules/nixos/io-stalls/test.nix — checks.x86_64-linux.io-stalls: <- flake.nix
+- modules/nixos/io-stalls/test_io_stalls.py — Attribution in ./io_stalls.py (argument 1), run by ./test.nix. <- m/io-stalls/test.nix
 - modules/nixos/ipv4-forward-slots-test/default.nix — ../ipv4-forward.nix with a container slot behind it (hyperhermes' nixosModules.container-slots), set up as on som: <- flake.nix
 - modules/nixos/jackett/default.nix — Jackett (Torznab proxy for public torrent sites) on som, its searches leaving through a VPN tunnel only, for Webtor's a… <- machines/som/jackett.nix, m/jackett/test.nix
 - modules/nixos/jackett/front.nix — Jackett's nginx locations for ../lan-front (a plain function, so ./test.nix renders exactly what som serves). <- m/jackett/default.nix

@@ -545,6 +545,7 @@ in {
                 ../../modules/nixos/zfs-growth
                 ../../modules/nixos/unit-restarts
                 ../../modules/nixos/disk-health
+                ../../modules/nixos/io-stalls
                 ../../modules/nixos/recurring-tasks
               ];
               roles.server.machines.edi.settings.grafana.enable = true;

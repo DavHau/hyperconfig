@@ -22,7 +22,7 @@
 # Users: ./monitoring-zfs-pools.nix (the reference shape), ./recurring-tasks,
 # ./monitoring-lan-dns.nix, ./searxng-canary, ./teamclaude-gateway/metrics.nix,
 # ./exec-usage, ./restart-needed, ./unit-restarts, ./nix-daemon-reaper,
-# ./voice-sophon, ./disk-health, ./laptop-health, ./zfs-growth,
+# ./voice-sophon, ./disk-health, ./io-stalls (own unit), ./laptop-health, ./zfs-growth,
 # ./entity-storage/ext4.nix, ./guest-gcroots/sweep.nix, ./self-heal (written
 # by its CLI, no unit), ./postgres-collation and ./postgres-dumps (own
 # units). Each

@@ -411,6 +411,7 @@ in
                 summary = "som has {{ with .Values.A }}{{ humanize .Value }}B{{ end }} left (docs/storage-layout.md, \"The pool is filling\")";
               })
               (rule (import ./zfs-growth/rule.nix))
+              (rule (import ./io-stalls/rule.nix))
               (rule {
                 uid = "fleet-host-down";
                 title = "Host stopped reporting";
