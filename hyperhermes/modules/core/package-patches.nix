@@ -165,6 +165,9 @@
     # The prompt cache's context generation is a number kept by triggers, not
     # a recount of the chat's whole archive several times a minute.
     ./patches/hermes-prompt-cache-generation-kept.patch
+    # After it (same place in _schema.py): the roster's message count, polled
+    # every 5 s, reads a whole chat only after a compaction or the like.
+    ./patches/hermes-roster-count-kept.patch
     # A foreground command that names no timeout moves to the background at
     # the 600 s cap instead of blocking for terminal.timeout. Touches only
     # tools/terminal_tool.py and tools/terminal_tool_background.py.

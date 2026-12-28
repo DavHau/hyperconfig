@@ -1,0 +1,650 @@
+The roster's message count is counted once, not on every poll.
+
+profiles.list gives each profile's newest chat a live_message_count, the number
+of messages its transcript shows. display_message_count finds it by reading
+every row of the chat, bodies included, because copies and removed messages are
+folded. The Desktop app asks every 5 s per connection, and the roster's memo is
+void whenever the store was written: with an agent at work in a 40,000-row chat
+each poll read about 600 MB.
+
+Triggers now keep two numbers per chat in session_shown_rows: how the count was
+moved by rows that stand alone (no other row shares their uid or display slot),
+and a generation that changes with every other write to the chat's rows. A
+process counts a chat once per generation and answers from the numbers until a
+compaction, a rewind or the like. The answer is the full count's at any time,
+whoever writes. Readers write nothing, an existing store needs no backfill, and
+an older build opens the store and keeps the numbers moving.
+
+diff --git a/persistence/sqlite/_schema.py b/persistence/sqlite/_schema.py
+index 16bb335e..be5ce7c9 100644
+--- a/persistence/sqlite/_schema.py
++++ b/persistence/sqlite/_schema.py
+@@ -1112,6 +1112,8 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
+     _execute_ddl_skipping_settled_triggers(cursor, DEFERRED_INDEX_SQL)  # same ordering constraint (``active``)
+     from persistence.sqlite.conversation._store.archived_rows import create_archived_rows
+     create_archived_rows(cursor)
++    from persistence.sqlite.conversation._store.shown_rows import create_shown_rows
++    create_shown_rows(cursor)
+     # A missing list-revision trigger is (re)created here; that DDL moves the schema cookie
+     # session_projection_revision() returns with the revision, so no stamp read before the gap matches.
+     _execute_ddl_skipping_settled_triggers(cursor, SESSIONS_LIST_REVISION_SQL)
+diff --git a/persistence/sqlite/conversation/_store/messages.py b/persistence/sqlite/conversation/_store/messages.py
+index 1139582a..d9689524 100644
+--- a/persistence/sqlite/conversation/_store/messages.py
++++ b/persistence/sqlite/conversation/_store/messages.py
+@@ -27,6 +27,7 @@ from persistence.sqlite.conversation._store.compaction_display import (
+     carried_text, display_copy_order_sql, durable_copy, later_copy_ids, not_a_later_copy_sql,
+ )
+ from persistence.sqlite.conversation._store.removed_copies import DigestCopies
++from persistence.sqlite.conversation._store.shown_rows import shown_rows
+ from persistence.sqlite.conversation._store.uid_projection import UidGroups, resolve_uid_rows, slot_sql, uid_admit_sql
+ from persistence.sqlite.conversation._store.uid_carry import (
+     _carry_uid_timestamps, _new_occurrence_slot, recover_legacy_carry_uids, legacy_display_copies,
+@@ -1372,15 +1373,15 @@ def _display_rows_from_conn(conn, session_id: str, *, limit: Optional[int] = Non
+ def display_message_count(holder: StoreHolder, session_id: str) -> int:
+     """Rows a display read of this segment paints: one per ``display_order`` group of
+     ``_display_rows_from_conn``'s set. Unindexed legacy rows count as one group (the read
+-    backfills them), so the count is zero exactly when the read paints nothing."""
+-    def count(conn):
+-        return conn.execute(
+-            f"SELECT COUNT(*) FROM (SELECT DISTINCT {slot_sql('messages')} FROM messages WHERE session_id = ?"
+-            f"{_DISPLAY_ACTIVE_CLAUSE}{DISPLAY_VISIBLE_SQL}{not_a_later_copy_sql('messages')}"
+-            f"{uid_admit_sql(conn, 'messages')})", (session_id,)).fetchone()
++    backfills them), so the count is zero exactly when the read paints nothing. It reads the whole chat and the
++    roster polls it, so it runs once per ``shown_rows`` generation."""
++    return holder._read_retrying_ioerr(lambda conn: shown_rows(conn, session_id, _display_count_sql))
+ 
+-    row = holder._read_retrying_ioerr(count)
+-    return int(row[0]) if row is not None else 0
++
++def _display_count_sql(conn) -> str:
++    return (f"SELECT COUNT(*) FROM (SELECT DISTINCT {slot_sql('messages')} FROM messages WHERE session_id = ?1"
++            f"{_DISPLAY_ACTIVE_CLAUSE}{DISPLAY_VISIBLE_SQL}{not_a_later_copy_sql('messages')}"
++            f"{uid_admit_sql(conn, 'messages')})")
+ 
+ 
+ def _display_messages_from_conn(holder: StoreHolder, conn, session_id: str) -> Optional[list[dict[str, Any]]]:
+diff --git a/persistence/sqlite/conversation/_store/shown_rows.py b/persistence/sqlite/conversation/_store/shown_rows.py
+new file mode 100644
+index 00000000..b794af97
+--- /dev/null
++++ b/persistence/sqlite/conversation/_store/shown_rows.py
+@@ -0,0 +1,169 @@
++"""``session_shown_rows``: how a chat's number of shown messages moved, so that the roster need not count it again.
++
++hyperhermes. ``display_message_count`` reads every row of the chat, bodies included, to fold copies and removed
++messages. The Bots roster asks for it every 5 s per connection, for a chat that is usually being written to: 600 MB per
++answer on a 40,000-row chat.
++
++Triggers keep two numbers per chat: ``moved``, the change by rows that stand alone, and ``generation``, a new random
++number whenever any other row changed. A row stands alone when no row of the chat shares its uid or its display slot
++and it absorbed none: it is shown or not whatever the others are, and changes nothing about them. So within one
++generation ``count - moved`` is constant. A process counts a chat once per generation, remembers that difference, and
++answers from the two numbers until a compaction, a rewind or the like starts the next one. Readers write nothing (the
++roster's handle is read-only), and nothing has to be filled in for existing chats: no entry is generation 0.
++
++The entry with the empty session id is drawn anew with the triggers, so nothing remembered outlives a time without
++them. Whoever writes moves the numbers, an older build included.
++"""
++
++from __future__ import annotations
++
++import sqlite3
++import threading
++from typing import Any, Callable
++
++from session_rules.turns import MODEL_ONLY_DISPLAY_METADATA_KEY
++from persistence.sqlite._schema_ddl import _sql_json_extract
++
++SHOWN_ROWS_TABLE = "session_shown_rows"
++
++_CREATE_TABLE_SQL = (f"CREATE TABLE IF NOT EXISTS {SHOWN_ROWS_TABLE} (session_id TEXT PRIMARY KEY, "
++                     "generation INTEGER NOT NULL, moved INTEGER NOT NULL) WITHOUT ROWID")
++
++
++def _alone(row: str) -> str:
++    """An archived row never counts as alone: a removed row that absorbed it may hide it. Nor does one with a NULL in
++    a flag (stores of older builds): the count's conditions are NULL for it."""
++    return (f"({row}.absorbed_message_uids IS NULL AND {row}._compressed_summary IS NOT NULL AND ({row}.active = 1 OR ({row}.active = 0 AND {row}.compacted = 0)) "
++            f"AND ({row}.display_order IS NULL OR {row}.display_order = {row}.id) "
++            f"AND NOT EXISTS (SELECT 1 FROM messages o WHERE o.session_id = {row}.session_id AND o.message_uid IS NOT NULL "
++            f"AND o.message_uid = {row}.message_uid AND o.message_uid <> '' AND o.id <> {row}.id) "
++            f"AND NOT EXISTS (SELECT 1 FROM messages o WHERE o.session_id = {row}.session_id AND o.display_order = {row}.id "
++            f"AND (o.active = 1 OR o.compacted = 1) AND o.id <> {row}.id))")
++
++
++def _shown(row: str) -> str:
++    """1 or 0 for a row that stands alone, never NULL."""
++    model_only = _sql_json_extract(f"{row}.display_metadata", "$." + MODEL_ONLY_DISPLAY_METADATA_KEY)
++    return f"({row}.active IS 1 AND COALESCE({model_only}, 0) = 0)"
++
++
++def _record(session: str, generation: str, moved: str = "moved") -> str:
++    # No upsert and no OR IGNORE: the outer statement's conflict clause would replace them.
++    return (f"INSERT INTO {SHOWN_ROWS_TABLE}(session_id, generation, moved) SELECT {session}, 0, 0 "
++            f"WHERE {session} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM {SHOWN_ROWS_TABLE} WHERE session_id = {session}); "
++            f"UPDATE {SHOWN_ROWS_TABLE} SET generation = {generation}, moved = {moved} WHERE session_id = {session};")
++
++
++def _move(session: str, alone: str, step: str) -> str:
++    return _record(session, f"CASE WHEN {alone} THEN generation ELSE random() END", f"moved + {step}")
++
++
++# What display_message_count reads of a row, apart from id and session_id.
++_READ_COLUMNS = ("role", "content", "tool_calls", "timestamp", "_compressed_summary", "active", "compacted",
++                 "display_kind", "display_metadata", "display_order", "message_uid", "absorbed_message_uids")
++_IN_THE_WAY = "(SELECT session_id FROM messages WHERE id = new.id)"
++_TRIGGERS = {
++    # No UPDATE OF id: it does not fire for the same column under its name rowid.
++    # REPLACE removes the row in the way without firing its delete trigger (recursive_triggers is off).
++    "messages_shown_rows_collide":
++        "BEFORE INSERT ON messages WHEN EXISTS (SELECT 1 FROM messages WHERE id = new.id) "
++        f"BEGIN {_record(_IN_THE_WAY, 'random()')} END",
++    "messages_shown_rows_renumber":
++        "BEFORE UPDATE ON messages WHEN new.id IS NOT old.id AND EXISTS (SELECT 1 FROM messages WHERE id = new.id) "
++        f"BEGIN {_record(_IN_THE_WAY, 'random()')} END",
++    "messages_shown_rows_insert":
++        f"AFTER INSERT ON messages BEGIN {_move('new.session_id', _alone('new'), _shown('new'))} END",
++    "messages_shown_rows_update":
++        f"AFTER UPDATE OF {', '.join(_READ_COLUMNS)} ON messages WHEN new.id IS old.id AND new.session_id IS old.session_id "
++        f"AND ({' OR '.join(f'new.{column} IS NOT old.{column}' for column in _READ_COLUMNS)}) "
++        # A reaction, a rewritten reply: nothing to record.
++        f"AND ({_shown('new')} = {_shown('old')} AND {_alone('old')} AND {_alone('new')}) IS NOT 1 "
++        f"BEGIN {_move('new.session_id', _alone('old') + ' AND ' + _alone('new'), _shown('new') + ' - ' + _shown('old'))} END",
++    "messages_shown_rows_rehome":
++        "AFTER UPDATE ON messages WHEN new.id IS NOT old.id OR new.session_id IS NOT old.session_id "
++        f"BEGIN {_record('old.session_id', 'random()')} {_record('new.session_id', 'random()')} END",
++    "messages_shown_rows_delete":
++        f"AFTER DELETE ON messages BEGIN {_move('old.session_id', _alone('old'), '- ' + _shown('old'))} END",
++    # An id used again must not meet what is remembered of its first chat.
++    "sessions_shown_rows_insert":
++        f"AFTER INSERT ON sessions WHEN new.id IS NOT NULL BEGIN {_record('new.id', 'random()')} END",
++    "sessions_shown_rows_rename":
++        f"AFTER UPDATE OF id ON sessions WHEN new.id IS NOT NULL AND new.id IS NOT old.id BEGIN {_record('new.id', 'random()')} END",
++    "sessions_shown_rows_delete":
++        f"AFTER DELETE ON sessions BEGIN DELETE FROM {SHOWN_ROWS_TABLE} WHERE session_id = old.id; END",
++}
++
++
++def _settled(conn) -> bool:
++    names = (SHOWN_ROWS_TABLE, *_TRIGGERS)
++    stored = {row[0]: row[1] for row in conn.execute(
++        f"SELECT name, sql FROM sqlite_master WHERE name IN ({','.join('?' * len(names))})", names)}
++    return SHOWN_ROWS_TABLE in stored and all(
++        stored.get(name) == f"CREATE TRIGGER {name} {body}" for name, body in _TRIGGERS.items())
++
++
++def create_shown_rows(cursor: sqlite3.Cursor) -> None:
++    """The table and its triggers, no scan. Reads only when both are as declared: an open must not wait on another
++    process's write lock. Not before the uid index exists (``ensure_uid_index``): without it every insert would
++    read the whole chat to look for its uid."""
++    from persistence.sqlite.conversation._store.uid_projection import has_uid_index
++    if _settled(cursor) or not has_uid_index(cursor):
++        return
++    owns_transaction = not cursor.connection.in_transaction
++    if owns_transaction:
++        cursor.execute("BEGIN IMMEDIATE")
++    try:
++        if not _settled(cursor):  # a peer may have done it meanwhile
++            cursor.execute(_CREATE_TABLE_SQL)
++            for name, body in _TRIGGERS.items():
++                cursor.execute(f"DROP TRIGGER IF EXISTS {name}")
++                cursor.execute(f"CREATE TRIGGER {name} {body}")
++            cursor.execute(f"DELETE FROM {SHOWN_ROWS_TABLE}")
++            cursor.execute(f"INSERT INTO {SHOWN_ROWS_TABLE}(session_id, generation, moved) VALUES ('', random(), 0)")
++        if owns_transaction:
++            cursor.connection.commit()
++    except BaseException:
++        if owns_transaction:
++            cursor.connection.rollback()
++        raise
++
++
++def _entry(column: str, session: str) -> str:
++    return f"(SELECT {column} FROM {SHOWN_ROWS_TABLE} WHERE session_id = {session})"
++
++
++# A session without an entry has been there since before the table; one that is gone has no entry either, so ask.
++_MARK_SQL = (f"SELECT {_entry('generation', chr(39) * 2)}, COALESCE({_entry('generation', '?1')}, 0), "
++             f"COALESCE({_entry('moved', '?1')}, 0), EXISTS (SELECT 1 FROM sessions WHERE id = ?1)")
++
++_MAX_KNOWN = 4096
++_known: dict[tuple[int, str], tuple[int, int]] = {}  # (table's stamp, session) -> (generation, count - moved)
++_known_lock = threading.Lock()
++
++
++def shown_rows(conn, session_id: str, count_sql: Callable[[Any], str]) -> int:
++    """The answer of the query *count_sql* gives for *conn* (one number, its session bound as ``?1``), counted once
++    per generation."""
++    try:
++        stamp, generation, moved, exists = conn.execute(_MARK_SQL, (session_id,)).fetchone()
++    except sqlite3.OperationalError as exc:
++        if f"no such table: {SHOWN_ROWS_TABLE}" not in str(exc):  # a store no current build has opened for writing
++            raise
++        return _number(conn.execute(count_sql(conn), (session_id,)).fetchone())
++    if stamp is None or not exists or not session_id:
++        return _number(conn.execute(count_sql(conn), (session_id,)).fetchone())
++    with _known_lock:
++        known = _known.get((stamp, session_id))
++    if known is not None and known[0] == generation:
++        return known[1] + moved
++    # One statement, so the numbers and the count are of one state of the store.
++    stamp, generation, moved, _exists, count = conn.execute(f"{_MARK_SQL}, ({count_sql(conn)})", (session_id,)).fetchone()
++    with _known_lock:
++        if len(_known) >= _MAX_KNOWN:
++            _known.clear()
++        _known[stamp, session_id] = (generation, count - moved)
++    return int(count)
++
++
++def _number(row: Any) -> int:
++    return int(row[0]) if row is not None else 0
+diff --git a/persistence/sqlite/conversation/_store/uid_projection.py b/persistence/sqlite/conversation/_store/uid_projection.py
+index 11f07324..ae0b5991 100644
+--- a/persistence/sqlite/conversation/_store/uid_projection.py
++++ b/persistence/sqlite/conversation/_store/uid_projection.py
+@@ -197,13 +197,19 @@ def ensure_uid_index(holder: Any) -> bool:
+     try:
+         if holder._read_retrying_ioerr(has_uid_index):
+             return False
+-        holder._execute_write(lambda conn: conn.execute(UID_INDEX_SQL))
++        holder._execute_write(_build_uid_index)
+     except Exception:  # health: allow BLE001 -- a busy or damaged store keeps the fallback; the next tick retries
+         logger.debug("deferred uid index build skipped", exc_info=True)
+         return False
+     return True
+ 
+ 
++def _build_uid_index(conn) -> None:
++    from persistence.sqlite.conversation._store.shown_rows import create_shown_rows
++    conn.execute(UID_INDEX_SQL)
++    create_shown_rows(conn.cursor())  # its triggers look a row's uid up
++
++
+ def has_uid_index(conn) -> bool:
+     return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", (UID_INDEX,)).fetchone() is not None
+ 
+diff --git a/tests/persistence_sqlite/conversation/test_display_count_cost.py b/tests/persistence_sqlite/conversation/test_display_count_cost.py
+new file mode 100644
+index 00000000..99f40392
+--- /dev/null
++++ b/tests/persistence_sqlite/conversation/test_display_count_cost.py
+@@ -0,0 +1,365 @@
++"""hyperhermes: the roster's message count is counted once per ``shown_rows`` generation and always equals the full count."""
++
++import random
++import sqlite3
++import time
++from contextlib import closing
++
++import pytest
++
++from persistence.sqlite._holder import StoreHolder
++from persistence.sqlite.conversation._store import messages as store
++from persistence.sqlite.conversation._store.messages import (
++    append_message, append_messages_batch, archive_and_compact, clear_messages, deactivate_message, display_message_count,
++    get_messages, get_messages_as_conversation, replace_messages, rewind_to_message, set_user_message_content,
++)
++from persistence.sqlite.conversation._store.sessions import create_session, delete_session
++from persistence.sqlite.conversation._store.uid_projection import UID_INDEX, ensure_uid_index
++
++SCHEMA_NAMES = "SELECT type, name FROM sqlite_master WHERE name LIKE '%\\_shown\\_rows%' ESCAPE '\\' AND type IN ('table', 'trigger')"
++
++
++def _full_count(db, sid):
++    """The count as it was before the numbers existed, written out here so that it can't share their mistake."""
++    with db._read_ctx() as conn:
++        return conn.execute(
++            f"SELECT COUNT(*) FROM (SELECT DISTINCT {store.slot_sql('messages')} FROM messages WHERE session_id = ?"
++            f"{store._DISPLAY_ACTIVE_CLAUSE}{store.DISPLAY_VISIBLE_SQL}{store.not_a_later_copy_sql('messages')}"
++            f"{store.uid_admit_sql(conn, 'messages')})", (sid,)).fetchone()[0]
++
++
++def _rows(n, start=0):
++    return [{"role": "user" if i % 2 == 0 else "assistant", "content": f"made up {start + i} " + "x" * 200,
++             "timestamp": 1000.0 + start + i} for i in range(n)]
++
++
++def _run(db, sql, params=()):
++    db._execute_write(lambda conn: conn.execute(sql, params))
++
++
++def _chat(db, sid, n):
++    create_session(db, sid, source="cli")
++    if n:
++        append_messages_batch(db, sid, _rows(n))
++
++
++def _compact(db, sid, keep=4):
++    live = [{k: v for k, v in m.items() if k != "timestamp"} for m in get_messages_as_conversation(db, sid)]
++    archive_and_compact(db, sid, [{"role": "user", "content": "[made up summary]"}] + live[-keep:], tail_count=keep)
++
++
++def _steps(db, read):
++    with db._read_ctx() as conn:
++        steps = [0]
++
++        def tick():
++            steps[0] += 1
++        conn.set_progress_handler(tick, 1)
++        try:
++            read()  # nested on this thread: the same pooled connection
++        finally:
++            conn.set_progress_handler(None, 0)
++    return steps[0]
++
++
++def _forget(db):
++    """The store as a build without the numbers left it."""
++    db._execute_write(lambda conn: [conn.execute(f"DROP {kind} IF EXISTS {name}") for kind, name in sorted(
++        (tuple(row) for row in conn.execute(SCHEMA_NAMES).fetchall()), reverse=True)])
++
++
++def _generation(db, sid):
++    row = db._read_one("SELECT generation FROM session_shown_rows WHERE session_id = ?", (sid,))
++    return row[0] if row else 0
++
++
++@pytest.fixture
++def db(tmp_path):
++    holder = StoreHolder(tmp_path / "state.db")
++    yield holder
++    holder.close()
++
++
++def test_a_busy_large_chat_is_not_read_again(db):
++    """The roster polls while the agent writes: each answer after a new message used to read the whole chat."""
++    _chat(db, "s", 3000)
++    _compact(db, "s")
++    before = display_message_count(db, "s")
++    for i in range(5):
++        append_message(db, "s", "assistant", f"new {i}", timestamp=9000.0 + i)
++        got = []
++        assert _steps(db, lambda: got.append(display_message_count(db, "s"))) < 300
++        assert got == [before + i + 1]
++    assert got == [_full_count(db, "s")] == [len(get_messages(db, "s", include_compacted=True))]
++
++
++def test_every_kind_of_change_keeps_the_count_equal(db):
++    _chat(db, "s", 40)
++
++    def check(what):
++        shown = display_message_count(db, "s")
++        assert shown == _full_count(db, "s") == len(get_messages(db, "s", include_compacted=True)), what
++        return shown
++    assert check("plain") == 40
++    last_user = db._read_one("SELECT MAX(id) FROM messages WHERE session_id = 's' AND role = 'user'")[0]
++    set_user_message_content(db, "s", last_user, "edited")
++    assert check("edited") == 40
++    deactivate_message(db, "s", last_user)
++    assert check("removed") == 39
++    _compact(db, "s")
++    check("compacted")
++    append_messages_batch(db, "s", _rows(6, 100))
++    check("after compaction")
++    rewind_to_message(db, "s", db._read_one("SELECT MAX(id) FROM messages WHERE session_id = 's' AND role = 'user' AND active = 1")[0])
++    check("rewound")
++    _compact(db, "s", keep=2)
++    check("compacted again")
++    replace_messages(db, "s", get_messages_as_conversation(db, "s")[:-1], active_only=True)
++    check("replaced")
++    _run(db, "DELETE FROM messages WHERE id = (SELECT MIN(id) FROM messages WHERE session_id = 's')")
++    check("deleted")
++    _run(db, "UPDATE messages SET display_metadata = '{\"model_only\": true}' WHERE id = (SELECT MAX(id) FROM messages WHERE session_id = 's')")
++    check("model only")
++    clear_messages(db, "s")
++    assert check("cleared") == 0
++
++
++@pytest.mark.parametrize("seed", range(6))
++def test_random_writes_never_part_the_answer_from_the_full_count(db, tmp_path, seed):
++    """Raw writes of every column the count reads, half of them by a plain connection of another process."""
++    rng = random.Random(seed)
++    sids = [f"s{i}" for i in range(3)]
++    for sid in sids:
++        _chat(db, sid, rng.randrange(2, 8))
++    pick = "id = (SELECT id FROM messages WHERE session_id = :s ORDER BY (id * :k) % 17, id LIMIT 1)"
++    other_id = "(SELECT id FROM messages WHERE session_id = :s ORDER BY (id * :r) % 13, id LIMIT 1)"
++    other_uid = "(SELECT message_uid FROM messages WHERE session_id = :s ORDER BY (id * :r) % 13, id LIMIT 1)"
++    insert = "INSERT INTO messages(session_id, role, content, timestamp, active, compacted, message_uid, display_order) VALUES "
++    ops = (
++        insert + "(:s, 'user', 'made up ' || :r, :r, 1, 0, NULL, NULL)", insert + "(:s, 'user', 'made up ' || :r, :r, 1, 0, NULL, NULL)",
++        insert + "(:s, 'assistant', 'made up', :r, 1, 0, 'u' || :k, NULL)", insert + f"(:s, 'user', 'made up', 1, 1, 0, {other_uid}, NULL)",
++        insert + f"(:s, 'user', 'made up', 1, 0, 1, {other_uid}, {other_id})", insert + "(:s, 'tool', 'made up', 1, 0, 0, NULL, NULL)",
++        f"UPDATE messages SET active = 0, compacted = 1 WHERE {pick}", f"UPDATE messages SET active = 0, compacted = 0 WHERE {pick}",
++        f"UPDATE messages SET active = 1, compacted = 0 WHERE {pick}", "UPDATE messages SET active = 0, compacted = 1 WHERE session_id = :s AND active = 1",
++        f"UPDATE messages SET content = ' made up ' WHERE {pick}", f"UPDATE messages SET content = 'made up' WHERE {pick}",
++        f"UPDATE messages SET timestamp = :r WHERE {pick}", f"UPDATE messages SET role = 'tool' WHERE {pick}",
++        f"UPDATE messages SET message_uid = {other_uid} WHERE {pick}", f"UPDATE messages SET message_uid = '' WHERE {pick}",
++        f"UPDATE messages SET absorbed_message_uids = json_array({other_uid}) WHERE {pick}", f"UPDATE messages SET absorbed_message_uids = NULL WHERE {pick}",
++        f"UPDATE messages SET display_order = {other_id} WHERE {pick}", f"UPDATE messages SET display_order = id WHERE {pick}",
++        f"UPDATE messages SET display_order = NULL WHERE {pick}", f"UPDATE messages SET _compressed_summary = 1 - _compressed_summary WHERE {pick}",
++        f"UPDATE messages SET display_metadata = '{{\"model_only\": true}}' WHERE {pick}", f"UPDATE messages SET display_metadata = NULL WHERE {pick}",
++        f"UPDATE messages SET display_kind = 'steer' WHERE {pick}", f"UPDATE messages SET session_id = :o WHERE {pick}",
++        f"DELETE FROM messages WHERE {pick}", f"UPDATE OR REPLACE messages SET id = {other_id} WHERE {pick}",
++        "REPLACE INTO messages(id, session_id, role, content, timestamp) SELECT id, :o, 'user', 'made up', 1 FROM messages WHERE " + pick,
++    )
++    kept = 0
++    with closing(sqlite3.connect(tmp_path / "state.db", timeout=10, isolation_level=None)) as other:
++        for step in range(250):
++            params = {"s": rng.choice(sids), "o": rng.choice(sids), "k": rng.randrange(1, 17), "r": rng.randrange(1, 13)}
++            sql = rng.choice(ops)
++            before = {sid: _generation(db, sid) for sid in sids}
++            used = {k: v for k, v in params.items() if f":{k}" in sql}
++            if step % 2:
++                other.execute(sql, used)
++            else:
++                _run(db, sql, used)
++            for sid in sids:
++                assert display_message_count(db, sid) == _full_count(db, sid), (step, sql, params)
++            kept += before == {sid: _generation(db, sid) for sid in sids}
++    assert 25 < kept < 225  # both ways were taken: the numbers alone, and a new count
++
++
++def test_an_older_store_opens_without_a_scan_and_answers_the_same(tmp_path):
++    from persistence.sqlite.conversation._store.shown_rows import create_shown_rows
++    costs = []
++    for name, rows in (("small", 3), ("state", 3000)):
++        db = StoreHolder(tmp_path / f"{name}.db")
++        try:
++            _chat(db, "s", rows)
++            _forget(db)
++            assert display_message_count(db, "s") == rows  # no table: counted
++        finally:
++            db.close()
++        with closing(sqlite3.connect(tmp_path / f"{name}.db", isolation_level=None)) as conn:
++            steps = [0]
++
++            def tick(steps=steps):
++                steps[0] += 1
++            conn.set_progress_handler(tick, 1)
++            create_shown_rows(conn.cursor())
++            costs.append(steps[0])
++    assert costs[1] <= costs[0] + 50, costs  # what the schema costs, nothing per message
++    db = StoreHolder(tmp_path / "state.db")
++    try:
++        assert display_message_count(db, "s") == 3000
++        append_message(db, "s", "user", "one more", timestamp=9000.0)
++        assert _steps(db, lambda: display_message_count(db, "s")) < 300
++        assert display_message_count(db, "s") == 3001 == _full_count(db, "s")
++    finally:
++        db.close()
++
++
++def test_the_triggers_wait_for_the_uid_index(tmp_path):
++    db = StoreHolder(tmp_path / "state.db")
++    try:
++        _chat(db, "s", 10)
++        _forget(db)
++        _run(db, f"DROP INDEX {UID_INDEX}")
++    finally:
++        db.close()
++    db = StoreHolder(tmp_path / "state.db")
++    try:
++        assert not db._read_all(SCHEMA_NAMES)
++        assert display_message_count(db, "s") == 10
++        assert ensure_uid_index(db)
++        assert len(db._read_all(SCHEMA_NAMES)) == 10
++        assert display_message_count(db, "s") == 10
++    finally:
++        db.close()
++
++
++def test_nothing_remembered_outlives_a_time_without_the_triggers(tmp_path):
++    db = StoreHolder(tmp_path / "state.db")
++    try:
++        _chat(db, "s", 10)
++        assert display_message_count(db, "s") == 10
++        _run(db, "DROP TRIGGER messages_shown_rows_insert")
++        append_message(db, "s", "user", "unseen", timestamp=9000.0)
++    finally:
++        db.close()
++    db = StoreHolder(tmp_path / "state.db")
++    try:
++        assert display_message_count(db, "s") == 11
++    finally:
++        db.close()
++
++
++@pytest.mark.parametrize("again", ["insert", "rename"])
++def test_an_old_chats_id_used_again_starts_anew(db, again):
++    """A chat from before the numbers has no entry; what was remembered of it must not answer for another."""
++    _chat(db, "s", 10)
++    _chat(db, "t", 0)
++    _run(db, "DELETE FROM session_shown_rows WHERE session_id = 's'")
++    assert display_message_count(db, "s") == 10
++    _run(db, "DELETE FROM messages WHERE session_id = 's'")
++    _run(db, "DELETE FROM sessions WHERE id = 's'")
++    if again == "insert":
++        _run(db, "INSERT INTO sessions(id, source, started_at) VALUES ('s', 'cli', 1)")
++    else:
++        _run(db, "UPDATE sessions SET id = 's' WHERE id = 't'")
++    assert display_message_count(db, "s") == 0 == _full_count(db, "s")
++
++
++def test_a_summary_in_another_rows_slot_does_not_leave_with_it(db):
++    _chat(db, "s", 2)
++    first, second = (row[0] for row in db._read_all("SELECT id FROM messages WHERE session_id = 's' ORDER BY id"))
++    _run(db, "UPDATE messages SET _compressed_summary = 1, display_order = ? WHERE id = ?", (first, second))
++    assert display_message_count(db, "s") == _full_count(db, "s") == 1
++    _run(db, "DELETE FROM messages WHERE id = ?", (first,))
++    assert display_message_count(db, "s") == _full_count(db, "s") == 1
++
++
++def test_a_row_moved_onto_anothers_rowid_keeps_the_count_right(db):
++    for sid in ("a", "b"):
++        _chat(db, sid, 3)
++        assert display_message_count(db, sid) == 3
++    taken, moved = (db._read_one("SELECT MIN(id) FROM messages WHERE session_id = ?", (sid,))[0] for sid in ("a", "b"))
++    _run(db, "UPDATE OR REPLACE messages SET rowid = ? WHERE id = ?", (taken, moved))
++    assert [display_message_count(db, sid) for sid in ("a", "b")] == [_full_count(db, sid) for sid in ("a", "b")] == [2, 3]
++    first = db._read_one("SELECT MIN(id) FROM messages WHERE session_id = 'b'")[0]
++    _run(db, "UPDATE messages SET rowid = 999, active = 0 WHERE id = ?", (first,))  # onto a free one, and removed at once
++    assert display_message_count(db, "b") == _full_count(db, "b") == 2
++
++
++@pytest.mark.parametrize("seed", range(4))
++def test_nulls_in_an_old_stores_flags_keep_the_count_right(tmp_path, seed):
++    """Older builds made columns without NOT NULL."""
++    path = tmp_path / "state.db"
++    db = StoreHolder(path)
++    _chat(db, "s", 5)
++    db.close()
++    flags = {"active": 1, "compacted": 0, "_compressed_summary": 0}
++    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
++        conn.execute("PRAGMA writable_schema=ON")
++        for column, default in flags.items():
++            conn.execute("UPDATE sqlite_master SET sql = replace(sql, ?, ?) WHERE name = 'messages'",
++                         (f"{column} INTEGER NOT NULL DEFAULT {default}", f"{column} INTEGER"))
++        conn.execute(f"PRAGMA schema_version={conn.execute('PRAGMA schema_version').fetchone()[0] + 1}")
++    rng = random.Random(seed)
++    db = StoreHolder(path)
++    try:
++        assert not any(row[3] for row in db._read_all("PRAGMA table_info(messages)") if row[1] in flags)
++        for step in range(150):
++            if step % 4 == 0:
++                _run(db, "INSERT INTO messages(session_id, role, content, timestamp, active, compacted, _compressed_summary) "
++                         "VALUES ('s', 'user', 'made up', 1, ?, ?, ?)", [rng.choice((0, 1, None)) for _ in flags])
++            else:
++                _run(db, f"UPDATE messages SET {rng.choice(list(flags))} = ? WHERE id = (SELECT id FROM messages ORDER BY (id * ?) % 17, id LIMIT 1)",
++                     (rng.choice((0, 1, None)), rng.randrange(1, 17)))
++            assert display_message_count(db, "s") == _full_count(db, "s"), step
++    finally:
++        db.close()
++
++
++def test_a_change_that_moves_nothing_writes_nothing(db):
++    _chat(db, "s", 3)
++    before = db._conn.total_changes
++    _run(db, "UPDATE messages SET display_metadata = '{\"made\": \"up\"}' WHERE id = (SELECT MIN(id) FROM messages)")
++    assert db._conn.total_changes - before == 2  # the row and its session's transcript_revision
++
++
++def test_a_deleted_chats_id_used_again_starts_anew(db, tmp_path):
++    _chat(db, "s", 10)
++    assert display_message_count(db, "s") == 10
++    row = dict(db._read_one("SELECT id, source, started_at FROM sessions WHERE id = 's'"))
++    assert delete_session(db, "s", media_root=tmp_path)
++    assert display_message_count(db, "s") == 0
++    assert db._read_one("SELECT COUNT(*) FROM session_shown_rows WHERE session_id = 's'")[0] == 0
++    # Hermes refuses the id from now on; an import or an older build may not.
++    _run(db, "INSERT INTO sessions(id, source, started_at) VALUES (:id, :source, :started_at)", row)
++    for _ in range(3):
++        _run(db, "INSERT INTO messages(session_id, role, content, timestamp) VALUES ('s', 'user', 'made up', 1)")
++    assert display_message_count(db, "s") == 3 == _full_count(db, "s")
++
++
++def test_a_rolled_back_write_leaves_the_answer(db):
++    _chat(db, "s", 10)
++    assert display_message_count(db, "s") == 10
++
++    def fail(conn):
++        conn.execute("DELETE FROM messages WHERE session_id = 's' AND id % 2 = 0")
++        raise RuntimeError("made up")
++    with pytest.raises(RuntimeError):
++        db._execute_write(fail)
++    assert display_message_count(db, "s") == 10
++
++
++def test_a_read_only_reader_gets_the_cheap_answer_and_writes_nothing(db, tmp_path):
++    """The roster opens the store anew, read-only, for every poll."""
++    _chat(db, "s", 3000)
++    for i in range(3):
++        reader = StoreHolder(tmp_path / "state.db", read_only=True)
++        try:
++            steps = [0]
++
++            def tick(steps=steps):
++                steps[0] += 1
++            with reader._read_ctx() as conn:  # a read-only handle has this one connection
++                conn.set_progress_handler(tick, 1)
++            assert display_message_count(reader, "s") == 3000 + i
++        finally:
++            reader.close()
++        assert 0 < steps[0] < 300 or i == 0
++        append_message(db, "s", "user", f"new {i}", timestamp=9000.0 + i)
++
++
++def test_a_settled_store_opens_while_another_process_writes(tmp_path):
++    StoreHolder(tmp_path / "state.db").close()
++    from persistence.sqlite.conversation._store.shown_rows import create_shown_rows
++    with closing(sqlite3.connect(tmp_path / "state.db", isolation_level=None)) as other:
++        other.execute("BEGIN IMMEDIATE")
++        with closing(sqlite3.connect(tmp_path / "state.db", timeout=0, isolation_level=None)) as opener:
++            started = time.monotonic()
++            create_shown_rows(opener.cursor())  # reads only
++            assert time.monotonic() - started < 5
++        other.execute("ROLLBACK")
+diff --git a/tests/persistence_sqlite/conversation_store/test_get_messages_include_compacted.py b/tests/persistence_sqlite/conversation_store/test_get_messages_include_compacted.py
+index 6516ab9d..d258cbd7 100644
+--- a/tests/persistence_sqlite/conversation_store/test_get_messages_include_compacted.py
++++ b/tests/persistence_sqlite/conversation_store/test_get_messages_include_compacted.py
+@@ -484,6 +484,8 @@ class TestDisplayDedupe:
+         conn.execute("DROP TRIGGER IF EXISTS messages_display_visibility_update")
+         conn.execute("DROP TRIGGER IF EXISTS messages_display_identity_update")
+         conn.execute("DROP TRIGGER IF EXISTS messages_display_identity_delete")
++        for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%shown_rows%'").fetchall():
++            conn.execute(f"DROP TRIGGER {name}")  # hyperhermes: like the others, they name the dropped columns
+         conn.execute("DROP INDEX IF EXISTS idx_messages_display_page")
+         conn.execute("DROP INDEX IF EXISTS idx_messages_display_backfill")
+         conn.execute("DROP INDEX IF EXISTS idx_messages_display_identity")
