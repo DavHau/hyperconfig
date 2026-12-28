@@ -1,5 +1,6 @@
-# The phone app's unit tests that need no Android (check pebble-link-app-units): whose app an update is, and which
-# port is adb's. Plain JVM (kotlinc): the app's own build (./package.nix) compiles no tests, and its lock has no JUnit.
+# The phone app's unit tests that need no Android (check pebble-link-app-units): whose app an update is, which
+# port is adb's, and the watch's sleep fields. Plain JVM (kotlinc): the app's own build (./package.nix) compiles no
+# tests, and its lock has no JUnit.
 { pkgs }:
 let
   inherit (pkgs) lib;
@@ -43,8 +44,8 @@ pkgs.runCommand "pebble-link-app-units"
       grep -hE '^import (java|kotlinx\.serialization)\.' ${main}/SelfUpdate.kt
       sed -n '/^internal object AppHost {$/,/^}$/p' ${main}/SelfUpdate.kt
     } > AppHost.kt
-    kotlinc -nowarn -cp ${classpath} -d t.jar AppHost.kt ${main}/AdbPort.kt ${test}/{AppHost,AdbPort}Test.kt
-    java -cp t.jar:${classpath} org.junit.runner.JUnitCore com.davhau.pebblelink.{AppHost,AdbPort}Test | tee log
-    grep -q '^OK (9 tests)' log
+    kotlinc -nowarn -cp ${classpath} -d t.jar AppHost.kt ${main}/{AdbPort,SleepLog}.kt ${test}/{AppHost,AdbPort,SleepLog}Test.kt
+    java -cp t.jar:${classpath} org.junit.runner.JUnitCore com.davhau.pebblelink.{AppHost,AdbPort,SleepLog}Test | tee log
+    grep -q '^OK (11 tests)' log
     touch $out
   ''

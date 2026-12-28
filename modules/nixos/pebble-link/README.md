@@ -305,6 +305,20 @@ and Health Connect gets them as segments of type pause between active ones.
   once. Walks and runs stored by it keep a distance 100 times too small.
 - Test: `e2e/run.py --workout`, with images of that firmware.
 
+## Why a night was recorded as it was
+
+Our firmware logs with every minute how it looked for sleep. `pebblectl health` has it as `sleep` of a minute, which
+other firmware lacks: the change of the wrist angle every 5 s in degrees (`angleChanges`, 15 for more), whether the minute that
+ended 4 minutes before counts as asleep, the minutes awake in a row, the length of the possible sleep and why it ended, and
+whether the watch counts as worn (charger, off-wrist report, or still for hours).
+
+    pebblectl health FILE --start 14h                       # health data: keep it private, delete it after use
+    python3 tools/activity/sleep_replay.py FILE --minutes   # in the source tree of the watch's firmware
+
+The replay lists every possible sleep with its end, and each minute where the source decides otherwise than the watch did.
+The phone keeps these fields for a year in its own database (`SleepLogStore.kt`), outside Android's backup.
+Test: `e2e/run.py --sleep-log`, with images of that firmware and its demo app.
+
 ## Changing the app
 
 - Trying things out: `nix run .#pebble-link-apk.dev -- debug` (or `release`) at the root of the checkout. It keeps a gradle

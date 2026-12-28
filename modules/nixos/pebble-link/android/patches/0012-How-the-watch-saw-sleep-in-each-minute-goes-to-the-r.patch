@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: infra <infra@davhau.com>
+Date: Mon, 28 Dec 2026 12:02:49 +0700
+Subject: [PATCH] How the watch saw sleep in each minute goes to the remote
+ link
+
+---
+ .../health/parsers/HealthDataParser.kt        | 17 ++++++++++++++
+ .../health/parsers/HealthDataParserTest.kt    | 23 +++++++++++++++++++
+ 2 files changed, 40 insertions(+)
+
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt
+index d864afb..b952c09 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt
+@@ -18,6 +18,15 @@ data class Spo2Sample(val timestamp: Long, val percent: Int, val quality: Int)
+ @kotlin.concurrent.Volatile
+ var spo2Sink: ((Spo2Sample) -> Unit)? = null
+ 
++/** Minute records of our firmware from here on end with how the watch saw the wearer's sleep. */
++private val VERSION_FW_SLEEP_LOG: UShort = 100u
++private const val SLEEP_LOG_OFFSET = 18
++private const val SLEEP_LOG_SIZE = 15
++
++/** Set by the remote link: times and these bytes of each minute. No column here, so the schema stays upstream's. */
++@kotlin.concurrent.Volatile
++var sleepLogSink: ((List<Pair<Long, ByteArray>>) -> Unit)? = null
++
+ /** Session records of our firmware from here on end when the workout ended, and carry its pauses. */
+ private val VERSION_FW_PAUSES: UShort = 5u
+ private const val PAUSES_OFFSET = 26
+@@ -57,6 +66,7 @@ fun parseStepsData(payload: ByteArray, itemSize: UShort): List<HealthDataEntity>
+ 
+     val buffer = DataBuffer(payload.toUByteArray())
+     val records = mutableListOf<HealthDataEntity>()
++    val sleepLog = mutableListOf<Pair<Long, ByteArray>>()
+ 
+     if (payload.size % itemSize.toInt() != 0) {
+         logger.w {
+@@ -138,6 +148,12 @@ fun parseStepsData(payload: ByteArray, itemSize: UShort): List<HealthDataEntity>
+                 if (percent > 0) spo2Sink?.invoke(Spo2Sample(currentTimestamp.toLong(), percent, quality))
+             }
+ 
++            if (version >= VERSION_FW_SLEEP_LOG && sampleSize >= SLEEP_LOG_OFFSET + SLEEP_LOG_SIZE &&
++                buffer.readPosition - sampleStart == SLEEP_LOG_OFFSET
++            ) {
++                sleepLog += currentTimestamp.toLong() to buffer.getBytes(SLEEP_LOG_SIZE).toByteArray()
++            }
++
+             // Newer versions append fields to each sample
+             val unread = sampleSize - (buffer.readPosition - sampleStart)
+             if (unread > 0) buffer.getBytes(unread)
+@@ -177,6 +193,7 @@ fun parseStepsData(payload: ByteArray, itemSize: UShort): List<HealthDataEntity>
+         }
+     }
+ 
++    if (sleepLog.isNotEmpty()) sleepLogSink?.invoke(sleepLog)
+     return records
+ }
+ 
+diff --git a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParserTest.kt b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParserTest.kt
+index fd8e139..a8206ee 100644
+--- a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParserTest.kt
++++ b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParserTest.kt
+@@ -46,6 +46,29 @@ class HealthDataParserTest {
+         assertTrue(records.all { it.heartRateZone == 3 && it.distanceCm == 7000 })
+     }
+ 
++    @Test
++    fun passesOnHowTheWatchSawSleep() {
++        val itemSize = 9 + 15 * 33
++        val item = stepsItem(version = 100, sampleSize = 33, extraSampleBytes = 17, itemSize = itemSize)
++        // Behind SpO2 percent and quality
++        for (s in 0 until 2) for (b in 0 until 15) item[9 + s * 33 + 18 + b] = (s * 20 + b).toByte()
++        val seen = mutableListOf<Pair<Long, ByteArray>>()
++        sleepLogSink = { seen += it }
++        try {
++            val records = parseStepsData(item + item, itemSize.toUShort())
++            assertEquals(listOf(100, 101, 100, 101), records.map { it.steps })
++            assertEquals(records.map { it.timestamp }, seen.map { it.first })
++            assertEquals(List(4) { i -> List(15) { (i % 2 * 20 + it).toByte() } }, seen.map { it.second.toList() })
++            seen.clear()
++            // Upstream's versions have other fields there, if any
++            val other = stepsItem(version = 15, sampleSize = 33, extraSampleBytes = 17, itemSize = itemSize)
++            assertEquals(2, parseStepsData(other, itemSize.toUShort()).size)
++            assertTrue(seen.isEmpty())
++        } finally {
++            sleepLogSink = null
++        }
++    }
++
+     @Test
+     fun skipsNewerVersionWithTooSmallSamples() {
+         val itemSize = 9 + 15 * 16
+-- 
+2.56.1
+

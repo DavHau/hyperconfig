@@ -46,6 +46,7 @@ import io.rebble.libpebblecommon.database.entity.WatchPrefItem
 import io.rebble.libpebblecommon.database.entity.rawPrefBytes
 import io.rebble.libpebblecommon.datalogging.hrvSink
 import io.rebble.libpebblecommon.health.parsers.WorkoutPause
+import io.rebble.libpebblecommon.health.parsers.sleepLogSink
 import io.rebble.libpebblecommon.health.parsers.spo2Sink
 import io.rebble.libpebblecommon.health.parsers.workoutPauses
 import io.rebble.libpebblecommon.database.entity.buildTimelineNotification
@@ -91,6 +92,7 @@ class Commands(private val ctx: Context, private val link: Link) {
     private val libPebble: LibPebble by lazy { KoinPlatform.getKoin().get() }
     private val koin get() = object : LibPebbleKoinComponent {}.getKoin()
     private val extra = ExtraHealthStore(ctx)
+    private val sleepLog = SleepLogStore(ctx)
     private val coreConfig: CoreConfigHolder by lazy { KoinPlatform.getKoin().get() }
     // Not in the backup: a new phone has to adopt the watch itself.
     private val adopted = java.io.File(ctx.noBackupFilesDir, "pebble-link-adopted")
@@ -103,6 +105,7 @@ class Commands(private val ctx: Context, private val link: Link) {
     init {
         spo2Sink = extra::add
         afterHealthSync = ::exportCalories
+        sleepLogSink = sleepLog::add
         workoutPauses = extra
         hrvSink = hrv::add
     }
@@ -457,14 +460,21 @@ class Commands(private val ctx: Context, private val link: Link) {
         try {
             file.bufferedWriter().use { w ->
                 w.appendLine(JSONObject().put("type", "meta").put("start", start).put("end", end).put("synced", synced).put("exported", now).toString())
-                for (m in libPebble.getHealthDataForRange(start, end)) {
-                    w.appendLine(
-                        JSONObject().put("type", "minute").put("time", m.timestamp).put("steps", m.steps)
-                            .put("heartRate", m.heartRate).put("heartRateZone", m.heartRateZone).put("heartRateWeight", m.heartRateWeight)
-                            .put("activeMinutes", m.activeMinutes).put("distanceCm", m.distanceCm)
-                            .put("restingGramCalories", m.restingGramCalories).put("activeGramCalories", m.activeGramCalories)
-                            .put("orientation", m.orientation).put("intensity", m.intensity).put("light", m.lightIntensity).toString(),
-                    )
+                // By the day: a year of minutes does not fit in memory. No day long after today, whatever end says.
+                val last = minOf(end, now + TimeUnit.DAYS.toSeconds(1))
+                for (from in start until last step TimeUnit.DAYS.toSeconds(1)) {
+                    val to = minOf(from + TimeUnit.DAYS.toSeconds(1), last)
+                    val sleep = sleepLog.between(from, to)
+                    for (m in libPebble.getHealthDataForRange(from, to)) {
+                        w.appendLine(
+                            JSONObject().put("type", "minute").put("time", m.timestamp).put("steps", m.steps)
+                                .put("heartRate", m.heartRate).put("heartRateZone", m.heartRateZone).put("heartRateWeight", m.heartRateWeight)
+                                .put("activeMinutes", m.activeMinutes).put("distanceCm", m.distanceCm)
+                                .put("restingGramCalories", m.restingGramCalories).put("activeGramCalories", m.activeGramCalories)
+                                .put("orientation", m.orientation).put("intensity", m.intensity).put("light", m.lightIntensity)
+                                .put("sleep", sleep[m.timestamp]?.let(SleepLog::parse)?.let(::JSONObject)).toString(),
+                        )
+                    }
                 }
                 for (o in extra.between(start, end)) {
                     w.appendLine(JSONObject().put("type", "spo2").put("time", o.timestamp).put("percent", o.percent).put("quality", o.quality).toString())

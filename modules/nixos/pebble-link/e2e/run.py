@@ -588,6 +588,12 @@ def test(e):
 
         lines = until("records on the phone", 60, exported)
         minutes = [x for x in lines if x["type"] == "minute"]
+        if e.a.sleep_log:
+            seen = {x["sleep"]["candidateMinutes"]: x["sleep"] for x in minutes if x.get("sleep")}
+            for i in range(15):
+                m = seen[300 + i]
+                assert m["valid"] and m["tracked"] and not m["asleep"] and m["end"] == "none", m
+                assert m["epochs"] == 12 and m["angleChanges"] == [i] + 11 * [0], m
         want = [
             sum(1 for x in minutes if x["steps"]), sum(x["steps"] for x in minutes),
             sum(1 for x in minutes if x["heartRate"]), sum(x["heartRate"] for x in minutes),
@@ -1058,6 +1064,9 @@ def test(e):
         print(f"{len(results)} steps passed")
         return
     step("steps, heart rate and sleep reach Health Connect", health_connect)
+    if e.a.sleep_log:
+        print(f"{len(results)} steps passed")
+        return
     if e.a.workout:
         step("a workout with a pause reaches Health Connect", workout)
         print(f"{len(results)} steps passed")
@@ -1107,6 +1116,7 @@ def main():
     p.add_argument("--declared", action="store_true", help="stop after the steps of the declared watch")
     p.add_argument("--workout", action="store_true", help="a workout with a pause instead of the later steps; our firmware")
     p.add_argument("--hrv", action="store_true", help="heart rate variability instead of the later steps; 15 minutes, our firmware")
+    p.add_argument("--sleep-log", action="store_true", help="check the sleep fields of the minutes instead of the later steps; our firmware")
     p.add_argument("--voice", action="store_true", help="conversations with a fake assistant instead of the later steps")
     p.add_argument("--voice-firmware", action="store_true", help="the same with images that have services/talk (TALK, VOICE_WAVS)")
     p.add_argument("--reconnect", action="store_true", help="only how fast the phone is back after the server was away; 40 minutes, no watch")
