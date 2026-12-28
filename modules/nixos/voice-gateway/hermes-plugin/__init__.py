@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 
@@ -91,10 +92,28 @@ def _spoken(turn: dict) -> bool:
     return bool(turn) and turn.get("platform") in SPOKEN_PLATFORMS
 
 
-def _is_web(tool_name: str) -> bool:
+_PAUSE = re.compile(r"\s*sleep [0-9]{1,3}\s*", re.ASCII)
+
+
+def _is_web(tool_name: str, args=None) -> bool:
     """Does this tool bring outside text into the turn (taint)? Everything but
-    Home Assistant and the few tools that only return our own state."""
+    Home Assistant, the few tools that only return our own state, and a shell
+    command that only waits: no other argument (hermes adds the notes of a
+    new workdir to the result), and see _transform_tool_result."""
+    if tool_name == "terminal" and isinstance(args, dict) and set(args) <= {"command", "timeout"} \
+            and _PAUSE.fullmatch(str(args.get("command") or "")):
+        return False
     return not (tool_name.startswith("mcp__home_assistant__") or tool_name in _CLEAN_TOOLS)
+
+
+def _printed(result) -> bool:
+    """Did a shell command print anything? (A pause prints nothing: what did
+    was another `sleep` on the PATH.) Unreadable: yes."""
+    try:
+        r = json.loads(result) if isinstance(result, str) else result
+        return not isinstance(r, dict) or r.get("output") != ""
+    except ValueError:
+        return True
 
 
 def _pre_tool_call(tool_name: str = "", args=None, session_id: str = "", turn_id: str = "", **_kw):
@@ -103,7 +122,7 @@ def _pre_tool_call(tool_name: str = "", args=None, session_id: str = "", turn_id
         said = _said.get(k)
         tainted = k in _web  # outside text read by an EARLIER call of this turn
         turn = dict(_turn.get(k) or {}, web=tainted)
-        if _is_web(tool_name):  # here, not only after the result: this hook fails closed
+        if _is_web(tool_name, args):  # here, not only after the result: this hook fails closed
             _web[k] = True
             _bounded(_web)
     is_ha = tool_name.startswith("mcp__home_assistant__")
@@ -205,7 +224,7 @@ def _transform_tool_result(tool_name: str = "", args=None, result=None, session_
     name = guard.ha_tool(tool_name)
     if tool_name.startswith("mcp__home_assistant__") and isinstance(result, str) and "error" in result:
         _keep_ha_open()
-    if _is_web(tool_name):
+    if _is_web(tool_name, args) or (tool_name == "terminal" and _printed(result)):
         with _lock:
             _web[_key(turn_id, session_id)] = True
             _bounded(_web)

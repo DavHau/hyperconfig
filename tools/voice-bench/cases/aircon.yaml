@@ -149,3 +149,10 @@
   start: {ac: {state: cool, temperature: 27}}
   turns: ["ปิดแอร์"]
   expect: {ac: {state: "off", temperature: 27}}
+# The speech front wrote an English request in Spanish (2026-12-28: refused twice).
+- id: es-on-from-speech-front
+  lang: en
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["¿Puedes encender el aire acondicionado, por favor?"]
+  expect: {ac: {state: cool, temperature: 27, never: heat}}

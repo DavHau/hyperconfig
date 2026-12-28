@@ -36,7 +36,7 @@ _TH_NUM_UNIT = re.compile(f"{_TH_NUMBER}(?=\\s*(?:องศา|เปอร์�
 # (Thai number words are digits after normalize); "switch to cooling" keeps
 # the set point (bench de-heat-to-cool: 27 became 25 unasked).
 TEMP_WORDS = re.compile(
-    r"\d|degree|\bgrad\b|องศา|cooler|warmer|colder|hotter|\b(bit|little|up|down|etwas|hoch|runter)\b"
+    r"\d|degree|\bgrad(os)?\b|\b(subir|bajar)\b|องศา|cooler|warmer|colder|hotter|\b(bit|little|up|down|etwas|hoch|runter)\b"
     r"|kühler|kälter|wärmer|höher|niedriger|เย็นลง|อุ่นขึ้น|ลด|เพิ่ม|นิด"
     r"|\b(sixteen|seventeen|eighteen|nineteen|twenty|thirty)\b|zwanzig|dreißig|dreissig|sechzehn|siebzehn"
     r"|achtzehn|neunzehn", re.I)
@@ -91,6 +91,24 @@ _REQUEST_ALONE = re.compile(
     r"(?:bedroom|living room|schlafzimmer|wohnzimmer|ห้องนอน|ห้องนั่งเล่น|ครับ|ค่ะ|คะ|จ้ะ|จ้า)"
     rf"(?:{_SEP}(?:one|ครับ|ค่ะ|คะ|จ้ะ|จ้า))*{_SEP}$",
     re.I)
+# The speech front now and then writes an English request in Spanish. Only a
+# sentence that begins with the order and names the aircon (or "lo"/"la")
+# counts: enciende/apaga are also "it switches on/off", and a leading "no"
+# must not get past.
+_ES_AIR = r"(?:el|la|mi|nuestro|este|ese)\s+(?:aire|clima|climatizador|ac)\b"
+# "lo"/"la" may be anything: only when the sentence ends there
+_ES_END = r"(?:\W+(?:por favor|ahora|ya|un poco|a \d+|(?:a )?\w+ grados?)){0,4}\W*$"
+_ES_REQUEST = re.compile(
+    r"^\W*(?:(?:oye|hola|ok|vale|bueno|por favor)\W+)*"
+    rf"(?:(?:enciende|encienda|prende|prenda|apaga|apague|activa|active|pon|ponga)\s+{_ES_AIR}"
+    r"|(?:enci[eé]nde|pr[eé]nde|ap[aá]ga|act[ií]va|p[oó]n)(?:lo|la)" + _ES_END +
+    r"|(?:me\s+)?(?:puedes|puede|podr[ií]as?|quiero|quisiera)\s+"
+    rf"(?:(?:encender|prender|apagar|activar|poner|subir|bajar)(?:lo|la|me)?\s+(?:{_ES_AIR}|la temperatura(?: del (?:aire|clima)\b|{_ES_END}))"
+    r"|(?:encender|prender|apagar|activar|poner)(?:lo|la)" + _ES_END + ")"
+    rf"|quiero que (?:enciendas|prendas|apagues|actives|pongas)\s+{_ES_AIR}"
+    r"|s[ií](?:\W+por favor)?\W*$)", re.I)
+# heat is never asked for in Spanish here, and a condition or a later "no" is no order
+_ES_NOT = re.compile(r"calefac|calent|calient|calor\b|c[aá]lid|\b(?:no|nunca|solo|s[oó]lo|cuando|si|ma[nñ]ana|luego|despu[eé]s)\b", re.I)
 AIRCON_WORDS = re.compile(r"air[\s-]?con|klima|แอร์|\ba/?c\b|climate|heat pump", re.I)
 PLUG_WORDS = re.compile(r"plug|stecker|steckdose|ปลั๊ก", re.I)
 # Heat only for an explicit heating MODE ("the heat is killing me" means
@@ -123,6 +141,8 @@ def is_request(said: str) -> bool:
     """Does the turn's (normalized) text ask for a change?"""
     if _QUESTION.search(said) and not _ORDER.search(said):
         return False
+    if _ES_REQUEST.search(said) and not _ES_NOT.search(said):
+        return True
     return bool(_REQUEST_ANYWHERE.search(said) or _REQUEST_ALONE.search(said))
 
 
