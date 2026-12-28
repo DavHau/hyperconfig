@@ -38,6 +38,9 @@
   Containers' links: neither GC starts before they are read, however long
   that takes, unless less than `pressureFloor` is free (./guest-roots.sh).
 
+  nix-test-images-clean (every 10 min, ./test-images.sh) deletes the disk
+  images of finished VM tests from an hour on; the GCs take them later.
+
   fast-nix-gc serves the GC roots socket while it runs, so builds don't
   wait for it. Test: ../nix-daemon-reaper/test.nix.
 */
@@ -66,7 +69,8 @@ let
         config.systemd.package
       ];
       text = ''
-        floor=${toString (if cfg.freeBelow == null then gib else cfg.pressureFloor)}
+        # 0: never without the containers' roots (./test-images.sh)
+        floor=''${GUEST_ROOTS_FLOOR:-${toString (if cfg.freeBelow == null then gib else cfg.pressureFloor)}}
         ${builtins.readFile ./guest-roots.sh}
       '';
     }
@@ -83,6 +87,17 @@ let
       config.nix.package
     ];
     text = builtins.readFile ./pressure.sh;
+  };
+  cleanTestImages = pkgs.writeShellApplication {
+    name = "nix-test-images-clean";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.gnugrep
+      pkgs.gnused
+      pkgs.util-linux
+      config.nix.package
+    ];
+    text = builtins.readFile ./test-images.sh;
   };
 in
 {
@@ -182,6 +197,32 @@ in
         # bounds a stuck run (gc.lock waiters behind it don't page:
         # ../monitoring-alerts.nix); som's slowest took ~90 min
         TimeoutStartSec = "6h";
+      };
+
+      systemd.services.nix-test-images-clean = {
+        description = "Delete the disk images of finished VM tests";
+        environment = {
+          WITH_GUEST_ROOTS = lib.optionalString guestRoots refreshGuestRoots;
+          GUEST_ROOTS_FLOOR = "0";
+          FLOOR = toString (if cfg.freeBelow == null then gib else cfg.pressureFloor);
+        };
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = lib.getExe cleanTestImages;
+          # it holds gc.lock: shorter than the 30 min after which the alert
+          # on waiters fires
+          TimeoutStartSec = "20min";
+          Nice = 19;
+          IOSchedulingClass = "best-effort";
+          IOSchedulingPriority = 7;
+        };
+      };
+      systemd.timers.nix-test-images-clean = {
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnBootSec = "10min";
+          OnUnitInactiveSec = "10min";
+        };
       };
 
       systemd.tmpfiles.rules = [

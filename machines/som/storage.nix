@@ -34,7 +34,8 @@
   #   ~40 GB/h) still has hours. guest-gcroots follows: below half of it,
   #   100 GB, containers' plain links count for a day, not a week.
   # - minGain 15 GB and the module's backoff: after a run freeing
-  #   less the next waits 1 h instead of 30 min. The module's 8 h is for a
+  #   less the next waits 1 h instead of 30 min, unless 15 GB are gone or
+  #   collectable before. The module's 8 h is for a
   #   store whose GC finds nothing for days; here a build burst makes
   #   20-50 GB of garbage within hours, and runs take 1-6 min, rarely 15
   #   (2026-12-26 to 28; 20-90 min a week before). With 8 h the GC slept

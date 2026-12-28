@@ -18,6 +18,7 @@
 # neither queues on gc.lock behind the other (only on their own lock),
 # the free-space GC skips, the daily run's end counts as a run. The
 # gc.lock holder metric tells a GC unit from anything else.
+# Disk images of finished VM tests go after an hour, one in use stays.
 # Build directories: a killed worker's goes, a live build's stays, one of
 # --keep-failed goes after its week.
 { pkgs, inputs }:
@@ -45,6 +46,7 @@ pkgs.testers.runNixOSTest {
       systemd.timers.nix-build-dirs-clean.enable = false;
       systemd.timers.fast-nix-gc-pressure.enable = false;
       systemd.timers.fast-nix-gc.enable = false;
+      systemd.timers.nix-test-images-clean.enable = false;
       # The old configuration, for the orphan only: the daemon gets nix's
       # in-daemon auto-GC through NIX_CONFIG (nix.settings must keep
       # min-free 0, the assertion).
@@ -75,6 +77,20 @@ pkgs.testers.runNixOSTest {
           builder = "/bin/sh";
           args = [ "-c" "exec ${pkgs.coreutils}/bin/sleep ''${secs}" ];
         }
+      '';
+      # a test driver that refers to its disk image
+      environment.etc."image.nix".text = ''
+        { n }:
+        let
+          sh = name: cmd: derivation {
+            inherit name n;
+            system = builtins.currentSystem;
+            builder = "/bin/sh";
+            args = [ "-c" cmd ];
+          };
+          image = sh "nixos-disk-image" "echo image $n > $out";
+        in
+        sh "nixos-test-driver" "echo ${"$"}{image} > $out"
       '';
       environment.etc."failing.nix".text = ''
         derivation {
@@ -229,7 +245,7 @@ pkgs.testers.runNixOSTest {
 
     def state():
         # (end of the last run, backoff)
-        _, e, b = machine.succeed(f"cat {st_file}").split()
+        _, e, b, _ = machine.succeed(f"cat {st_file}").split()
         return int(e), int(b)
 
     def wait_since(t, s):
@@ -266,14 +282,16 @@ pkgs.testers.runNixOSTest {
     wait_since(t, 10)
     out = pressure()
     assert "backoff 20 s" in out and "skip" in out and "collecting" not in out, out
-    # 3 MiB of new paths (>= 1 MiB * 20/10) bring the run forward; it
+    # 1.5 MiB of new paths (>= minGain, 1 MiB) bring the run forward; it
     # frees them (>= minGain): the backoff resets
-    big = machine.succeed("head -c 3M /dev/urandom > /tmp/big; nix-store --add /tmp/big").strip()
+    big = machine.succeed("head -c 1536K /dev/urandom > /tmp/big; nix-store --add /tmp/big").strip()
     next_second()
     # the db scan behind it runs at most every min interval
     machine.succeed("rm -f /run/fast-nix-gc/early-check")
+    # (free space unknown, as in an old state file: only the scan counts)
+    machine.succeed(f"cut -d' ' -f1-3 {st_file} > /tmp/st && cp /tmp/st {st_file}")
     out = pressure()
-    assert "running before the 20 s backoff ends" in out and "collecting until" in out, out
+    assert "left the keep-recent window" in out and "collecting until" in out, out
     machine.fail(f"test -e {big}")
     t, b = state()
     assert b == 10, (t, b)
@@ -286,6 +304,18 @@ pkgs.testers.runNixOSTest {
     pressure()
     t, b = state()
     assert b == 20, (t, b)
+    # the backoff ends early when free space fell by minGain since the
+    # last run, never within the minimum interval
+    free = int(machine.succeed("df -B1 --output=avail /nix/store | tail -n1"))
+    now = int(machine.succeed("date +%s"))
+    machine.succeed(f"echo {now - 2} {now - 1} 20 {free + 50 * 2**20} > {st_file}")
+    out = pressure()
+    assert "(< 10 s); skip" in out, out
+    now = int(machine.succeed("date +%s"))
+    machine.succeed(f"echo {now - 14} {now - 12} 20 {free + 50 * 2**20} > {st_file}")
+    out = pressure()
+    assert "less than after the last run" in out and "collecting until" in out, out
+    t, b = state()
     # below the floor (here: the script with floor = everything) no
     # backoff holds, only the minimum interval
     wait_since(t, 10)
@@ -328,6 +358,43 @@ pkgs.testers.runNixOSTest {
     out = machine.succeed(cmd)
     print(out)
     assert "collecting until" in out, out
+
+    # --- images of finished VM tests go after their first hour, with what
+    # refers to them; one in use (temp root on its test driver) stays
+    done = machine.succeed("nix-build --no-out-link --argstr n done /etc/image.nix").strip()
+    used = machine.succeed("nix-build --no-out-link --argstr n used /etc/image.nix").strip()
+    img_done, img_used = [machine.succeed(f"cat {p}").strip() for p in (done, used)]
+    assert img_done.endswith("-nixos-disk-image") and img_done != img_used, (img_done, img_used)
+    # an unrelated dead path stays
+    other = machine.succeed("echo other-$RANDOM > /tmp/other; nix-store --add /tmp/other").strip()
+    machine.succeed(
+        f"setsid bash -c 'f=/nix/var/nix/temproots/$$; printf \"{used}\\0\" > $f; exec 8>>$f; flock 8; exec sleep 3601' >/dev/null 2>&1 </dev/null &"
+    )
+    machine.wait_until_succeeds(f"grep -qr {used} /nix/var/nix/temproots", timeout=30)
+    # not beside a GC
+    machine.succeed("setsid flock -o /run/fast-nix-gc/lock sleep 3602 >/dev/null 2>&1 </dev/null &")
+    machine.wait_until_fails("flock -n /run/fast-nix-gc/lock true", timeout=30)
+    clean = machine.succeed("systemctl cat nix-test-images-clean.service | sed -n 's/^ExecStart=//p'").strip()
+    machine.succeed(f"{clean} 0")
+    machine.succeed(f"test -e {img_done}")
+    machine.succeed("pkill -f '^sleep 3602'")
+    machine.wait_until_succeeds("flock -n /run/fast-nix-gc/lock true", timeout=30)
+    # nor behind another holder of gc.lock
+    machine.succeed("setsid flock -o -s /nix/var/nix/gc.lock sleep 3603 >/dev/null 2>&1 </dev/null &")
+    machine.wait_until_fails("flock -n /nix/var/nix/gc.lock true", timeout=30)
+    machine.succeed(f"timeout 20 {clean} 0")
+    machine.succeed(f"test -e {img_done}")
+    machine.succeed("pkill -f '^sleep 3603'")
+    machine.wait_until_succeeds("flock -n /nix/var/nix/gc.lock true", timeout=30)
+    # nor on a nearly full disk
+    machine.succeed(f"FLOOR=$((10**17)) {clean} 0 && test -e {img_done}")
+    # the unit spares it in its first hour
+    machine.succeed("systemctl start nix-test-images-clean.service")
+    machine.succeed(f"test -e {img_done}")
+    machine.succeed(f"{clean} 0")
+    machine.succeed(f"! test -e {img_done} && ! test -e {done}")
+    machine.succeed(f"test -e {img_used} && test -e {used} && test -e {other}")
+    machine.succeed("pkill -f '^sleep 3601'")
 
     # --- B1: the daily GC runs (queued on gc.lock behind a reader):
     # the free-space GC skips and adds no gc.lock waiter

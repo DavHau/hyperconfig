@@ -272,6 +272,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/fast-nix-gc/default.nix — Fleet-wide store GC (imported by ../common.nix, so every machine gets it): <- m/common.nix, m/disk-hygiene/default.nix, m/guest-gcroots/default.nix, m/guest-gcroots/test.nix, m/nix-daemon-reaper/default.nix, m/nix-daemon-reaper/test.nix
 - modules/nixos/fast-nix-gc/guest-roots.sh — with-guest-gcroots COMMAND... <- m/fast-nix-gc/default.nix, m/guest-gcroots/default.nix
 - modules/nixos/fast-nix-gc/pressure.sh — fast-nix-gc-pressure BELOW TARGET KEEP_RECENT MIN_GAIN MIN_INTERVAL MAX_INTERVAL FLOOR FLOOR_KEEP_RECENT (./default.nix… <- m/fast-nix-gc/default.nix
+- modules/nixos/fast-nix-gc/test-images.sh — nix-test-images-clean (./default.nix, every 10 min): <- m/fast-nix-gc/default.nix
 - modules/nixos/firefox-translations/check.nix — checks.x86_64-linux.firefox-translations: <- flake.nix
 - modules/nixos/firefox-translations/check.py — Behaviour check for ./prefs.nix: <- m/firefox-translations/check.nix
 - modules/nixos/firefox-translations/default.nix — Firefox with local page translation for machines without home-manager Firefox (joy): <- joy

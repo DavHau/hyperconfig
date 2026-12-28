@@ -98,7 +98,8 @@ filesystem (`modules/nixos/zfs-growth`). By what it names:
 
 - `zroot/root/nix`: builds. The free-space GC runs by itself
   (`journalctl -u fast-nix-gc-pressure`); what it can't free is rooted, in
-  use, or (above 50 GB free) younger than 3 h.
+  use, or (above 50 GB free) younger than 3 h. `nix-test-images-clean`
+  deletes finished VM tests' disk images an hour after they were built.
 - `files of <owner> in the root filesystem`: data outside every quota,
   mostly service state in `/var/lib` of that user, and it is snapshotted:
   deleting it frees nothing until the last snapshot holding it is gone.
