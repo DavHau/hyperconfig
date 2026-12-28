@@ -18,7 +18,8 @@
 #     full 60s before its fallback import. The loop is hardcoded. What keeps
 #     that off the critical path is `nofail` on every mount (see fileSystems
 #     below): local-fs.target only *wants* those mounts and is not ordered
-#     after them, so the boot proceeds while the import is still grinding.
+#     after them. zfs-mount.service, which has nothing to mount here, would
+#     still hold the boot until the import ends: legacyOnly drops it.
 #
 #     The import service is additionally wantedBy zfs.target. nixpkgs only
 #     wires it into zfs-import.target when no filesystem is `noauto`, and an
@@ -33,10 +34,15 @@
 
   boot.supportedFilesystems.zfs = true;
 
+  # See hazard 2: sshd doesn't wait for the import. All datasets are
+  # mountpoint=legacy; a new one with a real mountpoint would not be mounted.
+  hyper.zfsMountGuard.legacyOnly = true;
+
   boot.zfs.extraPools = [ "vault" ];
 
   # Import on every boot regardless of the noauto heuristic above. Wants= is a
-  # weak dep: nothing waits for it to finish.
+  # weak dep: a failed import fails nothing else (multi-user.target does wait
+  # for it to end).
   systemd.services.zfs-import-vault.wantedBy = [ "zfs.target" ];
 
   # See hazard 1 above: the danger is the *interactive* prompt, not key loading

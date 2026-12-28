@@ -641,7 +641,7 @@ class Panic(unittest.TestCase):
 
     def test_root_watch_names_the_disk(self):
         crash = "Kernel panic - not syncing: sysrq triggered crash\n"
-        self.record(self.BOOTED - 15, "<2>[9.0] " + sh.ROOT_MARK + ", restarting\n" + crash)
+        self.record(self.BOOTED - 15, "<2>[9.0] selfheal: xfs" + sh.ROOT_MARK + "\n" + crash)
         self.assertEqual(self.reason(), (self.BOOTED - 15, "root file system stopped after errors"))
         self.record(self.BOOTED - 14, crash)
         self.assertEqual(self.reason(), (self.BOOTED - 14, "sysrq triggered crash"))

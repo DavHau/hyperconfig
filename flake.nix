@@ -540,6 +540,11 @@
           self-heal-root-errors = import ./modules/nixos/self-heal/root-errors-test.nix {
             pkgs = checkPkgs;
           };
+          # The same with bam's root, XFS; a fault of its pool restarts nothing.
+          self-heal-root-errors-xfs = import ./modules/nixos/self-heal/root-errors-test.nix {
+            pkgs = checkPkgs;
+            rootFs = "xfs";
+          };
           # Emergency/rescue mode: a failing mount reboots after the console
           # countdown; deliberate use (kernel command line, console login,
           # hold) doesn't; the initrd emergency shell takes root's password.

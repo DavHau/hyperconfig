@@ -944,7 +944,7 @@ def cmd_boot(args):
 PSTORE_DIR = "/var/lib/systemd/pstore"
 PANIC_MARK = "Kernel panic - not syncing: "
 # ./root-watch.c says this right before it panics the kernel through sysrq
-ROOT_MARK = "selfheal: ext4 stopped the root file system after errors"
+ROOT_MARK = " stopped the root file system after errors, restarting"
 
 
 def panic_before_boot(booted, root=PSTORE_DIR, after=0):

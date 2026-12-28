@@ -151,6 +151,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.zfsEphemeralTmp.dataset: modules/nixos/zfs-ephemeral-tmp.nix
 - hyper.zfsGrowth.ownerDatasets: modules/nixos/zfs-growth/default.nix
 - hyper.zfsMountGuard.enable: modules/nixos/zfs-mount-guard/default.nix
+- hyper.zfsMountGuard.legacyOnly: modules/nixos/zfs-mount-guard/default.nix
 - hyper.ztEuLanGuard: modules/nixos/zt-eu-lan-guard/default.nix
 - hyper.ztMemberApi: modules/nixos/zt-member-api/default.nix
 - hyper.ztMemberApiTokens.clients: modules/nixos/zt-member-api/tokens.nix

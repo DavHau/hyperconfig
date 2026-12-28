@@ -23,6 +23,12 @@
 #   them mounted and skips them.
 #
 # Tested by checks.zfs-double-mount (./test.nix).
+#
+# `legacyOnly` is for a machine whose datasets all have mountpoint=legacy
+# (bam): zfs-mount.service mounts nothing there, but local-fs.target, and so
+# sshd, waits for it and with it for the pool's import, which has no time
+# limit. `nofail` on the mounts doesn't change that. Tested by
+# checks.self-heal-root-errors-xfs.
 { config, lib, utils, ... }:
 let
   zfsFs = lib.filter (fs: fs.fsType == "zfs") config.system.build.fileSystems;
@@ -38,6 +44,11 @@ in
   options.hyper.zfsMountGuard.enable = lib.mkEnableOption "the ZFS double-mount guard" // {
     default = true;
   };
+  options.hyper.zfsMountGuard.legacyOnly = lib.mkOption {
+    type = lib.types.bool;
+    default = false;
+    description = "Every ZFS dataset here has mountpoint=legacy: drop zfs-mount.service, so that local-fs.target and sshd don't wait for the pool's import. A dataset with a real mountpoint is then not mounted at boot.";
+  };
 
   config = lib.mkIf (config.boot.zfs.enabled && config.hyper.zfsMountGuard.enable) {
     assertions = map (fs: {
@@ -47,13 +58,15 @@ in
         mounted twice (zfsutil = non-legacy mountpoint, also mounted by zfs-mount.service).
         A switch that changes zfs-import-${pool fs} then unmounts it and can drop the
         machine into emergency mode. Drop the entry and add "${pool fs}" to
-        boot.zfs.extraPools, or set the dataset's mountpoint=legacy and drop "zfsutil".
+        boot.zfs.extraPools (not with hyper.zfsMountGuard.legacyOnly, which mounts
+        nothing by itself), or set the dataset's mountpoint=legacy and drop "zfsutil".
         See modules/nixos/zfs-mount-guard/default.nix.
       '';
     }) onDataPool;
 
-    systemd.services.zfs-mount.after = map (
-      fs: "${utils.escapeSystemdPath fs.mountPoint}.mount"
-    ) onRootPool;
+    systemd.services.zfs-mount = {
+      enable = lib.mkIf config.hyper.zfsMountGuard.legacyOnly false;
+      after = map (fs: "${utils.escapeSystemdPath fs.mountPoint}.mount") onRootPool;
+    };
   };
 }

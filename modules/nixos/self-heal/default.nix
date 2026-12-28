@@ -12,7 +12,7 @@
 # when cut off; reuses the health checks), ./emergency.nix (reboot out of
 # emergency/rescue mode with a console countdown; root's password for the
 # initrd emergency shell), ./hang.nix (reboot out of a hang, not out of a
-# slow disk), ./root-errors.nix (reboot when ext4 stopped the root file
+# slow disk), ./root-errors.nix (reboot when ext4 or XFS stopped the root file
 # system after disk errors).
 #
 # Health (`selfheal health [--level deploy|local|boot] [--json]`):

@@ -20,7 +20,7 @@ one CLI `selfheal`), enabled on every machine but the installer by
 | 6 | Emergency mode | A machine stuck in emergency/rescue mode reboots after a 10 min console countdown, unless someone uses it on purpose; the initrd emergency shell takes root's password. | on main, not yet deployed |
 | 7 | Store integrity | Store paths are fsynced before Nix registers them (`fsync-store-paths`); before any boot entry or live switch the new closure's paths are verified on disk, repaired from the caches, and the switch is refused (`REBOOT-REFUSED-CORRUPT`) when that fails. | on main, not yet deployed |
 | 8 | Hangs and slow disks | A task blocked for 10 min or a locked-up CPU panics and reboots the machine (vit); unwritten data is bounded so that a slow disk stays below that; a boot after a panic pages. | on main, not yet deployed |
-| 9 | Root disk errors | When ext4 has stopped the root file system after disk errors, the machine panics and reboots, once; again only after a clean end or 24 h of uptime (vit, sgp, cm-pi). | on main, not yet deployed |
+| 9 | Root disk errors | When ext4 or XFS has stopped the root file system after disk errors, the machine panics and reboots, once; again only after a clean end or 24 h of uptime (vit, sgp, cm-pi, bam). | on main, not yet deployed |
 
 ## Health
 
@@ -928,9 +928,9 @@ backend (EFI variables); a machine without one never reports.
 
 `modules/nixos/self-heal/root-errors.nix` (options
 `hyper.selfHeal.rootErrors.{enable,grace,peerWait,retryAfter}`), on by default where
-the root is ext4 and unattended reboots are allowed: vit, sgp, cm-pi. joy
-(ext4) is a laptop that waits for a passphrase, so it is off there. ZFS and
-XFS roots are not covered.
+the root is ext4 or XFS and unattended reboots are allowed: vit, sgp, cm-pi
+(ext4) and bam (XFS). joy (ext4) is a laptop that waits for a passphrase, so
+it is off there. ZFS roots are not covered (below).
 
 When the disk returns errors, the journal can't be written, ext4 aborts it
 and refuses every write from then on: `emergency_ro` in `/proc/mounts`,
@@ -939,12 +939,42 @@ with `errors=continue` (the default, on all three) as with
 errors through.
 
 `selfheal-root-watch` is a small program locked in RAM that looks at the
-root's mount options every second. On `emergency_ro` or `shutdown` it logs
+root every second. When the file system has stopped (ext4: `emergency_ro`
+or `shutdown` in the mount options; XFS: fstat fails with EIO) it logs
 to the kernel log, waits `grace` (30 s) and panics through sysrq; it sets
 `kernel.panic` to 10 where it is 0. cm-pi's kernel has no sysrq: there it
-calls reboot(2). Where pstore exists (vit) the next boot reports "root file
+calls reboot(2). Where pstore exists (vit, bam) the next boot reports "root file
 system stopped after errors" like any panic (part 8); sgp and cm-pi
 have none, so their restart raises no such page.
+
+XFS shuts down when its log can't be written (also on corruption and when
+the device goes away), and then refuses reads as well, also of what is in
+memory; the mount options show nothing. Programs already running go on as
+long as they need no file. At the next mount XFS
+replays its log by itself. If that fails, the root isn't mounted and a
+person has to run xfs_repair.
+
+Not seen by the watcher, with either file system: a disk that hangs without
+errors (part 8, on for vit only), failed reads, and on XFS failed metadata
+writes while the log can still be written, which it retries for ever. Nor a
+root that stops before the watcher has started.
+
+Only the root counts. bam's data pool (`vault`, raidz2) may lose disks or be
+suspended without a restart: a restart would not cure a dead disk, and the
+services that don't use the pool keep running. bam boots without a person:
+its root has no passphrase, the pool's key is a file on the root, and sshd
+and the base system don't wait for the pool (`nofail` mounts and
+`hyper.zfsMountGuard.legacyOnly`; without the latter sshd waited for the
+import, which has no time limit). NFS and multi-user.target still do.
+
+ZFS roots (som, edi, nas; amy is a laptop): with `failmode=wait`, the default and what som
+has, a pool that loses its only disk is suspended: every read and write that
+needs the disk waits forever, with no error. The kernel's state is readable
+from memory (`/proc/spl/kstat/zfs/<pool>/state` says SUSPENDED). Proposal,
+not built: the same watcher with that file as its sign, the same limit and
+the same question to the Tang peer. Not `failmode=panic`: it has no limit
+and doesn't ask the peer. `zpool clear` could resume a pool whose disk came
+back, but the command itself is on that disk.
 
 Why not `errors=panic`: it also fires on a single unreadable metadata
 block, and it has no limit. With one such block ext4 otherwise keeps
@@ -1064,4 +1094,7 @@ panics the VM and the next boot reports it, once.
 (`modules/nixos/self-heal/root-errors-test.nix`): the root on LUKS over a
 device that starts to fail every request: restart and report; no second
 restart before `retryAfter`, then one; at once again after a clean end; not
-under a hold.
+under a hold. `self-heal-root-errors-xfs`: the first two of these with
+bam's layout, an XFS root beside an encrypted raidz2 pool: sshd is up while
+the import still tries, a degraded and then a suspended pool restart nothing,
+a failed root does, and the pool is back after the boot with one disk gone.

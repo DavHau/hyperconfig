@@ -581,8 +581,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/self-heal/hardware-watchdog-test.nix — VM test of ./hardware-watchdog.nix (check self-heal-hardware-watchdog): <- flake.nix
 - modules/nixos/self-heal/hardware-watchdog.nix — Self-heal part 2: the hardware watchdog (docs/self-heal.md). systemd (PID 1) pings /dev/watchdog from its main loop eve… <- m/self-heal/default.nix
 - modules/nixos/self-heal/reach-gate-test.nix — VM test of the boot gate's reachability rule and the store check (check self-heal-boot-reach; <- flake.nix
-- modules/nixos/self-heal/root-errors-test.nix — VM test of ./root-errors.nix (check self-heal-root-errors). <- flake.nix
-- modules/nixos/self-heal/root-errors.nix — Self-heal part 9: restart when ext4 has stopped the root file system (docs/self-heal.md). A disk that answers with erro… <- m/self-heal/default.nix
+- modules/nixos/self-heal/root-errors-test.nix — VM test of ./root-errors.nix (checks self-heal-root-errors and, with rootFs = "xfs", self-heal-root-errors-xfs). <- flake.nix
+- modules/nixos/self-heal/root-errors.nix — Self-heal part 9: restart when ext4 or XFS has stopped the root file system (docs/self-heal.md). A disk that answers wi… <- m/self-heal/default.nix
 - modules/nixos/self-heal/selfheal.py — - <- flake.nix, m/self-heal/default.nix
 - modules/nixos/self-heal/selfheal_test.py — - <- flake.nix
 - modules/nixos/self-heal/test.nix — VM test of ./deploy-guard.nix (check self-heal-deploy-guard): <- flake.nix
@@ -796,7 +796,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/zfs-growth/test.nix — ./rule.nix through promtool (check zfs-growth): <- flake.nix
 - modules/nixos/zfs-keylocation-sync/default.nix — Keep a ZFS encryption root's `keylocation` pointing at its current key file. <- machines/bam/zfs.nix, m/zfs-keylocation-sync/test.nix
 - modules/nixos/zfs-keylocation-sync/test.nix — An encrypted pool whose keylocation names a key file that no longer exists (the key moved, as clan's vars did on bam) s… <- flake.nix
-- modules/nixos/zfs-mount-guard/default.nix — Forbid a second mounter for non-legacy ZFS datasets on pools imported in stage 2, and order zfs-mount.service after the… <- m/common.nix, m/zfs-mount-guard/test.nix
+- modules/nixos/zfs-mount-guard/default.nix — Forbid a second mounter for non-legacy ZFS datasets on pools imported in stage 2, and order zfs-mount.service after the… <- m/common.nix, m/self-heal/root-errors-test.nix, m/zfs-mount-guard/test.nix
 - modules/nixos/zfs-mount-guard/test.nix — A data pool whose datasets have real (non-legacy) mountpoints, imported at boot by zfs-import-tank.service and mounted… <- flake.nix
 - modules/nixos/zfs-remote-unlock/ask-key.sh — Unlock an encrypted ZFS root in the initrd. <- m/zfs-remote-unlock/default.nix
 - modules/nixos/zfs-remote-unlock/default.nix — Encrypted ZFS root, unlockable three ways, key held by clan. <- som

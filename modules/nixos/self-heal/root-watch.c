@@ -1,8 +1,9 @@
 // Watches the root file system from memory and restarts the machine through
-// a kernel panic (without sysrq, as on cm-pi: directly) once ext4 has
-// stopped it (./root-errors.nix). Everything it needs is open and locked
+// a kernel panic (without sysrq, as on cm-pi: directly) once ext4 or XFS
+// has stopped it (./root-errors.nix). Everything it needs is open and locked
 // in RAM before the disk fails: nothing can be read or started afterwards.
-//   selfheal-root-watch <grace s> <peer wait s> [<tang peer>[%<interface>]...]
+//   selfheal-root-watch <ext4|xfs> <grace s> <peer wait s> [
+//     <tang peer>[%<interface>]...]
 //   env NOT_BEFORE = uptime in s from which it may act
 #include <errno.h>
 #include <fcntl.h>
@@ -14,12 +15,14 @@
 #include <sys/mman.h>
 #include <sys/reboot.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #define HOLD "/run/selfheal-hold"
+#define STOPPED " stopped the root file system"
 // selfheal.py (ROOT_MARK) looks for it in the panic's record
-#define STOPPED "<2>selfheal: ext4 stopped the root file system after errors, restarting\n"
+#define RESTARTING STOPPED " after errors, restarting"
 
 static int open_or_die(const char *path, int flags) {
   int fd = open(path, flags | O_CLOEXEC);
@@ -30,14 +33,27 @@ static int open_or_die(const char *path, int flags) {
   return fd;
 }
 
-static void say(int fd, const char *s) {
+static void put(int fd, const char *s) {
   if (write(fd, s, strlen(s)) < 0) { /* nothing left to do about it */
   }
 }
 
+static void say(int kmsg, const char *fs, const char *what) {
+  char line[256];
+  snprintf(line, sizeof line, "<2>selfheal: %s%s\n", fs, what);
+  put(kmsg, line);
+}
+
+// 1 = XFS shut the file system down: then it answers every fstat with EIO,
+// from memory. Its mount options show nothing.
+static int xfs_stopped(int root) {
+  struct stat st;
+  return fstat(root, &st) < 0 && errno == EIO;
+}
+
 // 1 = ext4 stopped the file system mounted on /. A deliberate `remount,ro`
 // shows "ro" only. The root line is among the first of the table.
-static int stopped(int mounts) {
+static int ext4_stopped(int mounts) {
   static char buf[1 << 16];
   size_t n = 0;
   ssize_t r;
@@ -138,14 +154,16 @@ static void ask(int n, char **peers) {
 
 int main(int argc, char **argv) {
   const char *nb = getenv("NOT_BEFORE");
-  if (argc < 3 || !nb) {
-    fprintf(stderr, "usage: NOT_BEFORE=<uptime s> selfheal-root-watch <grace s> <peer wait s> [<tang peer>...]\n");
+  if (argc < 4 || !nb || (strcmp(argv[1], "ext4") && strcmp(argv[1], "xfs"))) {
+    fprintf(stderr, "usage: NOT_BEFORE=<uptime s> selfheal-root-watch <ext4|xfs> <grace s> <peer wait s> [<tang peer>...]\n");
     return 2;
   }
-  int grace = atoi(argv[1]), told = 0, told_peer = 0;
-  double not_before = atof(nb), wait = atof(argv[2]), next = 0, failed = -1;
-  int n = argc - 3;
-  char **peers = argv + 3;
+  const char *fs = argv[1];
+  int xfs = !strcmp(fs, "xfs");
+  int grace = atoi(argv[2]), told = 0, told_peer = 0;
+  double not_before = atof(nb), wait = atof(argv[3]), next = 0, failed = -1;
+  int n = argc - 4;
+  char **peers = argv + 4;
   for (int i = 0; i < n; i++) {
     struct addrinfo *a;
     if (parse(peers[i], &a)) {
@@ -154,7 +172,7 @@ int main(int argc, char **argv) {
     }
     freeaddrinfo(a);
   }
-  int mounts = open_or_die("/proc/self/mounts", O_RDONLY);
+  int state = open_or_die(xfs ? "/" : "/proc/self/mounts", O_RDONLY);
   int kmsg = open_or_die("/dev/kmsg", O_WRONLY);
   int panic = open_or_die("/proc/sys/kernel/panic", O_RDWR);
   int sysrq = open("/proc/sysrq-trigger", O_WRONLY | O_CLOEXEC);
@@ -163,7 +181,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   for (;; sleep(1)) {
-    int bad = stopped(mounts);
+    int bad = xfs ? xfs_stopped(state) : ext4_stopped(state);
     if (bad && failed < 0)
       failed = uptime();
     // all the time, to know when the peer last answered
@@ -175,16 +193,16 @@ int main(int argc, char **argv) {
       continue;
     if (uptime() < not_before || held()) {
       if (!told++)
-        say(kmsg, "<2>selfheal: ext4 stopped the root file system; no restart now (held, or the previous boot ended uncleanly)\n");
+        say(kmsg, fs, STOPPED "; no restart now (held, or the previous boot ended uncleanly)");
       continue;
     }
     ask(n, peers);
     if (!may_restart(uptime(), failed, seen, silent, wait)) {
       if (!told_peer++)
-        say(kmsg, "<2>selfheal: ext4 stopped the root file system; no restart while no Tang peer answers\n");
+        say(kmsg, fs, STOPPED "; no restart while no Tang peer answers");
       continue;
     }
-    say(kmsg, STOPPED);
+    say(kmsg, fs, RESTARTING);
     // time for the log to leave the machine
     sleep(grace);
     ask(n, peers);
@@ -194,11 +212,11 @@ int main(int argc, char **argv) {
     char cur[16] = "";
     // pwrite: the kernel drops a write at any offset but 0
     if (pread(panic, cur, sizeof cur - 1, 0) > 0 && atoi(cur) == 0 && pwrite(panic, "10\n", 3, 0) != 3)
-      say(kmsg, "<2>selfheal: cannot set kernel.panic\n");
+      say(kmsg, fs, ": cannot set kernel.panic");
     // again: pstore keeps only the last kilobytes
-    say(kmsg, STOPPED);
+    say(kmsg, fs, RESTARTING);
     if (sysrq >= 0)
-      say(sysrq, "c");
+      put(sysrq, "c");
     // no sync: the disk can't take it
     reboot(RB_AUTOBOOT);
   }

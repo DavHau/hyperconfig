@@ -1,12 +1,16 @@
-# Self-heal part 9: restart when ext4 has stopped the root file system
+# Self-heal part 9: restart when ext4 or XFS has stopped the root file system
 # (docs/self-heal.md). A disk that answers with errors blocks no task, so
 # ./hang.nix never fires: the journal aborts, ext4 refuses every write
 # ("emergency_ro" in the mount options) and the machine stays up, broken.
+# XFS shuts down (its log can't be written): it refuses reads as well.
+# Only the root counts: a fault of another file system or pool (bam's vault)
+# never restarts the machine.
 #
 # Not the mount option errors=panic: that also panics on a single unreadable
 # metadata block, which a restart doesn't cure, and it has no limit. By the
-# time this unit acts ext4 has already stopped writing, so what the root
-# would still get is lost either way (what else a restart costs: the docs).
+# time this unit acts the file system has already stopped writing, so what
+# the root would still get is lost either way (what else a restart costs: the
+# docs).
 #
 # Limit: `selfheal root-watch arm` keeps a record on the disk that only a
 # clean stop closes. After a boot that ended any other way the watcher acts
@@ -20,6 +24,11 @@
 }:
 let
   cfg = config.hyper.selfHeal;
+  rootFs = config.fileSystems."/".fsType or null;
+  known = lib.elem rootFs [
+    "ext4"
+    "xfs"
+  ];
   rcfg = cfg.rootErrors;
   tangPeers = map (
     p: p.address + lib.optionalString (p.dev != null) "%${p.dev}"
@@ -33,9 +42,9 @@ in
   options.hyper.selfHeal.rootErrors = {
     enable = lib.mkOption {
       type = lib.types.bool;
-      default = cfg.enable && cfg.unattendedReboot && (config.fileSystems."/".fsType or null) == "ext4";
-      defaultText = lib.literalMD "self-heal on, unattended reboots allowed, root on ext4";
-      description = "Panic and reboot when ext4 has stopped the root file system after errors.";
+      default = cfg.enable && cfg.unattendedReboot && known;
+      defaultText = lib.literalMD "self-heal on, unattended reboots allowed, root on ext4 or XFS";
+      description = "Panic and reboot when ext4 or XFS has stopped the root file system after errors.";
     };
     grace = lib.mkOption {
       type = lib.types.ints.positive;
@@ -61,8 +70,8 @@ in
         message = "hyper.selfHeal.rootErrors reboots the machine, but hyper.selfHeal.unattendedReboot is off.";
       }
       {
-        assertion = (config.fileSystems."/".fsType or null) == "ext4";
-        message = "hyper.selfHeal.rootErrors knows only how ext4 reports a stopped file system.";
+        assertion = known;
+        message = "hyper.selfHeal.rootErrors knows only how ext4 and XFS report a stopped file system.";
       }
     ];
 
@@ -82,6 +91,7 @@ in
           map (lib.replaceStrings [ "%" ] [ "%%" ]) (
             [
               "${watcher}/bin/selfheal-root-watch"
+              rootFs
               (toString rcfg.grace)
               (toString rcfg.peerWait)
             ]
