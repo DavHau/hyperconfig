@@ -17,7 +17,7 @@
     ../../modules/nixos/webcam-snap
     ../../modules/nixos/captchakraken-server.nix
     ../../modules/nixos/ocr-server
-    ../../modules/nixos/remote-checks
+    ./remote-checks.nix
     ../../modules/nixos/dubbing/worker.nix
     ../../modules/nixos/wyoming-local-speech
     ../../modules/nixos/users/stefan-vault.nix
@@ -43,10 +43,6 @@
   hyper.selfHeal.bootHealth = { tangPeers = [ { address = "fe80::7a6e:1"; dev = "wlo1"; } ]; requireGateway = false; };
 
   # Agents' storage tiers and scratch: ./storage.nix.
-
-  # infra-space's evals and checks; its GPU and voice services come first.
-  # 40, not 50: about 60 GiB is what the GC reaches here, and a build needs 15 on top.
-  hyper.remoteChecks = { enable = true; keepDiskGiB = 40; };
 
   hyper.dubWorker = { enable = true; models.enable = true; }; # docs/ai-dubbing.md
   # Local STT/TTS for Home Assistant on cm-pi (iGPU + CPU, never the NVIDIA card).

@@ -10,8 +10,8 @@
   commit's checks run, but as any user's builds do: in nix's sandbox.
 
   How many run at once follows from what is free (./server.py): memory,
-  disk (reserved per build, as measured in its earlier runs) and how busy the
-  disk is. `keepMemoryGiB` and `keepDiskGiB` stay free for the machine's own
+  disk (reserved per build, as measured in its earlier runs), and whether a
+  service in `protect` waits for the disk. `keepMemoryGiB` and `keepDiskGiB` stay free for the machine's own
   work. Jobs are on disk and go on after a restart. Builds run in the
   nix-daemon, so that gets the same limits here (every build on this
   machine): the last to get CPU, the first to go when memory runs out.
@@ -43,6 +43,7 @@ let
     } HOME=${dir} NIX_REMOTE=daemon
     export BUILD_DISK_GIB=''${BUILD_DISK_GIB:-${toString cfg.buildDiskGiB}}
     export KEEP_MEM_GIB=${toString cfg.keepMemoryGiB} KEEP_DISK_GIB=${toString cfg.keepDiskGiB} STOP_DISK_GIB=${toString cfg.stopDiskGiB}
+    export PROTECT=${lib.escapeShellArg (toString cfg.protect)}
     export DISK_GIB=${lib.escapeShellArg (builtins.toJSON cfg.diskGiB)} MEMORY_MAX_GIB=${toString cfg.memoryMaxGiB}
     exec ${lib.getExe (import ./package.nix { inherit pkgs; }).server} "$1"
   '';
@@ -85,6 +86,12 @@ in
       };
       description = "The least to reserve for checks known to need more than `buildDiskGiB`.";
     };
+    protect = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "speech-stt.service" ];
+      description = "System services, directly in a top-level slice, that come first: no build starts while one of them waits for the disk over 10 % of the time.";
+    };
     memoryMaxGiB = lib.mkOption {
       type = lib.types.ints.positive;
       default = 36;
@@ -93,6 +100,13 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = map (unit: {
+      assertion =
+        lib.hasSuffix ".service" unit
+        && config.systemd.services ? ${lib.removeSuffix ".service" unit};
+      message = "hyper.remoteChecks.protect: there is no ${unit} here.";
+    }) cfg.protect;
+
     users.groups.remote-checks = { };
     users.users.remote-checks = {
       isSystemUser = true;

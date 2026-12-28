@@ -553,7 +553,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/recurring-tasks/test.nix — ./default.nix on one machine with an nspawn guest: <- flake.nix, m/recurring-tasks/default.nix
 - modules/nixos/recurring-tasks/test_recurring_tasks.py — - <- m/recurring-tasks/default.nix
 - modules/nixos/remote-checks/client.py — - <- m/remote-checks/default.nix, m/remote-checks/package.nix
-- modules/nixos/remote-checks/default.nix — Runs the agents' evaluations and checks of pushed commits on this machine (vit), so that they don't wait in som's nix l… <- vit, m/remote-checks/vm-test.nix
+- modules/nixos/remote-checks/default.nix — Runs the agents' evaluations and checks of pushed commits on this machine (vit), so that they don't wait in som's nix l… <- machines/vit/remote-checks.nix, m/remote-checks/vm-test.nix
 - modules/nixos/remote-checks/package.nix — The two programs of ./default.nix: <- m/infra-space/guest.nix, m/remote-checks/default.nix, m/remote-checks/test.nix, m/remote-checks/vm-test.nix
 - modules/nixos/remote-checks/server.py — - <- m/remote-checks/default.nix, m/remote-checks/package.nix
 - modules/nixos/remote-checks/test.nix — Test of ./server.py and ./client.py without a VM (check remote-checks; <- flake.nix, m/remote-checks/default.nix

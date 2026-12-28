@@ -23,8 +23,11 @@ only ever changed under the lock file, so what is queued or done survives
 any restart. A job that was running when the machine went down starts again
 at the item it was at, MAX_TRIES times at most; one that the service's own
 stop ended (a deploy) is not counted. Each item is started when, beside
-what is reserved for those that run, enough memory and disk are free and
-the disk is not swamped; no fixed number. Repairs look at the disk space
+what is reserved for those that run, enough memory and disk are free; no
+fixed number. A build also waits while one of the services in PROTECT waits
+for the disk itself (its own io.pressure). How busy the disk is says little:
+one VM test keeps it at 50 % and more, which those services did not notice.
+An idle service shows nothing; the brake comes once it is used and slow. Repairs look at the disk space
 only. The oldest job goes first, always: none but a repair passes it, also when
 it needs more room than a younger one (its caller takes it back after a while,
 ./client.py). Builds leave EVALS_DISK to evaluations, so one whose turn it is
@@ -52,6 +55,7 @@ item's start; waiting costs nothing.
 """
 import contextlib
 import fcntl
+import glob
 import hashlib
 import json
 import math
@@ -82,7 +86,9 @@ STOP_DISK = int(E("STOP_DISK_GIB", "30"))
 NO_ROOM = int(E("NO_ROOM_SECONDS", "120"))
 MEM_MAX = int(E("MEMORY_MAX_GIB", "36"))  # of all evaluations, and of all builds
 DAEMON = E("REMOTE_CHECKS_DAEMON", "/sys/fs/cgroup/system.slice/nix-daemon.service/memory.events")
-MAX_IO = float(E("MAX_IO_FULL", "25"))  # % of the last minute
+CGROUPS = E("REMOTE_CHECKS_CGROUPS", "/sys/fs/cgroup")
+PROTECT = E("PROTECT", "").split()  # units whose waits for the disk hold back builds
+MAX_FELT = float(E("MAX_FELT", "10"))  # % of the last minute
 SETTLE = float(E("SETTLE_SECONDS", "30"))  # between two starts: see the last one's use
 MAX_TRIES = int(E("MAX_TRIES", "3"))
 ITEM_SECONDS = int(E("ITEM_SECONDS", str(3 * 3600)))
@@ -328,31 +334,37 @@ def usage():
 
 
 def free():
-    """GiB of memory and disk, % of the last minute the disk held all up."""
-    mem = io = 0.0
+    """GiB of memory and disk."""
+    mem = 0.0
     with open(f"{PROC}/meminfo") as f:
         for line in f:
             if line.startswith("MemAvailable:"):
                 mem = int(line.split()[1]) / 2**20
-    try:
-        with open(f"{PROC}/pressure/io") as f:
-            for line in f:
-                if line.startswith("full"):
-                    io = float(re.search(r"avg60=([0-9.]+)", line)[1])
-    except OSError:
-        pass
     s = os.statvfs(STORE)
     disk = s.f_bavail * s.f_frsize / 2**30
     if "REMOTE_CHECKS_DISK" in os.environ:  # the test's
         with open(os.environ["REMOTE_CHECKS_DISK"]) as f:
             disk = float(f.read())
-    return mem, disk, io
+    return mem, disk
+
+
+def felt():
+    """{unit: % of the last minute it waited for the disk}, of PROTECT, as far as they run"""
+    waits = {}
+    for unit in PROTECT:
+        for path in glob.glob(f"{CGROUPS}/*.slice/{glob.escape(unit)}/io.pressure"):
+            with contextlib.suppress(OSError):  # stopped by now
+                with open(path) as f:
+                    found = re.search(r"^some .*avg60=([0-9.]+)", f.read(), re.M)
+                if found:
+                    waits[unit] = float(found[1])
+    return waits
 
 
 def why_not(job, running, last_start, left, then):
     """None: start it. Else what it waits for. LEFT: GiB the running builds
     may still write, as of when THEN GiB were free."""
-    mem, disk, io = free()
+    mem, disk = free()
     if not is_eval(job):
         # what a build has deleted since was not reserved any more
         disk = min(disk, then)
@@ -372,8 +384,10 @@ def why_not(job, running, last_start, left, then):
     same = sum(needs(j)[0] for j in running if (needs(j)[0] == BUILD_MEM) == (m == BUILD_MEM))
     if same + m > MEM_MAX:
         return f"memory: {same} of {MEM_MAX} GiB reserved, {m} needed"
-    if io > MAX_IO:
-        return f"disk busy: {io:.0f} % of the last minute"
+    if not is_eval(job):
+        unit, wait = max(felt().items(), key=lambda x: x[1], default=("", 0))
+        if wait > MAX_FELT:
+            return f"disk too slow for {unit}: it waited {wait:.0f} % of the last minute"
     if running and time.time() - last_start < SETTLE:
         return "the last start to settle"
     return None
@@ -672,9 +686,10 @@ def front(line):
         why = dead(None)
         if why:
             refuse(why)
-        mem, disk, io = free()
+        mem, disk = free()
+        waits = felt()
         states = [j["state"] for j in jobs()]
-        print(f"ok memory={mem:.0f} disk={disk:.0f} io={io:.0f} running={states.count('running')} waiting={states.count('waiting')}")
+        print(f"ok memory={mem:.0f} disk={disk:.0f} protected={len(waits)} felt={max(waits.values(), default=0):.0f} running={states.count('running')} waiting={states.count('waiting')}")
         return
     if verb == "start" and len(args) >= 5:
         rev, repair, retry, owner, items = args[0], args[1], args[2], args[3], args[4:]

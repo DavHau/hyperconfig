@@ -33,6 +33,7 @@ pkgs.testers.runNixOSTest {
       keepMemoryGiB = 0;
       keepDiskGiB = 0;
       stopDiskGiB = 0;
+      protect = [ "sshd.service" ];
     };
     # the VM is small: no room is reserved per item
     systemd.services.remote-checks.environment = {
@@ -80,6 +81,11 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl show remote-checks-usage -p MainPID --value | xargs -I{} stat -c %u /proc/{} | grep -vx 0")
         machine.wait_until_succeeds("tail -n1 /root/big.log | grep -x exit=0", timeout=240)
         machine.succeed("grep big /var/lib/remote-checks/peaks.json")
+
+    with subtest("it can read what a protected service feels"):
+        machine.succeed("ssh -n remote-checks@localhost ping | grep 'protected=1 felt='")
+        pid = machine.succeed("systemctl show remote-checks -p MainPID --value").strip()
+        machine.succeed(f"nsenter -t {pid} -m -S $(id -u remote-checks) grep avg60 /sys/fs/cgroup/system.slice/sshd.service/io.pressure")
 
     with subtest("the key opens nothing else"):
         for c in ["id", "cat /etc/shadow", "git-upload-pack 'repo.git'"]:

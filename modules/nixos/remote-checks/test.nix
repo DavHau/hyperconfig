@@ -36,6 +36,10 @@ pkgs.runCommand "remote-checks-test"
     echo b0 > proc/sys/kernel/random/boot_id
     free_() { echo "MemAvailable: $(($1 * 1048576)) kB" > proc/meminfo; echo "$2" > disk.new; mv disk.new disk; }
     io() { echo "full avg10=0.00 avg60=$1.00 avg300=0.00 total=0" > proc/pressure/io; }
+    # what a protected service feels, in % of the last minute
+    export REMOTE_CHECKS_CGROUPS=/build/cg PROTECT="voice.service container@v.service gone.service"
+    feels() { mkdir -p cg/$1; printf 'some avg10=0.00 avg60=%s avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n' $2 > cg/.new; mv cg/.new cg/$1/io.pressure; }
+    feels system.slice/voice.service 0; feels machine.slice/container@v.service 0
     io 0; free_ 60 100
 
     # nix: notes the call and where; "wait-X" goes on when go/X is there
@@ -309,8 +313,21 @@ pkgs.runCommand "remote-checks-test"
     touch lost-log; remote-check ll.log $rev nolog || fail "nolog"
     [ -e was-lost-log ] && grep -q "^nolog rc=0" ll.log && [ "$(grep -c nolog calls)" = 1 ] || fail "nolog ran twice"
     [ -z "$(ls ~/.cache/remote-check)" ] || fail "ended jobs are still noted: $(ls ~/.cache/remote-check)"
-    # the disk is swamped, also by others' work
-    io 90; REMOTE_WAIT=10 remote-check i.log $rev swamped; grep -q "^not on there: .*busy" i.log || fail "starts on a swamped disk"; io 0
+    # a busy disk that no protected service feels stops nothing
+    io 90; feels system.slice/voice.service 9.00; feels system.slice/other.service 99.00
+    REMOTE_WAIT=20 remote-check i.log $rev eval:busy1 busy2 && grep -q "^there .*busy1" calls && grep -q "^there .*busy2" calls || fail "a busy disk that nobody feels stops the line"
+    # one that it does feel holds back builds, not evaluations
+    io 0; feels machine.slice/container@v.service 40.00
+    REMOTE_WAIT=20 remote-check i2.log $rev eval:slow1 && grep -q "^there .*slow1" calls || fail "a slow disk stops an evaluation"
+    REMOTE_WAIT=5 remote-check i3.log $rev slow2; grep -q "^not on there: .*too slow for container@v.service: it waited 40 %" i3.log && ! grep -q "^there .*slow2" calls || fail "a build starts while a protected service waits for the disk"
+    # the order stays: an evaluation behind that build waits with it
+    remote-check i4.log $rev slow3 & i4=$!
+    until_ 'ssh x ping | grep -q "protected=2 felt=40 running=0 waiting=1"' || fail "slow3 does not wait"
+    remote-check i5.log $rev eval:slow4 & i5=$!
+    until_ 'ssh x ping | grep -q "waiting=2"' || fail "an evaluation passes the build before it"
+    sleep 2.5; ! grep -q "slow[34]" calls || fail "the order"
+    REPAIR="the line itself" remote-check i6.log $rev slow5 && grep -q "^there .*slow5" calls || fail "a repair waits for a slow disk"
+    feels machine.slice/container@v.service 0; wait $i4 $i5 && [ "$(jq -rs 'map(select(.items[0] | test("slow[34]$"))) | sort_by(.started) | map(.items[0][-1:]) | add' state/jobs/*/job.json)" = 34 ] || fail "goes on when it is over"
     # a caller that gives up does not take the job from another
     free_ 60 51
     remote-check k1.log $rev both & k1=$!
