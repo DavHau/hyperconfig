@@ -361,6 +361,10 @@
           yggdrasil-resume = import ./modules/nixos/yggdrasil/test-resume.nix {
             pkgs = checkPkgs;
           };
+          # Patched yggdrasil: a node that moved in the tree is found again.
+          yggdrasil-stale-path = import ./modules/nixos/yggdrasil/test-stale-path.nix {
+            pkgs = checkPkgs;
+          };
           # Patched yggdrasil: one peering per neighbour and underlay.
           yggdrasil-one-peering = import ./modules/nixos/yggdrasil/test-one-peering.nix {
             pkgs = checkPkgs;

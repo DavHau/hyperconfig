@@ -17,7 +17,7 @@
 #     router.handleTraffic, the one place a traffic packet arriving from
 #     a peer is either handed to the local PacketConn or forwarded to the
 #     next hop (`_lookup` -> `p.sendTraffic`), a no-transit node delivers
-#     packets addressed to it and drops, silently, every other packet it
+#     packets addressed to it and drops every other packet it
 #     did not originate (decided by where the packet came from, a peer,
 #     not by its source field, which the sending peer chooses). Routing
 #     protocol messages take other paths
@@ -28,20 +28,23 @@
 #     core.NoTransit -> iwn.WithNoTransit, logged at start.
 #   - ./ironwood-resume.patch (router._handleResponse): fresh tree
 #     coordinates after a laptop's resume, see "Resume" below.
+#   - ./ironwood-stale-path.patch: senders find a node that moved in the
+#     tree, see "Stale paths" below.
 #   All apply with --fuzz=0: upstream drift fails the build (so does
 #   ./yggdrasil-peer-timeout.patch, below).
 #
 # What ironwood does around a no-transit node (read from its source,
 # checked in ./test.nix):
-#   - A destination that is a direct peer is always reached over that
-#     link: `_lookup` takes the peer whose tree distance to the
-#     destination is smallest, and the destination itself has distance
-#     0. So a no-transit node still talks to all its peers directly, and
+#   - A destination that is a direct peer is reached over that link:
+#     `_lookup` takes the peer whose tree distance to the destination's
+#     coordinates is smallest, and the destination itself has distance
+#     0, as long as the sender knows its present coordinates ("Stale
+#     paths" below). So a no-transit node still talks to all its peers directly, and
 #     two peers of it that are also peered directly never go through it.
 #   - Between two nodes WITHOUT a direct link, the next hop is greedy in
 #     tree space (strictly closer to the destination, then link cost).
 #     If that hop is a no-transit node, the pair is blackholed: ironwood
-#     does not route around a hop that drops (no feedback; a pathBroken
+#     does not route around a hop that drops (a pathBroken
 #     would not change the greedy choice either) until the tree itself
 #     changes. Hence only machines that peer directly with everyone they
 #     talk to may be no-transit (amy, joy: their peers are the whole
@@ -103,6 +106,21 @@
 # our own info schedules the refresh at the next 1 s maintenance (seq
 # +1, as the timer would). Nothing changes on the wire; a mixed fleet
 # is fine (only the laptop's own router decides its coordinates).
+#
+# Stale paths (./ironwood-stale-path.patch, checked in
+# ./test-stale-path.nix): on 2026-12-29 cm-pi, som and others lost each
+# other three times for minutes, directly peered and up. Traffic is routed
+# by the destination's tree coordinates, which change with its parent. A
+# sender with the old ones sent to where the node had been, below amy;
+# amy (no transit) dropped it without the "path broken" that makes a
+# sender look again, and every packet arriving from the moved node reset
+# the 60 s expiry of the sender's old entry. Patched: a packet that
+# arrives from a node with other coordinates than we hold, or 5 s of
+# silence from a node we send to, triggers a lookup (at most one per 1 s
+# / 5 s), and only packets with the coordinates we hold extend the expiry.
+# That is enough on the sending machine alone, whatever the others run. A
+# no-transit node also answers "path broken" when nobody is nearer to the
+# coordinates than itself. Nothing changes on the wire.
 #
 # Transport (measured 2026-11-28 in VMs, two nodes, one link, this
 # package; idle = tcpdump bytes on the link per peering at rest, both
@@ -180,6 +198,8 @@ in
           < ${./ironwood-no-transit.patch}
         patch -p1 --fuzz=0 --forward -d vendor/github.com/Arceliar/ironwood \
           < ${./ironwood-resume.patch}
+        patch -p1 --fuzz=0 --forward -d vendor/github.com/Arceliar/ironwood \
+          < ${./ironwood-stale-path.patch}
       '';
     });
     # Plain TCP listeners: 6443 is open to the internet on edi and, through

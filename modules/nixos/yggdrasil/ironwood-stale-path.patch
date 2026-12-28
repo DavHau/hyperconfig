@@ -1,0 +1,101 @@
+--- a/network/pathfinder.go
++++ b/network/pathfinder.go
+@@ -1,6 +1,7 @@
+ package network
+ 
+ import (
++	"slices"
+ 	"time"
+ 
+ 	"github.com/Arceliar/ironwood/types"
+@@ -142,6 +143,7 @@
+ 		})
+ 		info = pathInfo{
+ 			reqTime: time.Now(),
++			heard:   time.Now(),
+ 			timer:   timer,
+ 		}
+ 		if rumor := pf.rumors[xform]; rumor.traffic != nil && rumor.traffic.dest == notify.source {
+@@ -195,6 +197,7 @@
+ 
+ func (pf *pathfinder) _handleTraffic(tr *traffic) {
+ 	const cache = pathfinderTrafficCache // TODO make this unconditional, this is just to easily toggle the cache on/off for now
++	pf._checkSilent(tr.dest)
+ 	if info, isIn := pf.paths[tr.dest]; isIn {
+ 		tr.path = append(tr.path[:0], info.path...)
+ 		_, from := pf.router._getRootAndPath(pf.router.core.crypto.publicKey)
+@@ -258,6 +261,39 @@
+ 	})
+ }
+ 
++// hyperconfig: how long a node we send to may stay silent before we look up
++// its path again, and the least time between two such lookups.
++const pathSilence = 5 * time.Second
++
++// _heard is called for every packet that arrives for us. It carries the
++// coordinates its sender has now. If our path to that node differs, the node
++// has moved in the tree: look it up again, and do not extend the life of the
++// old path, which the sender's packets would otherwise do forever. The
++// coordinates are not signed, so they only trigger a (throttled) lookup; the
++// path itself comes from the signed answer.
++func (pf *pathfinder) _heard(key publicKey, from []peerPort) {
++	info, isIn := pf.paths[key]
++	if !isIn {
++		return
++	}
++	info.heard = time.Now()
++	pf.paths[key] = info
++	if !slices.Equal(info.path, from) {
++		pf._sendLookup(key) // Throttled inside this function
++		return
++	}
++	pf._resetTimeout(key)
++}
++
++// _checkSilent is called for every packet we send: nothing heard from the
++// destination for a while can mean that our path to it is out of date.
++func (pf *pathfinder) _checkSilent(dest publicKey) {
++	info, isIn := pf.paths[dest]
++	if isIn && time.Since(info.heard) > pathSilence && time.Since(info.reqTime) > pathSilence {
++		pf._sendLookup(dest)
++	}
++}
++
+ func (pf *pathfinder) _resetTimeout(key publicKey) {
+ 	// Note: We should call this when we receive a packet from this destination
+ 	// We should *not* reset just because we tried to send a packet
+@@ -275,6 +311,7 @@
+ 	path    []peerPort // *not* zero terminated (and must be free of zeros)
+ 	seq     uint64
+ 	reqTime time.Time   // Time a request was last sent (to prevent spamming)
++	heard   time.Time   // hyperconfig: when traffic from this node last arrived
+ 	timer   *time.Timer // time.AfterFunc(cleanup...), reset whenever we receive traffic from this node
+ 	traffic *traffic
+ 	broken  bool // Set to true if we receive a pathBroken, which prevents the timer from being reset (we must get a new notify to clear)
+--- a/network/router.go
++++ b/network/router.go
+@@ -625,8 +625,14 @@
+ 			// No transit (WithNoTransit): deliver what is addressed to us,
+ 			// never forward another node's traffic.
+ 			if tr.dest == r.core.crypto.publicKey {
+-				r.pathfinder._resetTimeout(tr.source)
++				r.pathfinder._heard(tr.source, tr.from)
+ 				r.core.pconn.handleTraffic(r, tr)
++			} else if r._lookup(tr.path, &tr.watermark) == nil {
++				// hyperconfig: nobody is nearer to these coordinates, they are
++				// out of date. Say so, as a node with transit does, or the
++				// sender keeps using them.
++				r.pathfinder._doBroken(tr)
++				freeTraffic(tr)
+ 			} else {
+ 				// Dropped silently: a pathBroken per packet would only
+ 				// spend this node's uplink, and the sender's next hop
+@@ -636,7 +642,7 @@
+ 		} else if p := r._lookup(tr.path, &tr.watermark); p != nil {
+ 			p.sendTraffic(r, tr)
+ 		} else if tr.dest == r.core.crypto.publicKey {
+-			r.pathfinder._resetTimeout(tr.source)
++			r.pathfinder._heard(tr.source, tr.from)
+ 			r.core.pconn.handleTraffic(r, tr)
+ 		} else {
+ 			// Not addressed to us, and we don't know a next hop.
