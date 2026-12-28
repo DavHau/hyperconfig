@@ -2,8 +2,8 @@
 # the agents' homes and scratch, slots and spaces) from filling up.
 # Layout and the 30G emergency reserve: ./disko.nix. Daily store GC:
 # ../../modules/nixos/fast-nix-gc. ~/scratch age-out and quotas:
-# ../../modules/nixos/entity-storage. Alerts (pool >= 85 % digest,
-# >= 95 % or predicted full within 6 h: Telegram):
+# ../../modules/nixos/entity-storage. Alerts (under 200 GB free:
+# digest; under 100 GB, filling fast, or what grew: Telegram):
 # ../../modules/nixos/monitoring-alerts.nix.
 { lib, ... }:
 {
@@ -28,31 +28,34 @@
   # 229G, homes 157G; garbage in the store only ~14G of narSize, daily
   # runs freeing ~0.1G): most of the time a GC can't free what fills it.
   # So:
-  # - freeBelow 130 GB: the pool's "Filesystem full" page fires at 95 %
-  #   of used+avail, ~125 GB avail; a GC that can free something runs
-  #   just before it. Below that line the pool needs a person (scratch,
-  #   slots), not repeated store GCs. A build burst (up to ~40 GB/h)
-  #   during som's slowest GC (~90 min) still leaves ~70 GB.
-  # - freeTarget 200 GB: frees up to 70 GB of garbage when there is that
-  #   much (it was ~190 GB on 12-17/18), ~2 h of a burst before the next.
-  # - minGain 15 GB and the module's backoff: a run freeing less (today's
-  #   case) waits 30 min, 1 h, ... up to 8 h before the next, unless that
-  #   much left the 3 h keep-recent window meanwhile; never more often
-  #   than every 30 min (a full GC holds gc.lock for 20-90 min here,
-  #   blocking infra-space-gcroot).
-  # - below the floor (32.5 GB) nothing recent is spared: on 2026-12-27
-  #   ~75 GB of fresh, unrooted downloads took the pool to 0 while the
-  #   3 h window kept them.
+  # - freeBelow 200 GB, freeTarget 250 GB: Dave, 2026-12-28: under 100 GB
+  #   is critical, and the setup itself has to keep som above it. At 200 GB
+  #   (the warning alert's number) garbage goes while a build burst (up to
+  #   ~40 GB/h) still has hours. guest-gcroots follows: below half of it,
+  #   100 GB, containers' plain links count for a day, not a week.
+  # - minGain 15 GB and the module's backoff: after a run freeing
+  #   less the next waits 1 h instead of 30 min. The module's 8 h is for a
+  #   store whose GC finds nothing for days; here a build burst makes
+  #   20-50 GB of garbage within hours, and runs take 1-6 min, rarely 15
+  #   (2026-12-26 to 28; 20-90 min a week before). With 8 h the GC slept
+  #   while free space fell from 106 to 36 GB (12-26, the next run freed
+  #   51 GiB) and from 123 to 32 GB (12-27, 33 GiB).
+  # - below the floor (50 GB, a quarter of freeBelow) nothing recent is
+  #   spared and the GC waits 2 min at most for the containers' roots: on
+  #   2026-12-27 ~75 GB of fresh, unrooted downloads took the pool to 0
+  #   while the 3 h window kept them. Not already at 100 GB: where other
+  #   data holds the space, that would throw away every new build output
+  #   every few minutes for days.
   # It costs unrooted build outputs older than 3 h that the nightly GC
-  # would keep for a day. 200/280 GB (2026-12-19, never deployed) was
-  # unreachable: a full GC every hour. Until 2026-12-18 this was nix's
+  # would keep for a day. Until 2026-12-18 this was nix's
   # own min-free/max-free 150/250: its per-worker auto-GC hung every
   # build on som for hours (the module's header).
   hyper.fastNixGc = {
-    freeBelow = lib.mkForce (130 * 1000 * 1000 * 1000);
-    freeTarget = lib.mkForce (200 * 1000 * 1000 * 1000);
+    freeBelow = lib.mkForce (200 * 1000 * 1000 * 1000);
+    freeTarget = lib.mkForce (250 * 1000 * 1000 * 1000);
     pressureMinGain = 15 * 1000 * 1000 * 1000;
     pressureMinInterval = 30 * 60;
+    pressureMaxInterval = 60 * 60;
     pressureFloorKeepRecent = "0h";
   };
 }

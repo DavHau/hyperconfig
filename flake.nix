@@ -786,6 +786,10 @@
           patch-watch = import ./modules/nixos/infra-space/patch-watch/package.nix {
             pkgs = checkPkgs;
           };
+          # The alert that names what fills a pool, on test series.
+          zfs-growth = import ./modules/nixos/zfs-growth/test.nix {
+            pkgs = checkPkgs;
+          };
           # nix-daemon workers whose client is gone are reaped, live ones
           # kept; the free-space GC (modules/nixos/fast-nix-gc) collects.
           nix-daemon-reaper = import ./modules/nixos/nix-daemon-reaper/test.nix {

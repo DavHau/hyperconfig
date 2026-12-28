@@ -18,6 +18,8 @@
 # neither queues on gc.lock behind the other (only on their own lock),
 # the free-space GC skips, the daily run's end counts as a run. The
 # gc.lock holder metric tells a GC unit from anything else.
+# Build directories: a killed worker's goes, a live build's stays, one of
+# --keep-failed goes after its week.
 { pkgs, inputs }:
 let
   inherit (pkgs) lib;
@@ -40,6 +42,7 @@ pkgs.testers.runNixOSTest {
       nix.settings.sandbox = false;
       # timers off: the script runs the units by hand
       systemd.timers.nix-daemon-reaper.enable = false;
+      systemd.timers.nix-build-dirs-clean.enable = false;
       systemd.timers.fast-nix-gc-pressure.enable = false;
       systemd.timers.fast-nix-gc.enable = false;
       # The old configuration, for the orphan only: the daemon gets nix's
@@ -63,6 +66,24 @@ pkgs.testers.runNixOSTest {
         isNormalUser = true;
       };
       environment.systemPackages = [ pkgs.util-linux ];
+      # exec: without a sandbox only the builder itself dies with its worker
+      environment.etc."sleep.nix".text = ''
+        { secs }:
+        derivation {
+          name = "sleep-" + secs;
+          system = builtins.currentSystem;
+          builder = "/bin/sh";
+          args = [ "-c" "exec ${pkgs.coreutils}/bin/sleep ''${secs}" ];
+        }
+      '';
+      environment.etc."failing.nix".text = ''
+        derivation {
+          name = "failing";
+          system = builtins.currentSystem;
+          builder = "/bin/sh";
+          args = [ "-c" "echo x > f; exit 1" ];
+        }
+      '';
       environment.etc."long.nix".text = ''
         derivation {
           name = "long";
@@ -137,10 +158,62 @@ pkgs.testers.runNixOSTest {
     machine.succeed("pkill -KILL -f '^nix-daemon [0-9]' || true")
     machine.succeed(
         "mkdir -p /run/systemd/system/nix-daemon.service.d && "
-        "printf '[Service]\\nEnvironment=NIX_CONFIG=\\n' > /run/systemd/system/nix-daemon.service.d/clear.conf && "
+        "printf '[Service]\\nEnvironment=NIX_CONFIG=\\n' > /run/systemd/system/nix-daemon.service.d/zz-clear.conf && "
         "systemctl daemon-reload && systemctl restart nix-daemon.service"
     )
+    # zz: after NixOS' own overrides.conf, which sets the test's min-free
+    env = machine.succeed("systemctl show -p Environment --value nix-daemon.service")
+    assert "min-free" not in env, env
     machine.wait_until_succeeds("! grep -q -- '->' /proc/locks", timeout=60)
+    # --- build directories (with the fleet's daemon config: nothing waits
+    # for a GC): a killed worker's goes; a live build's stays, and so does
+    # what nix kept for its user, and what is no such directory
+    builds = "/nix/var/nix/builds"
+
+    def build_dirs():
+        return set(machine.succeed(f"find {builds} -mindepth 1 -maxdepth 1 -name 'nix-*'").split())
+
+    def start_build(secs):
+        before = build_dirs()
+        machine.succeed(
+            f"su - alice -c 'setsid nix-build --no-out-link --argstr secs {secs} /etc/sleep.nix > /tmp/{secs}.log 2>&1 < /dev/null &'"
+        )
+        rc, _ = machine.execute(f"timeout 60 sh -c 'until pgrep -f \"bin/sleep {secs}$\"; do sleep 1; done'")
+        assert rc == 0, machine.succeed(f"cat /tmp/{secs}.log")
+        new = build_dirs() - before
+        assert len(new) == 1, new
+        return new.pop()
+
+    machine.succeed(f"rm -rf {builds}/nix-*")
+    live = start_build(602)
+    dead = start_build(601)
+    machine.succeed("systemctl start nix-build-dirs-clean.service")
+    assert build_dirs() == {live, dead}
+    # that worker is really killed in the middle of its build
+    worker = dead.split("-")[1]
+    machine.succeed(f"mkdir /tmp/target; touch /tmp/target/file; ln -s /tmp/target {dead}/link")
+    machine.succeed(f"kill -KILL {worker}")
+    machine.wait_until_succeeds(f"! test -e /proc/{worker}", timeout=30)
+    machine.wait_until_succeeds("! pgrep -f 'bin/sleep 601$'", timeout=30)
+    assert dead in build_dirs(), "nix removes it itself now?"
+    # --keep-failed: its worker leaves with the client
+    machine.fail("su - alice -c 'nix-build --keep-failed --no-out-link /etc/failing.nix'")
+    kept = build_dirs() - {live, dead}
+    assert len(kept) == 1, kept
+    kept = kept.pop()
+    machine.wait_until_succeeds(f"! test -e /proc/{kept.split('-')[1]}", timeout=30)
+    link = f"{builds}/nix-{worker}-9"
+    machine.succeed(f"mkdir -m 0700 {builds}/other; ln -s /tmp/target {link}")
+    machine.succeed("systemctl start nix-build-dirs-clean.service")
+    assert build_dirs() == {live, kept, link}, build_dirs()
+    machine.succeed(f"test -d {builds}/other && test -e /tmp/target/file")
+    # a kept one goes a week after nix kept it
+    clean = machine.succeed("systemctl cat nix-build-dirs-clean.service | sed -n 's/^ExecStart=//p'").strip()
+    machine.succeed(f"{clean} {builds} 0")
+    assert build_dirs() == {live, link}, build_dirs()
+    machine.succeed("pgrep -f 'bin/sleep 602$'")
+    machine.succeed("pkill -f '^nix-build .*/etc/sleep.nix'")
+
     st_file = "/var/lib/fast-nix-gc-pressure/state"
 
     def pressure():

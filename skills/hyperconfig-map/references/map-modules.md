@@ -171,7 +171,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
-- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/infra-space/test.nix, m/laptop-health/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/nix-daemon-reaper/default.nix, +8
+- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/infra-space/test.nix, m/laptop-health/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/nix-daemon-reaper/default.nix, +9
 - modules/nixos/thunderbird.nix — Thunderbird mail client. <- m/dave.nix
 - modules/nixos/timedated-ntp.nix — Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work. <- m/common.nix
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
@@ -431,6 +431,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/niri-spaces/niri-render-binds.py — !/usr/bin/env python3 <- m/niri-spaces/niri.nix
 - modules/nixos/niri-spaces/niri.nix — Vendored from the `spaces` flake input (github:generational-infrastructure/spaces-os). <- m/niri-spaces/desktop-profile.nix
 - modules/nixos/nix-build-debug/nix-build-debug.sh — ! /usr/bin/env bash
+- modules/nixos/nix-daemon-reaper/build-dirs.sh — nix-build-dirs-clean (./default.nix, hourly): <- m/nix-daemon-reaper/default.nix
 - modules/nixos/nix-daemon-reaper/default.nix — Safety net for nix-daemon (every machine, ../common.nix): <- m/common.nix, m/fast-nix-gc/default.nix, m/nix-daemon-reaper/test.nix
 - modules/nixos/nix-daemon-reaper/reaper.py — Reaps nix-daemon workers whose client is gone and writes worker/gc.lock metrics (./default.nix). <- m/nix-daemon-reaper/default.nix
 - modules/nixos/nix-daemon-reaper/test.nix — VM test of ./default.nix (check nix-daemon-reaper) and of the free-space GC in ../fast-nix-gc, on one machine with its… <- flake.nix
@@ -748,6 +749,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/yggdrasil/test-peer-timeout.nix — ./default.nix's `hyper.yggdrasil.peerTimeout` in VMs: <- flake.nix
 - modules/nixos/yggdrasil/test-resume.nix — ./default.nix's yggdrasil across a laptop's suspend, in VMs. <- flake.nix
 - modules/nixos/yggdrasil/test.nix — ./default.nix (patched yggdrasil, `hyper.yggdrasil.noTransit`) in VMs: <- flake.nix
+- modules/nixos/zfs-growth/default.nix — Who holds what in a ZFS pool, for the alert that names what fills it (./rule.nix). <- modules/flake-parts/nixosConfigurations.nix
+- modules/nixos/zfs-growth/rule.nix — "Pool filling: who": the alert naming what fills a ZFS pool, for ../monitoring-alerts.nix (its `rule` takes this attrse… <- m/monitoring-alerts.nix, m/zfs-growth/test.nix
+- modules/nixos/zfs-growth/test.nix — ./rule.nix through promtool (check zfs-growth): <- flake.nix
 - modules/nixos/zfs-keylocation-sync/default.nix — Keep a ZFS encryption root's `keylocation` pointing at its current key file. <- machines/bam/zfs.nix, m/zfs-keylocation-sync/test.nix
 - modules/nixos/zfs-keylocation-sync/test.nix — An encrypted pool whose keylocation names a key file that no longer exists (the key moved, as clan's vars did on bam) s… <- flake.nix
 - modules/nixos/zfs-mount-guard/default.nix — Forbid a second mounter for non-legacy ZFS datasets on pools imported in stage 2, and order zfs-mount.service after the… <- m/common.nix, m/zfs-mount-guard/test.nix

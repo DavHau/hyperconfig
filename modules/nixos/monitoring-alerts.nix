@@ -6,6 +6,10 @@
 #   - filesystem >= 85 % used (warning) / >= 95 % (critical), held 30 min
 #   - filesystem 60-85 % used and projected to fill within 24 h (warning)
 #   - filesystem 85-95 % used and projected to fill within 6 h (critical)
+#   - som's pool under 200 GB free (warning) / under 100 GB (critical)
+#   - ZFS pool past 85 % and something in it grew by a third of what is
+#     left within 2 h: names the dataset or owner (critical;
+#     ./zfs-growth)
 #   - always-on host sent no samples for 15 min (critical), held 15 min
 #   - system service unit failed for 15 min (warning)
 #   - a system service that has kept dying and being restarted for 5 h
@@ -147,6 +151,13 @@ let
   # fire once per dataset and miss snapshots/unmounted datasets; the pool
   # root dataset's used + avail is the usable pool size.
   zfsUsage = "(zfs_pool_used_bytes / (zfs_pool_used_bytes + zfs_pool_avail_bytes))";
+
+  # som builds for the fleet and its agents, up to ~40 GB/h: how long it has
+  # left depends on the bytes free, not on the share. Dave, 2026-12-28: under
+  # 100 GB is critical, the warning much earlier. The store GC starts at the same
+  # 200 GB (machines/som/storage.nix). "Filesystem full" leaves this pool out:
+  # its 95 % are the same 100 GB.
+  somFree = "zfs_pool_avail_bytes{instance=\"som\",pool=\"zroot\"}";
 
   usage = "((${plainUsage}) or ${zfsUsage})";
 
@@ -343,7 +354,7 @@ in
                 uid = "fleet-fs-full";
                 title = "Filesystem full";
                 # Held 30 min, so usage hovering around 95 % pages once.
-                expr = usage;
+                expr = "${usage} unless on (instance, pool) ${somFree}";
                 op = "gte";
                 threshold = 0.95;
                 for = "5m";
@@ -369,6 +380,29 @@ in
                 severity = "critical";
                 summary = "${fsLabel} on {{ .Labels.instance }} is past 85 % and projected to be full within 6h";
               })
+              (rule {
+                uid = "som-pool-low";
+                title = "som under 200 GB free";
+                expr = somFree;
+                op = "lt";
+                threshold = 200000000000;
+                for = "15m";
+                keepFiringFor = "30m";
+                severity = "warning";
+                summary = "som has {{ with .Values.A }}{{ humanize .Value }}B{{ end }} left; its store GC works harder from here (docs/storage-layout.md, \"The pool is filling\")";
+              })
+              (rule {
+                uid = "som-pool-critical";
+                title = "som under 100 GB free";
+                expr = somFree;
+                op = "lt";
+                threshold = 100000000000;
+                for = "5m";
+                keepFiringFor = "30m";
+                severity = "critical";
+                summary = "som has {{ with .Values.A }}{{ humanize .Value }}B{{ end }} left (docs/storage-layout.md, \"The pool is filling\")";
+              })
+              (rule (import ./zfs-growth/rule.nix))
               (rule {
                 uid = "fleet-host-down";
                 title = "Host stopped reporting";

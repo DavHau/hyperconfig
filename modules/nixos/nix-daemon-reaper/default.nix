@@ -17,7 +17,13 @@
   root cause is gone (../fast-nix-gc: min-free stays 0, one external
   free-space GC); this catches any other way a worker outlives its
   client. Live workers (a client still connected, however long its build)
-  are never touched. Test: ./test.nix.
+  are never touched.
+
+  nix-build-dirs-clean (hourly, ./build-dirs.sh) removes the build
+  directories such a worker left, and those of `--keep-failed` after 7
+  days. nix's tmpfiles rule only takes what nobody read for 7 days, and on
+  som something reads them (2026-12-28: 13 were left, the oldest 12 days
+  old). Test: ./test.nix.
 */
 {
   config,
@@ -30,12 +36,28 @@ let
   reaper = pkgs.writers.writePython3Bin "nix-daemon-reaper" {
     flakeIgnore = [ "E501" "E203" "W503" ];
   } (builtins.readFile ./reaper.py);
+  cleanBuildDirs = pkgs.writeShellApplication {
+    name = "nix-build-dirs-clean";
+    runtimeInputs = [ pkgs.coreutils ];
+    text = builtins.readFile ./build-dirs.sh;
+  };
 in
 {
   imports = [ ../textfile-metrics.nix ];
 
   config = lib.mkIf config.nix.enable {
     environment.systemPackages = [ reaper ];
+    systemd.services.nix-build-dirs-clean = {
+      description = "Remove build directories of killed nix-daemon workers";
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = lib.getExe cleanBuildDirs;
+        Nice = 19;
+        IOSchedulingClass = "idle";
+        TimeoutStartSec = "1h";
+      };
+      startAt = "hourly";
+    };
     hyper.textfileMetrics.nix-daemon-reaper = {
       directory = dir;
       unit = "nix-daemon-reaper";

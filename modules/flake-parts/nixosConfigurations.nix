@@ -546,6 +546,7 @@ in {
               roles.client.extraModules = [
                 ../../modules/nixos/monitoring-client.nix
                 ../../modules/nixos/monitoring-zfs-pools.nix
+                ../../modules/nixos/zfs-growth
                 ../../modules/nixos/unit-restarts
                 ../../modules/nixos/disk-health
                 ../../modules/nixos/recurring-tasks

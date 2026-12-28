@@ -91,6 +91,28 @@ the self-hosted Agaves' homes (`scratchHome = false` in
 6. `space-home-migrate <space> finalize` after a day.
 7. `entity-storage-migrate --fold-all`, later `--finalize-fold`.
 
+## The pool is filling
+
+The alert "Pool filling: who" names a dataset or an owner in the root
+filesystem (`modules/nixos/zfs-growth`). By what it names:
+
+- `zroot/root/nix`: builds. The free-space GC runs by itself
+  (`journalctl -u fast-nix-gc-pressure`); what it can't free is rooted, in
+  use, or (above 50 GB free) younger than 3 h.
+- `files of <owner> in the root filesystem`: data outside every quota,
+  mostly service state in `/var/lib` of that user, and it is snapshotted:
+  deleting it frees nothing until the last snapshot holding it is gone.
+- a scratch, home, slot or space dataset: its owner's jobs. Block clones
+  count in full there: compare with what the pool really lost.
+
+`used` of a snapshot counts block clones (`cp --reflink`, omp worktrees)
+in full, so `zfs destroy -nv` can promise more than comes back. How much
+more can't be read from the counters; after a destroy, `zpool get freeing`
+shows what is still being given back.
+
+`zfs set refreservation=none zroot/reserved` gives 30G at once, if it is
+set (`zfs get refreservation zroot/reserved`); set it again afterwards.
+
 ## vit (ext4, no ZFS, no backup)
 
 vit's root is LUKS + ext4 (938G), so there are no datasets or snapshots;
