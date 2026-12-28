@@ -103,6 +103,12 @@
 # by hash, the inline ones of the pages served; the hashes are computed at
 # build time, so a bump carries its own (checks.atproto-pds-browser).
 #
+# The sign-in pages carry request_uri, code, state and tokens in their query:
+# the host's access log leaves queries out (../nginx-log-no-query.nix), and
+# this vhost's error log, which would quote them, is as good as off (`emerg`;
+# a PDS that does not answer still shows as 502 in the access log). tranquil's
+# own journal still names the request_uri when a sign-up fails.
+#
 # `passwordless` accounts have no password at all (users.password_hash NULL,
 # password_required false: what tranquil's own "remove password" writes): a
 # password sign-in (createSession, the OAuth login form) cannot succeed,
@@ -210,6 +216,8 @@ let
       '';
 in
 {
+  imports = [ ../nginx-log-no-query.nix ];
+
   options.hyper.atprotoPds = {
     enable = lib.mkEnableOption "our own atproto PDS (tranquil-pds) with PDS-hosted did:web accounts";
 
@@ -446,6 +454,7 @@ in
       appendHttpConfig = "include ${pageHeaders};";
       virtualHosts = {
         ${cfg.hostname} = cfg.tls // {
+          extraConfig = "error_log stderr emerg;";
           # tranquil's Prometheus endpoint (request paths and counts),
           # unauthenticated; nothing scrapes it.
           locations."= /metrics".return = "404";

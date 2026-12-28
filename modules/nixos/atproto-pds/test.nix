@@ -28,7 +28,9 @@
 # sign-in from another browser is refused; a callback without the
 # browser's cookie is refused. SSO sign-up without an invite code is
 # refused; an ID token with a wrong issuer, audience or nonce does not sign
-# in. Back in the first container, Dave's password account with a live
+# in. nginx's logs name the sign-in's paths without their query (code,
+# request_uri, state), also when the PDS is down.
+# Back in the first container, Dave's password account with a live
 # OAuth grant (Agave's case on som) is switched to passwordless + SSO by
 # the accounts script with that config: the password stops working, the
 # grant's refresh token still works (SSO sign-in itself: the sso container).
@@ -416,5 +418,28 @@ pkgs.testers.runNixOSTest {
             assert "REFUSED callback /app/oauth/login?" in out and "LOGIN" not in out, f"{bad}: {out}"
         sso.succeed("rm /run/test-idp-sub.mode")
         assert "LOGIN did:web:dave.davhau.com" in sso.succeed("sso-flow")
+
+    with subtest("sso: no sign-in secret in nginx's logs"):
+        # the PDS away: nginx reports a failed upstream; and a page's Referer
+        sso.succeed("systemctl stop tranquil-pds.service")
+        status = sso.succeed(
+            "curl -s -o /dev/null -w '%{http_code}' -H 'Host: pds.davhau.com' "
+            "-H 'Referer: https://pds.davhau.com/app/oauth/consent?request_uri=marker-referer' "
+            "'http://127.0.0.1/oauth/authorize/redirect?request_uri=marker-uri&code=marker-code'").strip()
+        assert status == "502", status
+        # another vhost's failed upstream does reach the journal searched below
+        sso.succeed("curl -s -o /dev/null -H 'Host: dave.davhau.com' http://127.0.0.1/.well-known/did.json")
+        sso.wait_until_succeeds(
+            "journalctl _SYSTEMD_UNIT=nginx.service -o cat --no-pager | grep -F 'connect() failed' | grep -F did.json", timeout=30)
+        access = sso.succeed("cat /var/log/nginx/access.log").splitlines()
+        logs = access + sso.succeed("journalctl _SYSTEMD_UNIT=nginx.service -o cat --no-pager").splitlines()
+        leaks = [line for line in logs
+                 if any(s in line for s in ("request_uri", "code=", "state=", "token=", "marker-"))]
+        assert not leaks, (len(leaks), leaks[:3], leaks[-3:])
+        sso.fail("journalctl -u tranquil-pds -o cat --no-pager | grep -F urn:ietf:params:oauth:request_uri:")
+        # the sign-ins above are logged, by path
+        for path, code in (("/oauth/sso/callback", 303), ("/oauth/authorize/redirect", 303), ("/oauth/authorize/redirect", 502)):
+            assert any(f'"GET {path}? HTTP/1.1" {code} ' in line for line in access), (path, code, access[-20:])
+        assert any('"https://pds.davhau.com/app/oauth/consent?"' in line for line in access), access[-3:]
   '';
 }
