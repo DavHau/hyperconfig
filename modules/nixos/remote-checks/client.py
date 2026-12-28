@@ -62,6 +62,27 @@ def main():
         return 0 if end == "0" else 1
 
 
+def remember(text, rev):
+    """Each machine's .drv, by the commit's tree: a landing of the same tree need
+    not evaluate it again (tools/land-build). TEXT: this run's own output, not the
+    log file, which another run may write to as well. Best effort."""
+    found = re.findall(r"^(/nix/store/[0-9a-z]{32}-\S+\.drv)\neval:(\S+) rc=0 ", text, re.M)
+    if not found:
+        return
+    try:
+        tree = subprocess.run(["git", "-C", REPO, "rev-parse", "--verify", f"{rev}^{{tree}}"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        d = E("LAND_BUILD_CACHE") or os.path.expanduser("~/.cache/land-build")
+        os.makedirs(d, exist_ok=True)
+        for drv, machine in found:
+            name = f"{d}/{tree}-nixosConfigurations.{machine}.config.system.build.toplevel"
+            with open(f"{name}.{os.getpid()}", "w") as f:
+                f.write(drv + "\n")
+            os.replace(f.name, name)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def owner():
     """Whose run it is, as in ../infra-space/nix-slots.sh: agent, else unit."""
     who = E("NIX_SLOT_OWNER") or E("HERMES_SESSION_ID") or ""
@@ -158,6 +179,7 @@ def remote(log, rev, items, repair, retry):
     else:
         return here("its log could not be read")
     log.write(re.sub(r"exit=[^\n]*\n$", "", out))
+    remember(out, rev)
     return state[5:]
 
 
@@ -177,7 +199,13 @@ def local(log, rev, items, repair):
         else:
             cmd = build + [f"{src}#checks.x86_64-linux.{i}"]
         try:
-            rc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log).returncode
+            if i.startswith("eval:"):
+                p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log, text=True)
+                rc = p.returncode
+                log.write(p.stdout)
+                remember(f"{p.stdout}\n{i} rc={rc} ", rev)
+            else:
+                rc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log).returncode
         except OSError as e:
             log.write(f"{e}\n")
             rc = 127

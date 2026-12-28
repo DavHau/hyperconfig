@@ -47,6 +47,7 @@ pkgs.runCommand "remote-checks-test"
       *wait-*) while [ ! -e /build/go/''${a##*wait-} ]; do sleep 0.1; done ;;
       *vmkill*) [ -z "$WHERE" ] || { echo "oom_kill $RANDOM$RANDOM" > /build/daemon; exit 1; } ;;
       *oom*) [ -z "$WHERE" ] || kill -9 $$ ;;
+      *.drvme.*) echo -n /nix/store/00000000000000000000000000000000-me.drv; exit 0 ;;
       *bad*) echo broken >&2; exit 3 ;;
     esac
     echo -n "out of ''${a#*#}"
@@ -101,6 +102,16 @@ pkgs.runCommand "remote-checks-test"
     # picked up again, not run again; RETRY runs it again
     n=$(wc -l < calls); remote-check a2.log $rev eval:som good; [ "$(wc -l < calls)" = $n ] || fail "a finished run ran again"
     RETRY=1 remote-check a2.log $rev eval:som good; [ "$(wc -l < calls)" = $((n + 2)) ] || fail "RETRY"
+    # an evaluation is remembered for a landing (tools/land-build), a failed one not
+    export LAND_BUILD_CACHE=$PWD/lb
+    remote-check ev.log $rev eval:drvme || fail "an evaluation"
+    LOCAL=1 remote-check ev2.log $rev eval:drvme bad2 || :
+    [ "$(cat lb/*)" = /nix/store/00000000000000000000000000000000-me.drv ] && ls lb | grep -qx "$(git -C src rev-parse HEAD^{tree})-nixosConfigurations.drvme.config.system.build.toplevel" || fail "an evaluation is not remembered"
+    # nor one that another run wrote into the same log
+    rm -r lb; remote-check ev3.log $rev wait-shared & ev3=$!
+    until_ 'grep -q "there .*wait-shared" calls' || fail "ev3 did not start"
+    { printf '%4096s\n' ""; echo /nix/store/00000000000000000000000000000000-me.drv; echo "eval:drvme rc=0 "; } >> ev3.log
+    touch go/shared; wait $ev3 && grep -q "^eval:drvme" ev3.log && [ ! -e lb ] || fail "another run's evaluation is remembered"
     echo "ok: runs there"
 
     # unreachable: here, with the same kind of log

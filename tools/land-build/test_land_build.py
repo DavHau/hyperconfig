@@ -1,5 +1,6 @@
 """land-build.py with a stub nix: what it builds, and when it refuses."""
 
+import fcntl
 import importlib.util
 import json
 import os
@@ -40,6 +41,7 @@ NIX = r"""#!/bin/sh
 echo "$*" >> "$W/calls"
 case "$*" in
   "eval "*) [ ! -e "$W/no-eval" ] || { echo "error: attribute missing" >&2; exit 1; }; echo -n "$SYSTEM" ;;
+  "copy "*) [ -e "$W/on-vit" ] ;;
   *--dry-run*) sed 's/^/  /' "$W/todo" >&2 ;;
   "derivation show "*) cat "$W/show" ;;
   "build "*) if [ -e "$W/broken" ]; then echo "auto-deploy> SC2015 (info): Note that A && B || C is not if-then-else" >&2
@@ -77,7 +79,7 @@ class Run(unittest.TestCase):
         with open(f"{self.w}/bin/nix", "w") as f:
             f.write(NIX)
         with open(f"{self.w}/bin/nix-store", "w") as f:
-            f.write('#!/bin/sh\ncat "$W/base-needs" 2>/dev/null; exit 0\n')
+            f.write('#!/bin/sh\n[ "$1" != --check-validity ] || { [ ! -e "$W/collected" ]; exit; }\ncat "$W/base-needs" 2>/dev/null; exit 0\n')
         for x in ("nix", "nix-store"):
             os.chmod(f"{self.w}/bin/{x}", 0o755)
         with open(f"{self.w}/todo", "w") as f:
@@ -102,8 +104,11 @@ class Run(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def land(self, path):
-        env = {**os.environ, "W": self.w, "H": H, "SYSTEM": f"/nix/store/{drv('system')}", "PATH": f"{self.w}/bin:{os.environ['PATH']}"}
-        r = subprocess.run([sys.executable, TOOL, "--repo", self.repo, self.base, self.commit(path)], env=env, capture_output=True, text=True)
+        return self.check(self.commit(path))
+
+    def check(self, commit, timeout=60):
+        env = {**os.environ, "LAND_BUILD_CACHE": f"{self.w}/cache", "W": self.w, "H": H, "SYSTEM": f"/nix/store/{drv('system')}", "PATH": f"{self.w}/bin:{os.environ['PATH']}"}
+        r = subprocess.run([sys.executable, TOOL, "--repo", self.repo, self.base, commit], env=env, capture_output=True, text=True, timeout=timeout)
         try:
             with open(f"{self.w}/calls") as f:
                 return r, f.read()
@@ -138,6 +143,68 @@ class Run(unittest.TestCase):
         r, _ = self.land("modules/nixos/infra-space/x.sh")
         self.assertEqual(r.returncode, 1)
         self.assertIn("does not evaluate", r.stdout)
+
+    def evals(self, calls):
+        return sum(c.startswith("eval ") for c in calls.splitlines())
+
+    def test_a_checked_commit_is_not_evaluated_again(self):
+        self.assertEqual(self.evals(self.land("modules/nixos/infra-space/x.sh")[1]), 1)
+        r, calls = self.check(self.git("rev-parse", "HEAD"))
+        self.assertEqual((r.returncode, self.evals(calls)), (0, 1), r.stdout)
+        # the same tree in another commit
+        self.git("commit", "-q", "--amend", "-m", "other words")
+        r, calls = self.check(self.git("rev-parse", "HEAD"))
+        self.assertEqual((r.returncode, self.evals(calls)), (0, 1), r.stdout)
+        # it still has to build
+        open(f"{self.w}/broken", "w").close()
+        self.assertEqual(self.check(self.git("rev-parse", "HEAD"))[0].returncode, 1)
+
+    def test_evaluated_again(self):
+        """Another tree; a .drv that was collected; a damaged record."""
+        self.assertEqual(self.evals(self.land("modules/nixos/infra-space/x.sh")[1]), 1)
+        self.assertEqual(self.evals(self.land("modules/nixos/infra-space/x.sh")[1]), 2)
+        open(f"{self.w}/collected", "w").close()
+        self.assertEqual(self.evals(self.check(self.git("rev-parse", "HEAD"))[1]), 3)
+        # another machine still has it
+        open(f"{self.w}/on-vit", "w").close()
+        self.assertEqual(self.evals(self.check(self.git("rev-parse", "HEAD"))[1]), 3)
+        os.remove(f"{self.w}/on-vit")
+        os.remove(f"{self.w}/collected")
+        for f in os.scandir(f"{self.w}/cache"):
+            with open(f.path, "w") as g:
+                g.write("--option x\n")
+        self.assertEqual(self.evals(self.check(self.git("rev-parse", "HEAD"))[1]), 4)
+
+    def test_only_an_evaluation_waits_its_turn(self):
+        os.environ["LAND_BUILD_TURNS"] = f"{self.w}/turns"
+        self.addCleanup(os.environ.pop, "LAND_BUILD_TURNS")
+        self.land("modules/nixos/infra-space/x.sh")
+        head = self.git("rev-parse", "HEAD")
+        with open(f"{self.w}/turns", "a") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            # evaluated before: at once, though another one evaluates
+            self.assertEqual(self.check(head, timeout=20)[0].returncode, 0)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.check(self.commit("modules/nixos/infra-space/y.sh"), timeout=3)
+
+    def test_a_turn_that_never_comes(self):
+        os.environ["LAND_BUILD_TURNS"] = f"{self.w}/turns"
+        self.addCleanup(os.environ.pop, "LAND_BUILD_TURNS")
+        self.addCleanup(setattr, land_build, "TURN_SECONDS", land_build.TURN_SECONDS)
+        land_build.TURN_SECONDS = 1
+        with open(f"{self.w}/turns", "a") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            with land_build.turn() as mine:
+                self.assertFalse(mine)
+        with land_build.turn() as mine:
+            self.assertTrue(mine)
+
+    def test_a_failed_evaluation_is_not_remembered(self):
+        open(f"{self.w}/no-eval", "w").close()
+        self.land("modules/nixos/infra-space/x.sh")
+        os.remove(f"{self.w}/no-eval")
+        r, calls = self.check(self.git("rev-parse", "HEAD"))
+        self.assertEqual((r.returncode, self.evals(calls)), (0, 2))
 
     def test_other_changes_cost_nothing(self):
         r, calls = self.land("machines/amy/x.nix")

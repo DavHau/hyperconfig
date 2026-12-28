@@ -12,13 +12,24 @@ writeShellApplication, writers, agent skills) that need nothing else that is
 not there. The rest stays with the checks and the deploy. What fails on BASE
 in the same way is told, and no reason to refuse: a repair must get through.
 
+The evaluation is most of the time (som: 90 s and more, nix keeps none of it), so
+its result, a .drv, is remembered by the commit's tree in CACHE: a commit that was
+checked lands in seconds, as does the same tree under another commit id.
+remote-check (modules/nixos/remote-checks/client.py) writes its evaluations there
+as well; a .drv that is only in that machine's store is copied from CACHES. The builds
+are asked for each time. A record is used only while its .drv is in the store.
+
 Exit 0: they build, or nothing watched changed. 1: one fails, or it could not
 be told (evaluation, time limit); the last line says why.
 """
 
 import argparse
+import contextlib
+import fcntl
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -36,6 +47,10 @@ WATCH = [
     (r"modules/nixos/remote-checks/", "checks.x86_64-linux.remote-checks", False),
 ]
 EVAL_SECONDS, BUILD_SECONDS = 600, 300
+CACHE = os.environ.get("LAND_BUILD_CACHE", os.path.expanduser("~/.cache/land-build"))
+KEEP_DAYS = 14
+TURN_SECONDS = 1200
+CACHES = os.environ.get("LAND_BUILD_CACHES", "http://vit.d:5000").split()
 END = time.monotonic() + 900  # for all of it; callers allow more (rebase-land.sh)
 
 
@@ -88,10 +103,95 @@ def culprits(err):
     return sorted(set(found))
 
 
+def record(repo, commit, attr):
+    """The file that remembers this evaluation; None: no such commit."""
+    rc, tree, _ = run(["git", "-C", repo, "rev-parse", "--verify", f"{commit}^{{tree}}"], 30)
+    return None if rc else f"{CACHE}/{tree.strip()}-{attr}"
+
+
+def remembered(path):
+    """The .drv in it, if it is still there or can be copied."""
+    try:
+        with open(path) as f:
+            drv = f.read().strip()
+    except (OSError, TypeError):
+        return None
+    if not re.fullmatch(r"/nix/store/[0-9a-z]{32}-[^/\s]+\.drv", drv):
+        return None
+    if run(["nix-store", "--check-validity", drv], 30)[0] == 0:
+        return drv
+    # (a .drv's name is the hash of its content: no other one can come)
+    if any(run(["nix", "copy", "--from", c, drv], 90)[0] == 0 for c in CACHES):
+        return drv
+    return None
+
+
+def remember(path, drv):
+    """Best effort: without it the next landing evaluates again."""
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        for f in os.scandir(CACHE):
+            if f.stat().st_mtime < time.time() - KEEP_DAYS * 86400:
+                os.remove(f.path)
+        with open(f"{path}.{os.getpid()}", "w") as f:
+            f.write(drv + "\n")
+        os.replace(f.name, path)
+    except OSError as e:
+        print(f"land-build: not remembered: {e}")
+
+
+@contextlib.contextmanager
+def turn():
+    """One evaluation at a time (8 GiB each) among those that set
+    LAND_BUILD_TURNS, a lock file: land.sh --check-only. A landing does not
+    wait. The wait does not count as this run's time."""
+    global END
+    path = os.environ.get("LAND_BUILD_TURNS")
+    if not path:
+        yield True
+        return
+    with open(path, "a") as f:
+        began = time.monotonic()
+
+        def over(*_):
+            raise TimeoutError
+
+        # in line, not asking again and again: that loses against all who wait in it
+        signal.signal(signal.SIGALRM, over)
+        signal.alarm(TURN_SECONDS)
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX)
+        except TimeoutError:
+            yield False
+            return
+        finally:
+            signal.alarm(0)
+        END += time.monotonic() - began
+        os.utime(f.fileno())  # a scratch file without a write for a day is pruned
+        yield True
+
+
 def evaluate(repo, commit, attr):
     """(derivation, why not)"""
+    path = record(repo, commit, attr)
+    drv = remembered(path)
+    if not drv:
+        with turn() as mine:
+            if not mine:
+                return None, f"{attr}: other checks are still evaluating; run it again"
+            # the one before may have been for the same tree
+            drv = remembered(path)
+            if not drv:
+                return evaluate_now(repo, commit, attr, path)
+    print(f"  {attr}: evaluated before")
+    return drv, None
+
+
+def evaluate_now(repo, commit, attr, path):
     rc, drv, err = run(["nix", "eval", "--raw", f"git+file://{repo}?rev={commit}#{attr}.drvPath"], EVAL_SECONDS)
     if rc == 0:
+        if path:
+            remember(path, drv.strip())
         return drv.strip(), None
     print(err[-1500:])
     if rc == 124:
@@ -149,6 +249,8 @@ def already_broken(repo, base, attr, failed):
     """Of the failed derivations, those BASE needs just the same."""
     drv, why = evaluate(repo, base, attr) if failed else (None, "")
     if why is not None:
+        if why:
+            print(f"land-build: not compared with main: {why}")
         return []
     rc, out, _ = run(["nix-store", "-qR", drv], 60)
     return [] if rc else sorted(set(failed) & set(out.split()))
