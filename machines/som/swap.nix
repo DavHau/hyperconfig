@@ -34,6 +34,9 @@ let
   deviceName = lib.replaceStrings [ "\\" ] [ "" ] (utils.escapeSystemdPath device);
 in
 {
+  # The likely cause of this disk's 30 s standstill on 2026-12-28.
+  imports = [ ../../modules/nixos/nvme-dma-map-error ];
+
   zramSwap.enable = lib.mkForce false;
 
   swapDevices = [

@@ -844,6 +844,11 @@
           disk-health-vm = import ./modules/nixos/disk-health/vm-test.nix {
             pkgs = checkPkgs;
           };
+          # som's kernel retries an NVMe request whose DMA mapping failed (VM).
+          nvme-dma-map-error = import ./modules/nixos/nvme-dma-map-error/test.nix {
+            pkgs = checkPkgs;
+            som = self.nixosConfigurations.som;
+          };
           # The alerts of the kernel check, on test series; the check's own
           # replay of December 2026 runs when its package is built.
           patch-watch-promql = import ./modules/nixos/infra-space/patch-watch/promql-test.nix {

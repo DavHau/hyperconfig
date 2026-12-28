@@ -473,6 +473,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/nuvio-addon/app/nuvio_addon/page.py — -
 - modules/nixos/nuvio-addon/app/nuvio_addon/server.py — -
 - modules/nixos/nuvio-addon/app/nuvio_addon/state.py — -
+- modules/nixos/nvme-dma-map-error/default.nix — Kernel fix: an NVMe request whose DMA mapping failed must not reach the disk. <- machines/som/swap.nix
+- modules/nixos/nvme-dma-map-error/test.nix — checks.x86_64-linux.nvme-dma-map-error: <- flake.nix
 - modules/nixos/ocr-server/default.nix — Document OCR for the hermes agents on som: <- vit
 - modules/nixos/ocr-server/parse.py — - <- m/ocr-server/default.nix
 - modules/nixos/owntracks/agents.nix — som's part of ./default.nix: <- machines/som/hermes-agents.nix, m/owntracks/default.nix

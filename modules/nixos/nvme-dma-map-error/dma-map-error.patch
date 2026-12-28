@@ -1,0 +1,33 @@
+Backport of mainline 81e7223b1a2d63b655ee72577c8579f968d037e3
+"block: fix partial IOVA mapping cleanup in blk_rq_dma_map_iova"
+(Chaitanya Kulkarni, 2026-02-11; in 7.0-rc1 and 6.19.6). 6.18 passes 0 where
+newer kernels pass `attrs`; nothing else differs.
+
+--- a/block/blk-mq-dma.c
++++ b/block/blk-mq-dma.c
+@@ -117,17 +117,20 @@ static bool blk_rq_dma_map_iova(struct request *req, struct device *dma_dev,
+ 		error = dma_iova_link(dma_dev, state, vec->paddr, mapped,
+ 				vec->len, dir, 0);
+ 		if (error)
+-			break;
++			goto out_unlink;
+ 		mapped += vec->len;
+ 	} while (blk_map_iter_next(req, &iter->iter, vec));
+ 
+ 	error = dma_iova_sync(dma_dev, state, 0, mapped);
+-	if (error) {
+-		iter->status = errno_to_blk_status(error);
+-		return false;
+-	}
++	if (error)
++		goto out_unlink;
+ 
+ 	return true;
++
++out_unlink:
++	dma_iova_destroy(dma_dev, state, mapped, dir, 0);
++	iter->status = errno_to_blk_status(error);
++	return false;
+ }
+ 
+ static inline void blk_rq_map_iter_init(struct request *rq,
