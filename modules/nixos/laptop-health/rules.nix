@@ -32,10 +32,17 @@ in
     title = "Battery kept full on the charger";
     # Hours at >= 95 % on AC, one sample a minute, only while awake. A
     # one-time `charge-full` (../charge-limit) ends after 24 h.
-    expr = "sum_over_time(laptop_battery_full_on_ac[7d]) / 60 > 36 and laptop_battery_full_on_ac == 1";
+    # Not with a charge limit in the kernel's threshold (vit), set now or
+    # within 2 days (a charge-full is running): that firmware doesn't drain
+    # a battery that was full before. ../charge-limit notices when it
+    # charges above the limit, but not after a reboot. A Framework's EC
+    # drains to the limit, so there a full battery stays worth a warning.
+    expr = ''
+      sum_over_time(laptop_battery_full_on_ac[7d]) / 60 > 36 and laptop_battery_full_on_ac == 1
+        unless on (instance) min_over_time(laptop_battery_charge_limit_ratio{backend="sysfs"}[2d]) < 0.95'';
     for = "10m";
     severity = "warning";
-    summary = "${battery} spent {{ with .Values.A }}{{ humanize .Value }}{{ end }} h of the last 7 days full on the charger, which wears it out and can make it swell: set a charge limit (hyper.chargeLimit on Framework laptops)";
+    summary = "${battery} spent {{ with .Values.A }}{{ humanize .Value }}{{ end }} h of the last 7 days full on the charger, which wears it out and can make it swell: set a charge limit (hyper.chargeLimit)";
   }
   {
     uid = "laptop-board-hot";

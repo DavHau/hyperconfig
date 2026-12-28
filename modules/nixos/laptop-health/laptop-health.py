@@ -67,6 +67,7 @@ def on_ac():
 def batteries(m, ec):
     ac = on_ac()
     m.add("laptop_ac_online", float(ac))
+    thresholds = []
     for d in sorted((SYS / "class/power_supply").glob("*")):
         # scope Device: the battery of a mouse or headset
         if read(d / "type") != "Battery" or read(d / "scope") == "Device":
@@ -93,6 +94,7 @@ def batteries(m, ec):
         if percent is not None:
             m.add("laptop_battery_charge_ratio", percent / 100, **labels)
             m.add("laptop_battery_full_on_ac", float(ac and percent >= 95), **labels)
+        thresholds.append(number(d / "charge_control_end_threshold"))
         volts = number(d / "voltage_now")
         m.add("laptop_battery_voltage_volts", volts and volts / 1e6, **labels)
         # Framework's ACPI cuts the count to one byte (amy: 8 for 264), so
@@ -105,7 +107,9 @@ def batteries(m, ec):
         m.add("laptop_battery_cycles", cycles, **labels)
     if ec:
         hit = re.search(r"Maximum (\d+)%", framework_tool("--charge-limit"))
-        m.add("laptop_battery_charge_limit_ratio", float(hit[1]) / 100 if hit else None)
+        m.add("laptop_battery_charge_limit_ratio", float(hit[1]) / 100 if hit else None, backend="ec")
+    elif thresholds and None not in thresholds:
+        m.add("laptop_battery_charge_limit_ratio", max(thresholds) / 100, backend="sysfs")
 
 
 def limits():

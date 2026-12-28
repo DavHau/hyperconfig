@@ -10,7 +10,7 @@
 #   - system service unit failed for 15 min (warning)
 #   - a system service that has kept dying and being restarted for 5 h
 #     (warning; ./unit-restarts): Restart= never counts as failed
-#   - a laptop's battery charge limit not taken by its EC for half an hour
+#   - a laptop's battery charge limit not taken or not holding for half an hour
 #     (warning; ./charge-limit)
 #   - a sign-in unit (oauth2-proxy*, pocket-id) unable to start for 10 min
 #     (critical): retrying in a loop, which never counts as failed, or failed
@@ -523,7 +523,7 @@ in
                 expr = ''avg_over_time(node_systemd_unit_state{state="failed", name="charge-limit.service"}[30m]) > 0.5 and max_over_time(node_systemd_unit_state{state="failed", name="charge-limit.service"}[6m]) == 1'';
                 for = "15m";
                 severity = "warning";
-                summary = "The battery of {{ .Labels.instance }} may charge to 100 %: its EC does not take the charge limit (journalctl -u charge-limit)";
+                summary = "The battery of {{ .Labels.instance }} may charge to 100 %: its charge limit is not taken or does not hold (journalctl -u charge-limit)";
               })
               # A login proxy that can't reach its issuer retries forever
               # (hyperhermes/lib/sso.nix retryIssuerUnit), and a pocket-id

@@ -75,6 +75,9 @@
     ];
   };
 
+  # Always on the charger. `charge-full` allows 100 % once.
+  hyper.chargeLimit = { percent = 80; backend = "sysfs"; };
+
   # Enable all hardware support
   hardware.enableAllHardware = true;
 

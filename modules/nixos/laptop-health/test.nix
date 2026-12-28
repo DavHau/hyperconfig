@@ -86,6 +86,29 @@ let
           (at "37h" "laptop-battery-kept-full" [ (amy // bat) ])
           (at "51h" "laptop-battery-kept-full" [ ])
         ])
+        # vit: full for days, then limited to 80 % but not drained: quiet,
+        # also while a charge-full (limit 100 %) runs. A limit of 100 % is
+        # none.
+        (case "1m"
+          [
+            (full "1x6000")
+            (s "laptop_battery_charge_limit_ratio" { backend = "sysfs"; } "1x3000 0.8x1500 1x1440 0.8x60")
+          ]
+          [
+            (at "49h" "laptop-battery-kept-full" [ (amy // bat) ])
+            (at "51h" "laptop-battery-kept-full" [ ])
+            (at "74h" "laptop-battery-kept-full" [ ])
+            (at "98h" "laptop-battery-kept-full" [ ])
+          ]
+        )
+        # Full in spite of a limit the EC should drain to: a fault.
+        (case "1m"
+          [
+            (full "1x3000")
+            (s "laptop_battery_charge_limit_ratio" { backend = "ec"; } "0.8x3000")
+          ]
+          [ (at "49h" "laptop-battery-kept-full" [ (amy // bat) ]) ]
+        )
         # Hot board: a hot hour is quiet, more than two are not.
         (case "1m"
           [

@@ -77,7 +77,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/jujutsu.nix — jj (jujutsu) on Dave's desktops, with its config. <- m/dave.nix
 - modules/nixos/kernel-latest-zfs.nix — Use the newest kernel series that the configured ZFS package supports. <- amy
 - modules/nixos/lan-printer.nix — lan-printer: one driverless (IPP Everywhere / AirPrint) CUPS queue, created by our own oneshot instead of hardware.prin… <- m/home-printer-host.nix, m/home-printer.nix
-- modules/nixos/laptop.nix — Battery-only behaviour and battery health metrics. <- amy, vit
+- modules/nixos/laptop.nix — Battery-only behaviour, battery health metrics and charge limit. <- amy, vit
 - modules/nixos/ledger-live-password.nix — Ledger Live's app password on amy (view-only: <- amy
 - modules/nixos/linger-normal-users.nix — Lingering for every normal user: <- som
 - modules/nixos/llama-swap-k2-horizon-amy.nix — K2-Horizon-3.7B (MBZUAI IFM, 2026-09; <- amy
@@ -221,8 +221,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/borgbackup-resume/lock-sweep.sh — borgbackup-lock-sweep USER REPO [USER REPO ...]: <- m/borgbackup-resume/default.nix
 - modules/nixos/borgbackup-resume/test.nix — VM test of ./default.nix: <- flake.nix, m/borgbackup-resume/default.nix
 - modules/nixos/charge-limit/charge-limit.sh — charge-limit <verb> (header of ./default.nix). <- m/charge-limit/default.nix
-- modules/nixos/charge-limit/default.nix — Charge limit of a Framework laptop's battery (hyper.chargeLimit.percent), with a one-time full charge before a trip: <- amy, m/charge-limit/test.nix
-- modules/nixos/charge-limit/test.nix — checks.x86_64-linux.charge-limit: <- flake.nix
+- modules/nixos/charge-limit/default.nix — Charge limit of a laptop's battery (hyper.chargeLimit.percent), with a one-time full charge before a trip: <- joy, m/charge-limit/test.nix, m/laptop.nix
+- modules/nixos/charge-limit/test.nix — checks.x86_64-linux.charge-limit and charge-limit-sysfs: <- flake.nix
 - modules/nixos/clan-unlock/default.nix — clan-unlock <machine> on Dave's desktops: <- m/dave.nix
 - modules/nixos/cloudflare-warp/default.nix — Cloudflare WARP client + noctalia bar icon toggling the tunnel. <- amy
 - modules/nixos/cloudflare-warp/nft-wrap.sh — Stands in for /usr/sbin/nft inside warp-svc's mount namespace. <- m/cloudflare-warp/default.nix

@@ -14,6 +14,7 @@
     # `bandwidth-saver on|off` (bar button on amy) for slow links.
     ../../modules/nixos/bandwidth-saver
     ../../modules/nixos/laptop-health
+    ../../modules/nixos/charge-limit
     # Firefox with local page translation offered on Thai shops.
     ../../modules/nixos/firefox-translations
     ./output-formats.nix
@@ -51,4 +52,6 @@
   # (../../modules/nixos/yggdrasil).
   hyper.yggdrasil.noTransit = true;
   hyper.bandwidthSaver.enable = true;
+  # As amy. Before a trip: `charge-full`. Not tried on joy yet (offline).
+  hyper.chargeLimit.percent = 80;
 }

@@ -755,6 +755,10 @@
           charge-limit = import ./modules/nixos/charge-limit/test.nix {
             pkgs = checkPkgs;
           };
+          charge-limit-sysfs = import ./modules/nixos/charge-limit/test.nix {
+            pkgs = checkPkgs;
+            backend = "sysfs";
+          };
           # amy's fan never runs slower than under the EC's own control.
           framework-fan = import ./modules/nixos/framework-fan/test.nix {
             pkgs = checkPkgs;

@@ -56,6 +56,7 @@ VIT = {
         "type": "Battery", "present": 1, "model_name": "A32-K55", "serial_number": " ",
         "charge_full": 4739000, "charge_full_design": 5650000, "capacity": 100,
         "voltage_now": 16900000, "cycle_count": 0,
+        "charge_control_end_threshold": 80,
     },
     "hwmon/hwmon5": {
         "name": "asus", "fan1_input": 4900, "fan1_label": "cpu_fan",
@@ -105,7 +106,7 @@ class Test(unittest.TestCase):
         self.assertEqual(m["laptop_battery_charge_ratio", ""], 0.95)
         self.assertEqual(m["laptop_battery_full_on_ac", ""], 1)
         self.assertEqual(m["laptop_battery_voltage_volts", ""], 16.525)
-        self.assertEqual(m["laptop_battery_charge_limit_ratio", ""], 0.8)
+        self.assertEqual(m["laptop_battery_charge_limit_ratio", 'backend="ec"'], 0.8)
         self.assertEqual(m["laptop_fan_rpm", 'fan="fan1"'], 2866)
         ddr = 'sensor="ddr_f75303@4d",kind="board"'
         self.assertEqual(m["laptop_temperature_celsius", ddr], 49)
@@ -121,6 +122,7 @@ class Test(unittest.TestCase):
         m, _ = run(VIT)
         self.assertNotIn(("laptop_battery_cycles", ""), m)
         self.assertAlmostEqual(m["laptop_battery_health_ratio", ""], 0.8388, 4)
+        self.assertEqual(m["laptop_battery_charge_limit_ratio", 'backend="sysfs"'], 0.8)
         self.assertEqual(m["laptop_fan_rpm", 'fan="gpu_fan"'], 2700)
         self.assertEqual(m["laptop_temperature_celsius", 'sensor="Package id 0",kind="cpu"'], 95)
 
