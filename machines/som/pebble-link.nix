@@ -28,6 +28,11 @@ in
     pbw = "${inputs.self.legacyPackages.${pkgs.stdenv.hostPlatform.system}.pebble-apps.home-assistant}/home-assistant.pbw";
     tokenFile = config.clan.core.vars.generators.pebble-home-assistant.files.token.path;
   };
+  # it carries the watch's voice: never swapped out, like the voice services (./memory-priorities.nix)
+  systemd.services.pebble-link.serviceConfig = {
+    MemoryMin = "96M";
+    MemorySwapMax = 0;
+  };
   # a double tap on the watch talks to the voice assistant
   hyper.voiceSophon.watch = {
     enable = true;

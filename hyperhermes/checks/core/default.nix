@@ -25,7 +25,8 @@
 # config merge covers the home's and the profiles' config.yaml, drops an
 # MCP server whose store command is gone and keeps the owner's own, and
 # the unit's start timeout fits a fleet-wide restart; the units get no
-# MemoryHigh/MemoryMax, the gateways the host's MemoryLow, and config.yaml
+# MemoryHigh/MemoryMax, the gateways the host's MemoryLow (bob's, with
+# residentMemory, MemoryMin and no swap), and config.yaml
 # the transcript-shedding budget (host default, per-agent override) and
 # the malloc arena cap.
 # On demand (dashboardIdleExit, carol, a scripted model: ../resume's
@@ -113,6 +114,7 @@ pkgs.testers.runNixOSTest {
       agents.bob = {
         uid = 1002;
         memoryBudget = 800;
+        residentMemory = 300;
         settings.agent.agent_cache = {
           memory_high_mb = 300;
           max_size = 64;
@@ -383,6 +385,10 @@ pkgs.testers.runNixOSTest {
             assert prop(unit, "MemoryMax") == "infinity", unit
         assert prop("hermes-agent-alice", "MemoryLow") == str(128 * 1024 * 1024)
         assert prop("hermes-dashboard-alice", "MemoryLow") == "0"
+        assert prop("hermes-agent-bob", "MemoryMin") == str(300 * 1024 * 1024)
+        assert prop("hermes-agent-bob", "MemorySwapMax") == "0"
+        assert prop("hermes-agent-alice", "MemoryMin") == "0"
+        assert prop("hermes-agent-alice", "MemorySwapMax") == "infinity"
         # (The container test's cgroup has no memory controller delegated, so
         # memory.high itself is not there to read.)
         # bob's own memory_high_mb wins over the one from his memoryBudget.

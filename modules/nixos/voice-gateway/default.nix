@@ -470,6 +470,9 @@ in
         ExecStart = "${gateway}/bin/voice-gateway ${pkgs.writeText "voice-gateway.json" (builtins.toJSON settings)}";
         User = user;
         Group = user;
+        # Someone waits for it: never swapped out (../../../machines/som/memory-priorities.nix, system.slice).
+        MemoryMin = "128M";
+        MemorySwapMax = 0;
         StateDirectory = "voice-gateway";
         StateDirectoryMode = "0700";
         # ask.sock (/v1/ask for ../voice-sophon): the socket is 0660 group
@@ -541,6 +544,7 @@ in
     # sandboxed terminal and files, todo. The voice-guard plugin
     # (./hermes-plugin, ./guard.py, ./policy.py) vetoes unsafe calls in code.
     services.hyperhermes.agents.voice = {
+      residentMemory = 1024; # peaks: 525M in RAM, 441M in swap beside it
       # The gateway's MCP server on loopback (settings.mcp_servers below).
       localEndpoints.voice-gateway-mcp = {
         port = cfg.mcpPort;

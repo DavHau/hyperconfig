@@ -259,6 +259,13 @@ let
   # No MemoryHigh/MemoryMax (options.nix, memoryBudget); a reservation
   # for the gateway's working set if the host asks (memoryLow).
   memoryLowOf = mib: lib.optionalAttrs (mib != null) { MemoryLow = "${toString mib}M"; };
+  # agents.<name>.residentMemory: never swapped out.
+  residentOf =
+    mib:
+    lib.optionalAttrs (mib != null) {
+      MemoryMin = "${toString mib}M";
+      MemorySwapMax = 0;
+    };
 
   perUser =
     user: ucfg:
@@ -704,6 +711,7 @@ let
           // shutdownStop
           // oomProtect
           // memoryLowOf cfg.memoryLow
+          // residentOf ucfg.residentMemory
           // hardening;
         };
 

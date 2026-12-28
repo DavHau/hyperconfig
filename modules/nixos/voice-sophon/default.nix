@@ -189,6 +189,9 @@ let
     UMask = "0077";
     Restart = "always";
     RestartSec = 5;
+    # Someone waits for it: never swapped out (../../../machines/som/memory-priorities.nix, system.slice).
+    MemoryMin = "256M";
+    MemorySwapMax = 0;
     NoNewPrivileges = true;
     PrivateTmp = true;
     PrivateDevices = true;
@@ -597,6 +600,9 @@ in
           "-L ${fwdSocket}:127.0.0.1:${toString cfg.sophonForward.remotePort}"
           "root@${cfg.sophonForward.host}"
         ];
+        # Someone waits for it: never swapped out (../../../machines/som/memory-priorities.nix, system.slice).
+        MemoryMin = "16M";
+        MemorySwapMax = 0;
         # Root-owned, group voice-sophon: the bridge reaches the forward,
         # nobody else does (socket 0660 by StreamLocalBindMask).
         RuntimeDirectory = "voice-sophon-forward";

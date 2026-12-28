@@ -162,6 +162,13 @@ let
     # webtor reserves its own (modules/nixos/webtor, both variants).
   };
 
+  # On the way of every voice request (the watch comes in through nginx,
+  # Home Assistant is reached over yggdrasil): unit -> MiB never swapped out.
+  waitedFor = {
+    "nginx.service" = 256;
+    "yggdrasil.service" = 96;
+  };
+
   apply = pkgs.writeShellScript "memory-priorities" ''
     PATH=${lib.makeBinPath [ pkgs.systemd pkgs.coreutils pkgs.findutils ]}
     ${lib.concatMapStrings (u: ''
@@ -183,6 +190,10 @@ let
       systemctl set-property --runtime ${u} ${lib.escapeShellArgs props} \
         || echo "memory-priorities: set-property ${u} failed" >&2
     '') (capped // reserved))}
+    ${lib.concatStrings (lib.mapAttrsToList (u: mib: ''
+      systemctl set-property --runtime ${u} MemoryMin=${toString mib}M MemorySwapMax=0 \
+        || echo "memory-priorities: set-property ${u} failed" >&2
+    '') waitedFor)}
     exit 0
   '';
 in
@@ -203,6 +214,24 @@ in
   # alloy 0.5G + nginx/postgresql/webtor 2.25G + the gateways' 256M each
   # (~25 agents: 6.4G), rounded up.
   systemd.slices.system.sliceConfig.MemoryLow = "10G";
+  # What must never be swapped out, because Dave waits for its answer: the
+  # voice agent (residentMemory), voice-gateway, voice-sophon*, pebble-link
+  # (MemoryMin= and MemorySwapMax=0 in their modules) and, at runtime, nginx
+  # and yggdrasil (`waitedFor`). 2026-12-28: the idle voice agent was two
+  # thirds in swap and an aircon request took 44 s. A unit's MemoryMin=
+  # holds only up to the MemoryMin= of its slice, so that is their sum, plus
+  # systemd-oomd's own 64M. Not covered: trusted mode (infra-space's agent).
+  systemd.slices.system.sliceConfig.MemoryMin = "${
+    toString (
+      64
+      + lib.foldl' (sum: mib: sum + mib) 0 (lib.attrValues waitedFor)
+      + lib.foldl' (sum: s: sum + lib.toInt (lib.removeSuffix "M" s.serviceConfig.MemoryMin)) 0 (
+        lib.filter (s: s.serviceConfig ? MemoryMin && !(s.serviceConfig ? Slice)) (
+          lib.attrValues config.systemd.services
+        )
+      )
+    )
+  }M";
   services.hyperhermes.memoryLow = 256;
 
   # T2: oomd kills one browser server (a root-owned leaf unit) in this

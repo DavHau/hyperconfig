@@ -594,6 +594,23 @@ in
                 defaultText = literalExpression "config.services.hyperhermes.memoryBudget";
                 description = "This agent's transcript-shedding budget in MiB (services.hyperhermes.memoryBudget).";
               };
+              residentMemory = mkOption {
+                type = types.nullOr types.ints.positive;
+                default = null;
+                example = 768;
+                description = ''
+                  Never swap this agent's gateway unit out (MemorySwapMax=0),
+                  and keep up to this many MiB of it, its file cache
+                  included, from being reclaimed (MemoryMin=): for an agent
+                  someone waits for, such as a voice assistant. An idle
+                  gateway is otherwise swapped out by any busy neighbour, and
+                  its next turn first reads itself back from a busy disk
+                  (measured: 6-12 s instead of 1.6 s). Set it above the unit's
+                  peak, what it had in swap included. The MemoryMin= holds
+                  only as far as every ancestor slice (system.slice) has one
+                  covering it. Null: only memoryLow.
+                '';
+              };
             };
           }
         );
