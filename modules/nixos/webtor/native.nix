@@ -20,7 +20,7 @@
 #     `backendPort`, which only nginx (../lan-front) and webtor may dial.
 #   - State: PostgreSQL is this host's (services.postgresql): role
 #     `webtor` (password over TCP for the Go services, whose driver dials
-#     TCP only; peer over the socket for provision and dumps), databases
+#     TCP only; peer over the socket for provision), databases
 #     in ./native-names.nix. The S3 store (versitygw, posix backend:
 #     objects are files with xattrs) on `stateDir`/storage, the download
 #     cache on `dataDir`, as the container's /storage and /data. redis and

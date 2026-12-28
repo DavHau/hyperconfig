@@ -45,10 +45,8 @@ in {
     };
   };
 
-  hyper.backupDumps.nextcloud = {
-    postgres = "nextcloud";
-    folders = [ "/var/lib/nextcloud/config" "/var/lib/nextcloud/data" ];
-  };
+  # the database: ../../modules/nixos/postgres-dumps
+  clan.core.state.nextcloud.folders = [ "/var/lib/nextcloud/config" "/var/lib/nextcloud/data" ];
 
   services.nginx.virtualHosts.${config.services.nextcloud.hostName} = {
     listen = [

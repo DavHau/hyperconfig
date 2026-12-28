@@ -255,7 +255,7 @@ in {
               roles.client.machines.som = {};
               # edi: the login accounts and passkeys (pocket-id), Grafana's
               # database, the zerotier controller. bam: Vikunja, Nextcloud.
-              # Their databases: ../nixos/backup-dumps.nix.
+              # Their databases: ../nixos/{postgres-dumps,backup-dumps.nix}.
               roles.client.machines.edi = {};
               roles.client.machines.bam = {};
               roles.client.settings.exclude = import ../backup-exclude.nix ++ [

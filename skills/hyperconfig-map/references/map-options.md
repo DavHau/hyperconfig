@@ -14,7 +14,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - browser.enable: hyperhermes/modules/browser/options.nix
 - clan.core: machines/bam/nextcloud-test.nix, modules/clan/oidc/test.nix, modules/nixos/agave-tunnel-test.nix
 - clan.core.postgresql: modules/nixos/atproto-pds/test-parts.nix
-- clan.core.settings: modules/nixos/pebble-workshop/test.nix, modules/nixos/spaces/test.nix, modules/nixos/tv-remote/pointer/chain-test.nix
+- clan.core.settings: modules/nixos/pebble-workshop/test.nix, modules/nixos/postgres-dumps/test.nix, modules/nixos/spaces/test.nix, modules/nixos/tv-remote/pointer/chain-test.nix
 - clan.core.settings.directory: modules/nixos/infra-space/agent-tools-test.nix, modules/nixos/ipv4-forward-slots-test/default.nix
 - clan.core.state: modules/nixos/atproto-pds/test-parts.nix, modules/nixos/headwind-mdm/test.nix
 - clan.core.vars: modules/nixos/clan-vars-restart-units-test.nix
@@ -99,6 +99,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.perUserTmp: modules/nixos/per-user-tmp/default.nix
 - hyper.porkbunRecords: modules/nixos/porkbun-records/default.nix
 - hyper.postgresCollation: modules/nixos/postgres-collation/default.nix
+- hyper.postgresDumps: modules/nixos/postgres-dumps/default.nix
 - hyper.providerKeyPaths: modules/nixos/provider-keys.nix
 - hyper.providerKeys: modules/nixos/provider-keys.nix
 - hyper.recurringTasks: modules/nixos/recurring-tasks/default.nix

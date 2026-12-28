@@ -128,8 +128,7 @@
 # RIPPLE_CLUSTER_KEY). MASTER_KEY encrypts the accounts' signing keys:
 # never regenerate it, or every account's did:web key is lost.
 # State: postgres database tranquil-pds and /var/lib/tranquil-pds (blobs),
-# both in the clan backup (clan.core.postgresql dumps the database; state
-# atproto-pds).
+# both in the clan backup (../postgres-dumps; state atproto-pds).
 {
   config,
   lib,

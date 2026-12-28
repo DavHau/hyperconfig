@@ -32,7 +32,7 @@
 # ./web-ui-resolve.patch applied, its regression tests run in checkPhase:
 # detached store, warm-up, UHD caps), with the patched paths in the
 # binary; the S3 store keeps an object
-# as a file under stateDir/storage; the backup dump has both databases;
+# as a file under stateDir/storage;
 # another uid cannot dial the internal ports (redis, NATS, S3, rest-api,
 # torrent-http-proxy, web-ui) nor the backend port; the egress table lets
 # uid webtor reach its own services and nothing else on loopback.
@@ -688,10 +688,6 @@ pkgs.testers.runNixOSTest {
             "aws --endpoint-url http://127.0.0.1:3367 --region us-east-1 s3 cp /tmp/o s3://posters/probe"
         )
         som.succeed("test \"$(cat /var/lib/webtor/state/storage/posters/probe)\" = hi")
-
-    with subtest("backup dump: both databases"):
-        som.succeed("systemctl start webtor-pgdump.service")
-        som.succeed("test -s /var/lib/webtor/state/dump/webtor.pgdump && test -s /var/lib/webtor/state/dump/webtor_vault.pgdump")
 
     with subtest("internal ports: only webtor and root dial them"):
         for port in [3369, 3368, 3367, 3351, 3355, 3350, 3341]:

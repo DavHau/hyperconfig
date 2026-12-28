@@ -316,7 +316,7 @@ let
   inContainer = pkgs.writeShellScript "webtor-exec" ''
     exec ${lib.getExe podman} exec -i webtor "$@"
   '';
-  # psql/pg_dump on web-ui's database as uid webtor (SQL on stdin; args
+  # psql on web-ui's database as uid webtor (SQL on stdin; args
   # without spaces, they pass through `su -c` in the container):
   # inside the container its own postgres, natively this host's (peer).
   pgBin = config.services.postgresql.finalPackage;
@@ -326,26 +326,15 @@ let
     else
       ''exec ${inContainer} su -s /bin/sh postgres -c "psql -d app $*"''
   );
-  pgDump = pkgs.writeShellScript "webtor-pgdump" (
-    if cfg.native then
-      ''
-        set -eu
-        for d in ${native.db.app} ${native.db.vault}; do
-          ${pgBin}/bin/pg_dump -h /run/postgresql --format=custom "$d" > ${stateDir}/dump/"$d".pgdump.new
-          mv ${stateDir}/dump/"$d".pgdump.new ${stateDir}/dump/"$d".pgdump
-        done
-      ''
-    else
-      ''
-        set -eu
-        if ! ${lib.getExe podman} container exists webtor; then
-          echo "webtor-pgdump: container not running, keeping the last dump" >&2
-          exit 0
-        fi
-        ${inContainer} su -s /bin/sh postgres -c pg_dumpall > ${stateDir}/dump/all.sql.new
-        mv ${stateDir}/dump/all.sql.new ${stateDir}/dump/all.sql
-      ''
-  );
+  pgDump = pkgs.writeShellScript "webtor-pgdump" ''
+    set -eu
+    if ! ${lib.getExe podman} container exists webtor; then
+      echo "webtor-pgdump: container not running, keeping the last dump" >&2
+      exit 0
+    fi
+    ${inContainer} su -s /bin/sh postgres -c pg_dumpall > ${stateDir}/dump/all.sql.new
+    mv ${stateDir}/dump/all.sql.new ${stateDir}/dump/all.sql
+  '';
   native = import ./native-names.nix;
 in
 {
@@ -938,15 +927,21 @@ in
     };
 
     # Backup: the state dataset (borg, clan state), with a consistent
-    # database dump next to the live files.
+    # database dump next to the live files; natively the databases are this
+    # host's, which ../postgres-dumps dumps.
     clan.core.state.webtor = {
       folders = [ stateDir ] ++ lib.optional pgSplit pgMount;
-      preBackupScript = "${config.systemd.package}/bin/systemctl start webtor-pgdump.service";
+    }
+    // lib.optionalAttrs (!cfg.native) {
+      # A failing pre-backup command would cancel the whole host's backup.
+      preBackupScript = ''
+        ${config.systemd.package}/bin/systemctl start webtor-pgdump.service ||
+          echo "webtor: dump failed, backing up the last one" >&2
+      '';
     };
-    systemd.services.webtor-pgdump = {
+    systemd.services.webtor-pgdump = lib.mkIf (!cfg.native) {
       description = "Webtor: database dump for the backup";
       environment = podmanEnv;
-      after = lib.optional cfg.native "postgresql.service";
       serviceConfig = {
         Type = "oneshot";
         User = user;

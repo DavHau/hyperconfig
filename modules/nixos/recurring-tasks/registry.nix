@@ -206,7 +206,7 @@ in
     owner = "infra";
   };
 
-  # edi's and bam's service data to nas (../backup-dumps.nix).
+  # edi's and bam's service data to nas (../postgres-dumps, ../backup-dumps.nix).
   edi-backup = {
     host = "edi";
     unit = "borgbackup-job-nas.service";

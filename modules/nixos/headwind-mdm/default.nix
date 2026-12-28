@@ -104,7 +104,11 @@ in
 
     clan.core.state.headwind-mdm = {
       folders = [ cfg.stateDir ];
-      preBackupScript = "${config.systemd.package}/bin/systemctl start headwind-mdm-pgdump.service";
+      # A failing pre-backup command would cancel the whole host's backup.
+      preBackupScript = ''
+        ${config.systemd.package}/bin/systemctl start headwind-mdm-pgdump.service ||
+          echo "headwind-mdm: dump failed, backing up the last one" >&2
+      '';
     };
 
     hyper.lanFront.sites.headwind-mdm = {

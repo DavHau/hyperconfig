@@ -171,7 +171,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
-- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/guest-gcroots/sweep.nix, m/infra-space/test.nix, m/laptop-health/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, +11
+- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/guest-gcroots/sweep.nix, m/infra-space/test.nix, m/laptop-health/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, +12
 - modules/nixos/thunderbird.nix — Thunderbird mail client. <- m/dave.nix
 - modules/nixos/timedated-ntp.nix — Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work. <- m/common.nix
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
@@ -296,7 +296,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/ha-climate/ha_climate.py — - <- m/ha-climate/default.nix
 - modules/nixos/headwind-mdm/agent-sign.nix — Signs our Headwind agent (./agent, unsigned in the store) on the host, so neither the signing key nor the shared secret… <- m/headwind-mdm/default.nix, m/headwind-mdm/test.nix
 - modules/nixos/headwind-mdm/apps.nix — Pinned third-party apps for hyper.headwindMdm.apps (./server.nix): <- machines/som/headwind-mdm.nix, m/headwind-mdm/test.nix
-- modules/nixos/headwind-mdm/default.nix — Headwind MDM on som at `publicHost` (mdm.davhau.com): <- machines/som/headwind-mdm.nix
+- modules/nixos/headwind-mdm/default.nix — Headwind MDM on som at `publicHost` (mdm.davhau.com): <- machines/som/headwind-mdm.nix, m/postgres-dumps/default.nix
 - modules/nixos/headwind-mdm/server.nix — Headwind MDM Community Edition (h-mdm/hmdm-server-v7: <- m/headwind-mdm/default.nix, m/headwind-mdm/test.nix
 - modules/nixos/headwind-mdm/test.nix — ./server.nix and ./agent-sign.nix with som's settings in a NixOS container, fronted by ./web.nix in ../lan-front's vhos… <- flake.nix
 - modules/nixos/headwind-mdm/web.nix — The nginx rules of Headwind MDM's public vhost (mdm.davhau.com), shared by ./default.nix (through ../lan-front) and ./t… <- m/headwind-mdm/default.nix, m/headwind-mdm/test.nix
@@ -311,7 +311,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/hycanvas/ai-default.py — Prints the SQL that stores the instance's AI provider (./default.nix `ai`) for ./guard.sql's ai_default, and with a sec… <- m/hycanvas/default.nix
 - modules/nixos/hycanvas/ai-proxy.py — Loopback HTTP shim in front of the instance's Anthropic provider (./default.nix `ai`): <- m/hycanvas/default.nix
 - modules/nixos/hycanvas/browser-test.py — ./test.nix's browser part: <- m/hycanvas/test.nix
-- modules/nixos/hycanvas/default.nix — HyCanvas (design editor: posts, slides, whiteboards, docs, video) as a public service without a login: upstream's unmod… <- machines/som/hycanvas.nix, m/hycanvas/test.nix
+- modules/nixos/hycanvas/default.nix — HyCanvas (design editor: posts, slides, whiteboards, docs, video) as a public service without a login: upstream's unmod… <- machines/som/hycanvas.nix, m/hycanvas/test.nix, m/postgres-dumps/default.nix
 - modules/nixos/hycanvas/front.nix — nginx of ./default.nix: the public virtual host of the design editor. <- m/hycanvas/default.nix
 - modules/nixos/hycanvas/image_budget.py — The day's spend on images (./ai-proxy.py), kept in a file so a restart does not reset it. <- m/hycanvas/default.nix, m/hycanvas/test.nix
 - modules/nixos/hycanvas/test.nix — ./default.nix as som runs it, in a VM (checks.x86_64-linux.hycanvas): <- flake.nix
@@ -535,6 +535,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/postgres-collation/postgres-collation.py — - <- m/postgres-collation/default.nix
 - modules/nixos/postgres-collation/rules.nix — Alert rules on the metrics of ./postgres-collation.py, for ../monitoring-alerts.nix (its `rule` function takes these at… <- m/monitoring-alerts.nix, m/postgres-collation/test.nix
 - modules/nixos/postgres-collation/test.nix — checks.x86_64-linux.postgres-collation: <- flake.nix
+- modules/nixos/postgres-dumps/default.nix — Every database of the machine's PostgreSQL, dumped for the backup. <- m/common.nix, m/postgres-dumps/test.nix
+- modules/nixos/postgres-dumps/postgres-dumps.py — - <- m/postgres-dumps/default.nix
+- modules/nixos/postgres-dumps/rules.nix — Alert rules on the metrics of ./postgres-dumps.py, for ../monitoring-alerts.nix (its `rule` function takes these attrse… <- m/monitoring-alerts.nix, m/postgres-dumps/default.nix, m/postgres-dumps/test.nix
+- modules/nixos/postgres-dumps/test.nix — checks.x86_64-linux.postgres-dumps: <- flake.nix
 - modules/nixos/recurring-tasks/default.nix — Freshness of the fleet's recurring tasks: <- modules/flake-parts/nixosConfigurations.nix, m/herdr-omp-resume/default.nix, m/infra-space/decisions.nix, m/infra-space/job-doctor.nix, m/recurring-tasks/test.nix, m/telegram-send/default.nix
 - modules/nixos/recurring-tasks/promql.nix — The recurring-task SLO checks as PromQL, shared by the Grafana rules (../monitoring-alerts.nix) and the VM test (./test… <- m/monitoring-alerts.nix, m/recurring-tasks/default.nix, m/recurring-tasks/test.nix
 - modules/nixos/recurring-tasks/recurring_tasks.py — - <- m/recurring-tasks/default.nix

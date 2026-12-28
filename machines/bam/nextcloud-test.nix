@@ -51,12 +51,12 @@ pkgs.testers.runNixOSTest {
       ../../modules/nixos/nginx-log-no-query.nix
     ];
     options.hyper = {
-      backupDumps = anything;
       oidc = anything;
     };
     options.clan.core = {
       settings.directory = lib.mkOption { default = null; };
       vars.generators = anything;
+      state = anything;
     };
     config = {
       # edi's address

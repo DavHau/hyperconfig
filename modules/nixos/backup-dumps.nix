@@ -4,11 +4,11 @@
 # (dave-backup in ../flake-parts/nixosConfigurations.nix) takes the copy and
 # the entry's plain folders, and runs the dump right before.
 #
-# Restore: stop the service, put the copy back in place of the database
-# (SQLite: also delete its -wal and -shm; PostgreSQL, the dump being root's:
-# runuser -u postgres -- pg_restore -d postgres -C -c < db.pgdump) and
-# the folders, start it. Services with a dump unit of their own keep it
-# (./hycanvas, ./webtor, ./headwind-mdm, ./hermes-agents-backup).
+# Restore: stop the service, put the copy back in place of the database (also
+# delete its -wal and -shm) and the folders, start it. PostgreSQL databases
+# need no entry: ./postgres-dumps takes them all. Services with a dump unit of
+# their own keep it (./hycanvas, ./webtor, ./headwind-mdm,
+# ./hermes-agents-backup).
 {
   config,
   lib,
@@ -31,11 +31,6 @@ in
             default = null;
             description = "Path of the SQLite database.";
           };
-          postgres = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "Name of the database in this host's PostgreSQL.";
-          };
           folders = lib.mkOption {
             type = lib.types.listOf lib.types.str;
             default = [ ];
@@ -47,13 +42,7 @@ in
   };
 
   config = {
-    # clan-core's own PostgreSQL dumps (clan.core.postgresql) come out 0644
-    # in 0755 folders: on som every tenant could read the PDS' accounts
-    # (security-audit 2026-12-27). The group must be able to enter: clan's
-    # restore drops the database, then opens the dump as postgres.
-    systemd.tmpfiles.rules =
-      lib.optional config.clan.core.postgresql.enable "d /var/backup/postgres 0750 root postgres -"
-      ++ lib.optional (cfg != { }) "d ${root} 0700 root root -";
+    systemd.tmpfiles.rules = lib.optional (cfg != { }) "d ${root} 0700 root root -";
 
     # The borg job runs this as root, outside its sandbox. A failed dump
     # fails the job, which alerts; the last good copy stays.
@@ -69,12 +58,6 @@ in
         ${lib.getExe pkgs.sqlite} -readonly -cmd '.timeout 60000' ${lib.escapeShellArg d.sqlite} \
           ".backup ${root}/${name}/db.sqlite.new"
         ${pkgs.coreutils}/bin/mv ${root}/${name}/db.sqlite.new ${root}/${name}/db.sqlite
-      ''
-      + lib.optionalString (d.postgres != null) ''
-        ${pkgs.util-linux}/bin/runuser -u postgres -- \
-          ${config.services.postgresql.finalPackage}/bin/pg_dump -Fc ${lib.escapeShellArg d.postgres} \
-          > ${root}/${name}/db.pgdump.new
-        ${pkgs.coreutils}/bin/mv ${root}/${name}/db.pgdump.new ${root}/${name}/db.pgdump
       '';
     }) cfg;
   };

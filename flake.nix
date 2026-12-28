@@ -812,6 +812,12 @@
           postgres-collation = import ./modules/nixos/postgres-collation/test.nix {
             pkgs = checkPkgs;
           };
+          # Every PostgreSQL database reaches the borg archive (VM), and the
+          # alert rule (modules/nixos/postgres-dumps).
+          postgres-dumps = import ./modules/nixos/postgres-dumps/test.nix {
+            pkgs = checkPkgs;
+            inherit (inputs) clan-core;
+          };
           # Disk health: smartctl JSON of SAS, SATA, NVMe and a failing disk,
           # the self-test scheduler, alert rules (modules/nixos/disk-health).
           disk-health = import ./modules/nixos/disk-health/test.nix {

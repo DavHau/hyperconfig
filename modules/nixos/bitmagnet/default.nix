@@ -163,6 +163,10 @@ in
         restartUnits = [ "bitmagnet.service" ];
       };
     };
+    # 46 GB, all of it crawled (2026-12-28: 6.5 million torrents with 83
+    # million files; no tag, no table of a person's data).
+    hyper.postgresDumps.exclude.${user} =
+      "an index crawled from the public DHT, which fills again by itself; nobody writes to it";
     services.postgresql = {
       enable = true;
       settings = {
