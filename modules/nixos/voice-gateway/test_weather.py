@@ -551,6 +551,107 @@ def test_http_agent_request_to_the_voice_agent(env, monkeypatch, tmp_path):  # n
     assert msgs[2]["content"] == "Done."
 
 
+def _stream(*events):
+    """A streamed answer as hermes' api_server writes it; a number waits that long."""
+    from aiohttp import web
+
+    async def chat(request):
+        assert (await request.json())["stream"] is True
+        r = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await r.prepare(request)
+        for e in events:
+            if isinstance(e, (int, float)):
+                await asyncio.sleep(e)
+            elif isinstance(e, tuple):
+                await r.write(b"event: hermes.tool.progress\ndata: %s\n\n" % json.dumps(
+                    {"tool": e[0], "toolCallId": "c", "status": e[1]}).encode())
+            elif isinstance(e, dict):  # the last chunk
+                await r.write(b"data: %s\n\ndata: [DONE]\n\n" % json.dumps(
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": e.pop("end")}], **e}).encode())
+            elif e is None:  # the connection drops
+                request.transport.close()
+            else:
+                await r.write(b"data: %s\n\n" % json.dumps(
+                    {"choices": [{"index": 0, "delta": {"content": e}, "finish_reason": None}]}).encode())
+        return r
+    return chat
+
+
+def _ask_streamed(env, tmp_path, chat, still=5.0):
+    from aiohttp import web
+
+    async def t():
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", chat)
+        srv = TestServer(app)
+        await srv.start_server()
+        (tmp_path / "k").write_text("x")
+        env.gw.cfg.setdefault("agents", {})["voice"] = {"url": str(srv.make_url("")).rstrip("/"), "keyFile": str(tmp_path / "k")}
+        env.gw.cfg["askStillSeconds"] = still
+        env.gw.agent_call = env.gw._http_agent
+        pushed = []
+        env.gw.late_push = pushed.append
+        try:
+            begin = asyncio.get_running_loop().time()
+            reply = await env.gw.ask_untrusted("Play something", "c1")
+            took = asyncio.get_running_loop().time() - begin
+            await asyncio.gather(*env.gw.background, return_exceptions=True)
+            await asyncio.sleep(0)
+            return reply, took, pushed
+        finally:
+            await srv.close()
+    return asyncio.run(t())
+
+
+PLAY = "mcp__home_assistant__script__tv_play"
+
+
+def test_starting_a_title_is_said_at_once(env, tmp_path):  # noqa: F811
+    reply, took, pushed = _ask_streamed(env, tmp_path, _stream(
+        "One moment.", (PLAY, "running"), 1.0, (PLAY, "completed"), "It is ", "playing.",
+        {"end": "stop", "hermes_final_response": "It is playing."}))
+    assert "try to start it on the TV" in reply and took < 0.9 and pushed == ["It is playing."]
+
+
+def test_a_start_whose_end_is_lost_is_told_too(env, tmp_path):  # noqa: F811
+    for end in (None, {"end": "error"}):
+        _reply, _took, pushed = _ask_streamed(env, tmp_path, _stream((PLAY, "running"), 0.2, end))
+        assert pushed == ["I could not find out whether it started on the TV."]
+
+
+def test_a_late_answer_that_never_comes_is_told_too(env, tmp_path):  # noqa: F811
+    reply, _took, pushed = _ask_streamed(env, tmp_path, _stream("Hm.", 0.4, None), still=0.1)
+    assert "will come to your phone" in reply and len(pushed) == 1 and "went wrong" in pushed[0]
+
+
+def test_a_cut_off_turn_and_a_hermes_without_the_patch(env, tmp_path):  # noqa: F811
+    assert "can't reach" in _ask_streamed(env, tmp_path, _stream({"end": "length", "hermes_final_response": ""}))[0]
+    assert "please check" in _ask_streamed(env, tmp_path, _stream("Done.", {"end": "stop"}))[0]
+
+
+def test_text_around_a_refused_call_and_a_lone_note(env, tmp_path):  # noqa: F811
+    """A refused call sends no event; a turn may also end without text after its last tool."""
+    reply, _took, _pushed = _ask_streamed(env, tmp_path, _stream(
+        "Okay, I'm turning the aircon on.", "Should I?", {"end": "stop", "hermes_final_response": "Should I?"}))
+    assert reply == "Should I?"
+    reply, _took, _pushed = _ask_streamed(env, tmp_path, _stream(
+        "Noted.", ("memory", "running"), ("memory", "completed"), {"end": "stop", "hermes_final_response": "Noted."}))
+    assert reply == "Noted."
+
+
+def test_other_tools_are_waited_for_and_only_the_last_text_counts(env, tmp_path):  # noqa: F811
+    other = "mcp__home_assistant__script__aircon_set"
+    reply, _took, pushed = _ask_streamed(env, tmp_path, _stream(
+        "Let me see. ", (other, "running"), 0.1, (other, "completed"), "The aircon ", "is on.",
+        {"end": "stop", "hermes_final_response": "The aircon is on."}))
+    assert reply == "The aircon is on." and pushed == []
+
+
+def test_a_failed_stream_is_an_unreachable_agent(env, tmp_path):  # noqa: F811
+    reply, _took, _pushed = _ask_streamed(env, tmp_path, _stream({"end": "error"}))
+    assert "can't reach" in reply
+
+
 def test_guard_plugin_keeps_ha_mcp_open(monkeypatch):
     """An HA application error ("TV not reachable") resets hermes' MCP
     breaker count, so three of them never pause HA for every voice turn."""

@@ -196,5 +196,7 @@
     # After mcp-lazy (tools/mcp/connection.py): a server that is tried again
     # at a fixed interval instead of being parked.
     ./patches/hermes-mcp-reconnect-interval.patch
+    # The answer of a streamed turn, apart from what was said between its tools.
+    ./patches/hermes-stream-final-response.patch
   ];
 }

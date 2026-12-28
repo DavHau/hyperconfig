@@ -646,6 +646,103 @@ def test_the_whole_command(monkeypatch, web, clock, tmp_path):
     assert r["playing"] is True
 
 
+@pytest.fixture
+def twice(monkeypatch, web, clock, tmp_path):
+    """The command as Home Assistant runs it, against one TV that lives on between the calls."""
+    class Whole(FakeTV):
+        def close(self):
+            pass
+    tv = Whole(clock, [GOOD])
+    tv.dev = tv
+    monkeypatch.setattr(tv_control, "TV", lambda cfg, pair=False: tv)
+    monkeypatch.setattr(tv_control.time, "monotonic", lambda: clock.now)
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({**CFG, "lock": str(tmp_path / "lock")}))
+    tv.ask = lambda **req: tv_control.main(["tv-control", str(cfg), "play", *enc(req)])
+    tv.cfg = str(cfg)
+    tv.starts = lambda: sum("am start" in c for c in tv.cmds)
+    return tv
+
+
+def test_the_same_title_twice_is_started_once(twice, clock, tmp_path):
+    first = twice.ask(title="Dune")
+    clock.now += 5
+    assert twice.ask(title="Dune") == first and twice.starts() == 1
+    steps = json.loads((tmp_path / "lock.last").read_text())["steps"]
+    assert [n for n, _ in steps] == ["connected", "opened", "list", "pressed", "playing", "done"]
+    assert [x for _, x in steps] == sorted(x for _, x in steps)
+
+
+def test_the_same_title_is_started_again_when_it_no_longer_runs_or_later(twice, clock):
+    twice.ask(title="Dune")
+    twice.player = None  # switched off meanwhile
+    assert twice.ask(title="Dune")["playing"] is True and twice.starts() == 2
+    clock.now += t.AGAIN + 1
+    twice.ask(title="Dune")
+    assert twice.starts() == 3
+    twice.ask(title="Breaking Bad", season=1)
+    twice.ask(title="Breaking Bad", season=2)
+    assert twice.starts() == 5
+
+
+def test_a_second_request_waits_for_the_first_and_takes_its_result(twice, clock, monkeypatch):
+    """It arrives while the first still holds the lock, for longer than another command would wait."""
+    first = twice.ask(title="Dune")
+    last, since, real = t.last, clock.now, tv_control.fcntl.flock
+
+    def held(f, how):
+        if clock.now < since + 40:
+            raise BlockingIOError
+        return real(f, how)
+    monkeypatch.setattr(tv_control.fcntl, "flock", held)
+    monkeypatch.setattr(tv_control.time, "sleep", lambda x: setattr(clock, "now", clock.now + x))
+    monkeypatch.setattr(t, "last", lambda cfg: {**last(cfg), "ended": clock.now})
+    assert twice.ask(title="Dune") == first and twice.starts() == 1
+
+
+def test_an_old_record_makes_nobody_wait_longer(twice, clock, tmp_path):
+    p = {"package": t.NUVIO, "id": "x", "kind": "movie", "season": None, "episode": None, "muted": False, "title": "X"}
+    cfg = {"lock": str(tmp_path / "lock")}
+    for rec, want in (({"at": clock.now - 30}, True), ({"at": clock.now - 3600}, False), ({"at": clock.now - 30, "ended": clock.now - 30}, False),
+                      ({"at": clock.now, "ended": clock.now}, True)):
+        t.record(cfg, {"key": t.key(p), **rec})
+        assert t.starting(cfg, p) is want, rec
+
+
+def test_the_same_muted_request_mutes_again(twice, clock):
+    twice.ask(title="Dune", muted=True)
+    twice.is_muted = False  # unmuted with the remote
+    clock.now += 5
+    assert twice.ask(title="Dune", muted=True)["muted"] is True and twice.is_muted and twice.starts() == 1
+
+
+def test_another_command_ends_the_record(twice, monkeypatch):
+    twice.ask(title="Dune")
+    monkeypatch.setattr(tv_control, "run", lambda *a: {})
+    tv_control.main(["tv-control", twice.cfg, "key", "next"])
+    monkeypatch.undo()
+    assert t.last({"lock": twice.cfg.replace("cfg.json", "lock")}) == {}
+
+
+def test_a_record_from_before_a_reboot_does_not_count(twice, clock):
+    twice.ask(title="Dune")
+    clock.now = 10.0
+    twice.since = 0
+    twice.ask(title="Dune")
+    assert twice.starts() == 2
+
+
+def test_films_and_series_are_searched_at_the_same_time(monkeypatch):
+    import threading
+    both = threading.Barrier(2, timeout=5)
+
+    def fetch(url, body=None):
+        both.wait()
+        return {"metas": [FILM] if "/movie/" in url else [SERIES]}
+    monkeypatch.setattr(t, "fetch", fetch)
+    assert t.find_title("Dune", "")[0]["id"] == FILM["id"]
+
+
 def test_bad_play_never_connects(monkeypatch):
     def no(*a, **k):
         raise AssertionError("connected")

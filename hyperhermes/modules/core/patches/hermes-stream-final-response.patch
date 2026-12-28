@@ -1,0 +1,73 @@
+hyperhermes: a streamed chat completion ends with the turn's final answer.
+
+The deltas of /v1/chat/completions also hold the text the model wrote before
+and between tool calls, and nothing marks which of it is the answer. The last
+chunk now carries hermes_final_response, what the same request without
+stream returns as the message (modules/nixos/voice-gateway/gateway.py).
+
+diff --git a/gateway/platforms/api_server_openai_routes.py b/gateway/platforms/api_server_openai_routes.py
+--- a/gateway/platforms/api_server_openai_routes.py
++++ b/gateway/platforms/api_server_openai_routes.py
+@@ -1236,6 +1236,10 @@
+                 (isinstance(result, dict) and result.get("_notification_presentation_suppressed") is True)
+                 or getattr(agent_error, "_notification_presentation_suppressed", False) is True
+             )
++            if isinstance(result, dict) and isinstance(result.get("final_response"), str):
++                # hyperhermes: the deltas also hold what was said before and between tool calls
++                finish_chunk["hermes_final_response"] = "" if presentation_muted else _resolve_media_to_data_urls(
++                    result["final_response"])
+             # Recovery paths (guardrail halt, partial_stream_recovery, fallback prior-turn
+             # content) can return a final_response without firing any content delta; emit it
+             # once so the client does not see an empty stream (#31449). Mirrors
+diff --git a/tests/gateway/test_stream_final_response.py b/tests/gateway/test_stream_final_response.py
+--- /dev/null
++++ b/tests/gateway/test_stream_final_response.py
+@@ -0,0 +1,48 @@
++"""The last chunk of a streamed chat completion carries the turn's final answer, apart from the deltas around tool calls."""
++
++import asyncio
++import json
++from types import SimpleNamespace
++
++import pytest
++
++from gateway.platforms.api_server import APIServerAdapter, ThreadSafeAsyncQueue
++
++
++def _stream(result, *deltas):
++    written = []
++
++    async def run():
++        async def write(data):
++            written.append(data)
++
++        async def prepare(*_a, **_k):
++            return SimpleNamespace(write=write)
++
++        async def turn():
++            return result, None
++        queue = ThreadSafeAsyncQueue()
++        for delta in (*deltas, None):
++            queue.put_threadsafe(delta)
++        self = SimpleNamespace(_prepare_sse_response=prepare, _tool_progress_events=True)
++        await APIServerAdapter._write_sse_chat_completion(
++            self, None, "c", "m", 1, queue, asyncio.ensure_future(turn()))
++    asyncio.run(run())
++    frames = b"".join(written).decode().split("\n\n")
++    return [json.loads(f[6:]) for f in frames if f.startswith("data: {")]
++
++
++@pytest.mark.parametrize("deltas", [("I'll do it. ", "Should I?"), ("Should I?",), ()])
++def test_final_answer(deltas):
++    last = _stream({"final_response": "Should I?", "completed": True, "messages": []}, *deltas)[-1]
++    assert last["choices"][0]["finish_reason"] == "stop"
++    assert last["hermes_final_response"] == "Should I?"
++
++
++def test_a_muted_notification_stays_muted():
++    result = {"final_response": "secret", "completed": True, "messages": [], "_notification_presentation_suppressed": True}
++    assert "secret" not in json.dumps(_stream(result))
++
++
++def test_no_answer_no_field():
++    assert "hermes_final_response" not in _stream(None, "text")[-1]

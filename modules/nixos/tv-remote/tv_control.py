@@ -375,10 +375,14 @@ def main(argv):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time.monotonic() - cfg["started"] > wait:
+                # the same title is being started right now: its result is this one's too
+                same = action == "play" and tv_play.starting(cfg, plan)
+                if not same and time.monotonic() - cfg["started"] > wait:
                     raise Refused("the TV is busy with another command (starting a title takes up to a "
                                   "minute); nothing was done, ask again in a moment") from None
                 time.sleep(0.2)
+        if action not in ("play", "status", "volume"):
+            tv_play.record(cfg, {})  # it may change what plays: the next request starts it again
         try:
             return run(cfg, action, args, plan)
         finally:

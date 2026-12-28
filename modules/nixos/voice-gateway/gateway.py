@@ -52,6 +52,44 @@ log = logging.getLogger("voice-gateway")
 # The agent session family of the current turn (None: the agent's own):
 # the Sophon bridge's turns get their own, apart from the satellite's.
 SESSION_KEY: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("session_key", default=None)
+# Set by the turn's agent call once a tool runs that takes long (SLOW_TOOLS):
+# the caller answers then instead of at its timeout.
+SLOW_STARTED: contextvars.ContextVar[Optional[asyncio.Event]] = contextvars.ContextVar("slow_started", default=None)
+SLOW_TOOLS = ("mcp__home_assistant__script__tv_play",)
+
+
+async def streamed_reply(r) -> str:
+    """The final reply of a streamed chat completion, which hermes sends in the
+    last chunk (hermes-stream-final-response.patch): the deltas also hold what
+    was said around tool calls. hermes reports a tool only once its guards let
+    it run."""
+    text, event, end = None, "", None
+    async for raw in r.content:
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if line.startswith("event:"):
+            event = line[6:].strip()
+        elif not line:
+            event = ""
+        if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+            continue
+        try:
+            d = json.loads(line[5:])
+        except ValueError:
+            continue
+        if event == "hermes.tool.progress":
+            started = SLOW_STARTED.get()
+            if started is not None and d.get("status") == "running" and d.get("tool") in SLOW_TOOLS:
+                started.set()
+        elif not event:
+            c = (d.get("choices") or [{}])[0]
+            end = c.get("finish_reason") or end
+            text = d.get("hermes_final_response", text)
+    if end == "stop" and text is None:
+        log.error("the agent's stream has no hermes_final_response: hermes without our patch?")
+        return "I lost the answer; please check whether it worked."
+    if end is None or (end != "stop" and not text):
+        raise AgentUnreachable("the turn failed")
+    return text or ""
 _rng = secrets.SystemRandom()
 
 SPOKEN_PREFIX = """\
@@ -561,6 +599,8 @@ class Gateway:
             # not HA's satellite, which can't announce it).
             return (await self._ask("voice", text, late=self.late_push,
                                     still="I'm on it; the answer will come to your phone.",
+                                    slow="I'll try to start it on the TV. That takes up to a minute; "
+                                         "how it went comes to your phone.",
                                     timeout=float(self.cfg.get("askStillSeconds", self.cfg.get("replyTimeout", 40)))))[0]
         except AgentUnreachable as e:
             log.warning("voice agent unreachable: %s", e)
@@ -627,20 +667,37 @@ class Gateway:
 
     async def _ask(self, agent: str, text: str, late: Optional[Callable[[str], None]] = None,
                    still: str = "I'm still working on that and will tell you when it's done.",
-                   timeout: Optional[float] = None) -> tuple[str, bool]:
+                   timeout: Optional[float] = None, slow: Optional[str] = None) -> tuple[str, bool]:
         """The agent's reply within `timeout` (replyTimeout); after that `still`
-        now and the reply later via `late` (default: announced on HA's satellite)."""
+        now and the reply later via `late` (default: announced on HA's satellite).
+        With `slow`, that is said as soon as a tool of SLOW_TOOLS runs."""
         deliver = late or self.announce_bg
-        task = asyncio.ensure_future(self.agent_call(agent, text))
+        started = asyncio.Event()
+        token = SLOW_STARTED.set(started if slow else None)
+        try:
+            task = asyncio.ensure_future(self.agent_call(agent, text))
+        finally:
+            SLOW_STARTED.reset(token)
         timeout = float(timeout if timeout is not None else self.cfg.get("replyTimeout", 40))
-        done, _ = await asyncio.wait({task}, timeout=timeout)
+        waiting = asyncio.ensure_future(started.wait())
+        try:
+            done, _ = await asyncio.wait({task, waiting}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            waiting.cancel()
+        if slow and started.is_set():
+            still = slow
         if task in done:
             reply, wants = split_marker(task.result())
             return strip_markdown(reply), wants
 
         def done_late(t: asyncio.Task) -> None:
-            if not t.cancelled() and t.exception() is None and t.result():
+            if t.cancelled():
+                return
+            if t.exception() is None and t.result():
                 deliver(strip_markdown(split_marker(t.result())[0])[:600])
+            elif late is not None:  # promised above
+                deliver("I could not find out whether it started on the TV." if still == slow else
+                        "Something went wrong with your last request; please check, or ask again.")
         task.add_done_callback(done_late)
         self.background.add(task)
         task.add_done_callback(self.background.discard)
@@ -1036,6 +1093,8 @@ class Gateway:
             messages = [{"role": "system", "content": SPOKEN_PREFIX + "\n" + AGENT_NOTE.get(agent, "")},
                         {"role": "user", "content": self.user_content(text)}]
         body: dict[str, Any] = {"messages": messages}
+        if agent == "voice":
+            body["stream"] = True  # says when a slow tool starts
         if a.get("model"):
             body["model"] = a["model"]
         # Spoken replies: thinking off ("none" = the lowest the api_server
@@ -1052,7 +1111,8 @@ class Gateway:
                 async with s.post(a["url"] + "/v1/chat/completions", json=body, headers=headers) as r:
                     if r.status >= 500 or r.status in (401, 403, 404):
                         raise AgentUnreachable(f"{agent}: HTTP {r.status}")
-                    data = await r.json(content_type=None)
+                    data = {"choices": [{"message": {"content": await streamed_reply(r)}}]} \
+                        if r.content_type == "text/event-stream" else await r.json(content_type=None)
         except AgentUnreachable:
             raise
         except Exception as e:

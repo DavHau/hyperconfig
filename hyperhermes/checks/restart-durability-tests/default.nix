@@ -27,6 +27,8 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
   tests = [
     "tests/persistence_sqlite"
     "tests/tools/test_background_restart_safe.py"
+    # hermes-stream-final-response.patch
+    "tests/gateway/test_stream_final_response.py"
     "tests/tools/test_restart_safe_dashboard_handover.py"
     "tests/tools/test_subagent_restart_durability.py"
     "tests/gateway/test_restart_auto_continue.py"

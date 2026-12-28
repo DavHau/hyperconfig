@@ -25,9 +25,11 @@ import base64
 import binascii
 import http.client
 import json
+import os
 import random
 import re
 import shlex
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -153,12 +155,22 @@ def find_title(title, kind):
     a tie: "Dark" is the series, not The Dark Knight), else the first film."""
     kinds, seen = [kind] if kind else ["movie", "series"], {}
 
+    def look(query, k):
+        try:
+            seen[query, k] = usable(fetch(f"{CINEMETA}{k}/top/search={urllib.parse.quote(query, safe='')}.json").get("metas"))
+        except Exception as e:  # raised below, in the caller's thread
+            seen[query, k] = e
+
     def search(query, year, exact):
         found = []
+        todo = [threading.Thread(target=look, args=(query, k), daemon=True) for k in kinds if (query, k) not in seen]
+        for x in todo:  # films and series at the same time; daemon: main()'s alarm ends a slow one too
+            x.start()
+        for x in todo:
+            x.join()
         for k in kinds:
-            if (query, k) not in seen:
-                url = f"{CINEMETA}{k}/top/search={urllib.parse.quote(query, safe='')}.json"
-                seen[query, k] = usable(fetch(url).get("metas"))
+            if isinstance(seen[query, k], Exception):
+                raise seen[query, k]
             hits = [h for h in seen[query, k] if not year or year_of(h) == year]
             found += [(rank, h, k) for rank, h in enumerate(hits) if not exact or norm(h["name"]) == norm(query)][:1]
         if found:
@@ -231,6 +243,51 @@ def plan(cfg, args):
     return p
 
 
+# ------------------------------------------------- the same title twice
+AGAIN = 60.0  # seconds after a start in which the same request does not start it again
+
+
+def key(p):
+    """What a request starts; "something" is never the same."""
+    return [p["package"], p["id"], p["kind"], p["season"], p["episode"], p["muted"]] if p["title"] else None
+
+
+def last(cfg):
+    """The record of the latest start: {key, at, ended, result, steps}; times are the clock since boot."""
+    try:
+        with open(cfg["lock"] + ".last") as f:
+            r = json.load(f)
+        return r if isinstance(r, dict) and r.get("at", 0) <= monotonic() else {}  # later than now: before a reboot
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
+
+
+def record(cfg, r):
+    try:
+        with open(cfg["lock"] + ".new", "w") as f:
+            json.dump(r, f)
+        os.replace(cfg["lock"] + ".new", cfg["lock"] + ".last")
+    except (OSError, KeyError):  # only a record
+        pass
+
+
+def starting(cfg, p):
+    """Is the title of this request being started right now (or did that end this moment)?"""
+    r, now = last(cfg), monotonic()
+    return bool(key(p)) and r.get("key") == key(p) and now - r["at"] < AGAIN and now - r.get("ended", now) < 5
+
+
+def already(cfg, p):
+    """The answer of a start of the same title that ended while this request waited, or just before; else None.
+    Only one that played (after a failure asking again means trying again), and the caller asks the TV whether
+    it still does."""
+    r = last(cfg)
+    if key(p) and r.get("key") == key(p) and (r.get("result") or {}).get("playing") is True \
+            and p["start"] - r.get("ended", 0) < AGAIN:
+        return r["result"]
+    return None
+
+
 # ------------------------------------------------------------------- TV
 def plain(text):
     """Letters, digits, spaces: what may stand inside a quoted shell word."""
@@ -251,11 +308,16 @@ class Session:
     def __init__(self, tv, cfg, p):
         self.tv, self.cfg, self.p, self.pkg = tv, cfg, p, p["package"]
         self.end = p["start"] + BUDGET
+        self.steps = [["connected", round(monotonic() - p["start"], 1)]]
         out = tv.sh(f"dumpsys package {self.pkg} | grep -m1 -E '(userId|appId)='")
         m = re.search(r"(?:userId|appId)=([0-9]+)", out)
         if not m:
             raise Refused(f"{NAMES[self.pkg]} is not installed on the TV")
         self.uid = m.group(1)
+
+    def step(self, name):
+        """For the record: when what happened, in seconds since the request."""
+        self.steps.append([name, round(monotonic() - self.p["start"], 1)])
 
     def left(self):
         return self.end - monotonic()
@@ -383,9 +445,11 @@ def play_nuvio(s):
         s.tv.sh(f"{base}nuvio://auth --es launchMode stream --es contentId {p['id']} --es contentType {p['kind']} "
                 f"--es videoId {video} --es name {shlex.quote(plain(p['name']))}{extra}")
     tried, shows = [], None
+    s.step("opened")
     s.mute()
     while len(tried) < (1 if p["others"] else MAX_STREAMS):
         rows, shows = stream_list(s)
+        s.step("list")
         i = choose(rows, tried)
         if i is None:
             if not rows and s.wait_playing(0) == "playing":
@@ -397,7 +461,9 @@ def play_nuvio(s):
             continue
         s.tv.sh("input keyevent KEYCODE_DPAD_CENTER")
         tried.append(rows[i]["id"])
+        s.step("pressed")
         state = s.wait_playing(TITLE_WAIT if p["others"] else STREAM_WAIT)
+        s.step(state)
         if state == "playing":
             return None
         if s.left() < 10:
@@ -449,9 +515,17 @@ def open_jellyfin(s):
 def play(tv, cfg, p):
     if p["package"] in cfg.get("deny", []):
         raise Refused("that app is not controlled by voice")
+    tv.deadline = p["start"] + HARD_END
+    before = already(cfg, p)
+    if before:
+        s = Session(tv, cfg, p)
+        s.wake()
+        if s.state() == "playing":
+            s.mute()
+            return {**before, **({"muted": tv.muted()} if p["muted"] else {})}
     if p["start"] + BUDGET - monotonic() < NEEDED:
         raise Refused("the search or another TV command took too long; nothing was started, ask again")
-    tv.deadline = p["start"] + HARD_END
+    record(cfg, {"key": key(p), "at": monotonic()})
     s = Session(tv, cfg, p)
     s.wake()
     muted = None
@@ -473,4 +547,6 @@ def play(tv, cfg, p):
         res["muted"] = muted
     if shows:
         res["tv_shows"] = shows
+    s.step("done")
+    record(cfg, {"key": key(p), "at": monotonic(), "ended": monotonic(), "result": res, "steps": s.steps})
     return res
