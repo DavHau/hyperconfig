@@ -298,6 +298,7 @@
         # Offline: a change notice reads the changed session rows only, and
         # says what a read of every row would say.
         change-watcher-reads = import ./checks/change-watcher-reads { inherit pkgs hermesPackage hermes-agent; };
+        prompt-cache-generation = import ./checks/prompt-cache-generation { inherit pkgs hermesPackage hermes-agent; };
         # Offline: a gateway stop during a system shutdown fits the unit's
         # budget; a deploy restart keeps the full drain.
         system-shutdown-stop = import ./checks/system-shutdown-stop { inherit pkgs hermesPackage hermes-agent; };

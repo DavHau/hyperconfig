@@ -1,0 +1,510 @@
+The prompt cache's context generation is a kept number, not a recount.
+
+usage.prompt_cache_generation counts a chat's archived rows. The cache warmer
+and the cache-expiry ticker ask for it all the time, for every open chat, and
+each time it read one index entry per row of the chat: with 35,000 archived rows
+about 1 MB per call, the second-largest disk reader of a busy dashboard.
+
+The number now lives in session_archived_rows, moved by triggers with every row
+that becomes archived, stops being so, changes its session or is deleted,
+whoever writes. So the result is the count's at any time. A chat from before the
+table is counted once more and then kept. Without the table or the number
+(read-only or older stores) it is counted as before.
+
+diff --git a/persistence/sqlite/_schema.py b/persistence/sqlite/_schema.py
+index 19f90735..16bb335e 100644
+--- a/persistence/sqlite/_schema.py
++++ b/persistence/sqlite/_schema.py
+@@ -1110,6 +1110,8 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
+     except sqlite3.OperationalError as exc:
+         logger.debug("idx_messages_platform_msg_id create skipped: %s", exc)
+     _execute_ddl_skipping_settled_triggers(cursor, DEFERRED_INDEX_SQL)  # same ordering constraint (``active``)
++    from persistence.sqlite.conversation._store.archived_rows import create_archived_rows
++    create_archived_rows(cursor)
+     # A missing list-revision trigger is (re)created here; that DDL moves the schema cookie
+     # session_projection_revision() returns with the revision, so no stamp read before the gap matches.
+     _execute_ddl_skipping_settled_triggers(cursor, SESSIONS_LIST_REVISION_SQL)
+diff --git a/persistence/sqlite/conversation/_store/archived_rows.py b/persistence/sqlite/conversation/_store/archived_rows.py
+new file mode 100644
+index 00000000..d7b5aa72
+--- /dev/null
++++ b/persistence/sqlite/conversation/_store/archived_rows.py
+@@ -0,0 +1,160 @@
++"""``session_archived_rows``: how many rows of a chat are archived, kept as a number instead of counted per read.
++
++hyperhermes. The prompt-cache clock asks for that count (``usage.prompt_cache_generation``) several times a minute
++for every open chat, and the count read one index entry per row of the chat: a chat with tens of thousands of
++archived rows was one of the largest disk readers of a dashboard.
++
++A session gets its number with its row; one from before the table is counted once more, in the transaction that
++stores the number, on the first read that may write. From then on triggers move it with every row that becomes
++archived, stops being so, moves to another session or is deleted, whoever writes (another process and an older build
++included). So it always equals the count, and a session without a number (or a store without the table) is counted
++as before.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import logging
++import sqlite3
++from typing import Any
++
++from persistence.core.answering import client_waiting
++
++logger = logging.getLogger("hermes_state")
++
++ARCHIVED_ROWS_TABLE = "session_archived_rows"
++# Counted from the display index's own condition, so the count reads that index: ``compacted`` is stored behind the
++# message body, and every resume read all bodies of the chat to count them (13 s on a 45k-row chat).
++COUNT_ARCHIVED_SQL = ("SELECT COUNT(*) FROM messages INDEXED BY idx_messages_display_page "
++                      "WHERE session_id = ? AND active = 0 AND (active = 1 OR compacted = 1)")
++
++KEPT_SQL = f"SELECT archived FROM {ARCHIVED_ROWS_TABLE} WHERE session_id = ?"
++
++
++def _archived(row: str) -> str:
++    return f"({row}.active IS 0 AND {row}.compacted IS 1)"
++
++
++def _move(row: str, step: str) -> str:
++    return (f"UPDATE {ARCHIVED_ROWS_TABLE} SET archived = archived {step} "
++            f"WHERE session_id = {row}.session_id AND {_archived(row)};")
++
++
++_CREATE_TABLE_SQL = (f"CREATE TABLE IF NOT EXISTS {ARCHIVED_ROWS_TABLE} "
++                     "(session_id TEXT PRIMARY KEY, archived INTEGER NOT NULL) WITHOUT ROWID")
++_TRIGGERS = {
++    # REPLACE removes the old row without firing its delete trigger (recursive_triggers is off), and here OR IGNORE
++    # looks the same: forget the number of the row's session, the next read counts it again.
++    "messages_archived_rows_collide":
++        "BEFORE INSERT ON messages WHEN EXISTS (SELECT 1 FROM messages WHERE id = new.id) BEGIN "
++        f"DELETE FROM {ARCHIVED_ROWS_TABLE} WHERE session_id = (SELECT session_id FROM messages WHERE id = new.id); END",
++    "messages_archived_rows_renumber":
++        "BEFORE UPDATE OF id ON messages WHEN new.id IS NOT old.id AND EXISTS (SELECT 1 FROM messages WHERE id = new.id) "
++        f"BEGIN DELETE FROM {ARCHIVED_ROWS_TABLE} WHERE session_id = (SELECT session_id FROM messages WHERE id = new.id); END",
++    "messages_archived_rows_insert":
++        f"AFTER INSERT ON messages WHEN {_archived('new')} BEGIN {_move('new', '+ 1')} END",
++    "messages_archived_rows_update":
++        "AFTER UPDATE OF session_id, active, compacted ON messages "
++        f"WHEN {_archived('old')} <> {_archived('new')} OR old.session_id IS NOT new.session_id "
++        f"BEGIN {_move('old', '- 1')} {_move('new', '+ 1')} END",
++    "messages_archived_rows_delete":
++        f"AFTER DELETE ON messages WHEN {_archived('old')} BEGIN {_move('old', '- 1')} END",
++    # No INDEXED BY here (SQLite refuses it in a trigger): a new session has no rows to count.
++    "sessions_archived_rows_insert":
++        f"AFTER INSERT ON sessions BEGIN DELETE FROM {ARCHIVED_ROWS_TABLE} WHERE session_id = new.id; "
++        f"INSERT INTO {ARCHIVED_ROWS_TABLE}(session_id, archived) SELECT new.id, COUNT(*) FROM messages "
++        "WHERE session_id = new.id AND active = 0 AND compacted = 1; END",
++    "sessions_archived_rows_delete":
++        f"AFTER DELETE ON sessions BEGIN DELETE FROM {ARCHIVED_ROWS_TABLE} WHERE session_id = old.id; END",
++}
++
++
++def _settled(conn) -> bool:
++    names = (ARCHIVED_ROWS_TABLE, *_TRIGGERS)
++    stored = {row[0]: row[1] for row in conn.execute(
++        f"SELECT name, sql FROM sqlite_master WHERE name IN ({','.join('?' * len(names))})", names)}
++    return ARCHIVED_ROWS_TABLE in stored and all(
++        stored.get(name) == f"CREATE TRIGGER {name} {body}" for name, body in _TRIGGERS.items())
++
++
++def create_archived_rows(cursor: sqlite3.Cursor) -> None:
++    """The table and its triggers. Reads only when both are as declared: an open must not wait on another process's
++    write lock. Numbers kept while a trigger was missing or different are dropped with its replacement."""
++    if _settled(cursor):
++        return
++    owns_transaction = not cursor.connection.in_transaction
++    if owns_transaction:
++        cursor.execute("BEGIN IMMEDIATE")
++    try:
++        if not _settled(cursor):  # a peer may have done it meanwhile
++            cursor.execute(_CREATE_TABLE_SQL)
++            for name, body in _TRIGGERS.items():
++                cursor.execute(f"DROP TRIGGER IF EXISTS {name}")
++                cursor.execute(f"CREATE TRIGGER {name} {body}")
++            cursor.execute(f"DELETE FROM {ARCHIVED_ROWS_TABLE}")
++        if owns_transaction:
++            cursor.connection.commit()
++    except BaseException:
++        if owns_transaction:
++            cursor.connection.rollback()
++        raise
++
++
++def read_with_archived_rows(conn, sql: str, params: tuple, session_id: str):
++    """``fetchone()`` of *sql*, whose ``{archived}`` stands for the number of archived rows of *session_id* (its one
++    parameter, before *params*' own). One statement, so the number and the rest of the row are one generation."""
++    try:
++        return conn.execute(sql.format(archived=f"COALESCE(({KEPT_SQL}), ({COUNT_ARCHIVED_SQL}))"),
++                            (session_id, session_id, *params)).fetchone()
++    except sqlite3.OperationalError as exc:
++        if f"no such table: {ARCHIVED_ROWS_TABLE}" not in str(exc):  # a store no current build has opened for writing
++            raise
++        return conn.execute(sql.format(archived=f"({COUNT_ARCHIVED_SQL})"), (session_id, *params)).fetchone()
++
++
++def archived_rows(conn, session_id: str) -> int:
++    """The number of archived rows of *session_id*, as *conn* sees the store."""
++    return int(read_with_archived_rows(conn, "SELECT {archived}", (), session_id)[0])
++
++
++def _has_no_number(conn, session_id: str) -> bool:
++    """An existing session in a store that keeps numbers, without one."""
++    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (ARCHIVED_ROWS_TABLE,)).fetchone() is None:
++        return False
++    return conn.execute(f"SELECT 1 FROM sessions WHERE id = ? AND NOT EXISTS ({KEPT_SQL})",
++                        (session_id, session_id)).fetchone() is not None
++
++
++def counted_archived_rows(holder: Any, session_id: str) -> int:
++    """:func:`archived_rows` for the periodic readers; a session from before the table gets its number on the way.
++    Best effort: a reader waits only briefly for that write, and not at all on an event loop or while a client
++    waits; the next read tries again."""
++    def read(conn):
++        kept = None
++        with contextlib.suppress(sqlite3.OperationalError):
++            kept = conn.execute(KEPT_SQL, (session_id,)).fetchone()
++        if kept is not None:
++            return int(kept[0]), False
++        return archived_rows(conn, session_id), _has_no_number(conn, session_id)
++
++    archived, missing = holder._read_retrying_ioerr(read)
++    if missing and _may_write(holder):
++        try:
++            holder._write_sql(
++                f"INSERT OR IGNORE INTO {ARCHIVED_ROWS_TABLE}(session_id, archived) "
++                f"SELECT id, ({COUNT_ARCHIVED_SQL}) FROM sessions WHERE id = ?",
++                (session_id, session_id), patience_s=holder._ACTIVITY_WRITE_PATIENCE_S)
++        except Exception:  # health: allow BLE001 -- an optional speedup; the count above is the answer
++            logger.debug("archived-row number of %s not stored; counted again next time", session_id, exc_info=True)
++    return archived
++
++
++def _may_write(holder: Any) -> bool:
++    if getattr(holder, "read_only", False) or holder._pinned_read_conn() is not None or client_waiting():
++        return False
++    try:
++        asyncio.get_running_loop()
++    except RuntimeError:
++        return True
++    return False
+diff --git a/persistence/sqlite/conversation/_store/usage.py b/persistence/sqlite/conversation/_store/usage.py
+index 929d3b0e..b7adac24 100644
+--- a/persistence/sqlite/conversation/_store/usage.py
++++ b/persistence/sqlite/conversation/_store/usage.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ import time
+ from typing import Any, Optional
+ from persistence.sqlite._holder import StoreHolder
++from persistence.sqlite.conversation._store.archived_rows import counted_archived_rows, read_with_archived_rows
+ from persistence.sqlite.conversation._store.sessions import _insert_session_row, _is_explicit_branch_session, _own_profile_name, _session_lineage_root_to_tip
+ 
+ 
+@@ -44,11 +45,6 @@ _TOKEN_UPDATE_ABSOLUTE_SQL = _token_update_sql(delta=False)
+ 
+ 
+ _TOKEN_UPDATE_DELTA_SQL = _token_update_sql(delta=True)
+-# Rows a compaction or prune archived (``active = 0, compacted = 1``): the prompt-cache clock's durable context
+-# generation. Written as the display index's own condition, so the count reads that index: ``compacted`` is stored
+-# behind the message body, and every resume read all bodies of the chat to count them (13 s on a 45k-row chat).
+-_ARCHIVED_ROWS_SQL = ("SELECT COUNT(*) FROM messages INDEXED BY idx_messages_display_page "
+-                      "WHERE session_id = ? AND active = 0 AND (active = 1 OR compacted = 1)")
+ 
+ 
+ _MODEL_USAGE_UPSERT_SQL = """INSERT INTO session_model_usage (
+@@ -190,11 +186,11 @@ def get_prompt_cache_clock(holder: StoreHolder, session_id: str) -> dict[str, An
+     sessions stored before the clock existed, and only for sessions whose counters show the cache
+     was ever read or written."""
+     holder.flush_for_read()
+-    row = holder._read_one(
+-        "SELECT s.prompt_cache_clock, CASE WHEN COALESCE(s.cache_read_tokens, 0) + COALESCE(s.cache_write_tokens, 0) > 0"
++    row = holder._read_retrying_ioerr(lambda conn: read_with_archived_rows(
++        conn, "SELECT {archived}, s.prompt_cache_clock, CASE WHEN COALESCE(s.cache_read_tokens, 0) + COALESCE(s.cache_write_tokens, 0) > 0"
+         " THEN (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = s.id AND m.role = 'assistant'"
+-        f" AND m.active = 1) END, ({_ARCHIVED_ROWS_SQL}) FROM sessions s WHERE s.id = ?", (session_id, session_id))
+-    return {"clock": row[0], "last_assistant_at": row[1], "generation": int(row[2])} if row else {}
++        " AND m.active = 1) END FROM sessions s WHERE s.id = ?", (session_id,), session_id))
++    return {"clock": row[1], "last_assistant_at": row[2], "generation": int(row[0])} if row else {}
+ 
+ 
+ def prompt_cache_generation(holder: StoreHolder, session_id: str) -> int:
+@@ -202,9 +198,9 @@ def prompt_cache_generation(holder: StoreHolder, session_id: str) -> int:
+     compaction, micro-compaction or tool-result prune archived (``active = 0, compacted = 1``).
+     Every committed in-place rewrite of what the model sees archives at least one row and none
+     is ever un-archived, so it only grows and survives restarts, unlike a compressor's
+-    in-process ``compression_count``. A rotating compaction moves to a new session id instead."""
+-    row = holder._read_one(_ARCHIVED_ROWS_SQL, (session_id,))
+-    return int(row[0]) if row else 0
++    in-process ``compression_count``. A rotating compaction moves to a new session id instead.
++    The cache warmer and the cache-expiry ticker ask all the time, so the number is kept (``archived_rows``)."""
++    return counted_archived_rows(holder, session_id)
+ 
+ 
+ def _record_model_usage(
+diff --git a/persistence/sqlite/workers/_context.py b/persistence/sqlite/workers/_context.py
+index 9780bbaa..62d30f48 100644
+--- a/persistence/sqlite/workers/_context.py
++++ b/persistence/sqlite/workers/_context.py
+@@ -101,12 +101,12 @@ def stamp_cache_generation(conn, session_id, clock):
+     usage receipt that carries it. The worker cannot read that count without an extra RPC through
+     its write journal (whose failure is sticky), and the worker holds the turn, so the count at
+     commit is the count its request saw. A column this build cannot parse is stored as sent."""
+-    from ..conversation._store.usage import _ARCHIVED_ROWS_SQL
++    from ..conversation._store.archived_rows import archived_rows
+     try:
+         event = json.loads(clock)
+     except ValueError:
+         return clock
+     if not isinstance(event, dict):
+         return clock
+-    event['generation'] = int(conn.execute(_ARCHIVED_ROWS_SQL, (session_id,)).fetchone()[0])
++    event['generation'] = archived_rows(conn, session_id)
+     return json.dumps(event, separators=(',', ':'))
+diff --git a/tests/persistence_sqlite/conversation/test_lineage_latest_page_cost.py b/tests/persistence_sqlite/conversation/test_lineage_latest_page_cost.py
+index 37f9566b..2f21ca3a 100644
+--- a/tests/persistence_sqlite/conversation/test_lineage_latest_page_cost.py
++++ b/tests/persistence_sqlite/conversation/test_lineage_latest_page_cost.py
+@@ -15,7 +15,7 @@ import pytest
+ from persistence.conversation.messages import TranscriptView
+ from persistence.sqlite._holder import StoreHolder
+ from persistence.sqlite.conversation._store.compression import publish_compression_child
+-from persistence.sqlite.conversation._store import rare_rows, transcript_paging, usage
++from persistence.sqlite.conversation._store import archived_rows, rare_rows, transcript_paging
+ from persistence.sqlite.conversation._store.timeline import get_session_timeline
+ from persistence.sqlite.conversation._store.messages import append_messages_batch, deactivate_message
+ from persistence.sqlite.conversation._store.sessions import create_session
+@@ -151,7 +151,7 @@ def test_a_resume_counts_archived_rows_from_the_index(tmp_path):
+     try:
+         assert prompt_cache_generation(db, "tip") == 401
+         with db._read_ctx() as conn:
+-            program = conn.execute("EXPLAIN " + usage._ARCHIVED_ROWS_SQL, ("tip",)).fetchall()
++            program = conn.execute("EXPLAIN " + archived_rows.COUNT_ARCHIVED_SQL, ("tip",)).fetchall()
+         table = next(row["p1"] for row in program if row["opcode"] == "OpenRead")
+         assert not [row for row in program if row["opcode"] == "Column" and row["p1"] == table]
+     finally:
+diff --git a/tests/persistence_sqlite/conversation/test_prompt_cache_generation_cost.py b/tests/persistence_sqlite/conversation/test_prompt_cache_generation_cost.py
+new file mode 100644
+index 00000000..07e7a21b
+--- /dev/null
++++ b/tests/persistence_sqlite/conversation/test_prompt_cache_generation_cost.py
+@@ -0,0 +1,218 @@
++"""hyperhermes: the prompt-cache generation is a kept number, always equal to the count, and costs the same for any chat."""
++
++import asyncio
++import random
++import sqlite3
++from contextlib import closing
++
++import pytest
++
++from persistence.sqlite._holder import StoreHolder
++from persistence.sqlite.conversation._store.messages import append_messages_batch
++from persistence.sqlite.conversation._store.sessions import create_session, delete_session
++from persistence.sqlite.conversation._store.usage import get_prompt_cache_clock, prompt_cache_generation
++
++COUNT = "SELECT COUNT(*) FROM messages WHERE session_id = ? AND active = 0 AND compacted = 1"
++NAMES = ("messages_archived_rows_collide", "messages_archived_rows_renumber", "messages_archived_rows_insert", "messages_archived_rows_update", "messages_archived_rows_delete",
++         "sessions_archived_rows_insert", "sessions_archived_rows_delete")
++
++
++def _rows(n, start=0):
++    return [{"role": "user" if i % 2 == 0 else "assistant", "content": f"made up {start + i} " + "x" * 200,
++             "timestamp": 1000.0 + start + i} for i in range(n)]
++
++
++def _run(db, sql, params=()):
++    db._execute_write(lambda conn: conn.execute(sql, params))
++
++
++def _chat(db, sid, archived):
++    create_session(db, sid, source="cli")
++    append_messages_batch(db, sid, _rows(archived))
++    _run(db, "UPDATE messages SET active = 0, compacted = 1 WHERE session_id = ?", (sid,))
++    append_messages_batch(db, sid, _rows(4, archived))
++
++
++def _forget(db):
++    """The store as a build without the table left it."""
++    db._execute_write(lambda conn: [conn.execute(sql) for sql in (
++        *(f"DROP TRIGGER {name}" for name in NAMES), "DROP TABLE session_archived_rows")])
++
++
++def _steps(db, read):
++    with db._read_ctx() as conn:
++        steps = [0]
++
++        def tick():
++            steps[0] += 1
++        conn.set_progress_handler(tick, 1)
++        try:
++            read()  # nested on this thread: the same pooled connection
++        finally:
++            conn.set_progress_handler(None, 0)
++    return steps[0]
++
++
++@pytest.fixture
++def db(tmp_path):
++    store = StoreHolder(tmp_path / "state.db")
++    yield store
++    store.close()
++
++
++@pytest.mark.parametrize("read", [prompt_cache_generation, get_prompt_cache_clock])
++def test_the_cost_does_not_grow_with_the_archive(db, read):
++    costs = []
++    for sid, archived in (("short", 20), ("long", 4000)):
++        _chat(db, sid, archived)
++        costs.append(_steps(db, lambda sid=sid: read(db, sid)))
++    assert costs[1] <= costs[0] + 20, costs
++
++
++def test_an_older_store_counts_once_and_then_reads_the_number(tmp_path):
++    db = StoreHolder(tmp_path / "state.db")
++    try:
++        _chat(db, "long", 4000)
++        _forget(db)
++        assert prompt_cache_generation(db, "long") == 4000  # no table: counted, nothing written
++        assert get_prompt_cache_clock(db, "long")["generation"] == 4000
++    finally:
++        db.close()
++    db = StoreHolder(tmp_path / "state.db")
++    try:
++        first = _steps(db, lambda: prompt_cache_generation(db, "long"))
++        assert first > 4000
++        assert prompt_cache_generation(db, "long") == 4000
++        assert _steps(db, lambda: prompt_cache_generation(db, "long")) < 200
++        append_messages_batch(db, "long", _rows(1, 9000))
++        _run(db, "UPDATE messages SET active = 0, compacted = 1 WHERE session_id = 'long' AND active = 1")
++        assert prompt_cache_generation(db, "long") == 4005
++    finally:
++        db.close()
++
++
++def test_random_writes_never_part_the_number_from_the_count(db, tmp_path):
++    """Every way a row can start or stop being archived, by this store and by a plain connection of another process."""
++    rng = random.Random(7)
++    sids = [f"s{i}" for i in range(4)]
++    for sid in sids:
++        _chat(db, sid, rng.randrange(6))
++    ops = (
++        "UPDATE messages SET active = 0, compacted = 1 WHERE session_id = :s AND active = 1 AND id % 3 = :r",
++        "UPDATE messages SET active = 0 WHERE session_id = :s AND id % 3 = :r",
++        "UPDATE messages SET active = 0, compacted = 0 WHERE session_id = :s AND id % 3 = :r",
++        "UPDATE messages SET compacted = 1 WHERE session_id = :s AND active = 0 AND id % 3 = :r",
++        "UPDATE messages SET active = 1, compacted = 0 WHERE session_id = :s AND id % 3 = :r",
++        "UPDATE messages SET session_id = :o WHERE session_id = :s AND id % 5 = :r",
++        "DELETE FROM messages WHERE session_id = :s AND id % 5 = :r",
++        "INSERT INTO messages(session_id, role, content, timestamp, active, compacted) VALUES (:s, 'user', 'made up', 1, 0, 1)",
++        "INSERT INTO messages(session_id, role, content, timestamp, active, compacted) VALUES (:s, 'user', 'made up', 1, 1, 0)",
++    )
++    seen = set()
++    with closing(sqlite3.connect(tmp_path / "state.db", timeout=10, isolation_level=None)) as other:
++        for step in range(300):
++            params = {"s": rng.choice(sids), "o": rng.choice(sids), "r": rng.randrange(3)}
++            sql = rng.choice(ops)
++            if step % 2:
++                other.execute(sql, params)
++            else:
++                db._execute_write(lambda conn, sql=sql, params=params: conn.execute(sql, params))
++            for sid in sids:
++                counted = db._read_one(COUNT, (sid,))[0]
++                assert prompt_cache_generation(db, sid) == counted == get_prompt_cache_clock(db, sid)["generation"], (step, sql)
++                seen.add(counted)
++    assert len(seen) > 5
++
++
++@pytest.mark.parametrize("verb", ["REPLACE", "INSERT OR IGNORE"])
++def test_a_row_written_over_another_keeps_the_number_right(db, verb):
++    for sid in ("a", "b"):
++        _chat(db, sid, 3)
++    taken = db._read_one("SELECT MIN(id) FROM messages WHERE session_id = 'a'")[0]
++    _run(db, f"{verb} INTO messages(id, session_id, role, content, timestamp, active, compacted) "
++             "VALUES (?, 'b', 'user', 'made up', 1, 0, 1)", (taken,))
++    for sid in ("a", "b"):
++        assert prompt_cache_generation(db, sid) == db._read_one(COUNT, (sid,))[0]
++    assert prompt_cache_generation(db, "a") == (2 if verb == "REPLACE" else 3)
++
++
++def test_a_row_moved_onto_anothers_id_keeps_the_number_right(db):
++    for sid in ("a", "b"):
++        _chat(db, sid, 3)
++    taken, moved = (db._read_one("SELECT MIN(id) FROM messages WHERE session_id = ?", (sid,))[0] for sid in ("a", "b"))
++    _run(db, "UPDATE OR REPLACE messages SET id = ? WHERE id = ?", (taken, moved))
++    assert [prompt_cache_generation(db, sid) for sid in ("a", "b")] == [2, 3]
++
++
++def test_a_rolled_back_compaction_leaves_the_number(db):
++    _chat(db, "s", 3)
++
++    def fail(conn):
++        conn.execute("UPDATE messages SET active = 0, compacted = 1 WHERE session_id = 's'")
++        raise RuntimeError("made up")
++    with pytest.raises(RuntimeError):
++        db._execute_write(fail)
++    assert prompt_cache_generation(db, "s") == 3
++
++
++def test_a_deleted_session_leaves_no_number(db, tmp_path):
++    _chat(db, "s", 3)
++    assert delete_session(db, "s", media_root=tmp_path)
++    assert db._read_one("SELECT COUNT(*) FROM session_archived_rows WHERE session_id = 's'")[0] == 0
++    assert prompt_cache_generation(db, "s") == 0
++
++
++def test_numbers_kept_while_a_trigger_was_missing_are_dropped(tmp_path):
++    db = StoreHolder(tmp_path / "state.db")
++    try:
++        _chat(db, "s", 3)
++        _run(db, "DROP TRIGGER messages_archived_rows_update")
++        _run(db, "UPDATE messages SET active = 0, compacted = 1 WHERE session_id = 's'")
++    finally:
++        db.close()
++    db = StoreHolder(tmp_path / "state.db")
++    try:
++        assert prompt_cache_generation(db, "s") == 7
++    finally:
++        db.close()
++
++
++def test_a_settled_store_opens_while_another_process_writes(tmp_path):
++    StoreHolder(tmp_path / "state.db").close()
++    with closing(sqlite3.connect(tmp_path / "state.db", isolation_level=None)) as other:
++        from persistence.sqlite.conversation._store.archived_rows import create_archived_rows
++        other.execute("BEGIN IMMEDIATE")
++        with closing(sqlite3.connect(tmp_path / "state.db", timeout=0, isolation_level=None)) as opener:
++            create_archived_rows(opener.cursor())  # reads only
++        other.execute("ROLLBACK")
++
++
++def test_a_read_only_store_and_an_event_loop_never_write(tmp_path):
++    db = StoreHolder(tmp_path / "state.db")
++    try:
++        _chat(db, "s", 5)
++        _run(db, "DELETE FROM session_archived_rows")
++
++        async def read():
++            return prompt_cache_generation(db, "s")
++        assert asyncio.run(read()) == 5
++        reader = StoreHolder(tmp_path / "state.db", read_only=True)
++        try:
++            assert prompt_cache_generation(reader, "s") == 5
++        finally:
++            reader.close()
++        assert db._read_one("SELECT COUNT(*) FROM session_archived_rows")[0] == 0
++        assert prompt_cache_generation(db, "s") == 5
++        assert db._read_one("SELECT archived FROM session_archived_rows WHERE session_id = 's'")[0] == 5
++    finally:
++        db.close()
++
++
++def test_a_busy_store_still_answers(db, monkeypatch):
++    _chat(db, "s", 5)
++    _run(db, "DELETE FROM session_archived_rows")
++    monkeypatch.setattr(db, "_ACTIVITY_WRITE_PATIENCE_S", 0.05)
++    with closing(sqlite3.connect(db.db_path, isolation_level=None)) as other:
++        other.execute("BEGIN IMMEDIATE")
++        assert prompt_cache_generation(db, "s") == 5
++        other.execute("ROLLBACK")

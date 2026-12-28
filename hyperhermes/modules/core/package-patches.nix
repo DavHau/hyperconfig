@@ -162,6 +162,9 @@
     # sessions table, every few seconds of use. Touches only
     # tui_gateway/change_notice_log.py.
     ./patches/hermes-change-watcher-journal-reads.patch
+    # The prompt cache's context generation is a number kept by triggers, not
+    # a recount of the chat's whole archive several times a minute.
+    ./patches/hermes-prompt-cache-generation-kept.patch
     # A busy state.db pauses a run instead of ending it, and commits no longer
     # fsync inside the one writer mutex. It shares subagents/resumable.py and
     # the tool executor with the patches above.
