@@ -140,13 +140,23 @@ app switches Wireless debugging off again. Then `adb connect <address>:5555` wor
 
 - Events start it (Wi-Fi joined, link opened), nothing polls. One attempt per Wi-Fi connection and address set, a lost
   server connection up to three. While 5555 is open, it does nothing.
+- The app finds the port on the phone itself (`AdbPort.kt`): it tests which of the ports 32768 to 60999 are in use and
+  sends adb's greeting to those; the one that demands TLS is taken. Other apps' listeners there get three greetings per
+  attempt, in a long one another every 15 s; one that waits for a single connection could lose it. Ports from
+  1024 that are announced get the same. From Android 27Q2 this may need the permission `USE_LOOPBACK_INTERFACE`. Android's mDNS search is only a hint: on a Pixel 8a
+  (Android 17) the app found nothing with it for 2 minutes, while another host on the network saw the announcement and
+  logged in. Why is not known; the emulator does not show it.
+- `seen` in the answer says what the last attempt saw: how long it searched, how long one test of all ports took,
+  ports in use, the port, adbd's properties as far as an app may read them, and after its end Android's mDNS view (`own`:
+  ports announced with an address of this phone; other devices are only counted). With no port after 15 s, `now` returns with the likely
+  reason, and the attempt goes on.
 - A Wi-Fi network new to Android: the phone asks "Allow wireless debugging on this network?", at every connection until
   someone says "Always allow" (never while 5555 is open). The app waits 2 minutes. A yes after that can leave the port of
   Wireless debugging open with the setting off: `pebblectl adb-recovery now` puts that right while 5555 is closed,
   otherwise switch Wireless debugging on and off by hand.
-- Developer options off: the app does nothing. USB debugging off: Wireless debugging stays on, as switching it off
-  would end adb altogether, 5555 included. Whatever is on after an interrupted attempt goes off at the next event, also if
-  someone switched it on by hand in between.
+- Developer options off: the app does nothing. USB debugging off: the recovery works all the same, but Wireless debugging
+  stays on, as switching it off would end adb altogether, 5555 included. Whatever is on after an interrupted attempt
+  goes off at the next event, also if someone switched it on by hand in between.
 - Android forgets an adb key that was not used for 7 days, and with it the pairing; then only pairing again helps. As far as
   its source tells, a login over Wireless debugging, so a recovery too, does not count as use, a login on 5555 does. Developer
   options, "Disable adb authorization timeout" (`settings put global adb_allowed_connection_time 0`) ends that for all keys.
@@ -155,7 +165,8 @@ app switches Wireless debugging off again. Then `adb connect <address>:5555` wor
 
 What it exposes: port 5555 is open on every network the phone joins, for anybody who reaches it. A stranger can make the
 phone ask "Allow USB debugging?", and whoever says yes there gives the phone away; without that yes or a paired key nobody
-can log in. But 5555 is not encrypted: who sits between the phone and a host that is using it can read and take over that
+can log in. With USB debugging off the port of Wireless debugging stays open too, on the Wi-Fi networks allowed for it, over
+TLS and for paired keys only. But 5555 is not encrypted: who sits between the phone and a host that is using it can read and take over that
 session, so connect through the mesh, not over a foreign Wi-Fi. Android recognises an allowed Wi-Fi network by its name
 alone. The permission lets the app change any secure setting, and an approved
 app key can make this host dial `adb.networks`, no more. The same holds after a `tcpip 5555` by hand.

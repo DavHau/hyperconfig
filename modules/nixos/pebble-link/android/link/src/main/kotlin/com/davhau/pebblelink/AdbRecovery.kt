@@ -11,9 +11,9 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
-import java.io.IOException
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -21,6 +21,8 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
 import java.security.SecureRandom
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -39,7 +41,10 @@ import org.json.JSONObject
 private const val ADB_PORT = 5555
 private const val SERVICE = "_adb-tls-connect._tcp"
 
-/** Long enough to answer Android's question about a new Wi-Fi network. */
+/** Seen: adbd's port opens within 3 s of the switch. Later than this it gets reported, and the search goes on. */
+private const val PORT_SOON_MS = 15_000L
+
+/** Long enough to answer Android's question about a new Wi-Fi network; a yes after the end leaves the port open. */
 private const val PORT_WAIT_MS = 120_000L
 private const val SERVER_WAIT_MS = 120_000L
 private const val MAX_TRIES = 3
@@ -69,6 +74,13 @@ class AdbRecovery(
         private set
     @Volatile private var last = "nothing done since the app started"
 
+    /** What the last attempt saw, for `pebblectl adb-recovery`. */
+    @Volatile private var seen = emptyMap<String, Any>()
+
+    /** No port so far: the attempt goes on, but who asked for it gets an answer. */
+    @Volatile private var overdue = false
+    @Volatile private var searching = false
+
     private var enabled: Boolean
         get() = prefs.getBoolean("enabled", false)
         set(v) { prefs.edit().putBoolean("enabled", v).commit() }
@@ -81,14 +93,8 @@ class AdbRecovery(
     fun start() {
         scope.launch {
             for (e in events) {
-                try {
-                    attempt(force = false)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    // The next event gets its chance.
-                    report("failed: $e")
-                }
+                // After a failure the next event gets its chance.
+                running.withLock { guarded(force = false) }
             }
         }
         check()
@@ -122,8 +128,35 @@ class AdbRecovery(
             enabled = a.getBoolean("enabled")
             check()
         }
-        if (a.optBoolean("now")) attempt(force = true)
+        if (a.optBoolean("now")) {
+            // Joins an attempt under way: another one would switch Wireless debugging off and on again.
+            while (!searching) {
+                if (running.tryLock()) {
+                    overdue = false
+                    scope.launch {
+                        try {
+                            guarded(force = true)
+                        } finally {
+                            running.unlock()
+                        }
+                    }
+                    break
+                }
+                delay(50)
+            }
+            while (running.isLocked && !overdue) delay(200)
+        }
         return state()
+    }
+
+    private suspend fun guarded(force: Boolean) {
+        try {
+            attempt(force)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            report("failed: $e")
+        }
     }
 
     private suspend fun state() = JSONObject()
@@ -134,19 +167,21 @@ class AdbRecovery(
         .put("wirelessDebugging", global(WIRELESS))
         .put("usbDebugging", global(Settings.Global.ADB_ENABLED))
         .put("last", last)
+        .put("seen", JSONObject(seen))
 
-    private suspend fun attempt(force: Boolean) = running.withLock {
+    /** With `running` held. */
+    private suspend fun attempt(force: Boolean) {
         // No attempt is under way, so what an earlier one left on (the app or the phone died) goes off.
         if (ours) switchOff()
-        if (!enabled && !force) return@withLock
+        if (!enabled && !force) return
         val network = wifi
         if (network == null || !online()) {
             if (force) report("not on Wi-Fi")
-            return@withLock
+            return
         }
         if (portOpen()) {
             if (force) report("port $ADB_PORT is already open")
-            return@withLock
+            return
         }
         val addresses = addresses()
         val key = "$network $addresses"
@@ -154,14 +189,18 @@ class AdbRecovery(
             tried = key
             tries = 0
         }
-        if (!force && tries >= MAX_TRIES) return@withLock
+        if (!force && tries >= MAX_TRIES) return
         val lock = ctx.getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pebble-link:adb")
         // Asleep, the waits below would stand still and Wireless debugging would stay on.
         lock.acquire(PORT_WAIT_MS + SERVER_WAIT_MS + 20_000)
+        seen = emptyMap()
+        overdue = false
+        searching = true
         try {
             // Only a lost connection to the server is worth another try on the same connection.
             tries = if (recover(addresses)) MAX_TRIES else tries + 1
         } finally {
+            searching = false
             if (lock.isHeld) lock.release()
         }
     }
@@ -183,13 +222,11 @@ class AdbRecovery(
                 return report("Android did not switch Wireless debugging on")
             }
         }
+        val announced = Announced(ctx, scope)
         val mine = ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
         try {
-            val port = try {
-                withTimeoutOrNull(PORT_WAIT_MS) { tlsPort() }
-            } catch (e: IOException) {
-                return report("cannot look for the port: ${e.message}")
-            } ?: return report("Wireless debugging opened no port; Android may be waiting for a yes to this Wi-Fi network")
+            val port = tlsPort(announced)
+                ?: return report("gave up after ${PORT_WAIT_MS / 1000} s: ${obstacle(announced)}")
             val reply = CompletableDeferred<JSONObject>()
             answer = reply
             nonce = mine
@@ -207,7 +244,8 @@ class AdbRecovery(
         } finally {
             nonce = null
             answer = null
-            // Also when the server gave up on this call.
+            seen = seen + ("mdns" to announced.close(seen["port"]))
+            // Also after a failure or when this gets cancelled.
             if (ours) withContext(NonCancellable) { switchOff() }
         }
     }
@@ -243,49 +281,53 @@ class AdbRecovery(
         runCatching { Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 1000) } }.isSuccess
     }
 
-    /** The port in this phone's own announcement; other phones on the network announce themselves too. */
-    private suspend fun tlsPort(): Int {
-        val nsd = ctx.getSystemService(NsdManager::class.java)
-        val found = Channel<NsdServiceInfo>(Channel.UNLIMITED)
-        val listener = object : NsdManager.DiscoveryListener {
-            override fun onServiceFound(info: NsdServiceInfo) { found.trySend(info) }
-            override fun onServiceLost(info: NsdServiceInfo) = Unit
-            override fun onDiscoveryStarted(type: String) = Unit
-            override fun onDiscoveryStopped(type: String) = Unit
-            override fun onStartDiscoveryFailed(type: String, code: Int) { found.close(IOException("discovery failed: $code")) }
-            override fun onStopDiscoveryFailed(type: String, code: Int) = Unit
+    /** Null when none opened in time. */
+    private suspend fun tlsPort(announced: Announced): Int? {
+        val began = SystemClock.elapsedRealtime()
+        val finder = AdbPort()
+        suspend fun saw(ms: Long) {
+            seen = mapOf("searchedMs" to ms, "scanMs" to finder.scanMs, "portsInUse" to finder.taken.size, "properties" to JSONObject(properties()))
         }
-        nsd.discoverServices(SERVICE, NsdManager.PROTOCOL_DNS_SD, listener)
-        try {
-            while (true) {
-                val service = found.receive()
-                val info = resolve(nsd, service)
-                @Suppress("DEPRECATION")
-                val mine = info == null || info.host?.let { NetworkInterface.getByInetAddress(it) } != null
-                if (info != null && mine && portOpen(info.port)) return info.port
-                if (mine) {
-                    // Announced once only: look at it again.
-                    delay(1000)
-                    found.trySend(service)
-                }
+        while (true) {
+            val port = withContext(Dispatchers.IO) { finder.look(announced.ports()) }
+            val ms = SystemClock.elapsedRealtime() - began
+            if (port != null) {
+                saw(ms)
+                seen = seen + ("port" to port)
+                return port
             }
-        } finally {
-            runCatching { nsd.stopServiceDiscovery(listener) }
+            if (ms > PORT_WAIT_MS) {
+                saw(ms)
+                return null
+            }
+            if (ms > PORT_SOON_MS && !overdue) {
+                saw(ms)
+                report("no port after ${ms / 1000} s, still looking: ${obstacle(announced)}")
+                overdue = true
+            }
+            // Each look takes some computing.
+            delay(if (overdue) 3000 else 500)
         }
     }
 
-    private suspend fun resolve(nsd: NsdManager, service: NsdServiceInfo): NsdServiceInfo? {
-        val done = CompletableDeferred<NsdServiceInfo?>()
-        val listener = object : NsdManager.ResolveListener {
-            override fun onServiceResolved(info: NsdServiceInfo) { done.complete(info) }
-            override fun onResolveFailed(info: NsdServiceInfo, code: Int) { done.complete(null) }
+    /** Why there is no port, as far as an app can tell. */
+    private suspend fun obstacle(announced: Announced): String {
+        val adbd = properties()["init.svc.adbd"].orEmpty()
+        return when {
+            !global(WIRELESS) -> "Android switched Wireless debugging off again"
+            adbd.isNotEmpty() && adbd != "running" -> "Android's adbd is not running ($adbd)"
+            announced.ports().isNotEmpty() -> "Wireless debugging is announced on port ${announced.ports()} but does not answer there"
+            else -> "Wireless debugging is on, but no port in ${AdbPort.EPHEMERAL} answers as adb; Android may be asking on its screen whether to allow this Wi-Fi network"
         }
-        @Suppress("DEPRECATION")
-        nsd.resolveService(service, listener)
-        try {
-            return withTimeoutOrNull(10_000) { done.await() }
-        } finally {
-            if (!done.isCompleted && Build.VERSION.SDK_INT >= 34) runCatching { nsd.stopServiceResolution(listener) }
+    }
+
+    /** Of adbd, as far as Android lets an app read them; empty: unset or not readable. */
+    private suspend fun properties() = withContext(Dispatchers.IO) {
+        listOf("init.svc.adbd", "persist.adb.tls_server.enable", "service.adb.tcp.port").associateWith { name ->
+            runCatching {
+                val p = ProcessBuilder("getprop", name).start()
+                if (p.waitFor(2, TimeUnit.SECONDS)) p.inputStream.bufferedReader().use { it.readText().trim() } else "".also { p.destroy() }
+            }.getOrDefault("")
         }
     }
 
@@ -311,5 +353,78 @@ class AdbRecovery(
             is Inet6Address -> a.address[0].toInt() and 0xfe == 0xfc
             else -> false
         }
+    }
+}
+
+/**
+ * The announcements of Wireless debugging on this network, as Android shows them to an app. The recovery does
+ * not depend on them (see AdbPort).
+ */
+private class Announced(ctx: Context, scope: CoroutineScope) {
+    private class Service(val port: Int, val addresses: List<InetAddress>, val error: Int?) {
+        val own = addresses.any { !it.isLoopbackAddress && runCatching { NetworkInterface.getByInetAddress(it) }.getOrNull() != null }
+    }
+
+    private val nsd = ctx.getSystemService(NsdManager::class.java)
+    private val services = CopyOnWriteArrayList<Service>()
+    private val found = Channel<NsdServiceInfo>(Channel.UNLIMITED)
+    @Volatile private var state = "starting"
+    private val listener = object : NsdManager.DiscoveryListener {
+        override fun onServiceFound(info: NsdServiceInfo) { found.trySend(info) }
+        override fun onServiceLost(info: NsdServiceInfo) = Unit
+        override fun onDiscoveryStarted(type: String) { state = "searching" }
+        override fun onDiscoveryStopped(type: String) = Unit
+        override fun onStartDiscoveryFailed(type: String, code: Int) { state = "failed: $code" }
+        override fun onStopDiscoveryFailed(type: String, code: Int) = Unit
+    }
+    private val job = scope.launch { for (service in found) services += resolve(service) }
+
+    init {
+        runCatching { nsd.discoverServices(SERVICE, NsdManager.PROTOCOL_DNS_SD, listener) }.onFailure { state = "failed: $it" }
+    }
+
+    /** Announced for this phone, or for nobody in particular. */
+    fun ports() = services.filter { it.error == null && (it.own || it.addresses.isEmpty()) }.map { it.port }
+
+    /** Ends the search. Other people's devices are only counted; `portAmongOthers`: ours, not recognised by its address. */
+    fun close(port: Any?): JSONObject {
+        job.cancel()
+        runCatching { nsd.stopServiceDiscovery(listener) }
+        val (failed, resolved) = services.partition { it.error != null }
+        val (own, others) = resolved.partition { it.own }
+        return JSONObject().put("state", state)
+            .put("own", JSONArray(own.map { it.port }))
+            .put("others", others.size).put("portAmongOthers", others.any { it.port == port })
+            .put("unresolved", JSONArray(failed.map { it.error }))
+    }
+
+    private suspend fun resolve(service: NsdServiceInfo): Service {
+        val done = CompletableDeferred<Service>()
+        val listener = object : NsdManager.ResolveListener {
+            override fun onServiceResolved(info: NsdServiceInfo) {
+                @Suppress("DEPRECATION")
+                val addresses = if (Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
+                done.complete(Service(info.port, addresses, null))
+            }
+
+            override fun onResolveFailed(info: NsdServiceInfo, code: Int) { done.complete(Service(0, emptyList(), code)) }
+        }
+        try {
+            @Suppress("DEPRECATION")
+            nsd.resolveService(service, listener)
+            return withTimeoutOrNull(10_000) { done.await() } ?: Service(0, emptyList(), TIMEOUT)
+        } catch (e: IllegalArgumentException) {
+            return Service(0, emptyList(), REFUSED)
+        } catch (e: SecurityException) {
+            return Service(0, emptyList(), REFUSED)
+        } finally {
+            if (!done.isCompleted && Build.VERSION.SDK_INT >= 34) runCatching { nsd.stopServiceResolution(listener) }
+        }
+    }
+
+    private companion object {
+        /** Not NsdManager's codes. */
+        const val TIMEOUT = -1
+        const val REFUSED = -2
     }
 }

@@ -24,7 +24,16 @@ import time
 from pathlib import Path
 
 ADB_PORT = 5555
+# On a busy host adb can lose a login that the phone accepted (see TlsOnly): "offline" for good, or gone a moment
+# after it was fine. Or it says nothing in time. "failed to connect" is not tried again: mostly a refused key.
+LOGINS = 10
+LOGIN_SECONDS = 20
+# Less than the unit's RuntimeMaxSec, or the phone would not hear the result.
+ADB_SECONDS = 60
+# adb's "start TLS": version 1.0, no payload.
+STLS = struct.pack("<6I", 0x534C5453, 0x01000000, 0, 0, 0, 0x534C5453 ^ 0xFFFFFFFF)
 DUMP = ("dumpsys", "activity", "service", "com.davhau.pebblelink/com.davhau.pebblelink.LinkService")
+WHOLE = "end of the dump"
 
 
 class Refused(Exception):
@@ -92,7 +101,9 @@ def classic_adb(address, port=ADB_PORT, seconds=4):
 class TlsOnly:
     """A loopback port for one adb connection, which reaches `address` only if that end starts with STLS.
 
-    After STLS adb ignores a demand for the old signature.
+    After STLS adb ignores a demand for the old signature. On a busy host adb itself loses a race: its own STLS
+    is still queued when the TLS handshake begins, and adbd hangs up. `ask` puts one in front. The queued one can
+    still follow inside TLS, and adbd hangs up then: such a login has to be tried again.
     """
 
     SECONDS = 4  # for the far end to connect and to speak
@@ -111,7 +122,7 @@ class TlsOnly:
             near = self.listener.accept()[0]
             with near, socket.create_connection(self.target, self.SECONDS) as far:
                 try:
-                    threading.Thread(target=self.pump, args=(near, far), daemon=True).start()
+                    threading.Thread(target=self.ask, args=(near, far), daemon=True).start()
                     first = read(far, 24)
                     self.tls = first[:4] == b"STLS"
                     if self.tls:
@@ -122,6 +133,20 @@ class TlsOnly:
                     self.end(near, far)
         except OSError:
             pass
+
+    @staticmethod
+    def ask(near, far):
+        """adb's side: its greeting, STLS, then TLS."""
+        try:
+            head = read(near, 24)
+            size = struct.unpack("<6I", head)[3] if len(head) == 24 else 0
+            far.sendall(head + read(near, min(size, 1 << 20)))
+            following = read(near, 4)
+            # A TLS handshake record.
+            far.sendall((STLS if following[:2] == b"\x16\x03" else b"") + following)
+        except OSError:
+            pass
+        TlsOnly.pump(near, far)
 
     @staticmethod
     def pump(a, b):
@@ -147,6 +172,7 @@ class Adb:
 
     def __init__(self, adb, key):
         self.adb = adb
+        self.end = time.monotonic() + ADB_SECONDS
         self.home = Path(tempfile.mkdtemp())
         (self.home / ".android").mkdir(mode=0o700)
         shutil.copyfile(key, self.home / ".android/adbkey")
@@ -172,7 +198,8 @@ class Adb:
             self.server.kill()
         shutil.rmtree(self.home, ignore_errors=True)
 
-    def __call__(self, *args, seconds=10):
+    def __call__(self, *args, seconds=12):  # adb itself waits 10 s for a login
+        seconds = max(1, min(seconds, self.end - time.monotonic()))
         try:
             r = subprocess.run([self.adb, *args], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=seconds)
         except subprocess.TimeoutExpired:
@@ -191,16 +218,29 @@ def recover(adb, addresses, port, nonce):
     address = next((a for a in addresses if reachable(a, port)), None)
     if address is None:
         raise Refused(f"no answer on port {port} at {', '.join(addresses)}")
-    link = TlsOnly(address, port)
-    serial = link.serial
-    said = adb("connect", serial)
-    if adb("-s", serial, "get-state").strip() != "device":
-        if not link.tls:
+    end = time.monotonic() + LOGIN_SECONDS
+    links = []  # all kept: their ports stay taken as long as adb may know them
+    for _ in range(LOGINS):
+        links.append(TlsOnly(address, port))
+        serial = links[-1].serial
+        said = adb("connect", serial)
+        dump = ""
+        if adb("-s", serial, "get-state").strip() == "device":
+            dump = adb("-s", serial, "shell", *DUMP, ";", "echo", WHOLE)
+            if WHOLE not in dump.splitlines():  # the login died on the way
+                dump = ""
+        if dump or said and not said.startswith("connected to") or time.monotonic() > end:
+            break
+        adb("disconnect", serial)
+    if not dump:
+        if not any(link.tls for link in links):
             raise Refused(f"{address} port {port} does not speak adb's TLS")
+        if not said or said.startswith("connected to"):
+            raise Refused(f"no lasting login at {address} port {port}")
         said = re.sub("[^ -~]+", " ", said).strip()[:120]
-        raise Refused(f"{address} port {port} does not accept this server's adb key ({said})")
-    # Android indents the dump.
-    if f"adb nonce: {nonce}" not in map(str.strip, adb("-s", serial, "shell", *DUMP).splitlines()):
+        raise Refused(f"{address} port {port} does not accept this server's adb key, or the connection broke ({said})")
+    # Android indents the dump. It came through this login, so what follows does as well.
+    if f"adb nonce: {nonce}" not in map(str.strip, dump.splitlines()):
         raise Refused(f"{address} port {port} is not the phone that sent the report")
     adb("-s", serial, "tcpip", str(ADB_PORT))
     adb("disconnect", serial)

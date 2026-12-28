@@ -100,6 +100,11 @@ class Env(run.Env):
         phone = self.recovery()["phone"]
         return None if phone == "not connected" else phone[name]
 
+    def deaf(self, on):
+        """No mDNS reaches the phone, not even its own. On a Pixel the app's search found nothing either, for a reason unknown."""
+        for tables in ("iptables", "ip6tables"):
+            self.shell(f"{tables} -w {'-I' if on else '-D'} INPUT -p udp --dport 5353 -j DROP")
+
     def attempts(self):
         return len(self.reports)
 
@@ -112,10 +117,16 @@ class Env(run.Env):
         self.shell(f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}")
 
     def unlock(self):
-        self.shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
-        time.sleep(1)
-        self.shell(f"input text {PIN}; input keyevent KEYCODE_ENTER")
-        until("unlocked storage", 60, lambda: "RUNNING_UNLOCKED" in self.shell("dumpsys activity users"))
+        """Again if need be: right after the boot a busy phone's lock screen loses what is typed."""
+        for left in reversed(range(4)):
+            self.shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
+            time.sleep(1)
+            self.shell(f"input text {PIN}; input keyevent KEYCODE_ENTER")
+            try:
+                return until("unlocked storage", 20 if left else 60, lambda: "RUNNING_UNLOCKED" in self.shell("dumpsys activity users"))
+            except RuntimeError:
+                if not left:
+                    raise
 
 
 def test(e):
@@ -177,17 +188,23 @@ def test(e):
 
     def asks():
         """A Wi-Fi network Android has not been told about, and a server whose key it does not know."""
-        out = {}
-        t = threading.Thread(target=lambda: out.update(e.recovery("now")))
-        t.start()
+        t = time.monotonic()
+        early = e.recovery("now")
+        seconds = time.monotonic() - t
+        assert "may be asking" in early["phone"]["last"] and early["server"] is None and seconds < 60, (seconds, early)
+        # The answer is there, the attempt goes on.
         e.tap("android:id/alwaysUse")
         e.tap("android:id/button1")
-        t.join(280)
+        out = until("result of the server", 120, lambda: (r := e.recovery())["server"] and "server: " in r["phone"]["last"] and r)
         assert "does not accept this server's adb key" in out["server"]["text"], out
         # Android 17's adbd now and then aborts on a refused login (a destroyed mutex) and is started again.
         until("adb back", 30, lambda: e.shell("echo up", timeout=10) == "up")
         assert not e.open5555() and e.setting("adb_wifi_enabled") == "0"
-        return out["phone"]["last"]
+        # Not the old answer again, although the last attempt had been a slow one.
+        again = e.recovery("now")
+        assert "server: " in again["phone"]["last"] and again["phone"]["last"] != out["phone"]["last"], again
+        until("adb back", 30, lambda: e.shell("echo up", timeout=10) == "up")
+        return f"answer after {seconds:.0f} s: {early['phone']['last']}; then {out['phone']['last']}"
 
     def wrong_phone():
         """A report whose secret the phone at the other end does not show."""
@@ -208,14 +225,19 @@ def test(e):
         """After a reboot the server may hold the old connection for a while."""
         until("this boot's app", 300, lambda: e.recovery()["phone"] != "not connected")
 
-    def back(since):
+    def back(since, usb=True):
         until("port 5555 open", 240, e.open5555)
         seconds = time.monotonic() - since
         until("result on the phone", 60, lambda: "is open again" in (e.app("last") or ""))
-        until("wireless debugging off again", 30, lambda: e.setting("adb_wifi_enabled") == "0" and e.tls_port() == 0)
+        # `tcpip` restarted adbd, and with it our own way in.
+        until("our own way in", 60, lambda: e.shell("echo up", timeout=10) == "up")
+        if usb:
+            until("wireless debugging off again", 30, lambda: e.setting("adb_wifi_enabled") == "0" and e.tls_port() == 0)
+        else:
+            assert "stays on because USB debugging is off" in e.app("last") and e.setting("adb_wifi_enabled") == "1"
         assert re.search(r"inet ([0-9.]+)", e.shell("ip -4 addr show wlan0"))[1] in e.reports[-1]["addresses"], e.reports[-1]
         s = e.recovery()
-        assert s["server"]["ok"] and s["phone"]["port5555"] and not s["phone"]["wirelessDebugging"], s
+        assert s["server"]["ok"] and s["phone"]["port5555"] and s["phone"]["wirelessDebugging"] != usb, s
         # The dump line is gone with the attempt.
         assert "adb nonce" not in e.shell(f"dumpsys activity service {run.SERVICE}")
         return f"{seconds:.0f} s; phone: {s['phone']['last']}; server: {s['server']['text']}"
@@ -228,6 +250,8 @@ def test(e):
         return back(t)
 
     def restart():
+        """As on the real phone: a known Wi-Fi network, USB debugging off, so no adbd at all, and the phone's own
+        announcement not heard."""
         e.recovery("on")
         e.shell(f"locksettings set-pin {PIN}")
         e.reboot()
@@ -237,11 +261,39 @@ def test(e):
         for _ in range(20):
             time.sleep(1)
         assert not e.open5555() and e.attempts() == n and not e.shell(f"pidof {PKG}", check=False), "worked before the first unlock"
-        e.unlock()
-        result = back(time.monotonic())
+        e.deaf(True)
+        # Our own way in ends with adbd, so the phone does this part alone, outside of adbd's process group.
+        e.shell("rm -f /data/local/tmp/adbd")
+        script = f"""echo $$ > /sys/fs/cgroup/cgroup.procs
+settings put global adb_enabled 0
+while [ "$(getprop init.svc.adbd)" != stopped ]; do sleep 1; done
+echo stopped > /data/local/tmp/adbd
+while ! dumpsys activity users | grep -q RUNNING_UNLOCKED; do
+input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; sleep 1; input text {PIN}; input keyevent KEYCODE_ENTER; sleep 10
+done"""
+        (e.dir / "alone.sh").write_text(script)
+        e.adb("push", e.dir / "alone.sh", "/data/local/tmp/alone.sh")
+        t = time.monotonic()
+        e.shell("setsid sh /data/local/tmp/alone.sh > /dev/null 2>&1 < /dev/null &", check=False)
+        until("a report of the phone", 240, lambda: e.attempts() > n)
+
+        def back_in():
+            e.adb("reconnect", "offline", check=False)
+            return e.shell("cat /data/local/tmp/adbd", timeout=10) == "stopped"
+
+        until("our own way in", 120, back_in)
+        result = back(t, usb=False)
+        seen = e.app("seen")
+        assert seen["port"] == e.reports[-1]["port"] and not seen["mdns"]["own"], seen
         assert e.attempts() == n + 1, e.reports[n:]
         assert PKG not in e.shell("dumpsys activity activities | grep ResumedActivity", check=False), "an activity was opened"
-        return "after the unlock " + result
+        # USB debugging on again: the next event switches Wireless debugging off.
+        e.deaf(False)
+        e.shell("settings put global adb_enabled 1")
+        e.recovery("on")
+        until("wireless debugging off", 60, lambda: e.setting("adb_wifi_enabled") == "0")
+        assert e.open5555()
+        return f"after the unlock {result}; seen: {json.dumps(seen)}"
 
     def quiet():
         """Port open: neither time nor a new Wi-Fi connection starts anything."""

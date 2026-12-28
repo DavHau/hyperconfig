@@ -681,10 +681,11 @@ class AdbReportTest(unittest.TestCase):
                 link = adb_recover.TlsOnly(*phone.getsockname())
                 host, port = link.serial.split(":")
                 with socket.create_connection((host, int(port)), HANGS) as adb:
-                    adb.sendall(b"hello")
+                    hello = b"CNXN" + bytes(8) + b"\5\0\0\0" + bytes(8) + b"hello"
+                    adb.sendall(hello)
                     far = phone.accept()[0]
                     with far:
-                        self.assertEqual(adb_recover.read(far, 5), b"hello")
+                        self.assertEqual(adb_recover.read(far, 29), hello)
                         far.sendall(first + b"." * 20 + b"rest")
                         if passed:
                             self.assertEqual(adb_recover.read(adb, 28), first + b"." * 20 + b"rest")
@@ -695,6 +696,60 @@ class AdbReportTest(unittest.TestCase):
                         second.recv(1)
                     with self.assertRaises(OSError):
                         socket.create_server((host, int(port)))
+
+    def test_tries_again_only_a_lost_login(self):
+        nonce, yes, no = "a" * 32, "connected to x", "failed to connect to x"
+        dump = f"SERVICE x\n    adb nonce: {nonce}\n{adb_recover.WHOLE}\n"
+        for name, logins, tries, error in (
+            ("offline", [(yes, "error: device offline", ""), (yes, "device", dump)], 2, "did not open"),
+            ("lost after the login", [(yes, "device", "error: closed"), (yes, "device", "SERVICE x\nerror: closed"), (yes, "device", dump)], 3, "did not open"),
+            ("adb too slow", [("", "", ""), (yes, "device", dump)], 2, "did not open"),
+            ("never", [(yes, "device", "")] * adb_recover.LOGINS, adb_recover.LOGINS, "no lasting login"),
+            ("another phone", [(yes, "device", dump.replace("a", "b"))], 1, "is not the phone"),
+            ("another phone without the app", [(yes, "device", f"{adb_recover.WHOLE}\nNo services match: x")], 1, "is not the phone"),
+            ("key refused", [(no, "error: device not found", "")], 1, "does not accept"),
+        ):
+            with self.subTest(name):
+                done, asked = [], []
+
+                def adb(*args):
+                    if args[0] == "connect":
+                        done.append(logins[len(done)])
+                        return done[-1][0]
+                    if args[0] == "disconnect":
+                        return ""
+                    asked.append(args[2])
+                    return {"get-state": done[-1][1], "shell": done[-1][2]}.get(args[2], "")
+
+                phone = unittest.mock.Mock(tls=True, serial="x")
+                with (
+                    unittest.mock.patch.object(adb_recover, "reachable", return_value=True),
+                    unittest.mock.patch.object(adb_recover, "TlsOnly", return_value=phone),
+                    unittest.mock.patch.object(adb_recover, "until", return_value=""),
+                    self.assertRaisesRegex(adb_recover.Refused, error),
+                ):
+                    adb_recover.recover(adb, ["127.0.0.1"], 40000, nonce)
+                self.assertEqual(len(done), tries)
+                # Nothing is changed on a phone that has not shown the nonce.
+                self.assertEqual("tcpip" in asked, error == "did not open")
+
+    def test_puts_the_stls_first(self):
+        hello, tls = b"CNXN" + bytes(20), b"\x16\x03\x01\x00\x05hello"
+        for sent in (tls, adb_recover.STLS + tls):
+            with self.subTest(sent), socket.create_server(("127.0.0.1", 0)) as phone:
+                phone.settimeout(HANGS)
+                link = adb_recover.TlsOnly(*phone.getsockname())
+                host, port = link.serial.split(":")
+                with socket.create_connection((host, int(port)), HANGS) as adb:
+                    adb.sendall(hello)
+                    with phone.accept()[0] as far:
+                        far.settimeout(HANGS)
+                        self.assertEqual(adb_recover.read(far, 24), hello)
+                        far.sendall(adb_recover.STLS)
+                        self.assertEqual(adb_recover.read(adb, 24), adb_recover.STLS)
+                        adb.sendall(sent)
+                        adb.shutdown(socket.SHUT_WR)
+                        self.assertEqual(adb_recover.read(far, 99), adb_recover.STLS + tls)
 
 
 if __name__ == "__main__":
