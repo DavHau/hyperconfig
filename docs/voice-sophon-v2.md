@@ -666,6 +666,13 @@ The message format is in `watch.py`'s header.
     knows exactly when the reply plays, so it looks in a narrower window. The
     price: talking over a reply rarely gets through at a normal voice; a
     double tap ends the conversation at any time.
+- **Loudness:** the watch plays at full volume already, so the reply itself is
+  made louder (`loud.py`: high-pass, presence boost, compression, peak
+  limiter; 11 ms). How much follows the noise at the microphone before each
+  piece of reply: nothing up to a quarter of `loudNoise` (a quiet room),
+  all of it from `loudNoise` on.
+  `loud` is the most it may do (0 = never), `loudNoise` 0 = always all of it.
+  Each conversation's `watch:` line in the journal says how much it was.
 - **Not recorded:** no audio is stored on phone or server. The listener's
   journal holds what the Voice PE's holds: tool calls, their results, reply
   texts and, if Sophon sends them, transcripts of what the user said.
@@ -677,6 +684,7 @@ The message format is in `watch.py`'s header.
 - Tuning without a deploy: `/var/lib/voice-sophon/watch-tuning.json`, read at
   each start. `echoMode` 0 closes the watch's microphone while it speaks, for
   when it hears itself; then only a double tap interrupts it.
+  `loud` and `loudNoise` as above, e.g. `{"loud": 1, "loudNoise": 0}`.
 - Tests: `test_watch.py`; `../modules/nixos/pebble-link/e2e/run.py --voice`
   (real app, nginx rules, daemon and listener, emulated phone); silent runs
   against the real Sophon with `watch_bench.py`.

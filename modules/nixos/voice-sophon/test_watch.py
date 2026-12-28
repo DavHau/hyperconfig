@@ -14,6 +14,7 @@ from aiohttp import WSMsgType, web
 from aiohttp.test_utils import TestClient, TestServer
 
 import bridge as b
+import loud
 import test_device as td  # replaces Silero and the speaker model with stand-ins
 import watch as w
 from watch_bench import SimWatch
@@ -129,6 +130,165 @@ def test_resampler_is_a_stream():
     assert abs(np.sqrt((y[800:-800] ** 2).mean()) - 6000 / np.sqrt(2)) < 60
     high = w.Resampler()(6000 * np.sin(2 * np.pi * 9500 * np.arange(24000) / 24000).astype(np.float32))
     assert np.sqrt((high[800:-800] ** 2).mean()) < 20  # 9.5 kHz must not come back as 6.5 kHz
+
+
+def speech_like(seconds, peak=12000.0, rate=16000, seed=4):
+    """Syllables of a buzz: most energy low, peaks far above the mean."""
+    n, rng = int(seconds * rate), np.random.default_rng(seed)
+    t = np.arange(n) / rate
+    x = sum(np.sin(2 * np.pi * 130 * k * t + k * k) / k for k in range(1, 40) if 130 * k < 7000)
+    x = x * np.repeat(rng.uniform(0, 1, n // 1600 + 1) ** 2, 1600)[:n]
+    return (x * peak / np.abs(x).max()).astype(np.float32)
+
+
+def test_loud_is_a_stream_and_keeps_under_its_ceiling():
+    x = np.concatenate([speech_like(2), np.zeros(4000), speech_like(1, 32000)]).astype(np.float32)
+    p = loud.Loud(1.0)
+    whole = np.concatenate([p(x), p.flush()])
+    p, rng, parts, i = loud.Loud(1.0), np.random.default_rng(1), [], 0
+    while i < x.size:
+        n = int(rng.integers(0, 700))
+        parts.append(p(x[i:i + n]))
+        i += n
+    assert np.array_equal(whole, np.concatenate(parts + [p.flush()]))
+    assert 0 <= whole.size - x.size - loud.DELAY < 2 * loud.BLOCK
+    up = np.fft.irfft(np.fft.rfft(whole), 8 * whole.size) * 8  # between the samples too
+    assert np.abs(up).max() < 0.9 * 32768
+    # the limiter does it, in time, not the clipping behind it
+    jump = np.concatenate([np.full(8000, 300.0), np.random.default_rng(6).uniform(-32768, 32767, 8000)]).astype(np.float32)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(loud.np, "clip", lambda v, *_: v)
+        assert np.abs(loud.Loud(1.0)(jump)).max() <= loud.CEILING * 32768 + 1
+    # a level that falls: the gain rises, but not in steps
+    t = np.sin(2 * np.pi * 1000 * np.arange(16000) / 16000).astype(np.float32) * np.repeat([8000, 800], 8000)
+    y = loud.Loud(1.0)(t)[8000 + loud.DELAY:12000]
+    e, f = np.abs(np.fft.rfft(y * np.hanning(y.size))), np.fft.rfftfreq(y.size, 1 / 16000)
+    assert e[f > 1600].max() < 0.0002 * e.max()
+
+
+def test_loud_lifts_speech_not_pauses_and_can_be_off():
+    x = speech_like(3)
+
+    def bands(y):
+        e, f = np.abs(np.fft.rfft(y)) ** 2, np.fft.rfftfreq(y.size, 1 / 16000)
+        return [10 * np.log10(e[(f >= a) & (f < b)].sum()) for a, b in ((0, 250), (1000, 5000))]
+    p = loud.Loud(1.0)
+    low, high = np.subtract(bands(np.concatenate([p(x), p.flush()])[:x.size]), bands(x))
+    assert high > 5 and low < 0, (low, high)
+    hiss = np.random.default_rng(5).normal(0, 15, 16000).astype(np.float32)  # -67 dBFS
+    assert loud.Loud(1.0)(hiss).std() <= hiss.std()
+    p = loud.Loud(0.0)
+    y = np.concatenate([p(x), p.flush()])
+    assert np.allclose(y[loud.DELAY:loud.DELAY + x.size], x, atol=1)
+
+
+def test_the_echos_reference_is_what_the_watch_plays():
+    pcm = np.repeat(speech_like(1), 2)[: 24000].astype("<i2").tobytes()
+    plain, s = w.Stream(1), w.Stream(1, 1.0)
+    for x in (plain, s):
+        for i in range(0, len(pcm), 3840):
+            x.add(pcm[i:i + 3840])
+        x.close()
+    assert 0 <= len(s.pcm) - len(plain.pcm) <= 1 and len(s.pcm) == len(s.frames)
+    dec, heard = w.Decoder(), []
+    for f in s.frames:
+        heard.append(np.frombuffer(dec(f), "<i2").astype(np.float32))
+    a, b_ = np.concatenate(heard), np.concatenate(s.pcm)
+    c = np.fft.irfft(np.fft.rfft(a, 2 * a.size) * np.conj(np.fft.rfft(b_, 2 * a.size)))
+    assert c.max() > 0.8 * np.sqrt((a * a).sum() * (b_ * b_).sum())
+    assert 200 <= int(np.argmax(c)) <= 240  # Speex's own delay
+    click = np.zeros(24000, "<i2")
+    click[-192:-120] = 20000
+    s = w.Stream(1, 1.0)
+    s.add(click.tobytes())
+    s.close()
+    assert np.abs(np.concatenate(s.pcm)).max() > 5000, "what loud.py held back is lost"
+
+
+def test_loud_is_tuned_live(tmp_path):
+    f = tmp_path / "t.json"
+    for text, want in (('{"loud": 0}', 0.0), ('{"loud": 0.4}', 0.4), ('{"loud": 7}', 1.0), ("{}", 0.8), ("broken", 0.8), ('{"loud": 1%s}' % ("0" * 400), 0.8)):
+        f.write_text(text)
+        x = w.WatchDevice(b.Bridge({"tokenFile": "/nonexistent", "upstream": "", "askSocket": ""}), w.WatchSocket(None, 1), "t",
+                          {**FAST, "loud": 0.8, "tuningFile": str(f)})
+        x.load_tuning()
+        assert x.loud == want, text
+    f.write_text('{"loud": 1, "loudNoise": 1}')
+    assert td.d.read_tuning(str(f)) == {}  # the Voice PE has no such thing
+
+
+def test_how_loud_follows_the_noise_around():
+    x = w.WatchDevice(b.Bridge({"tokenFile": "/nonexistent", "upstream": "", "askSocket": ""}), w.WatchSocket(None, 1), "t",
+                      {**FAST, "tuningFile": "/nonexistent"})
+
+    def boost(noise, speech=0.05):
+        x.around.clear()
+        x.around.extend([speech, speech, speech, noise] * 60)  # somebody talks most of the time
+        return x.boost()
+    assert boost(0.001) == 0 and boost(0.004) == boost(0.05) == 1 and 0.3 < boost(0.002) < 0.7
+    x.loud = 0.5
+    assert boost(0.01) == 0.5
+    x.loud_noise = 0.0
+    assert boost(0.0001) == 0.5
+    x.loud_noise = 0.004
+    x.around.clear()
+    assert x.boost() == 0  # nothing heard yet
+    x.conv_open = False
+
+    async def lost():
+        frame = w.Encoder(8, 9800)(tone(0.02, 300))
+        await x.on_audio(0, [frame, frame])
+        await x.on_audio(60, [frame, frame])  # 58 lost ones are no silence
+        await x.on_audio(90, [])
+        assert len(x.around) == 4
+        x.sock.streams.append(w.Stream(1))
+        await x.on_audio(118, [frame])  # while a reply is on its way
+        x.sock.streams.clear()
+        x.echo.audible = lambda: True
+        await x.on_audio(119, [frame])  # or sounds
+        assert len(x.around) == 4
+    asyncio.run(lost())
+
+
+def test_loud_comes_from_the_configuration(tmp_path):
+    async def body(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        await x.say()
+        await x.until("play")
+        assert boosts == [0.7]
+
+    boosts, real = [], w.Stream.__init__
+
+    def init(self, number, boost=0.0):
+        boosts.append(boost)
+        real(self, number, boost)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(w.Stream, "__init__", init)
+        case(tmp_path, [{"kind": "direct", "say": "One."}], body, {"loud": 0.7, "loudNoise": 0})
+
+
+@pytest.mark.parametrize("noise", [0, 30])
+def test_the_reply_does_not_count_as_noise(tmp_path, noise):
+    """The second reply is as loud as the first, however much of it the microphone picks up."""
+    async def body(x, fake, *_):
+        x.mic = lambda: np.random.default_rng().normal(0, noise + 0.1, 320).astype(np.float32) + x.speech()
+        await x.until("state", (w.LISTENING, 0))
+        i = 0
+        for _ in range(2):
+            await x.say(0.5)
+            i = await x.until("state", (w.LISTENING, 0), start=await x.until("state", (w.SPEAKING, 0), start=i))
+        d = watch_device[0]
+        assert len(d.sock.boosts) >= 2 and all(v > 0.9 if noise else v == 0 for v in d.sock.boosts), d.sock.boosts
+
+    watch_device, real = [], w.WatchDevice.start_conversation
+
+    async def start(self):
+        watch_device.append(self)
+        await real(self)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(w.WatchDevice, "start_conversation", start)
+        case(tmp_path, [{"kind": "direct", "say": "One."}, {"kind": "direct", "say": "Two."}], body,
+             {"conversationIdle": 6.0}, echo=0.3)
 
 
 def test_reasons_cover_what_device_says():

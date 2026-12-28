@@ -101,6 +101,7 @@ let
     cp ${./device.py} $out/lib/device.py
     cp ${./speaker.py} $out/lib/speaker.py
     cp ${./aec.py} $out/lib/aec.py
+    cp ${./loud.py} $out/lib/loud.py
     cp ${./watch.py} $out/lib/watch.py
     cp ${./watch_bench.py} $out/lib/watch_bench.py
     cp ${./test_page.html} $out/lib/test_page.html
@@ -110,6 +111,7 @@ let
     cp ${./device.py} device.py
     cp ${./speaker.py} speaker.py
     cp ${./aec.py} aec.py
+    cp ${./loud.py} loud.py
     cp ${./watch.py} watch.py
     cp ${./watch_bench.py} watch_bench.py
     cp ${./test_watch.py} test_watch.py
@@ -343,6 +345,10 @@ in
         nearDb = 20;
         # the watch says exactly what it plays when (./watch.py), so the echo is looked for in a narrow window
         echoLate = 0.05;
+        # the reply made louder and clearer for the watch's tiny speaker (./loud.py), at most this much (0..1),
+        # from this much noise around it on (rms at the microphone; 0 = always)
+        loud = 1;
+        loudNoise = 0.004;
       };
       description = "Differences from deviceListener.tuning; /var/lib/voice-sophon/watch-tuning.json overrides both.";
     };

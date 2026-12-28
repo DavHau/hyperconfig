@@ -319,8 +319,8 @@ def is_reply_goodbye(text: str) -> bool:
     return bool(t) and _short(t, 6) and bool(REPLY_BYE_RE.search(t))
 
 
-def read_tuning(path: str) -> dict:
-    """TUNING_FILE's numeric TUNABLE keys; {} if it is missing or broken."""
+def read_tuning(path: str, keys: tuple = TUNABLE) -> dict:
+    """TUNING_FILE's numeric keys out of `keys`; {} if it is missing or broken."""
     try:
         with open(path) as f:
             raw = json.load(f)
@@ -333,7 +333,7 @@ def read_tuning(path: str) -> dict:
         log.warning("tuning file %s ignored: not an object", path)
         return {}
     out = {k: float(v) for k, v in raw.items()
-           if k in TUNABLE and isinstance(v, (int, float)) and not isinstance(v, bool)}
+           if k in keys and isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) < 1e9}
     bad = sorted(set(raw) - set(out))
     if bad:
         log.warning("tuning file %s: ignored keys %s", path, bad)
@@ -468,6 +468,8 @@ def silero():
 class Device:
     """One device connection (va_client) and its conversation's Sophon session."""
 
+    tunable = TUNABLE
+
     def __init__(self, bridge, ws: web.WebSocketResponse, peer: str, opts: Optional[dict] = None,
                  wakes: Optional[deque] = None):
         self.b = bridge
@@ -575,7 +577,7 @@ class Device:
 
     def load_tuning(self) -> None:
         """TUNING_FILE over the configured values, at each conversation start."""
-        tuning = read_tuning(self.tuning_file)
+        tuning = read_tuning(self.tuning_file, self.tunable)
         self.apply_opts({**self.base, **tuning})
         if tuning:
             log.info("%s tuning from %s: %s", self.peer, self.tuning_file,

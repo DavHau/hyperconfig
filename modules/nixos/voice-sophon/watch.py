@@ -36,6 +36,11 @@ What the hardware changes:
     microphone frame was recorded, so Bluetooth and mobile data do not move
     the echo. It starts from a much stronger echo than the Voice PE's.
     echoMode 0 = the watch closes its microphone while it speaks.
+  - A tiny speaker, at full volume already: the reply is made louder and
+    clearer (loud.py), ahead of the echo's reference. How much follows the
+    noise at the microphone (boost): in a quiet room nothing, in a street
+    all of `loud`. More echo makes a soft voice over the reply harder to
+    hear, and at night louder is worse.
 """
 
 from __future__ import annotations
@@ -56,6 +61,7 @@ from aiohttp import WSMsgType, web
 
 import aec
 import device
+import loud
 
 log = logging.getLogger("voice-sophon.watch")
 
@@ -95,6 +101,8 @@ OPTS = {
     "followUpOpenDelay": 0.0,  # nothing to wait for: PLAYED says when the reply is over
     "playLatency": 0.5,  # until the first PLAYED corrects it
     "echoLate": 0.05,  # PLAYED is exact to the sample; the Voice PE's queue is a guess
+    "loud": 1.0,  # the most loud.py may do to the reply: 0 = as Sophon speaks, 1 = all of it
+    "loudNoise": 0.004,  # rms of the surroundings (after GAIN) from which it does that; a quarter of it: nothing. 0 = always
 }
 GAIN = 6.0  # the watch's microphone is quiet (Dave's voice: 0.01 rms); Loudness does the rest
 # The speaker's energy at the microphone (after GAIN) over the reply's, before any echo
@@ -313,10 +321,12 @@ class WatchEcho(aec.EchoRemover):
 class Stream:
     """One uninterrupted piece of reply audio."""
 
-    def __init__(self, number: int):
+    def __init__(self, number: int, boost: float = 0.0):
         self.number = number
+        self.boost = boost
         self.encode = Encoder()
         self.resample = Resampler()
+        self.loud = loud.Loud(boost) if boost > 0 else None
         self.rest = np.zeros(0, np.float32)
         self.pcm: list[np.ndarray] = []  # every frame, the echo's reference
         self.frames: list[bytes] = []
@@ -331,7 +341,8 @@ class Stream:
     def add(self, pcm24: bytes) -> None:
         self.at = time.monotonic()
         x = np.frombuffer(pcm24[: len(pcm24) // 2 * 2], "<i2").astype(np.float32)
-        self._frames(np.concatenate([self.rest, self.resample(x)]))
+        y = self.resample(x)
+        self._frames(np.concatenate([self.rest, self.loud(y) if self.loud else y]))
 
     def _frames(self, x: np.ndarray) -> None:
         n = x.size // SAMPLES
@@ -348,6 +359,8 @@ class Stream:
     def close(self) -> None:
         if not self.closed:
             self.closed = True
+            if self.loud:
+                self._frames(np.concatenate([self.rest, self.loud.flush()]))
             if self.rest.size:
                 self._frames(np.pad(self.rest, (0, SAMPLES - self.rest.size)))
 
@@ -374,6 +387,7 @@ class WatchSocket:
         self.transport = None
         self.starts: list[float] = []  # s from a stream's first frame sent to its first PLAYED
         self.starved = 0
+        self.boosts: list[float] = []
 
     @property
     def closed(self) -> bool:
@@ -403,7 +417,8 @@ class WatchSocket:
     async def send_bytes(self, pcm24: bytes) -> None:
         if not self.streams or self.streams[-1].closed:
             self.number = self.number % 255 + 1
-            self.streams.append(Stream(self.number))
+            self.streams.append(Stream(self.number, self.d.boost()))
+            self.boosts.append(self.streams[-1].boost)
         self.streams[-1].add(pcm24)
         self.wakeup.set()
 
@@ -555,6 +570,8 @@ class Everyone:
 
 
 class WatchDevice(device.Device):
+    tunable = (*device.TUNABLE, "loud", "loudNoise")
+
     def __init__(self, bridge, sock: WatchSocket, peer: str, opts: Optional[dict] = None, wakes: Optional[deque] = None,
                  learned: Optional[dict] = None):
         super().__init__(bridge, sock, peer, {**OPTS, **(opts or {})}, wakes=wakes)  # type: ignore[arg-type]
@@ -566,6 +583,7 @@ class WatchDevice(device.Device):
         if peer in self.learned:
             self.echo.sup.coup, self.echo.sup.fast = self.learned[peer]
         self.decode = Decoder()
+        self.around: deque = deque(maxlen=5 * FPS)  # rms per microphone frame, no reply sounding
         self.seq0: Optional[int] = None  # the first microphone frame's sequence number
         self.next = 0  # the microphone frame expected next, counted from the first
         self.lost = 0
@@ -574,6 +592,18 @@ class WatchDevice(device.Device):
         self.tasks: dict[str, str] = {}  # call_id -> what Sophon asked for
         self.handed_over: list[str] = []  # of these, the ones the user talked over
         self.language = ""
+
+    def apply_opts(self, o: dict) -> None:
+        super().apply_opts(o)
+        self.loud = min(max(float(o["loud"]), 0.0), 1.0)
+        self.loud_noise = max(float(o["loudNoise"]), 0.0)
+
+    def boost(self) -> float:
+        """How loud the next piece of reply gets, from the quietest tenth of what the microphone heard outside replies."""
+        if not self.loud_noise:
+            return self.loud
+        noise = float(np.percentile(self.around, 10)) if len(self.around) >= FPS // 2 else 0.0
+        return self.loud * min(max(1 + np.log2(max(noise, 1e-6) / self.loud_noise) / 2, 0.0), 1.0)
 
     def new_speaker_gate(self):
         return Everyone(lambda: self.ref_db, self.echo.audible)
@@ -674,8 +704,9 @@ class WatchDevice(device.Device):
         self.learned[self.peer] = (self.echo.sup.coup, self.echo.sup.fast)
         self.sock.finish(reason_of(why))
         starts = " ".join(f"{int(x * 1000)}" for x in self.sock.starts)
-        log.info("%s watch: %d microphone frames, %d lost; reply sent -> playing: %s ms; ran dry %d times", self.peer,
-                 self.next, self.lost, starts or "-", self.sock.starved)
+        log.info("%s watch: %d microphone frames, %d lost; reply sent -> playing: %s ms; ran dry %d times; made louder by %s",
+                 self.peer, self.next, self.lost, starts or "-", self.sock.starved,
+                 " ".join(f"{x:.1f}" for x in self.sock.boosts) or "-")
 
     def frame_of(self, seq: int) -> int:
         """A 16 bit sequence number -> the count from the conversation's first frame."""
@@ -694,8 +725,13 @@ class WatchDevice(device.Device):
         else:
             self.lost += gap
             pcm = [self.decode(None) if k < 3 else bytes(2 * SAMPLES) for k in range(gap)]
-        pcm += [self.decode(f) for f in frames]
+        heard = [self.decode(f) for f in frames]
+        pcm += heard
         self.next += len(pcm)
+        if not (self.sock.streams or self.echo.audible()):
+            for f in heard:
+                x = np.frombuffer(f, "<i2").astype(np.float32)
+                self.around.append(GAIN * float(np.sqrt((x * x).mean())) / 32768)
         await self.on_mic(b"".join(pcm))
 
     async def on_message(self, m: bytes) -> None:
@@ -817,7 +853,7 @@ def app(bridge, cfg: dict) -> web.Application:
     bridge.instructions = bridge.instructions.replace(*HERE)
     a = web.Application(client_max_size=4096)
     watches = Watches(int(cfg.get("maxConnections", MAX_CONNS)))
-    opts = {k: cfg[k] for k in (*device.OPTS, "tuningFile") if k in cfg}
+    opts = {k: cfg[k] for k in (*device.OPTS, *OPTS, "tuningFile") if k in cfg}
 
     async def watch(req):
         return await handle(bridge, req, opts, watches)
