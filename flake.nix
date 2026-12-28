@@ -530,6 +530,11 @@
           self-heal-hardware-watchdog = import ./modules/nixos/self-heal/hardware-watchdog-test.nix {
             pkgs = checkPkgs;
           };
+          # After a boot: planned, failed root, or power cut, on a machine
+          # without EFI variables.
+          self-heal-boot-report = import ./modules/nixos/self-heal/boot-report-test.nix {
+            pkgs = checkPkgs;
+          };
           # A slow, busy disk is no hang; one that answers nothing panics the
           # VM, and the next boot reports it.
           self-heal-hang = import ./modules/nixos/self-heal/hang-test.nix {

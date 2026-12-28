@@ -165,6 +165,7 @@ in
   imports = [
     ../textfile-metrics.nix
     ./boot-counting.nix
+    ./boot-report.nix
     ./deploy-guard.nix
     ./emergency.nix
     ./hang.nix

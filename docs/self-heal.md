@@ -22,6 +22,10 @@ one CLI `selfheal`), enabled on every machine but the installer by
 | 8 | Hangs and slow disks | A task blocked for 10 min or a locked-up CPU panics and reboots the machine (vit); unwritten data is bounded so that a slow disk stays below that; a boot after a panic pages. | on main, not yet deployed |
 | 9 | Root disk errors | When ext4 or XFS has stopped the root file system after disk errors, the machine panics and reboots, once; again only after a clean end or 24 h of uptime (vit, sgp, cm-pi, bam). | on main, not yet deployed |
 
+Part 10 reports after each boot how the last one ended: planned, panic,
+stopped root or power cut, also without EFI variables (on main, not yet
+deployed).
+
 ## Health
 
 `selfheal health [--level deploy|local|boot] [--json]` (exit 0 = healthy):
@@ -945,7 +949,7 @@ to the kernel log, waits `grace` (30 s) and panics through sysrq; it sets
 `kernel.panic` to 10 where it is 0. cm-pi's kernel has no sysrq: there it
 calls reboot(2). Where pstore exists (vit, bam) the next boot reports "root file
 system stopped after errors" like any panic (part 8); sgp and cm-pi
-have none, so their restart raises no such page.
+have none, so theirs is kept in RAM (part 10).
 
 XFS shuts down when its log can't be written (also on corruption and when
 the device goes away), and then refuses reads as well, also of what is in
@@ -1006,6 +1010,38 @@ does: if both restart in the same minute, both can wait at their unlock.
 The watcher starts only after its record is on the disk. A disk that fails
 before that, or a full one, leaves it off (the unit retries and shows as
 failing); no restart comes then.
+
+## Part 10: how the last boot ended
+
+`modules/nixos/self-heal/boot-report.nix`, on every machine. After each boot
+`selfheal boot` says how the one before it ended:
+
+| End | Known from | Alert |
+|---|---|---|
+| planned (deploy, `systemctl reboot`, self-heal's own restart), or `reboot -f` where the log is in RAM | `/var/lib/selfheal/running.json`, closed by the shutdown; or the kernel's last log ends with its restart | none |
+| kernel panic, or the root file system stopped (part 9) | the kernel's last log | page, part 8's |
+| power cut, hard reset, hardware watchdog | neither; a log would have survived | digest, "Power cut or hard reset" |
+| unclean, and no log is known to survive here | neither | page, "Machine went down without a shutdown" |
+
+The kernel's last log is in the EFI variables where there are any. sgp,
+cm-pi and edi have none: there `reserve_mem` sets 256 KiB of RAM aside and
+ramoops writes the log into it. RAM outlives a restart if the firmware
+leaves it alone, which no manual promises. So a planned restart leaves a log
+as well, and the first one that comes back proves that it works on this
+machine; until then an unclean end pages. The kernel may place the area
+elsewhere at any boot (address randomisation); that log is lost and the end
+reads as a power cut.
+
+EFI variables keep no log of an orderly restart, so `reboot -f` by hand on
+such a machine reads as a power cut too (digest), as does sysrq `b`.
+
+Not reported: an unclean end before the first clean restart after the
+deploy (there is no record yet), and a boot that died before `selfheal boot`
+ran, if the one before it ended as planned.
+
+The kernel parameter needs one restart to take effect, so the second one is
+the first that can leave a log. cm-pi has no hardware
+clock: `selfheal-boot-stamp` gives the report the right time once NTP has it.
 
 ## Per-machine policy
 
@@ -1084,6 +1120,11 @@ edges, one-boot uptime vs cross-boot wall clock, NTP steps, a future
 stamp, no record, the record across our reboot, a reboot and a one-tick
 flap mid-outage (no lockout), the refresh rate.
 (e) roaming laptop: report only.
+
+`checks.x86_64-linux.self-heal-boot-report`
+(`modules/nixos/self-heal/boot-report-test.nix`): a VM without EFI variables:
+planned restarts are silent, a stopped root is reported with and without
+sysrq, a reset is called a power cut.
 
 `checks.x86_64-linux.self-heal-hang` (`modules/nixos/self-heal/hang-test.nix`):
 an encrypted disk throttled to 4 MB/s; the bound survives tuned, a sync

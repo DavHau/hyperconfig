@@ -9,6 +9,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -674,6 +675,143 @@ class Panic(unittest.TestCase):
         self.record(booted - 15, "Kernel panic - not syncing: x\n")
         with mock.patch.object(sh, "write_json", side_effect=OSError("disk full")):
             self.assertIn('reason="x"', self.metric("first"))
+
+
+class BootReport(unittest.TestCase):
+    ROOT = "<2>[9.0] selfheal: ext4 stopped the root file system after errors, restarting\n"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        os.makedirs(os.path.join(self.tmp.name, "ram"))
+
+    def boot(self, boot, ram=None, end=None, efi=False, at=None, full=False):
+        """One boot: `ram` = the log the last kernel left; end="down": it is
+        then shut down; `at` = the time; full: the disk takes no writes.
+        Returns (panic.prom, power-loss.prom)."""
+        t = self.tmp.name
+        if ram is not None:
+            with open(f"{t}/ram/dmesg-ramoops-0", "w") as f:
+                f.write(ram)
+        real, write = os.path.isdir, sh.write_atomic
+
+        def write_atomic(path, *a, **k):
+            if full and not path.endswith(".prom"):
+                raise OSError(28, "No space left on device")
+            return write(path, *a, **k)
+
+        with mock.patch.dict(sh.CFG, {"metricsDir": t, "stateDir": t}), \
+             mock.patch.object(sh, "event"), \
+             mock.patch.object(sh, "boot_id", lambda: boot), \
+             mock.patch.object(sh, "PSTORE_DIR", f"{t}/pstore"), \
+             mock.patch.object(sh, "RAMOOPS_GLOB", f"{t}/ram/*"), \
+             mock.patch.object(os.path, "isdir", lambda p: efi if str(p).startswith("/sys/firmware") else real(p)), \
+             mock.patch.object(sh, "write_atomic", write_atomic), \
+             mock.patch.object(sh, "now", (lambda: at) if at else sh.now):
+            sh.boot_report()
+            if end == "down":
+                sh.cmd_down(None)
+        self.assertEqual(os.listdir(f"{t}/ram"), [])
+        return tuple("".join(ln for ln in open(f"{t}/{n}.prom") if not ln.startswith("#")) for n in ("panic", "power-loss"))
+
+    def test_planned_restarts_are_silent(self):
+        self.assertEqual(self.boot("a", end="down"), ("", ""))
+        self.assertEqual(self.boot("b", ram="<6>[9.0] reboot: Restarting system\n", end="down"), ("", ""))
+        self.assertEqual(self.boot("c"), ("", ""))
+
+    def test_root_stopped_without_a_panic(self):
+        self.boot("a")
+        panic, loss = self.boot("b", ram=self.ROOT + "<6>[39.0] reboot: Restarting system\n")
+        self.assertIn('reason="root file system stopped after errors"', panic)
+        self.assertEqual(loss, "")
+
+    def test_panic(self):
+        self.boot("a")
+        panic, loss = self.boot("b", ram="Kernel panic - not syncing: Fatal exception\n")
+        self.assertIn('reason="Fatal exception"', panic)
+        self.assertEqual(loss, "")
+
+    def test_power_cut_is_named_once_records_are_known_to_survive(self):
+        self.boot("a", end="down")
+        self.boot("b", ram="planned\n")
+        self.assertIn('{trace="works"}', self.boot("c")[1])
+        self.assertIn('{trace="works"}', self.boot("c")[1])  # run again in the same boot
+        self.assertIn('{trace="works"}', self.boot("d")[1])
+
+    def test_unclean_end_where_no_record_ever_survived(self):
+        self.boot("a", end="down")
+        self.boot("b")
+        panic, loss = self.boot("c")
+        self.assertEqual(panic, "")
+        self.assertIn('{trace="unknown"}', loss)
+
+    def test_forced_restart_by_hand(self):
+        self.boot("a")
+        self.assertEqual(self.boot("b", ram="<0>[9.0] reboot: Restarting system\n"), ("", ""))
+        # an oops leaves a log and doesn't end the boot
+        self.assertIn('{trace="works"}', self.boot("c", ram="<4>[9.0] Oops: 0000\n")[1])
+
+    def test_wrong_clock(self):
+        # cm-pi starts with an old time; the last report was "later"
+        t = self.tmp.name
+        self.boot("a", ram="Kernel panic - not syncing: one\n")
+        with mock.patch.object(sh, "now", lambda: 1_780_000_000):
+            panic = self.boot("b", ram="Kernel panic - not syncing: two\n")[0]
+        self.assertRegex(panic, r'reason="two"\} 1780000000$')
+        with mock.patch.dict(sh.CFG, {"metricsDir": t, "stateDir": t}), mock.patch.object(sh, "CLOCK_SYNCED", t):
+            sh.cmd_boot_stamp(None)
+        with open(f"{t}/panic.prom") as f:
+            stamp = int(f.read().split()[-1])
+        self.assertLess(abs(stamp - sh.now()), 60)
+
+    def test_stamp_once_per_boot_and_without_reports(self):
+        t = self.tmp.name
+        with mock.patch.dict(sh.CFG, {"metricsDir": t, "stateDir": t}), mock.patch.object(sh, "CLOCK_SYNCED", t):
+            self.assertEqual(sh.cmd_boot_stamp(None), 0)  # no .prom files yet
+            with open(f"{t}/panic.prom", "w") as f:
+                f.write('x{reason="y"} 5\n')
+            self.assertEqual(sh.cmd_boot_stamp(None), 0)  # a later switch
+        with open(f"{t}/panic.prom") as f:
+            self.assertEqual(f.read(), 'x{reason="y"} 5\n')
+
+    def test_full_disk_hides_nothing(self):
+        self.boot("a")
+        panic, loss = self.boot("b", ram=self.ROOT, full=True)
+        self.assertIn('reason="root file system stopped after errors"', panic)
+        self.assertEqual(loss, "")
+        self.assertIn('{trace="works"}', self.boot("c", ram="Oops\n", full=True)[1])
+
+    def test_full_disk_does_not_stop_a_forced_restart(self):
+        calls = []
+
+        def run(cmd, **k):
+            calls.append(cmd)
+            return mock.Mock(returncode=1, stderr="")
+
+        t = self.tmp.name
+        with mock.patch.dict(sh.CFG, {"stateDir": t, "unattendedReboot": True}), mock.patch.object(sh, "event"), \
+             mock.patch.object(sh, "run", run), mock.patch.object(sh, "write_atomic", side_effect=OSError(28, "full")):
+            sh.reboot_or_force("test")
+        self.assertEqual(calls[-1], ["systemctl", "reboot", "--force"])
+
+    def test_efi_panic_that_stood_still_until_a_reset(self):
+        t0 = 1_800_000_000
+        up = time.clock_gettime(time.CLOCK_BOOTTIME)
+        d = f"{self.tmp.name}/pstore/{int(t0 - up - 3600)}/001"
+        self.boot("a", efi=True, at=t0 - 10000)
+        os.makedirs(d)
+        with open(f"{d}/dmesg.txt", "w") as f:
+            f.write("Kernel panic - not syncing: Fatal exception\n")
+        panic, loss = self.boot("b", efi=True, at=t0)
+        self.assertIn('reason="Fatal exception"', panic)
+        self.assertEqual(loss, "")
+        # reported once; the next unclean end is a power cut
+        panic, loss = self.boot("c", efi=True, at=t0 + 5000)
+        self.assertEqual(panic, "")
+        self.assertIn('{trace="works"}', loss)
+
+    def test_first_boot_with_it(self):
+        self.assertEqual(self.boot("a"), ("", ""))
 
 
 class RootWatch(unittest.TestCase):

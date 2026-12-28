@@ -15,8 +15,10 @@ works inside its own pre-switch check, before /etc is switched.
 import argparse
 import datetime
 import fcntl
+import glob
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -935,7 +937,7 @@ def cmd_boot(args):
     finally:
         write_metrics()
         boot_fallback()
-        boot_after_panic()
+        boot_report()
     return 0
 
 
@@ -947,53 +949,202 @@ PANIC_MARK = "Kernel panic - not syncing: "
 ROOT_MARK = " stopped the root file system after errors, restarting"
 
 
-def panic_before_boot(booted, root=PSTORE_DIR, after=0):
+def panic_reason(lines):
+    disk = False
+    for line in lines:
+        disk = disk or ROOT_MARK in line
+        if PANIC_MARK in line:
+            reason = line.split(PANIC_MARK, 1)[1].strip()[:120] or "unknown"
+            return ROOT_REASON if disk and "sysrq" in reason else reason
+    return None
+
+
+def panic_before_boot(booted, root=PSTORE_DIR, after=0, since=None):
     """(record, reason) of the kernel panic that led to this boot, or None.
     systemd-pstore keeps what the kernel saved while dying under
     <root>/<unix time of the record>/. The kernel of this boot started
     (`booted`) seconds to minutes after it (firmware), however long the disk
     then waited to be unlocked. Older records are of earlier boots; an oops
     without a panic didn't end one. Records up to `after` were
-    reported by an earlier boot."""
+    reported by an earlier boot. `since`: when the last boot started, if it
+    ended uncleanly: with kernel.panic=0 the machine stands still after a
+    panic until someone resets it, maybe hours later."""
+    oldest = booted - 600 if since is None else min(since, booted - 600)
     for name in sorted(os.listdir(root), reverse=True) if os.path.isdir(root) else []:
-        if not name.isdigit() or int(name) <= after or not booted - 600 <= int(name) <= booted + 60:
+        if not name.isdigit() or int(name) <= after or not oldest <= int(name) <= booted + 60:
             continue
         for d, _, files in sorted(os.walk(os.path.join(root, name))):
             if "dmesg.txt" not in files:
                 continue
             with open(os.path.join(d, "dmesg.txt"), errors="replace") as f:
-                disk = False
-                for line in f:
-                    disk = disk or ROOT_MARK in line
-                    if PANIC_MARK in line:
-                        reason = line.split(PANIC_MARK, 1)[1].strip()[:120] or "unknown"
-                        return int(name), "root file system stopped after errors" if disk and "sysrq" in reason else reason
+                reason = panic_reason(f)
+            if reason:
+                return int(name), reason
     return None
 
 
-def boot_after_panic():
+ROOT_REASON = "root file system stopped after errors"
+ORDERLY = re.compile(r"reboot: (Restarting system|System halted|Power down)")
+RAMOOPS_GLOB = "/sys/fs/pstore/dmesg-ramoops-*"
+
+
+def take_ramoops(booted):
+    """The log the last kernel left in RAM (./boot-report.nix), "" without
+    one. Every restart leaves one there, a planned one too. One that shows a
+    failure is kept beside systemd-pstore's records. Emptied, so that a
+    record is always the last boot's."""
+    files = sorted(glob.glob(RAMOOPS_GLOB))
+    text = ""
+    # one file per dump, in no order of time: only marks are looked for
+    for f in files:
+        with open(f, errors="replace") as fd:
+            text += fd.read()
+    if PANIC_MARK in text or ROOT_MARK in text:
+        d = os.path.join(PSTORE_DIR, str(int(booted)), "ramoops")
+        try:
+            os.makedirs(d, exist_ok=True)
+            write_atomic(os.path.join(d, "dmesg.txt"), text)
+        except OSError as e:  # a full disk must not hide the failure
+            log(f"cannot keep the last kernel's log: {e}")
+    for f in files:
+        try:
+            os.unlink(f)
+        except OSError as e:
+            log(f"cannot empty {f}: {e}")
+    return text
+
+
+def running_path():
+    return os.path.join(state_dir(), "running.json")
+
+
+def mark_down():
+    """This boot ends on purpose (ExecStop of selfheal-boot, reboot_or_force)."""
+    try:
+        rec = read_json(running_path()) or {}
+        if rec.get("bootId") != boot_id():
+            rec = {"bootId": boot_id()}
+        write_json(running_path(), {**rec, "down": True})
+    except Exception as e:  # noqa: BLE001 -- a full disk must not stop a restart
+        log(f"cannot record the planned end: {e}")
+
+
+def cmd_down(args):
+    mark_down()
+    return 0
+
+
+def boot_after_power_loss(panicked, ram, booted):
+    """selfheal_boot_after_power_loss_timestamp_seconds{trace}: the last boot
+    ended without a shutdown and without a panic's record. trace="works":
+    such a record normally survives here, so most likely the power was cut or
+    the machine was reset; "unknown": it might have been lost."""
+    text = "# TYPE selfheal_boot_after_power_loss_timestamp_seconds gauge\n"
+    rec = read_json(running_path())
+    new = None
+    if rec and rec.get("bootId") == boot_id():
+        lost, works = rec.get("lost"), rec.get("traceWorks", False)
+        if rec.get("down"):  # emergency mode, left again
+            new = {**rec, "down": False}
+    else:
+        lost = None
+        traced = bool(ram)
+        works = os.path.isdir("/sys/firmware/efi/efivars")
+        if rec and rec.get("down"):
+            # a planned restart shows whether the RAM keeps a record here
+            works = works or traced
+        elif rec:
+            works = works or traced or rec.get("traceWorks", False)
+            # the kernel went down in order: a forced restart by someone
+            if not panicked and not ORDERLY.search(ram):
+                lost = {"at": int(now()), "trace": "works" if works else "unknown"}
+                event("boot-after-power-loss", trace=lost["trace"])
+        new = {"bootId": boot_id(), "booted": int(booted), "down": False, "traceWorks": works, "lost": lost}
+    if lost:
+        text += f'selfheal_boot_after_power_loss_timestamp_seconds{{trace="{lost["trace"]}"}} {lost["at"]}\n'
+    write_atomic(os.path.join(CFG["metricsDir"], "power-loss.prom"), text)
+    # after the metric: a full disk must not hide it
+    if new:
+        write_json(running_path(), new)
+
+
+def boot_report():
+    booted = now() - time.clock_gettime(time.CLOCK_BOOTTIME)
+    ram = ""
+    try:
+        ram = take_ramoops(booted)
+    except OSError as e:
+        log(f"cannot read the last kernel's log from RAM: {e}")
+    panicked = boot_after_panic(ram)
+    try:
+        boot_after_power_loss(panicked, ram, booted)
+    except Exception as e:  # noqa: BLE001 -- metrics never break an action
+        log(f"cannot write the power loss metric: {e}")
+
+
+def boot_after_panic(ram=""):
     """selfheal_boot_after_panic_timestamp_seconds{reason}: when this boot
     was found to follow a kernel panic. No series otherwise."""
+    reason = None
     try:
         t = now()
         seen_path = os.path.join(state_dir(), "last-panic.json")
         seen = read_json(seen_path) or {}
-        # a panic is reported by one boot only
-        after = 0 if seen.get("bootId") == boot_id() else seen.get("record", 0)
-        found = panic_before_boot(t - time.clock_gettime(time.CLOCK_BOOTTIME), PSTORE_DIR, after)
+        booted = t - time.clock_gettime(time.CLOCK_BOOTTIME)
+        # The record in RAM is the last boot's whatever the clock says
+        # (cm-pi's is wrong at boot). Without sysrq the watcher restarts
+        # without a panic.
+        reason = panic_reason(ram.splitlines()) or (ROOT_REASON if ROOT_MARK in ram else None)
+        record = int(booted)
+        if not reason and seen.get("bootId") == boot_id() and "reason" in seen:
+            record, reason = seen["record"], seen["reason"]  # run again in the same boot
+        elif not reason:
+            # a panic is reported by one boot only
+            after = 0 if seen.get("bootId") == boot_id() else seen.get("record", 0)
+            last = read_json(running_path()) or {}
+            unclean = last.get("bootId") != boot_id() and not last.get("down")
+            since = last.get("booted") if unclean else None
+            record, reason = panic_before_boot(booted, PSTORE_DIR, after, since) or (0, None)
         text = "# TYPE selfheal_boot_after_panic_timestamp_seconds gauge\n"
-        if found:
-            record, reason = found
+        if reason:
             event("boot-after-panic", reason=reason)
             label = "".join(c if c.isprintable() and c not in '"\\' else " " for c in reason)
             text += f'selfheal_boot_after_panic_timestamp_seconds{{reason="{label}"}} {int(t)}\n'
         os.makedirs(CFG["metricsDir"], exist_ok=True)
         write_atomic(os.path.join(CFG["metricsDir"], "panic.prom"), text)
         # after the metric: a full disk must not hide the panic
-        if found:
-            write_json(seen_path, {"record": record, "bootId": boot_id()})
+        if reason:
+            write_json(seen_path, {"record": record, "bootId": boot_id(), "reason": reason})
     except Exception as e:  # noqa: BLE001 -- metrics never break an action
         log(f"cannot write the panic metric: {e}")
+    return bool(reason)
+
+
+CLOCK_SYNCED = "/run/systemd/timesync/synchronized"
+
+
+def cmd_boot_stamp(args):
+    """Without a hardware clock (cm-pi) the reports of `selfheal boot` carry
+    an old time, and the alerts look at their age: once the clock is right
+    (wait up to a day: without a network nobody reads them), stamp them
+    again. Once per boot: a switch may start the unit again."""
+    done = os.path.join(CFG["metricsDir"], "boot-stamped")
+    if os.path.exists(done):
+        return 0
+    while not os.path.exists(CLOCK_SYNCED):
+        if time.clock_gettime(time.CLOCK_BOOTTIME) > 86400:
+            return 0
+        time.sleep(1)
+    for name in ("panic.prom", "power-loss.prom"):
+        f = os.path.join(CFG["metricsDir"], name)
+        try:
+            with open(f) as fd:
+                text = fd.read()
+        except FileNotFoundError:  # deployed since the boot
+            continue
+        write_atomic(f, re.sub(r"(?m)^([^#\n].*) \d+$", rf"\g<1> {int(now())}", text))
+    write_atomic(done, "")
+    return 0
 
 
 # ---------------------------------------------------------------- root file system errors
@@ -2672,12 +2823,14 @@ def reboot_or_force(why):
     r = run(["systemctl", "reboot"], timeout=60)
     if r.returncode != 0:
         event("reboot-failed", why=why, rc=r.returncode, err=r.stderr.strip()[-200:])
+        mark_down()
         run(["systemctl", "reboot", "--force"], timeout=60)
         return
     end = time.monotonic() + 600
     while time.monotonic() < end:
         time.sleep(1)
     event("reboot-forced", why=why)
+    mark_down()
     run(["systemctl", "reboot", "--force"], timeout=60)
 
 
@@ -2935,6 +3088,10 @@ def main():
     s.set_defaults(fn=cmd_clear)
     s = sub.add_parser("boot", help=argparse.SUPPRESS)
     s.set_defaults(fn=cmd_boot)
+    s = sub.add_parser("boot-stamp", help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_boot_stamp)
+    s = sub.add_parser("down", help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_down)
     s = sub.add_parser("boot-health", help="gate boot-complete.target; reboot a counted entry that stays unhealthy")
     s.set_defaults(fn=cmd_boot_health)
     s = sub.add_parser("boot-default", help=argparse.SUPPRESS)

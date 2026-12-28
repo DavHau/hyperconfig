@@ -110,6 +110,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.screenRelay.sessions: modules/nixos/screen-relay.nix
 - hyper.searxngCanary.candidate: modules/nixos/searxng-canary/candidate.nix
 - hyper.selfHeal: modules/nixos/self-heal/boot-counting.nix, modules/nixos/self-heal/default.nix, modules/nixos/self-heal/emergency.nix
+- hyper.selfHeal.bootReport.ramLog: modules/nixos/self-heal/boot-report.nix
 - hyper.selfHeal.deployGuard: modules/nixos/self-heal/deploy-guard.nix
 - hyper.selfHeal.hang: modules/nixos/self-heal/hang.nix
 - hyper.selfHeal.hardwareWatchdog: modules/nixos/self-heal/hardware-watchdog.nix

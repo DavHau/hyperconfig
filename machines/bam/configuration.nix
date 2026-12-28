@@ -30,6 +30,9 @@
   # som's Webtor vault lives here (docs/webtor-vault-storage.md)
   hyper.webtorVaultServer.enable = true;
 
+  # GRUB, but with EFI variables: they keep the kernel's last log.
+  hyper.selfHeal.bootReport.ramLog = false;
+
   nixpkgs.hostPlatform = "x86_64-linux";
 
   boot.binfmt.emulatedSystems = ["aarch64-linux"];

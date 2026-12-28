@@ -483,6 +483,25 @@ in
                 severity = "critical";
                 summary = "{{ .Labels.instance }} rebooted itself after a kernel panic ({{ .Labels.reason }}); what ran then was cut off. Trace: /var/lib/systemd/pstore on {{ .Labels.instance }} (docs/self-heal.md, part 8)";
               })
+              # Down without a shutdown and without a panic's record. Where a
+              # record normally survives that is most likely a power cut or a
+              # reset (the hardware watchdog's, too): digest. Elsewhere it may have been a failure: page.
+              (rule {
+                uid = "selfheal-boot-after-power-loss";
+                title = "Power cut or hard reset";
+                expr = ''max by (instance) (time() - selfheal_boot_after_power_loss_timestamp_seconds{trace="works"} < 7200)'';
+                for = "0s";
+                severity = "warning";
+                summary = "{{ .Labels.instance }} went down without a shutdown and left no kernel record: a power cut or a hard reset (docs/self-heal.md, part 10)";
+              })
+              (rule {
+                uid = "selfheal-boot-after-unknown-end";
+                title = "Machine went down without a shutdown";
+                expr = ''max by (instance) (time() - selfheal_boot_after_power_loss_timestamp_seconds{trace="unknown"} < 7200)'';
+                for = "0s";
+                severity = "critical";
+                summary = "{{ .Labels.instance }} went down without a shutdown: a power cut, a reset, or a failure whose record was lost (it isn't known to keep one). Check its disk: `journalctl -b -1`, SMART (docs/self-heal.md, part 10)";
+              })
               # Repairs that worked are routine; the digest lists the
               # machines that needed one in the last day.
               (rule {
