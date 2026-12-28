@@ -27,6 +27,14 @@ let
   };
 in
 {
+  options.services.hyperhermes.longJobs.skill = lib.mkOption {
+    type = lib.types.package;
+    readOnly = true;
+    internal = true;
+    default = skill;
+    description = "The long-jobs skill package (every agent's skill roots carry it).";
+  };
+
   config = lib.mkIf (config.services.hyperhermes.agents != { }) (
     lib.mkMerge [
       (import ./long-jobs/unit.nix args)
