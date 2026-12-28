@@ -42,6 +42,8 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/agent/test_turn_facade_lease.py"
     "tests/agent/test_tool_call_incremental_persistence.py"
     "tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py"
+    "tests/persistence_sqlite/core/test_state_db_corrupt_quarantine.py"
+    "tests/persistence_sqlite/core/test_retired_wal_generation_capture.py"
     "tests/persistence_sqlite/core/test_wal_active_confirmed.py"
     "tests/persistence_sqlite/core/test_database_pragmas.py"
     # hermes-subagent-late-stop-report.patch

@@ -1295,7 +1295,7 @@ index 76fa104f..a4da3247 100644
      def paths_for(self, session_id: SessionId) -> tuple[Path, ...]:
          """Existing request dumps plus the three transcript and snapshot paths whether or not they exist."""
 diff --git a/persistence/sqlite/_holder.py b/persistence/sqlite/_holder.py
-index c6dfcd75..7a10be2e 100644
+index c6dfcd75..4b8c8994 100644
 --- a/persistence/sqlite/_holder.py
 +++ b/persistence/sqlite/_holder.py
 @@ -55,6 +55,7 @@ from persistence.sqlite._state.readpool import (
@@ -1332,17 +1332,19 @@ index c6dfcd75..7a10be2e 100644
      # Accounting workers retire when idle so a bound-method target can't keep an abandoned holder alive.
      _TOKEN_WRITER_IDLE_SECONDS = 30.0
      # Set by the backend on the holder that replaces one the shutdown sweep closed under a live handle.
-@@ -401,6 +412,9 @@ class StoreHolder:
+@@ -401,6 +412,11 @@ class StoreHolder:
          # is transient EMFILE, and a permanent flag would demote every reader forever.
          self._read_open_failed_at = 0.0
          self._wal_active, self._write_count = False, 0
 +        self._wal_sync: Optional[WalSyncer] = None  # set while the writer commits without its own fsync
 +        self._background_checkpoints = False
 +        self._checkpoint_thread: Optional[threading.Thread] = None
++        self._checkpoint_conn: Optional[sqlite3.Connection] = None  # only for interrupt() from another thread
++        self._checkpoints_stopped = False  # sticky: this holder was halted or closed
          # File identity of the opened state.db, compared on every write so an out-of-band
          # replace cannot limp through in-place surgery (inode: mv/new-file; application_id: cp).
          self._db_file_identity: Optional[tuple] = None
-@@ -633,11 +647,31 @@ class StoreHolder:
+@@ -633,11 +649,31 @@ class StoreHolder:
              _secure_state_db_files(self.db_path)
              apply_database_pragmas(conn, db_label="state.db")
              conn.execute("PRAGMA foreign_keys=ON")
@@ -1374,7 +1376,7 @@ index c6dfcd75..7a10be2e 100644
      def _connect_and_init(self) -> None:
          # Refuse before sqlite3.connect (under the startup lock) so we cannot mint
          # a replacement WAL while a live writer still holds a deleted sidecar inode.
-@@ -1061,6 +1095,8 @@ class StoreHolder:
+@@ -1061,6 +1097,8 @@ class StoreHolder:
                          fn_started = True
                          result = fn(conn)
                          conn.commit()
@@ -1383,7 +1385,7 @@ index c6dfcd75..7a10be2e 100644
                      except BaseException:
                          try:
                              conn.rollback()
-@@ -1070,7 +1106,10 @@ class StoreHolder:
+@@ -1070,7 +1108,10 @@ class StoreHolder:
                  # Success — periodic best-effort checkpoint + FTS merge.
                  self._write_count += 1
                  if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
@@ -1395,7 +1397,29 @@ index c6dfcd75..7a10be2e 100644
                  if self._write_count % self._FTS_MERGE_EVERY_N_WRITES == 0:
                      _try_incremental_merge_fts(self)
                  return result
-@@ -1500,6 +1539,60 @@ class StoreHolder:
+@@ -1302,11 +1343,13 @@ class StoreHolder:
+         # through stale WAL/shm assumptions (#89332). Refuse instead.
+         if self._db_replaced or self._db_file_was_replaced():
+             self._db_replaced = True
++            self._settle_background_checkpoint("halt", locked=True)
+             self._disable_close_time_checkpoint()
+             logger.error(_STATE_DB_REPLACED_MSG)
+             raise StateDbReplacedError(_STATE_DB_REPLACED_MSG)
+         if self._db_wal_generation_lost or self._wal_generation_was_lost():
+             self._db_wal_generation_lost = True
++            self._settle_background_checkpoint("halt", locked=True)
+             self._disable_close_time_checkpoint()
+             try:
+                 self._capture_retired_generation("halt")
+@@ -1369,6 +1412,7 @@ class StoreHolder:
+         # Publish the profile-level state first: readiness, /api/status and the session list
+         # endpoints read it, and every other handle in this process refuses writes on it.
+         mark_storage_corrupt(self.db_path, exc)
++        self._settle_background_checkpoint("halt")
+         self._disable_close_time_checkpoint()
+         logger.error(
+             "state.db %s reported structural corruption outside the FTS "
+@@ -1500,6 +1544,103 @@ class StoreHolder:
              return "a deleted WAL generation (split-brain)"
          return None
  
@@ -1424,7 +1448,8 @@ index c6dfcd75..7a10be2e 100644
 +            if not self._lock.acquire(timeout=_CHECKPOINT_LOCK_TIMEOUT_S):
 +                return
 +            try:  # the same refusals as _try_wal_checkpoint, under the lock that makes them stable
-+                if self._conn is None or self._quarantine_reason() is not None or self._db_file_was_replaced():
++                if (self._checkpoints_stopped or self._conn is None or self._quarantine_reason() is not None
++                        or self._db_file_was_replaced()):
 +                    return
 +                if self._wal_generation_was_lost():
 +                    return  # the next write settles it
@@ -1441,33 +1466,145 @@ index c6dfcd75..7a10be2e 100644
 +                # Opens this WAL generation while the checks above still hold.
 +                page_size = conn.execute("PRAGMA page_size").fetchone()[0]
 +                conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
++                self._checkpoint_conn = conn
 +            finally:
 +                self._lock.release()
++            if self._checkpoints_stopped:
++                return
 +            _busy, frames, _copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
 +            grown = frames * page_size >= self._WAL_FINISH_BYTES
 +        except Exception as exc:  # health: allow BLE001 -- best-effort maintenance; every write has committed
-+            logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
++            if not self._checkpoints_stopped:
++                logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
 +            return
 +        finally:
++            self._checkpoint_conn = None
 +            self._close_connection_quietly(conn)
-+        if grown:
++        if grown and not self._checkpoints_stopped:
 +            self._try_wal_checkpoint()
++
++    def _settle_background_checkpoint(self, trigger: str, *, locked: bool = False) -> None:
++        """Before this holder is halted or closed: no new checkpoint, and none still under way after it.
++
++        One that copies sound frames is waited for, however long the disk takes (it is what close() or the
++        old in-mutex checkpoint would copy anyway): half a copy is only whole together with its WAL. A WAL
++        deleted from outside lives only as long as this process, so it is captured before the wait, under the
++        writer mutex (*locked*: the caller holds it): a transaction still open would commit past the capture. A
++        copy that may be garbage or lands in a file overwritten in place is interrupted. SQLite looks for
++        an interrupt before each page; one before the statement began is forgotten, hence the loop."""
++        self._checkpoints_stopped = True
++        thread, captured = self._checkpoint_thread, False
++        if thread is None or thread is threading.current_thread():
++            return
++        warn_at: Optional[float] = time.monotonic() + 5.0
++        while thread.is_alive():
++            if warn_at is not None and time.monotonic() >= warn_at:
++                warn_at = None
++                logger.warning("Stopping %s waits for the WAL checkpoint under way (slow disk?).", self.db_path)
++            if (conn := self._checkpoint_conn) is not None and self._checkpoint_copies_garbage():
++                with suppress(sqlite3.Error):  # closed since
++                    conn.interrupt()
++            if not captured and (locked or self._lock.acquire(blocking=False)):  # busy: the next turn tries again
++                try:
++                    if self._db_sidecar_identity and self._wal_generation_was_lost():
++                        captured = True
++                        with suppress(RetiredGenerationCaptureError):  # the halt or close() tries again and reports
++                            self._capture_retired_generation(trigger)
++                finally:
++                    if not locked:
++                        self._lock.release()
++            thread.join(0.01)
++
++    def _checkpoint_copies_garbage(self) -> bool:
++        """Damaged frames, or a main file overwritten in place. A file moved aside still gets its own frames."""
++        overwritten = self._db_replaced and _stat_db_file_identity(self.db_path) == self._db_file_identity
++        return self._db_corrupt or overwritten or _wal_header_damage(self.db_path) is not None
 +
      def _try_wal_checkpoint(self) -> None:
          """Best-effort PASSIVE WAL checkpoint; never raises. PASSIVE never blocks writers;
          TRUNCATE corrupted B-trees on 65K+ page databases under exclusive-lock I/O pressure.
-@@ -1576,6 +1669,11 @@ class StoreHolder:
+@@ -1516,8 +1657,8 @@ class StoreHolder:
+             logger.debug("WAL checkpoint (PASSIVE) skipped: the writer mutex stayed busy")
+             return
+         try:
+-            if self._conn is None:
+-                return  # closed underneath the timer: nothing to checkpoint, nothing to re-guard
++            if self._conn is None or self._quarantine_reason() is not None:
++                return  # closed or halted while this waited: nothing to checkpoint, nothing to re-guard
+             if self._wal_lock_guard:
+                 _lockguard.hold(self.db_path, self._wal_lock_guard)  # a -shm minted after open
+             damage = _wal_header_damage(self.db_path)
+@@ -1576,6 +1717,9 @@ class StoreHolder:
          self._read_budget.notify_slot_returned()
          while self._evict_one_idle_read_conn():
              pass
-+        checkpointer = self._checkpoint_thread
-+        if checkpointer is not None and checkpointer is not threading.current_thread():
-+            checkpointer.join(5.0)  # its connection should not outlive the writer's
++        self._settle_background_checkpoint("close")  # nothing writes to the file after close()
 +        if self._wal_sync is not None:
 +            self._wal_sync.stop()
          with self._lock:
              if self._conn:
                  generation_lost = not self.read_only and (
+diff --git a/persistence/sqlite/_state/dbfile.py b/persistence/sqlite/_state/dbfile.py
+index fe92cac8..c5afe8d2 100644
+--- a/persistence/sqlite/_state/dbfile.py
++++ b/persistence/sqlite/_state/dbfile.py
+@@ -437,6 +437,27 @@ def _own_descriptor_for_identity(identity) -> Optional[int]:
+     return next((fd for fd, ident in own_descriptors() or () if ident == wanted), None)
+ 
+ 
++def _dup_wal_descriptor(identity) -> Optional[int]:
++    """hyperhermes: a descriptor of our own for the WAL inode *identity* (the caller closes it), or None.
++
++    The first match may belong to a background checkpoint's connection, which closes it when it is done;
++    its number then names nothing, or another file. For -wal only: SQLite keeps no POSIX locks there, so
++    closing the returned one cancels none. A dup that turns out to be another file stays open (five at
++    most): that may be a database, and closing it would cancel this process's locks on it."""
++    for _attempt in range(5):
++        fd = _own_descriptor_for_identity(identity)
++        if fd is None:
++            return None
++        try:
++            own = os.dup(fd)
++        except OSError:  # closed since the lookup
++            continue
++        st = os.fstat(own)
++        if (st.st_dev, st.st_ino) == tuple(identity):
++            return own
++    return None
++
++
+ def _copy_range(read: Callable[[int, int], Optional[bytes]], dest: Path, *, size: int) -> dict[str, Any]:
+     """Stream ``size`` bytes via ``read(offset, length)`` into ``dest`` (temp file, fsync, rename).
+ 
+@@ -500,17 +521,26 @@ def capture_retired_wal_generation(
+     cap) and ``manifest.json`` with identities, sizes, digests and the sidecar generation found at the
+     path at capture time. Nothing is merged: whether those frames belong on top of the main file is
+     the operator's decision. Raises :class:`RetiredGenerationCaptureError` when the exact generation
+-    cannot be located or written; no descriptor is ever closed, moved or truncated.
++    cannot be located or written; no descriptor of SQLite's is ever closed, moved or truncated.
+     """
+     db_path = Path(db_path)
+     wal_identity = tuple(sidecar_identity.get("-wal") or ())
+     if not wal_identity:
+         raise RetiredGenerationCaptureError(
+             f"no recorded WAL generation identity for {db_path}; refusing to guess it by pathname")
+-    wal_fd = _own_descriptor_for_identity(wal_identity)
++    wal_fd = _dup_wal_descriptor(wal_identity)
+     if wal_fd is None:
+         raise RetiredGenerationCaptureError(
+             f"this process no longer holds the retired WAL inode {wal_identity} of {db_path}")
++    try:
++        return _write_retired_generation(db_path, wal_fd, wal_identity, sidecar_identity, trigger)
++    finally:
++        os.close(wal_fd)
++
++
++def _write_retired_generation(
++    db_path: Path, wal_fd: int, wal_identity: tuple, sidecar_identity: dict[str, tuple], trigger: str,
++) -> Path:
+     try:
+         wal_size = os.fstat(wal_fd).st_size
+     except OSError as exc:
 diff --git a/persistence/sqlite/_state/walsync.py b/persistence/sqlite/_state/walsync.py
 new file mode 100644
 index 00000000..d76b925f
@@ -1649,10 +1786,10 @@ index f77a4246..70a161c6 100644
      values.extend([0] * (3 - len(values)))
 diff --git a/tests/agent/test_storage_contention.py b/tests/agent/test_storage_contention.py
 new file mode 100644
-index 00000000..325980d2
+index 00000000..90d55e49
 --- /dev/null
 +++ b/tests/agent/test_storage_contention.py
-@@ -0,0 +1,725 @@
+@@ -0,0 +1,848 @@
 +"""hyperhermes: a busy session store pauses a run, it never ends it, and fsyncs run outside the writer mutex.
 +
 +Two reproductions of the same outage. A writer that holds the store's mutex for longer than every write's
@@ -2378,6 +2515,129 @@ index 00000000..325980d2
 +        assert copied() > before, "a reopened store no longer checkpoints"
 +    finally:
 +        holder.close()
++
++
++_SLOW_COPY = """
++#define _GNU_SOURCE
++#include <dlfcn.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/types.h>
++#include <unistd.h>
++/* A slow disk for the main file only, and only for threads beside the main one (the background checkpoint). */
++ssize_t pwrite64(int fd, const void *b, size_t n, off64_t o) {
++  static ssize_t (*real)(int, const void *, size_t, off64_t);
++  char link[64], path[4096];
++  if (!real) real = dlsym(RTLD_NEXT, "pwrite64");
++  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
++  ssize_t len = readlink(link, path, sizeof path);
++  if (gettid() != getpid() && len > 8 && !memcmp(path + len - 8, "state.db", 8)) usleep(20000);
++  return real(fd, b, n, o);
++}
++"""
++
++_STOPPED_MID_COPY = """
++import os, sqlite3, sys, threading, time
++from pathlib import Path
++from persistence.sqlite._holder import StoreHolder
++from persistence.sqlite._state.errors import DeletedWalGenerationError, StateDbReplacedError
++path, how = Path(sys.argv[1]), sys.argv[2]
++StoreHolder._CHECKPOINT_EVERY_N_WRITES = 10 ** 9
++holder = StoreHolder(path)
++holder._write_sql("CREATE TABLE probe(n INTEGER, t TEXT)")
++holder._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
++for n in range(40):
++    holder._write_sql("INSERT INTO probe VALUES(?, ?)", (n, "x" * 60000))
++main = os.open(path, os.O_RDONLY)  # follows a moved file; never closed, that would drop SQLite's locks
++changed = lambda: os.fstat(main).st_mtime_ns
++before = changed()
++holder._start_background_checkpoint()
++thread, deadline = holder._checkpoint_thread, time.monotonic() + 30
++while changed() == before:
++    assert time.monotonic() < deadline and thread.is_alive(), "no checkpoint under way"
++    time.sleep(0.001)
++if how == "corrupt":
++    try:
++        holder._halt_db_corrupt(sqlite3.DatabaseError("database disk image is malformed"))
++    except sqlite3.DatabaseError:
++        pass
++elif how == "wal-damaged":
++    os.pwrite(os.open(str(path) + "-wal", os.O_WRONLY), b"?" * 32, 0)
++    holder.close()
++elif how == "moved":
++    path = path.rename(path.with_name("moved.db"))
++    try:
++        holder._write_sql("INSERT INTO probe VALUES(-1, '')")
++    except StateDbReplacedError:
++        pass
++elif how == "wal-lost-then-killed":
++    os.unlink(str(path) + "-wal")
++    threading.Thread(target=holder.close, daemon=True).start()
++    while not (saved := [p for p in path.parent.glob("state.db.retired-wal-*") if p.suffix != ".partial"]):
++        assert time.monotonic() < deadline and thread.is_alive(), "the copy ended before the WAL was saved"
++        time.sleep(0.001)
++    print("saved-while-copying", thread.is_alive())
++    check = sqlite3.connect(saved[0] / "state.db")
++    print(check.execute("PRAGMA integrity_check").fetchone()[0], check.execute("SELECT count(*) FROM probe").fetchone()[0])
++    sys.stdout.flush()
++    os._exit(0)
++elif how == "wal-lost-mid-write":
++    inside, done = threading.Event(), []
++    def slow(conn):
++        inside.set()
++        time.sleep(1.0)  # close() is waiting for the copy meanwhile
++        conn.execute("INSERT INTO probe VALUES(40, 'acknowledged')")
++    writer = threading.Thread(target=lambda: done.append(holder._execute_write(slow)))
++    writer.start(); inside.wait()
++    os.unlink(str(path) + "-wal")
++    holder.close(); writer.join()
++    print("acknowledged", len(done))
++    (saved,) = [p for p in path.parent.glob("state.db.retired-wal-*") if p.suffix != ".partial"]
++    path = saved / "state.db"
++elif how == "wal-lost":
++    os.unlink(str(path) + "-wal")
++    try:
++        holder._write_sql("INSERT INTO probe VALUES(-1, '')")
++    except DeletedWalGenerationError:
++        pass
++else:
++    holder.close()
++stopped = changed()
++time.sleep(0.5)
++print("alive", thread.is_alive(), "written-after", changed() != stopped)
++if how in ("close", "wal-lost", "wal-lost-mid-write", "moved"):
++    check = sqlite3.connect(path)
++    print(check.execute("PRAGMA integrity_check").fetchone()[0], check.execute("SELECT count(*) FROM probe").fetchone()[0])
++sys.stdout.flush()
++os._exit(0)
++"""
++
++
++@pytest.mark.parametrize("how", ["corrupt", "wal-damaged", "wal-lost", "wal-lost-then-killed", "wal-lost-mid-write", "moved", "close"])
++def test_a_checkpoint_under_way_ends_with_its_holder(tmp_path, how):
++    """A holder that was closed, or halted because its files are damaged, writes nothing more to the main file.
++    A copy of sound frames is finished first: half of it would be a damaged file without its WAL. A WAL deleted
++    from outside is saved before that wait, for the process may be killed in it."""
++    cc = shutil.which("cc") or shutil.which("gcc")
++    if cc is None:
++        assert not os.environ.get("HYPERHERMES_REQUIRE_CC"), "the check must have a C compiler"
++        pytest.skip("no C compiler for the slow disk shim")
++    walsync = pytest.importorskip("persistence.sqlite._state.walsync")
++    if not walsync.supported():
++        pytest.skip("no background checkpoint here")
++    (tmp_path / "shim.c").write_text(_SLOW_COPY)
++    subprocess.run([cc, "-shared", "-fPIC", "-o", str(tmp_path / "shim.so"), str(tmp_path / "shim.c"), "-ldl"], check=True)
++    env = {**os.environ, "LD_PRELOAD": str(tmp_path / "shim.so"),
++           "PYTHONPATH": os.pathsep.join([str(Path(__file__).resolve().parents[2]), os.environ.get("PYTHONPATH", "")])}
++    done = subprocess.run([sys.executable, "-c", _STOPPED_MID_COPY, str(tmp_path / "state.db"), how],
++                          env=env, capture_output=True, text=True, timeout=170)
++    assert done.returncode == 0, done.stderr[-2000:]
++    ended = "saved-while-copying True" if how == "wal-lost-then-killed" else "alive False written-after False"
++    assert ended in done.stdout, done.stdout
++    if how == "wal-lost-mid-write":  # a commit acknowledged while close() waited is in the saved WAL too
++        assert "acknowledged 1" in done.stdout and "ok 41" in done.stdout, done.stdout
++    elif how not in ("corrupt", "wal-damaged"):
++        assert "ok 40" in done.stdout, done.stdout
 diff --git a/tests/agent/test_tool_call_incremental_persistence.py b/tests/agent/test_tool_call_incremental_persistence.py
 index e0d7a178..b9d44533 100644
 --- a/tests/agent/test_tool_call_incremental_persistence.py
@@ -2471,6 +2731,69 @@ index 2ae6e63b..7bed5d36 100644
              rconn = db._get_read_conn()
              if rconn is not None:
                  assert self._read(rconn) == defaults
+diff --git a/tests/persistence_sqlite/core/test_retired_wal_generation_capture.py b/tests/persistence_sqlite/core/test_retired_wal_generation_capture.py
+index c57007d5..97647fdd 100644
+--- a/tests/persistence_sqlite/core/test_retired_wal_generation_capture.py
++++ b/tests/persistence_sqlite/core/test_retired_wal_generation_capture.py
+@@ -26,6 +26,7 @@ from persistence.sqlite._holder import StoreHolder
+ from persistence.sqlite._registry import release_or_close
+ from persistence.sqlite._state.errors import DeletedWalGenerationError
+ from persistence.sqlite.conversation._store.messages import append_message
++from persistence.sqlite.conversation._store.sessions import create_session
+ from tests.persistence_sqlite.core._wal_generation import (
+     gateway_writer, integrity_ok_conn, lose_sidecars, make_db, pin_wal, require_wal, write_second_generation,
+ )
+@@ -308,3 +309,34 @@ def test_retired_rows_recoverable_after_process_exit(tmp_path):
+ @pytest.mark.platforms("macos")
+ def test_retired_rows_recoverable_after_process_exit_with_renamed_sidecars(tmp_path):
+     _assert_retired_rows_recoverable_after_exit(tmp_path, rename=True)
++
++
++@not_windows
++def test_capture_outlives_the_descriptor_it_was_found_through(tmp_path, force_wal, monkeypatch):
++    """hyperhermes: a background checkpoint's connection closes its WAL descriptor whenever it is done, and the
++    number may name another file before the copy starts. The capture reads through a descriptor of its own."""
++    from persistence.sqlite._state import dbfile
++
++    db = StoreHolder(tmp_path / "state.db")
++    try:
++        create_session(db, "s1", "cli", model="test")
++        _wal_only_sentinel(db, "s1")
++        db._wal_generation_was_lost()
++        identity = dict(db._db_sidecar_identity)
++        expected = Path(str(db.db_path) + "-wal").read_bytes()
++        found = os.open(str(db.db_path) + "-wal", os.O_RDONLY)  # stands for the checkpoint connection's
++        other = os.open(tmp_path / "other", os.O_RDWR | os.O_CREAT)
++        os.write(other, b"not the WAL " * len(expected))
++        listed, copy = dbfile.own_descriptors, dbfile._copy_descriptor
++        monkeypatch.setattr(dbfile, "own_descriptors", lambda: [(found, identity["-wal"]), *(listed() or ())])
++
++        def reused(fd, dest, *, size):
++            os.dup2(other, found)
++            return copy(fd, dest, size=size)
++
++        monkeypatch.setattr(dbfile, "_copy_descriptor", reused)
++        artifact = capture_retired_wal_generation(db.db_path, sidecar_identity=identity, trigger="test")
++        assert (artifact / "state.db-wal").read_bytes() == expected
++        os.close(found), os.close(other)
++    finally:
++        db.close()
+diff --git a/tests/persistence_sqlite/core/test_state_db_corrupt_quarantine.py b/tests/persistence_sqlite/core/test_state_db_corrupt_quarantine.py
+index 56dfe5a4..9789adca 100644
+--- a/tests/persistence_sqlite/core/test_state_db_corrupt_quarantine.py
++++ b/tests/persistence_sqlite/core/test_state_db_corrupt_quarantine.py
+@@ -368,6 +368,11 @@ def _intact_main_with_damaged_wal(tmp_path):
+     db._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+     for i in range(150):
+         append_message(db, "s1", role="user", content=f"wal {i} " + "y" * 400 + " \u2713")
++    # hyperhermes: checkpoints run on a thread of their own; one still copying would read the damage below.
++    checkpointer = db._checkpoint_thread
++    if checkpointer is not None:
++        checkpointer.join(60)
++        assert not checkpointer.is_alive()
+     wal = tmp_path / "state.db-wal"
+     lossy = wal.read_text(encoding="utf-8-sig", errors="ignore")
+     wal.write_text(lossy, encoding="utf-8")
 diff --git a/tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py b/tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py
 index 1f11d476..16439517 100644
 --- a/tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py
