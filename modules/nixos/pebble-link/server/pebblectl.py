@@ -350,8 +350,21 @@ def hrv_measure(a):
 
 
 def workout_correct(a):
-    pauses = [{"start": when(s), "end": when(e)} for s, e in a.pause]
-    return call("workout.correct", start=when(a.start), end=when(a.end), pauses=pauses, apply=a.apply)
+    change = {}
+    if a.end:
+        change["end"] = when(a.end)
+    if a.end or a.pause:
+        change["pauses"] = [{"start": when(s), "end": when(e)} for s, e in a.pause]
+    if a.active_kcal is not None:
+        change["activeKcal"] = a.active_kcal
+    if a.estimate_calories:
+        change["estimateCalories"] = True
+    if a.active_kcal is not None and a.estimate_calories:
+        print("either --active-kcal or --estimate-calories", file=sys.stderr)
+        sys.exit(2)
+    if not change:
+        sys.exit("nothing to change: give --end, --pause, --active-kcal or --estimate-calories")
+    return call("workout.correct", start=when(a.start), apply=a.apply, **change)
 
 
 def main():
@@ -401,9 +414,11 @@ def main():
         arg("output"), arg("--start", default="7d", help="epoch, ISO time, or 12h / 7d ago"), arg("--end", default="0h"),
         arg("--full", action="store_true", help="ask the watch for everything it still has"),
         arg("--cached", action="store_true", help="only what the phone already has"))
-    cmd("workout-correct", "give a stored workout another end and pauses, on the phone and in Health Connect; shows the change unless --apply",
-        workout_correct, arg("start", help="when it started, to the minute: ISO time or epoch"), arg("--end", required=True),
+    cmd("workout-correct", "give a stored workout another end, pauses or calories, on the phone and in Health Connect; shows the change unless --apply",
+        workout_correct, arg("start", help="when it started, to the minute: ISO time or epoch"), arg("--end", help="without --pause it removes the pauses"),
         arg("--pause", nargs=2, action="append", default=[], metavar=("FROM", "TO"), help="replaces all stored pauses; may be repeated"),
+        arg("--active-kcal", type=int, metavar="N", help="active calories as the watch showed them"),
+        arg("--estimate-calories", action="store_true", help="from the stored heart rate per minute with the watch's formula, marked as an estimate"),
         arg("--apply", action="store_true"))
     hrv = sub.add_parser("hrv", help="heart rate variability: schedule, spot measurement, results, raw beat intervals")
     kinds = hrv.add_subparsers(dest="kind", required=True, metavar="kind")

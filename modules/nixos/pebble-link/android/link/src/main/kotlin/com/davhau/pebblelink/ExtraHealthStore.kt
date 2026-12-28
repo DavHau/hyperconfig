@@ -10,7 +10,7 @@ import io.rebble.libpebblecommon.health.parsers.Spo2Sample
 import io.rebble.libpebblecommon.health.parsers.WorkoutPause
 import io.rebble.libpebblecommon.health.parsers.WorkoutPauses
 
-/** What libpebble3 receives and has no column for: blood oxygen readings and the pauses of workouts. */
+/** What libpebble3 receives and has no column for: blood oxygen readings, the pauses of workouts and where their calories went. */
 class ExtraHealthStore(ctx: Context) : SQLiteOpenHelper(ctx, "pebble-link.db", null, 2), WorkoutPauses {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE spo2 (time INTEGER PRIMARY KEY, percent INTEGER NOT NULL, quality INTEGER NOT NULL)")
@@ -29,6 +29,16 @@ class ExtraHealthStore(ctx: Context) : SQLiteOpenHelper(ctx, "pebble-link.db", n
         )
     }
 
+    /** Not a new version of the database: an app from before these tables still has to open it, should we go back to one. */
+    override fun onOpen(db: SQLiteDatabase) {
+        if (db.isReadOnly) return
+        db.execSQL("CREATE TABLE IF NOT EXISTS workout_estimate (workout INTEGER NOT NULL, type INTEGER NOT NULL, PRIMARY KEY (workout, type))")
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS workout_export (workout INTEGER NOT NULL, type INTEGER NOT NULL, content TEXT NOT NULL, " +
+                "parts INTEGER NOT NULL, PRIMARY KEY (workout, type))",
+        )
+    }
+
     /** A workout can arrive again. libpebble3 keeps the longer one, and a corrected one shall keep its pauses. */
     override fun received(type: Int, startTime: Long, duration: Long, pauses: List<WorkoutPause>) {
         // An exception would cost every session of the batch
@@ -36,7 +46,10 @@ class ExtraHealthStore(ctx: Context) : SQLiteOpenHelper(ctx, "pebble-link.db", n
             val seconds = readableDatabase.rawQuery(
                 "SELECT seconds FROM workout WHERE start = ? AND type = ?", arrayOf("$startTime", "$type"),
             ).use { c -> if (c.moveToNext()) c.getLong(0) else -1 }
-            if (duration > seconds) put(type, startTime, duration, pauses)
+            if (duration > seconds) {
+                put(type, startTime, duration, pauses)
+                setEstimated(type, startTime, false)
+            }
         } catch (e: SQLException) {
             Log.e("PebbleLink", "pauses of a workout lost", e)
         }
@@ -77,6 +90,42 @@ class ExtraHealthStore(ctx: Context) : SQLiteOpenHelper(ctx, "pebble-link.db", n
     override suspend fun get(type: Int, startTime: Long): List<WorkoutPause> = readableDatabase.rawQuery(
         "SELECT start, \"end\" FROM workout_pause WHERE workout = ? AND type = ? ORDER BY start", arrayOf("$startTime", "$type"),
     ).use { c -> buildList { while (c.moveToNext()) add(WorkoutPause(c.getLong(0), c.getLong(1))) } }
+
+    // --- calories
+
+    /** Whether the calories are ours, from the heart rate per minute, and not the watch's. */
+    fun estimated(type: Int, startTime: Long): Boolean = readableDatabase.rawQuery(
+        "SELECT 1 FROM workout_estimate WHERE workout = ? AND type = ?", arrayOf("$startTime", "$type"),
+    ).use { it.moveToNext() }
+
+    fun setEstimated(type: Int, startTime: Long, estimated: Boolean) {
+        if (estimated) {
+            writableDatabase.insertWithOnConflict("workout_estimate", null, key(type, startTime), SQLiteDatabase.CONFLICT_REPLACE)
+        } else {
+            writableDatabase.delete("workout_estimate", "workout = ? AND type = ?", arrayOf("$startTime", "$type"))
+        }
+    }
+
+    override suspend fun note(type: Int, startTime: Long): String? =
+        "Calories estimated from the heart rate of each minute".takeIf { estimated(type, startTime) }
+
+    /** What Health Connect has of a workout's calories, in how many parts. */
+    data class Exported(val content: String, val parts: Int)
+
+    fun exported(type: Int, startTime: Long): Exported? = readableDatabase.rawQuery(
+        "SELECT content, parts FROM workout_export WHERE workout = ? AND type = ?", arrayOf("$startTime", "$type"),
+    ).use { c -> if (c.moveToNext()) Exported(c.getString(0), c.getInt(1)) else null }
+
+    fun setExported(type: Int, startTime: Long, e: Exported) {
+        writableDatabase.insertWithOnConflict(
+            "workout_export", null, key(type, startTime).apply { put("content", e.content); put("parts", e.parts) }, SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    /** Everything is written again; the number of parts stays, to find those that are no more. */
+    fun forgetExported() = writableDatabase.execSQL("UPDATE workout_export SET content = '?'")
+
+    private fun key(type: Int, startTime: Long) = ContentValues().apply { put("workout", startTime); put("type", type) }
 
     fun add(s: Spo2Sample) {
         writableDatabase.insertWithOnConflict(

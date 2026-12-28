@@ -47,6 +47,8 @@ GRANTS = [
     f"pm grant {PKG} android.permission.health.WRITE_EXERCISE",
     f"pm grant {PKG} android.permission.health.WRITE_EXERCISE_ROUTE",
     f"pm grant {PKG} android.permission.health.WRITE_HEART_RATE_VARIABILITY",
+    f"pm grant {PKG} android.permission.health.WRITE_ACTIVE_CALORIES_BURNED",
+    f"pm grant {PKG} android.permission.health.WRITE_TOTAL_CALORIES_BURNED",
 ]
 
 
@@ -65,7 +67,7 @@ def until(what, seconds, probe):
             value = probe()
             if value:
                 return value
-        except (RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
+        except (AssertionError, RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
             last = e
         time.sleep(0.5)
     raise RuntimeError(f"timed out after {seconds} s: {what} ({last})")
@@ -285,6 +287,9 @@ def test(e):
     def install():
         e.adb("install", "-r", e.apk(), timeout=600)
         for g in GRANTS:
+            # As after an update of the app: workout() grants these later
+            if e.a.workout and "CALORIES" in g:
+                continue
             out = e.shell(g, check=False)
             if "xception" in out or "rror" in out:
                 print("     grant:", g, "->", out.splitlines()[0])
@@ -559,11 +564,12 @@ def test(e):
         def exported():
             path = e.ctl("health", str(e.dir / "health.jsonl"))["file"]
             lines = [json.loads(x) for x in open(path)]
-            return lines if sum(x.get("steps", 0) for x in lines if x["type"] == "minute") >= 105 else None
+            # The sessions come on their own, sometimes just after the minutes
+            there = sum(x.get("steps", 0) for x in lines if x["type"] == "minute") >= 105 and \
+                {"Sleep", "DeepSleep", "Walk", "Run"} <= {x.get("kind") for x in lines}
+            return lines if there else None
 
         lines = until("records on the phone", 60, exported)
-        kinds = {x.get("kind") for x in lines}
-        assert {"Sleep", "DeepSleep", "Walk", "Run"} <= kinds, kinds
         minutes = [x for x in lines if x["type"] == "minute"]
         want = [
             sum(1 for x in minutes if x["steps"]), sum(x["steps"] for x in minutes),
@@ -591,12 +597,18 @@ def test(e):
     def workout():
         """A real one on the watch with a pause; needs WATCH_IMAGES of our firmware. Then another end by hand."""
         def nap(seconds):
-            for _ in range(seconds):
+            """A reading every other second, as from the sensor during a workout."""
+            for i in range(seconds):
+                if i % 2 == 0:
+                    e.watch("heart-rate", "150")
                 time.sleep(1)
 
-        def sessions():
+        def sessions_all():
             path = e.ctl("health", str(e.dir / "workout.jsonl"), "--start", "1h")["file"]
-            return [x for x in map(json.loads, open(path)) if x["type"] == "session" and x["kind"] == "OpenWorkout" and x["pauses"]]
+            return [x for x in map(json.loads, open(path)) if x["type"] == "session" and x["kind"] == "OpenWorkout"]
+
+        def sessions():
+            return [x for x in sessions_all() if x["pauses"]]
 
         db = "/data/system_ce/0/healthconnect/healthconnect.db"
 
@@ -618,6 +630,22 @@ def test(e):
             pauses = [p for p in parts if p[2] == kinds[1]]
             assert kinds[0] != kinds[1] and [(p[0] // 1000, p[1] // 1000) for p in pauses] == [(p["start"], p["end"]) for p in w["pauses"]], (parts, w)
             return len(parts)
+
+        def calories(w):
+            """Active and total kilocalories in Health Connect: one record of each for every part without a pause."""
+            edges = [w["time"], *(t for p in w["pauses"] for t in (p["start"], p["end"])), w["time"] + w["seconds"]]
+            parts = [(a, b) for a, b in zip(edges[::2], edges[1::2]) if a < b]
+            sums = []
+            for kind, want in (("active", w["activeKiloCalories"]), ("total", w["activeKiloCalories"] + w["restingKiloCalories"])):
+                rows = [x.split("|") for x in sql(f"SELECT start_time / 1000, end_time / 1000, energy FROM {kind}_calories_burned_record_table ORDER BY start_time")]
+                assert [(int(a), int(b)) for a, b, _ in rows] == parts, (kind, rows, w)
+                got = sum(float(x[2]) for x in rows) / 1000
+                assert abs(got - want) < 0.01, (kind, got, want)
+                sums.append(got)
+            return sums
+
+        def none_there():
+            return sql("SELECT count(*) FROM active_calories_burned_record_table; SELECT count(*) FROM total_calories_burned_record_table") == ["0", "0"]
 
         e.watch("heart-rate", "150")
         # The Workout app: two tips on its first start, then the choice, one up from Run
@@ -676,6 +704,22 @@ def test(e):
         assert len(w["pauses"]) == 1 and 14 <= paused <= 60 and 80 <= w["seconds"] <= 180, w
         parts = until("the workout in Health Connect", 60, lambda: in_health_connect(w))
 
+        # What the watch counted: 150 beats a minute are 8.4 kcal a minute for the body data of health(), gender Female (the default)
+        moved = w["seconds"] - paused
+        assert 0.7 * 8.4 <= w["activeKiloCalories"] / (moved / 60) <= 1.2 * 8.4 and w["restingKiloCalories"] >= 1, w
+        assert not w["caloriesEstimated"], w
+        # Without the permission the rest still works, and the status says what is missing
+        assert none_there() and not e.ctl("health-connect")["calories"]["permission"]
+        assert any("calories" in x for x in e.ctl("status")["phone"]["missing"])
+        for g in GRANTS:
+            if "CALORIES" in g:
+                e.shell(g)
+        e.ctl("health-connect", "on")
+        watch_says = until("the calories in Health Connect", 60, lambda: calories(w))
+        e.ctl("health-connect", "resend")
+        until("the same after a resend", 60, lambda: calories(w))
+        assert not e.ctl("status")["phone"]["missing"]
+
         end = w["time"] + w["seconds"]
         change = ["workout-correct", str(w["time"] + 20), "--end", str(end - 5),
                   "--pause", str(w["time"] + 10), str(w["time"] + 15), "--pause", str(w["time"] + 30), str(w["time"] + 40)]
@@ -687,10 +731,32 @@ def test(e):
         new = sessions()[-1]
         assert new["seconds"] == w["seconds"] - 5 and len(new["pauses"]) == 2 and new["steps"] == w["steps"], new
         in_health_connect(new)
+        calories(new)
         # The resend writes the same record, no second one
         e.ctl("health-connect", "resend")
         in_health_connect(new)
-        return f"{w['seconds']} s with {paused} s of pause, {parts} segments; corrected to {new['seconds']} s"
+        calories(new)
+
+        # Its calories from the heart rate per minute: end and pauses stay
+        shown = e.ctl(*change[:2], "--estimate-calories")
+        assert not shown["applied"] and shown["after"]["caloriesEstimated"] and shown["estimatedFrom"]["withHeartRate"] >= 1, shown
+        assert shown["after"]["pauses"] == new["pauses"] and shown["after"]["end"] == shown["before"]["end"], shown
+        assert sessions()[-1] == new, "shown only, but changed"
+        e.ctl(*change[:2], "--estimate-calories", "--apply")
+        guess = sessions()[-1]
+        assert guess["caloriesEstimated"] and guess["activeKiloCalories"] == shown["after"]["activeKiloCalories"] > 0, guess
+        in_health_connect(guess)
+        calories(guess)
+        assert "estimated" in " ".join(sql("SELECT notes FROM exercise_session_record_table WHERE notes IS NOT NULL"))
+        # The watch's own number, and one part instead of three: the others have to go
+        e.ctl(*change[:2], "--active-kcal", "33", "--end", str(end - 5), "--apply")
+        last = sessions_all()[-1]
+        assert last["activeKiloCalories"] == 33 and not last["caloriesEstimated"] and not last["pauses"], last
+        calories(last)
+        assert sql("SELECT count(*) FROM exercise_session_record_table WHERE notes IS NOT NULL") == ["0"]
+        e.ctl("health-connect", "resend")
+        calories(last)
+        return f"{w['seconds']} s with {paused} s of pause, {parts} segments, active and total kcal {watch_says}; corrected to {new['seconds']} s"
 
     def pulse(stop):
         """Light as the sensor sees it, 100 samples a second: beats 900 and 940 ms apart in turn, so RMSSD is 40 ms.

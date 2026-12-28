@@ -9,6 +9,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.core.app.NotificationManagerCompat
 import androidx.health.connect.client.HealthConnectClient
@@ -16,6 +17,7 @@ import androidx.health.connect.client.records.ExerciseSessionRecord
 import androidx.health.connect.client.time.TimeRangeFilter
 import coredevices.pebble.health.HealthSyncTracker
 import coredevices.pebble.health.PlatformHealthSync
+import coredevices.pebble.health.afterHealthSync
 import coredevices.util.CoreConfig
 import coredevices.util.CoreConfigHolder
 import io.rebble.libpebblecommon.LibPebbleConfig
@@ -36,6 +38,7 @@ import io.rebble.libpebblecommon.database.dao.WatchPrefRealDao
 import io.rebble.libpebblecommon.database.dao.WatchPreference
 import io.rebble.libpebblecommon.database.entity.LockerAppPermissionType
 import io.rebble.libpebblecommon.database.entity.MuteState
+import io.rebble.libpebblecommon.database.entity.OverlayDataEntity
 import io.rebble.libpebblecommon.database.asMillisecond
 import io.rebble.libpebblecommon.database.entity.RAW_PREF_PREFIX
 import io.rebble.libpebblecommon.database.entity.WatchPref
@@ -58,6 +61,7 @@ import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -94,8 +98,11 @@ class Commands(private val ctx: Context, private val link: Link) {
 
     private val hrv = HrvLog(ctx) { KoinPlatform.getKoin().get<HealthSyncTracker>().enabled.value }
 
+    private val calories = WorkoutCalories(ctx, extra) { KoinPlatform.getKoin().get<HealthSyncTracker>().enabled.value }
+
     init {
         spo2Sink = extra::add
+        afterHealthSync = ::exportCalories
         workoutPauses = extra
         hrvSink = hrv::add
     }
@@ -163,6 +170,7 @@ class Commands(private val ctx: Context, private val link: Link) {
                 JSONArray().apply {
                     if (!bluetoothGranted) put("bluetooth permission")
                     if (!ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName)) put("battery exemption")
+                    if (runCatching { calories.missing() }.getOrDefault(false)) put("permission to write calories to Health Connect")
                     if (ctx.packageName !in NotificationManagerCompat.getEnabledListenerPackages(ctx)) put("notification access")
                     if (Build.VERSION.SDK_INT >= 26 && !ctx.packageManager.canRequestPackageInstalls()) put("install permission (updates without a tap)")
                 },
@@ -467,6 +475,7 @@ class Commands(private val ctx: Context, private val link: Link) {
                         JSONObject().put("type", "session").put("kind", HealthValues.sessionKind(s.type)).put("time", s.startTime)
                             .put("seconds", s.duration).put("steps", s.steps).put("distanceCm", s.distanceCm)
                             .put("activeKiloCalories", s.activeKiloCalories).put("restingKiloCalories", s.restingKiloCalories)
+                            .put("caloriesEstimated", extra.estimated(s.type, s.startTime))
                             .put("pauses", showPauses(extra.get(s.type, s.startTime))).toString(),
                     )
                 }
@@ -563,37 +572,74 @@ class Commands(private val ctx: Context, private val link: Link) {
             // replace each other in Health Connect.
             tracker.lastSyncedStepsTimestamp = 0
             tracker.lastSyncedOverlayTimestamp = 0
+            extra.forgetExported()
             sync.sync()
             hrv.resend()
         }
         return JSONObject().put("available", sync.isAvailable()).put("permission", sync.hasPermission())
             .put("enabled", tracker.enabled.value)
             .put("writtenUntil", tracker.lastSyncedStepsTimestamp).put("sessionsUntil", tracker.lastSyncedOverlayTimestamp)
+            .put("calories", JSONObject().put("permission", calories.mayWrite()).put("failure", caloriesFailure ?: JSONObject.NULL))
     }
+
+    /** After every export: all workouts, because one can arrive late and a permission too. What is there already costs one look. */
+    private suspend fun exportCalories() {
+        caloriesFailure = try {
+            calories.export { libPebble.getActivitySessions(0, System.currentTimeMillis() / 1000) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("PebbleLink", "calories of workouts not exported", e)
+            "$e"
+        }
+    }
+
+    @Volatile private var caloriesFailure: String? = null
 
     private fun showPauses(pauses: List<WorkoutPause>) =
         JSONArray(pauses.map { JSONObject().put("start", it.start).put("end", it.end) })
 
-    /** Another end and pauses for a stored workout, here and in Health Connect. Changes nothing without "apply". */
+    /** Another end, pauses or calories for a stored workout, here and in Health Connect. Changes nothing without "apply". */
     private suspend fun correctWorkout(a: JSONObject): JSONObject {
         val asked = a.getLong("start")
-        val end = a.getLong("end")
         val dao = koin.get<HealthDao>()
         val old = libPebble.getActivitySessions(asked - 60, asked + 61).minByOrNull { kotlin.math.abs(it.startTime - asked) }
             ?: error("no workout starts within a minute of that time")
-        val given = a.getJSONArray("pauses")
-        val pauses = WorkoutRules.check(
-            old.startTime, end, System.currentTimeMillis() / 1000,
-            List(given.length()) { given.getJSONObject(it).run { WorkoutPause(getLong("start"), getLong("end")) } },
-        )
-        val new = old.copy(duration = end - old.startTime)
-        fun show(seconds: Long, p: List<WorkoutPause>) =
-            JSONObject().put("end", old.startTime + seconds).put("seconds", seconds).put("pauses", showPauses(p))
+        val end = a.optLong("end", old.startTime + old.duration)
+        val oldPauses = extra.get(old.type, old.startTime)
+        val pauses = a.optJSONArray("pauses")?.let { given ->
+            WorkoutRules.check(
+                old.startTime, end, System.currentTimeMillis() / 1000,
+                List(given.length()) { given.getJSONObject(it).run { WorkoutPause(getLong("start"), getLong("end")) } },
+            )
+        } ?: oldPauses
+        val wasEstimated = extra.estimated(old.type, old.startTime)
         val answer = JSONObject().put("kind", HealthValues.sessionKind(old.type)).put("start", old.startTime)
-            .put("before", show(old.duration, extra.get(old.type, old.startTime))).put("after", show(new.duration, pauses))
+        var estimated = wasEstimated
+        var new = old.copy(duration = end - old.startTime)
+        if (a.has("activeKcal") || a.optBoolean("estimateCalories")) {
+            val parts = Calories.parts(old.startTime, end, pauses)
+            val body = libPebble.healthSettings.first()
+            estimated = !a.has("activeKcal")
+            new = if (estimated) {
+                val e = Calories.estimate(body, parts, dao.getHealthDataForRange(old.startTime - 60, end))
+                require(e.heartRateMinutes > 0) { "no heart rate is stored for this workout" }
+                answer.put("estimatedFrom", JSONObject().put("minutes", e.minutes).put("withHeartRate", e.heartRateMinutes))
+                new.copy(activeKiloCalories = e.activeKcal, restingKiloCalories = e.restingKcal)
+            } else {
+                val kcal = a.getInt("activeKcal")
+                require(kcal in 0..20_000) { "$kcal kcal is out of range" }
+                new.copy(activeKiloCalories = kcal, restingKiloCalories = Calories.resting(body, parts.sumOf { it.last + 1 - it.first }))
+            }
+        }
+        fun show(w: OverlayDataEntity, p: List<WorkoutPause>, estimated: Boolean) =
+            JSONObject().put("end", w.startTime + w.duration).put("seconds", w.duration).put("pauses", showPauses(p))
+                .put("activeKiloCalories", w.activeKiloCalories).put("restingKiloCalories", w.restingKiloCalories).put("caloriesEstimated", estimated)
+        answer.put("before", show(old, oldPauses, wasEstimated)).put("after", show(new, pauses, estimated))
         if (!a.optBoolean("apply")) return answer.put("applied", false)
 
         extra.put(old.type, old.startTime, new.duration, pauses)
+        extra.setEstimated(old.type, old.startTime, estimated)
         dao.insertOverlayData(listOf(new))
         val exported = KoinPlatform.getKoin().get<HealthSyncTracker>().enabled.value
         if (exported) {
@@ -607,6 +653,9 @@ class Commands(private val ctx: Context, private val link: Link) {
             } catch (e: Exception) {
                 error("changed here, but Health Connect has no record of this workout now: repeat the command ($e)")
             }
+            val failure = calories.export { listOf(new) }
+            check(!calories.missing() || calories.upToDate(new)) { "changed here, but not the calories in Health Connect: no permission to write them" }
+            check(calories.upToDate(new)) { "changed here, but not the calories in Health Connect: repeat the command ($failure)" }
         }
         return answer.put("applied", true).put("healthConnect", exported)
     }

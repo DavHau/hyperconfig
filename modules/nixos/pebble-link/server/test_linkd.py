@@ -107,6 +107,29 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(aiohttp.WSServerHandshakeError):
             await self.phone()
 
+    async def test_workout_correct_sends_only_what_is_asked(self):
+        await self.approve()
+        ws = await self.phone()
+
+        async def sent(*args):
+            asking = asyncio.create_task(self.ctl("workout-correct", "1000", *args))
+            call = await ws.receive_json()
+            while call["type"] != "call":
+                call = await ws.receive_json()
+            await ws.send_json({"type": "result", "id": call["id"], "ok": True, "result": {}})
+            self.assertEqual((await asking)[0], 0)
+            return call["args"]
+
+        self.assertEqual(await sent("--estimate-calories"), {"start": 1000, "apply": False, "estimateCalories": True})
+        self.assertEqual(await sent("--active-kcal", "0", "--apply"), {"start": 1000, "apply": True, "activeKcal": 0})
+        self.assertEqual(await sent("--end", "2000"), {"start": 1000, "apply": False, "end": 2000, "pauses": []})
+        self.assertEqual(await sent("--pause", "1100", "1200"), {"start": 1000, "apply": False, "pauses": [{"start": 1100, "end": 1200}]})
+        code, _, err = await self.ctl("workout-correct", "1000", "--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("nothing to change", err)
+        code, _, err = await self.ctl("workout-correct", "1000", "--active-kcal", "5", "--estimate-calories")
+        self.assertEqual(code, 2)
+
     async def test_voice(self):
         seen, over, flooded = [], asyncio.Event(), asyncio.Event()
 

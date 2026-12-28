@@ -205,12 +205,33 @@ and Health Connect gets them as segments of type pause between active ones.
     pebblectl workout-correct 2026-01-31T09:00 --end 2026-01-31T11:30 --pause 2026-01-31T10:00 2026-01-31T10:20    # shows the change
     pebblectl workout-correct ... --apply                                                                          # makes it
 
-- It changes end and pauses, here and in Health Connect; steps and calories stay. The start has to match to the minute.
+- It changes what is given, here and in Health Connect: `--end` and `--pause`, `--active-kcal N` (as the watch showed them)
+  or `--estimate-calories`. The start has to match to the minute. `--end` without `--pause` removes the pauses.
+- `--estimate-calories` applies the firmware's formula to the heart rate stored per minute. The result is marked
+  (`caloriesEstimated`, and a note on the workout in Health Connect).
 - The old Health Connect record is deleted by its start time, because health-kmp gives the records no id of ours.
-- When the watch sends the same workout again, the longer one wins with its pauses. So a workout corrected to an earlier
-  end can come back after `pebblectl health --full`; one corrected to a later end stays.
+- If a workout is delivered twice, the longer one wins with its pauses. So a longer copy undoes a
+  correction to an earlier end here, while its session in Health Connect keeps the corrected end until a
+  `resend`, which adds a second session: repeat the correction instead. A correction to a later end stays.
 - Health Connect gets sessions in the order of their start. One that arrives after a later one needs
   `pebblectl health-connect resend`.
+- **Calories:** the watch counts a workout's active calories from the heart rate. Health Connect gets them as active and total
+  calories, one record for each part between pauses. The minutes count steps only and do not go there, so nothing counts twice;
+  Gravel's own day adds what the workout has beyond its minutes. Without these records a reader shows Health Connect's guess
+  for the time, the resting burn of an average person (65 kcal an hour).
+- That needs two permissions, both in `GRANTS`. Without them everything else is still exported, `pebblectl status` names them
+  under `missing`, and what is missing follows once they are there:
+
+      adb shell pm grant com.davhau.pebblelink android.permission.health.WRITE_ACTIVE_CALORIES_BURNED
+      adb shell pm grant com.davhau.pebblelink android.permission.health.WRITE_TOTAL_CALORIES_BURNED
+      pebblectl health-connect on
+
+- Health Connect's totals only count apps in its priority list (Health Connect, Data sources and priority, Activity). A
+  permission granted over adb puts no app there; a restart of the phone does, but only while the list is empty and once
+  the app has written activity data. The steps use the same list. OpenVitals keeps a total it once read until a record behind
+  it changes, at most 7 days: after a change of the list, `pebblectl health-connect resend` makes it read again.
+- An app older than versionCode 11 drops steps, calories and distance of an open workout, and the watch sends a workout
+  once. Walks and runs stored by it keep a distance 100 times too small.
 - Test: `e2e/run.py --workout`, with images of that firmware.
 
 ## Changing the app

@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: infra <infra@davhau.com>
+Date: Mon, 28 Dec 2026 11:20:00 +0700
+Subject: [PATCH] Workouts keep their steps, calories and distance
+
+---
+ .../database/dao/HealthDaoExt.kt              | 38 +++++++++--------
+ .../rebble/libpebblecommon/health/Health.kt   | 31 +++++++++++++-
+ .../health/parsers/HealthDataParser.kt        |  9 ++--
+ .../gravel/health/HealthRecordFormatsTest.kt  |  4 +-
+ .../health/WorkoutCaloriesTest.kt             | 41 +++++++++++++++++++
+ .../health/parsers/HealthDataParserTest.kt    | 16 +++++++-
+ .../pebble/health/PlatformHealthSync.kt       |  6 +++
+ .../coredevices/pebble/ui/HealthViewModel.kt  |  2 +-
+ 8 files changed, 119 insertions(+), 28 deletions(-)
+ create mode 100644 libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/WorkoutCaloriesTest.kt
+
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/dao/HealthDaoExt.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/dao/HealthDaoExt.kt
+index 3237f038..28bb02a8 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/dao/HealthDaoExt.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/dao/HealthDaoExt.kt
+@@ -52,6 +52,7 @@ suspend fun HealthDao.insertHealthDataWithPriority(data: List<HealthDataEntity>)
+  * Inserts overlay data (sleep, activities) while preventing duplicates.
+  * An overlay entry is considered duplicate if it has the same startTime and type.
+  * When duplicates exist, keeps the entry with the longer duration to prevent data loss.
++ * An entry without steps, calories and distance takes them from the other one: older versions dropped those of open workouts.
+  */
+ suspend fun HealthDao.insertOverlayDataWithDeduplication(data: List<OverlayDataEntity>) {
+     if (data.isEmpty()) return
+@@ -62,31 +63,32 @@ suspend fun HealthDao.insertOverlayDataWithDeduplication(data: List<OverlayDataE
+ 
+     data.forEach { newData ->
+         val existing = getOverlayAtStartTimeAndType(newData.startTime, newData.type)
+-        if (existing == null) {
+-            insertOverlayData(listOf(newData))
+-            inserted++
+-        } else if (newData.duration > existing.duration) {
+-            logger.d {
+-                "Replacing overlay at startTime ${newData.startTime}, type ${newData.type}: ${existing.duration}s -> ${newData.duration}s (gained ${newData.duration - existing.duration}s)"
+-            }
+-            insertOverlayData(listOf(newData))
+-            replaced++
+-        } else if (newData.duration < existing.duration) {
+-            logger.d {
+-                "Skipping overlay at startTime ${newData.startTime}, type ${newData.type}: existing ${existing.duration}s > new ${newData.duration}s"
+-            }
+-            skipped++
+-        } else {
+-            // Same duration - skip as duplicate
+-            skipped++
++        val keep = if (existing == null) newData else existing.mergedWith(newData)
++        when {
++            keep == existing -> skipped++
++            existing == null -> inserted++
++            else -> replaced++
+         }
++        if (keep != existing) insertOverlayData(listOf(keep))
+     }
+ 
+     val summary = buildString {
+         append("Overlay data insert complete: ")
+         if (inserted > 0) append("$inserted new, ")
+-        if (replaced > 0) append("$replaced replaced (longer duration), ")
++        if (replaced > 0) append("$replaced replaced (longer duration or missing figures), ")
+         if (skipped > 0) append("$skipped skipped (shorter/equal duration)")
+     }
+     logger.d { summary }
+ }
++
++private fun OverlayDataEntity.hasFigures() = steps > 0 || activeKiloCalories > 0 || restingKiloCalories > 0 || distanceCm > 0
++
++/** What stays of two copies of one entry: the longer one, or this one with the figures it lacks. */
++internal fun OverlayDataEntity.mergedWith(other: OverlayDataEntity): OverlayDataEntity = when {
++    other.duration > duration -> other
++    !hasFigures() && other.hasFigures() -> copy(
++        steps = other.steps, activeKiloCalories = other.activeKiloCalories,
++        restingKiloCalories = other.restingKiloCalories, distanceCm = other.distanceCm,
++    )
++    else -> this
++}
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/Health.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/Health.kt
+index 27920244..65dde4f8 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/Health.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/Health.kt
+@@ -6,6 +6,7 @@ import io.rebble.libpebblecommon.connection.HealthApi
+ import io.rebble.libpebblecommon.connection.HealthDataApi
+ import io.rebble.libpebblecommon.connection.LatestHeartRate
+ import io.rebble.libpebblecommon.connection.WatchManager
++import io.rebble.libpebblecommon.database.dao.HealthAggregates
+ import io.rebble.libpebblecommon.database.dao.HealthDao
+ import io.rebble.libpebblecommon.database.entity.HealthDataEntity
+ import io.rebble.libpebblecommon.database.entity.HRMonitoringInterval
+@@ -19,6 +20,8 @@ import io.rebble.libpebblecommon.database.entity.setWatchSettings
+ import io.rebble.libpebblecommon.database.entity.updateHeartRateZonesFromAge
+ import io.rebble.libpebblecommon.datalogging.HealthDataProcessor
+ import io.rebble.libpebblecommon.di.LibPebbleCoroutineScope
++import io.rebble.libpebblecommon.health.parsers.WorkoutPause
++import io.rebble.libpebblecommon.health.parsers.workoutPauses
+ import io.rebble.libpebblecommon.services.DailySleep
+ import io.rebble.libpebblecommon.services.calculateHealthAverages
+ import io.rebble.libpebblecommon.services.computeAllWeekdayTypicalSleep
+@@ -27,10 +30,12 @@ import io.rebble.libpebblecommon.services.decodeTypicalStepTotal
+ import io.rebble.libpebblecommon.services.groupSleepSessions
+ import io.rebble.libpebblecommon.services.fetchAndGroupDailySleep
+ import io.rebble.libpebblecommon.services.updateHealthStatsInDatabase
++import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.Flow
+ import kotlinx.coroutines.flow.SharedFlow
+ import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
+ import kotlin.math.roundToInt
+ import kotlinx.datetime.DatePeriod
+ import kotlinx.datetime.LocalDateTime
+@@ -42,6 +47,19 @@ import kotlinx.datetime.toInstant
+ import kotlinx.datetime.toLocalDateTime
+ import kotlin.time.Clock.System
+ 
++/**
++ * Active calories (not kilocalories) of a workout that its minutes lack. The minutes count steps only, the workout
++ * takes the larger one of steps and heart rate, so adding both would count the steps twice.
++ */
++internal fun caloriesBeyondMinutes(workout: OverlayDataEntity, pauses: List<WorkoutPause>, minutes: List<HealthDataEntity>): Long {
++    val end = workout.startTime + workout.duration
++    val counted = minutes.filter { m ->
++        val middle = m.timestamp + 30
++        middle >= workout.startTime && middle < end && pauses.none { middle >= it.start && middle < it.end }
++    }.sumOf { it.activeGramCalories.toLong() }
++    return maxOf(0, workout.activeKiloCalories * 1000L - counted)
++}
++
+ class Health(
+     private val healthSettingsDao: HealthSettingsEntryRealDao,
+     private val libPebbleCoroutineScope: LibPebbleCoroutineScope,
+@@ -206,8 +224,17 @@ class Health(
+     override suspend fun getDailyAggregates(start: Long, end: Long) =
+         healthDao.getDailyMovementAggregates(start, end)
+ 
+-    override suspend fun getTotalHealthData(start: Long, end: Long) =
+-        healthDao.getAggregatedHealthData(start, end)
++    // The link reads pauses from a blocking database, and the screen asks from the main thread
++    override suspend fun getTotalHealthData(start: Long, end: Long): HealthAggregates? = withContext(Dispatchers.Default) {
++        val minutes = healthDao.getAggregatedHealthData(start, end) ?: return@withContext null
++        val more = getActivitySessions(start, end).sumOf { w ->
++            caloriesBeyondMinutes(
++                w, workoutPauses?.get(w.type, w.startTime).orEmpty(),
++                healthDao.getHealthDataForRange(w.startTime - 60, w.startTime + w.duration),
++            )
++        }
++        if (more == 0L) minutes else minutes.copy(activeGramCalories = (minutes.activeGramCalories ?: 0) + more)
++    }
+ 
+     override suspend fun getAverageHeartRate(start: Long, end: Long) =
+         healthDao.getAverageHeartRate(start, end)
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt
+index d864afb1..e8710676 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt
+@@ -29,6 +29,8 @@ interface WorkoutPauses {
+     /** From the watch, with the workout's length in seconds. */
+     fun received(type: Int, startTime: Long, duration: Long, pauses: List<WorkoutPause>)
+     suspend fun get(type: Int, startTime: Long): List<WorkoutPause>
++    /** What a reader of the workout should know, for Health Connect. */
++    suspend fun note(type: Int, startTime: Long): String? = null
+ }
+ 
+ /** Set by the remote link, which stores them: no column here, so the schema stays upstream's. */
+@@ -236,16 +238,17 @@ fun parseOverlayData(payload: ByteArray, itemSize: UShort): List<OverlayDataEnti
+         var activeKiloCalories = 0
+         var distanceCm = 0
+ 
+-        if (version < 3.toUShort() || (type != OverlayType.Walk && type != OverlayType.Run)) {
++        if (version < 3.toUShort() || type.value < OverlayType.Walk.value) {
+             if (version == 3.toUShort()) {
+-                // Firmware 3.x includes calorie/distance data even for non-walk/run types
++                // Firmware 3.x sends these bytes for sleep, too
+                 buffer.getBytes(8)
+             }
+         } else {
+             steps = buffer.getUShort().toInt()
+             activeKiloCalories = buffer.getUShort().toInt()
+             restingKiloCalories = buffer.getUShort().toInt()
+-            distanceCm = buffer.getUShort().toInt()
++            // The watch sends metres here, unlike in the minutes
++            distanceCm = buffer.getUShort().toInt() * 100
+         }
+ 
+         // From the start of the item: what comes before depends on the type
+diff --git a/libpebble3/src/commonTest/kotlin/com/anopticlabs/gravel/health/HealthRecordFormatsTest.kt b/libpebble3/src/commonTest/kotlin/com/anopticlabs/gravel/health/HealthRecordFormatsTest.kt
+index eee4a925..ba4e4cb1 100644
+--- a/libpebble3/src/commonTest/kotlin/com/anopticlabs/gravel/health/HealthRecordFormatsTest.kt
++++ b/libpebble3/src/commonTest/kotlin/com/anopticlabs/gravel/health/HealthRecordFormatsTest.kt
+@@ -153,7 +153,7 @@ class HealthRecordFormatsTest {
+ 
+     @Test
+     fun aSleepSessionAndAWalkOfExactlyTheRecordSizeAreBothRead() {
+-        // A walk's data: steps, active kcal, resting kcal, distance.
++        // A walk's data: steps, active kcal, resting kcal, distance in metres.
+         val payload = sessionRecord(3, OverlayType.Sleep, START, utcToLocal = -25200) +
+             sessionRecord(3, OverlayType.Walk, START + 7200u, typeData = listOf(1200, 40, 15, 800))
+ 
+@@ -167,7 +167,7 @@ class HealthRecordFormatsTest {
+                 ),
+                 OverlayDataEntity(
+                     startTime = (START + 7200u).toLong(), duration = 1800, type = OverlayType.Walk.value, steps = 1200,
+-                    restingKiloCalories = 15, activeKiloCalories = 40, distanceCm = 800, offsetUTC = 3600,
++                    restingKiloCalories = 15, activeKiloCalories = 40, distanceCm = 80_000, offsetUTC = 3600,
+                 ),
+             ),
+             records,
+diff --git a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/WorkoutCaloriesTest.kt b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/WorkoutCaloriesTest.kt
+new file mode 100644
+index 00000000..885634bd
+--- /dev/null
++++ b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/WorkoutCaloriesTest.kt
+@@ -0,0 +1,41 @@
++package io.rebble.libpebblecommon.health
++
++import io.rebble.libpebblecommon.database.dao.mergedWith
++import io.rebble.libpebblecommon.database.entity.HealthDataEntity
++import io.rebble.libpebblecommon.database.entity.OverlayDataEntity
++import io.rebble.libpebblecommon.health.parsers.WorkoutPause
++import kotlin.test.Test
++import kotlin.test.assertEquals
++
++class WorkoutCaloriesTest {
++    /** 10 minutes from 1200 on. */
++    private fun workout(kcal: Int) = OverlayDataEntity(1200, 600, OverlayType.OpenWorkout.value, 0, 0, kcal, 0, 0)
++
++    /** One a minute from 600 to 2400, 1000 calories each. */
++    private val minutes = List(30) { HealthDataEntity(600 + it * 60L, 0, 0, 0, 0, 0, 0, 1000, 0) }
++
++    @Test
++    fun aWorkoutAddsWhatItsMinutesLack() {
++        assertEquals(90_000, caloriesBeyondMinutes(workout(100), emptyList(), minutes))
++        // Its pause belongs to the day, not to the workout
++        assertEquals(93_000, caloriesBeyondMinutes(workout(100), listOf(WorkoutPause(1320, 1500)), minutes))
++        // Steps alone gave as much: nothing twice
++        assertEquals(0, caloriesBeyondMinutes(workout(10), emptyList(), minutes))
++        assertEquals(0, caloriesBeyondMinutes(workout(0), emptyList(), minutes))
++        assertEquals(100_000, caloriesBeyondMinutes(workout(100), emptyList(), emptyList()))
++    }
++
++    @Test
++    fun aSecondCopyBringsMoreTimeOrMissingFigures() {
++        val bare = workout(0)
++        for (seconds in listOf(500L, 600L)) {
++            // Shorter or equal: only what is missing, a corrected value stays
++            assertEquals(workout(100), bare.mergedWith(workout(100).copy(duration = seconds)))
++            assertEquals(workout(90), workout(90).mergedWith(workout(100).copy(duration = seconds)))
++            assertEquals(workout(90), workout(90).mergedWith(bare.copy(duration = seconds)))
++        }
++        val longer = workout(100).copy(duration = 700)
++        assertEquals(longer, bare.mergedWith(longer))
++        assertEquals(longer, workout(90).mergedWith(longer))
++    }
++}
+diff --git a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParserTest.kt b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParserTest.kt
+index fd8e139d..3f386c51 100644
+--- a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParserTest.kt
++++ b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParserTest.kt
+@@ -1,5 +1,6 @@
+ package io.rebble.libpebblecommon.health.parsers
+ 
++import io.rebble.libpebblecommon.health.OverlayType
+ import io.rebble.libpebblecommon.util.DataBuffer
+ import io.rebble.libpebblecommon.util.Endian
+ import kotlin.test.Test
+@@ -80,7 +81,7 @@ class HealthDataParserTest {
+             assertEquals(1200, steps)
+             assertEquals(40, activeKiloCalories)
+             assertEquals(15, restingKiloCalories)
+-            assertEquals(800, distanceCm)
++            assertEquals(80_000, distanceCm)
+         }
+     }
+ 
+@@ -128,7 +129,8 @@ class HealthDataParserTest {
+             val records = parseOverlayData(payload, 95u)
+             assertEquals(listOf(7, 6, 5, 7), records.map { it.type })
+             assertTrue(records.all { it.duration == 7200L && it.startTime == 1600000000L })
+-            assertEquals(listOf(0, 1, 1, 0), records.map { it.steps })
++            // Steps, active and resting kilocalories, metres: of an open workout, too
++            assertTrue(records.all { listOf(it.steps, it.activeKiloCalories, it.restingKiloCalories, it.distanceCm) == listOf(1, 2, 3, 400) })
+             assertEquals(Triple(7, 1600000000L, listOf(WorkoutPause(1600003000, 1600003600))), seen[0])
+             assertEquals(Triple(6, 1600000000L, listOf(WorkoutPause(1600000100, 1600000160), WorkoutPause(1600000400, 1600000430))), seen[1])
+             // A damaged count reads no further than the item
+@@ -141,6 +143,16 @@ class HealthDataParserTest {
+         }
+     }
+ 
++    @Test
++    fun readsTheFiguresOfAnOpenWorkoutOfUpstreamsFirmware() {
++        val item = overlayItem(version = 3, itemSize = 26).also { it[4] = OverlayType.OpenWorkout.value.toByte() }
++
++        val records = parseOverlayData(item + item, 26u)
++
++        assertEquals(2, records.size)
++        assertTrue(records.all { listOf(it.steps, it.activeKiloCalories, it.restingKiloCalories, it.distanceCm) == listOf(1200, 40, 15, 80_000) })
++    }
++
+     @Test
+     fun skipsOverlayVersionWithBit0Cleared() {
+         val itemSize = 28
+diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/health/PlatformHealthSync.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/health/PlatformHealthSync.kt
+index c0559623..ca3d0521 100644
+--- a/pebble/src/commonMain/kotlin/coredevices/pebble/health/PlatformHealthSync.kt
++++ b/pebble/src/commonMain/kotlin/coredevices/pebble/health/PlatformHealthSync.kt
+@@ -30,6 +30,10 @@ import kotlin.time.Duration.Companion.minutes
+ import kotlin.time.Duration.Companion.seconds
+ import kotlin.time.Instant
+ 
++/** Set by the remote link: writes what the health library here has no record for, after each export. */
++@kotlin.concurrent.Volatile
++var afterHealthSync: (suspend () -> Unit)? = null
++
+ internal expect fun exerciseWriteTypes(): List<HealthDataType>
+ 
+ internal expect fun supportsSleepWriting(): Boolean
+@@ -122,6 +126,7 @@ class PlatformHealthSync(
+             }
+             syncStepsAndHeartRate()
+             syncOverlays()
++            afterHealthSync?.invoke()
+             logger.d { "Health platform sync completed" }
+         } catch (e: Exception) {
+             logger.e(e) { "Health platform sync failed" }
+@@ -280,6 +285,7 @@ class PlatformHealthSync(
+                 },
+             ),
+             exerciseRoute = null,
++            notes = workoutPauses?.note(overlay.type, overlay.startTime),
+             metadata = createMetadata(overlay.startTime, "exercise"),
+         )
+     }
+diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/ui/HealthViewModel.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/ui/HealthViewModel.kt
+index e56afb13..83e08362 100644
+--- a/pebble/src/commonMain/kotlin/coredevices/pebble/ui/HealthViewModel.kt
++++ b/pebble/src/commonMain/kotlin/coredevices/pebble/ui/HealthViewModel.kt
+@@ -198,7 +198,7 @@ class HealthViewModel(
+             val eH = ((ov.startTime + ov.duration - dayStart).toFloat() / 3600).toInt().coerceIn(0, 23)
+             val type = OverlayType.fromValue(ov.type) ?: OverlayType.Walk
+             val durMin = ov.duration / 60
+-            val label = "${type.name} · ${durMin}min"
++            val label = "${type.name} · ${durMin}min" + if (ov.activeKiloCalories > 0) " · ${ov.activeKiloCalories}kcal" else ""
+             ActivitySessionUi(sH, eH, type, label)
+         }
+ 

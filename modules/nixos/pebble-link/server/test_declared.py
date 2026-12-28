@@ -271,7 +271,7 @@ class DeclaredTest(unittest.TestCase):
         self.fake.documents["private"] = {"health": {"heightMm": 1801}, "notifications": {"org.example.chat": "always"}}
         _, code, report = self.run_(declared.apply)
         self.assertEqual((code, self.fake.health["heightMm"], self.fake.mutes["org.example.chat"]), (declared.OK, 1801, "always"))
-        self.assertNotIn("1801", json.dumps(report))
+        self.assertNotRegex(json.dumps(report), r"\b1801\b")  # a file's hash may contain it
         said = []
         self.fake.documents["private"]["health"]["heightMm"] = 99999
         self.fake.documents["private"]["notifications"]["org.example.chat"] = "never"
