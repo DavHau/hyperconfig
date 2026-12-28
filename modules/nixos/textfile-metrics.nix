@@ -21,9 +21,9 @@
 #
 # Users: ./monitoring-zfs-pools.nix (the reference shape), ./recurring-tasks,
 # ./monitoring-lan-dns.nix, ./searxng-canary, ./teamclaude-gateway/metrics.nix,
-# ./exec-usage, ./restart-needed, ./unit-restarts, ./nix-daemon-reaper, ./voice-sophon,
-# ./disk-health, ./entity-storage/ext4.nix, ./self-heal (written by its CLI,
-# no unit). Each
+# ./exec-usage, ./restart-needed, ./unit-restarts, ./nix-daemon-reaper,
+# ./voice-sophon, ./disk-health, ./laptop-health, ./entity-storage/ext4.nix,
+# ./self-heal (written by its CLI, no unit). Each
 # imports this file; ./spaces/agave and ./spaces/agave-fleet-sync-metrics.nix set
 # entries only where the option exists. Alert
 # rules: ./monitoring-alerts.nix; series dropped on laptops:

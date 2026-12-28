@@ -19,6 +19,9 @@
 #     failing or losing sectors, unrepaired scrub errors (critical); too
 #     hot, worn, many retries, repaired ZFS errors, scrub overdue, disks
 #     not monitored (warning)
+#   - laptops (./laptop-health/rules.nix): battery losing capacity fast or
+#     kept full on the charger, hot inside for hours, none of it
+#     reported (warning); a sleeping laptop is no alert
 #   - memory thrash: all non-idle tasks stalled on memory (PSI "full")
 #     > 20 % of the time over 5 min, held 10 min (critical); the OOM
 #     killers and per-unit caps should have acted long before
@@ -276,6 +279,7 @@ let
 
   recurring = import ./recurring-tasks/promql.nix { inherit lib; };
   diskHealth = import ./disk-health/rules.nix;
+  laptopHealth = import ./laptop-health/rules.nix;
   patchWatch = import ./infra-space/patch-watch/promql.nix;
   recurringHosts = lib.unique (lib.mapAttrsToList (_: t: t.host) (import ./recurring-tasks/registry.nix));
 
@@ -931,7 +935,8 @@ in
                 summary = "No fresh TeamClaude OAuth status from som; check the exporter, Alloy and local gateway before attempting any re-login: ${teamclaudeRunbook}";
               })
             ]
-            ++ map rule diskHealth.rules;
+            ++ map rule diskHealth.rules
+            ++ map rule laptopHealth;
           }
         ];
       };

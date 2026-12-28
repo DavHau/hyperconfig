@@ -77,7 +77,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/jujutsu.nix — jj (jujutsu) on Dave's desktops, with its config. <- m/dave.nix
 - modules/nixos/kernel-latest-zfs.nix — Use the newest kernel series that the configured ZFS package supports. <- amy
 - modules/nixos/lan-printer.nix — lan-printer: one driverless (IPP Everywhere / AirPrint) CUPS queue, created by our own oneshot instead of hardware.prin… <- m/home-printer-host.nix, m/home-printer.nix
-- modules/nixos/laptop.nix — Battery-only behaviour. Compose next to ./dave.nix on laptops. <- amy, vit
+- modules/nixos/laptop.nix — Battery-only behaviour and battery health metrics. <- amy, vit
 - modules/nixos/ledger-live-password.nix — Ledger Live's app password on amy (view-only: <- amy
 - modules/nixos/linger-normal-users.nix — Lingering for every normal user: <- som
 - modules/nixos/llama-swap-k2-horizon-amy.nix — K2-Horizon-3.7B (MBZUAI IFM, 2026-09; <- amy
@@ -170,7 +170,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
-- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/infra-space/test.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, +7
+- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/infra-space/test.nix, m/laptop-health/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/nix-daemon-reaper/default.nix, +8
 - modules/nixos/thunderbird.nix — Thunderbird mail client. <- m/dave.nix
 - modules/nixos/timedated-ntp.nix — Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work. <- m/common.nix
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
@@ -394,6 +394,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/lan-front/public-hosts.nix — The public names of hyper.lanFront sites (./default.nix), as plain data because two evaluations need it: <- modules/flake-parts/nixosConfigurations.nix, m/lan-front/default.nix, m/nuvio-addon/default.nix
 - modules/nixos/lan-front/test-stubs.nix — Stubs for the lan-front container tests (../bitmagnet/test.nix, ../tribler/test.nix): <- m/bitmagnet/test.nix, m/dubbing/test.nix, m/headwind-mdm/test.nix, m/jackett/test.nix, m/nuvio-addon/test.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, +1
 - modules/nixos/lan-front/vhosts.nix — The nginx side of a lan-front site (./default.nix), as a plain function so the tests (../bitmagnet/test.nix, ../tribler… <- m/bitmagnet/test.nix, m/dubbing/test.nix, m/headwind-mdm/test.nix, m/jackett/test.nix, m/lan-front/default.nix, m/nuvio-addon/test.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, +2
+- modules/nixos/laptop-health/default.nix — Battery health, board temperatures and fan speed of the laptops as metrics (laptop_*), for the alerts in ./rules.nix. <- joy, m/laptop.nix
+- modules/nixos/laptop-health/laptop-health.py — !/usr/bin/env python3 <- m/laptop-health/default.nix, m/laptop-health/test.nix
+- modules/nixos/laptop-health/rules.nix — Alert rules on the metrics of ./laptop-health.py, for ../monitoring-alerts.nix (its `rule` function takes these attrset… <- m/laptop-health/test.nix, m/monitoring-alerts.nix
+- modules/nixos/laptop-health/test.nix — checks.x86_64-linux.laptop-health: <- flake.nix
+- modules/nixos/laptop-health/test_laptop_health.py — - <- m/laptop-health/test.nix
 - modules/nixos/luks-unlock/agent.sh — Answer systemd-cryptsetup's passphrase request with the key from Tang. <- m/luks-unlock/default.nix
 - modules/nixos/luks-unlock/default.nix — Encrypted LUKS root, key held by clan, unlockable three ways: <- vit
 - modules/nixos/luks-unlock/unlock.sh — Answer systemd-cryptsetup's pending passphrase request with stdin. <- m/luks-unlock/default.nix

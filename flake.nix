@@ -751,6 +751,10 @@
             pkgs = checkPkgs;
             fan = self.nixosConfigurations.amy.config.hardware.fw-fanctrl;
           };
+          # Laptop battery and temperature metrics, their alert rules.
+          laptop-health = import ./modules/nixos/laptop-health/test.nix {
+            pkgs = checkPkgs;
+          };
           # Disk health: smartctl JSON of SAS, SATA, NVMe and a failing disk,
           # the self-test scheduler, alert rules (modules/nixos/disk-health).
           disk-health = import ./modules/nixos/disk-health/test.nix {
