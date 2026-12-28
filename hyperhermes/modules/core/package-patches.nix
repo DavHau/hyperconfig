@@ -165,6 +165,10 @@
     # The prompt cache's context generation is a number kept by triggers, not
     # a recount of the chat's whole archive several times a minute.
     ./patches/hermes-prompt-cache-generation-kept.patch
+    # A foreground command that names no timeout moves to the background at
+    # the 600 s cap instead of blocking for terminal.timeout. Touches only
+    # tools/terminal_tool.py and tools/terminal_tool_background.py.
+    ./patches/hermes-foreground-cap-without-timeout.patch
     # A busy state.db pauses a run instead of ending it, and commits no longer
     # fsync inside the one writer mutex. It shares subagents/resumable.py and
     # the tool executor with the patches above.

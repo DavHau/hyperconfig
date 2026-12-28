@@ -1,0 +1,338 @@
+A foreground command that names no timeout leaves the turn at the cap.
+
+The terminal tool promises "default 180, foreground max 600". A call that names
+more goes to the background at once, but one that names nothing blocked for
+terminal.timeout: up to an hour where that is 3600. A headless run stood for
+half an hour in such a call, whose own redirection hid that it waited in a
+queue; nothing in the log or the transcript said so, and it looked hung.
+
+At the cap such a command now moves to the background, as it does when a person
+writes meanwhile: it is not killed, the result says what happened and how to end
+or await it, and the log has a warning. A failed hand-over is tried again. The
+checks before a command keep to the cap as well. Local backend only (the others
+can't hand over a process). A call that names its timeout keeps it.
+
+The tests also settle what the hang was first blamed on: a session-store write
+missed while a command runs (its heartbeat) doesn't hold the turn.
+
+diff --git a/tests/tools/test_foreground_cap_yields.py b/tests/tools/test_foreground_cap_yields.py
+new file mode 100644
+index 00000000..0967c7df
+--- /dev/null
++++ b/tests/tools/test_foreground_cap_yields.py
+@@ -0,0 +1,162 @@
++"""hyperhermes: a foreground command that names no timeout never holds the turn longer than the foreground cap.
++
++A headless run stood for half an hour in such a call (``terminal.timeout`` was an hour): the command waited in a
++queue and had sent its own message about that to /dev/null. The run looked hung, and a session-store write missed in
++the same minute looked like the reason. That write is the command's own heartbeat; the last test shows it holds
++nothing up.
++"""
++import json
++import os
++import threading
++import time
++
++import pytest
++
++from terminal_backends.process_registry import process_registry
++from tools import context, terminal_tool as tt
++
++pytestmark = pytest.mark.platforms("linux")
++
++
++@pytest.fixture(autouse=True)
++def _short_cap(monkeypatch, tmp_path):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
++    monkeypatch.setenv("TERMINAL_ENV", "local")
++    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
++    monkeypatch.setenv("TERMINAL_TIMEOUT", "25")
++    monkeypatch.setattr(tt, "FOREGROUND_MAX_TIMEOUT", 2)
++    monkeypatch.setattr(tt, "_check_all_guards", lambda *a, **kw: {"approved": True})
++
++
++def _call(command, **kw):
++    started = time.monotonic()
++    result = json.loads(tt.terminal_tool(command, task_id="cap-test", **kw))
++    return result, time.monotonic() - started
++
++
++@pytest.mark.live_system_guard_bypass
++@pytest.mark.parametrize("notified", [True, False])
++def test_a_silent_command_without_a_timeout_goes_to_the_background_at_the_cap(tmp_path, monkeypatch, notified):
++    monkeypatch.setattr("tools.process_registry_wait_policy._can_deliver_completion", lambda: notified)
++    result, took = _call(f"echo started; sleep 20 2>/dev/null; touch {tmp_path}/ended")
++    try:
++        assert result.get("status") == "yielded_to_background", result
++        assert took < 15 and "started" in result["output"] and result["exit_code"] is None
++        assert "2s" in result["note"] and "NOT" in result["note"] and "user sent a message" not in result["note"]
++        assert result["notify_on_complete"] is notified
++        assert ("action='wait'" in result["note"]) is not notified
++        assert os.path.exists(f"/proc/{result['pid']}"), "it was killed"
++        assert process_registry.poll(result["session_id"])["status"] == "running"
++        assert not context.is_thread_yield_requested(threading.get_ident())
++    finally:
++        if result.get("session_id"):
++            process_registry.kill_process(result["session_id"])
++
++
++@pytest.mark.live_system_guard_bypass
++def test_a_failed_hand_off_is_tried_again(monkeypatch):
++    monkeypatch.setattr("tools.terminal_tool_background._ASK_AGAIN_S", 1.0)
++    real, tries = process_registry.adopt_local, []
++
++    def adopt(*args, **kwargs):
++        tries.append(1)
++        if len(tries) == 1:
++            raise RuntimeError("made up")
++        return real(*args, **kwargs)
++    monkeypatch.setattr(process_registry, "adopt_local", adopt)
++    monkeypatch.setattr("terminal_backends.process_registry_restart.prepare_foreground", lambda *a, **kw: None)
++    result, _ = _call("echo started; sleep 20")
++    try:
++        assert result.get("status") == "yielded_to_background" and len(tries) == 2, (result, tries)
++        assert "2s" in result["note"]
++    finally:
++        if result.get("session_id"):
++            process_registry.kill_process(result["session_id"])
++
++
++def test_a_one_shot_run_is_told_to_wait_itself(monkeypatch):
++    from tools.terminal_tool_background import capped_note
++    monkeypatch.setattr("tools.process_registry_wait_policy._can_deliver_completion", lambda: True)
++    monkeypatch.setattr("tools.process_registry_wait_policy.finite_turn_delivers_completions", lambda: True)
++    note, notified = capped_note(600)
++    assert notified and "one-shot" in note and "action='wait'" in note
++
++
++def test_the_check_before_the_command_keeps_to_the_cap_too(monkeypatch):
++    monkeypatch.setattr(tt, "_PRE_EXEC_GUARD_MIN_TIMEOUT_S", 1)
++    over = threading.Event()
++    monkeypatch.setattr(tt, "_pre_exec_block", lambda *a, **kw: over.wait(20))
++    result, took = _call("echo never")
++    over.set()
++    assert took < 15 and "never" not in str(result.get("output")), result
++
++
++def test_a_command_that_names_its_timeout_keeps_it():
++    result, _ = _call("echo partial; sleep 20", timeout=1)
++    assert result["exit_code"] == 124 and "partial" in result["output"]
++
++
++def test_a_command_that_ends_before_the_cap_is_a_plain_result_and_leaves_no_request(monkeypatch):
++    monkeypatch.setattr(tt, "FOREGROUND_MAX_TIMEOUT", 6)  # room for a slow start on a loaded host
++    result, _ = _call("echo quick")
++    assert result["exit_code"] == 0 and result["output"].strip() == "quick"
++    time.sleep(6.5)  # past the cap of the finished call
++    assert not context.is_thread_yield_requested(threading.get_ident())
++    result, _ = _call("sleep 1; echo next")
++    assert result["exit_code"] == 0 and result["output"].strip() == "next"
++
++
++def test_a_cap_reached_as_the_command_ends_does_not_move_the_next_one():
++    from tools.terminal_tool_background import foreground_cap
++    with foreground_cap(0.01) as cap:
++        time.sleep(0.3)  # nobody takes the request: the command was already done
++    assert not cap.reached and not context.is_thread_yield_requested(threading.get_ident())
++
++
++def test_no_cap_where_the_default_timeout_is_below_it(monkeypatch):
++    monkeypatch.setenv("TERMINAL_TIMEOUT", "1")
++    result, _ = _call("echo partial; sleep 20")
++    assert result["exit_code"] == 124 and "partial" in result["output"]
++
++
++def test_a_missed_heartbeat_write_does_not_hold_the_turn(tmp_path, monkeypatch):
++    """The suspicion this patch started from: the store's writer is busy while a command runs, its heartbeat write is
++    given up, and the turn goes on: the result is saved and the model asked again."""
++    from tests.agent.test_storage_contention import _agent_with_store, _hold, _register
++    from tests.agent.test_tool_call_incremental_persistence import _durable_messages, _mock_response, _mock_tool_call
++
++    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *a, **k: None)
++    agent, path, db, holder = _agent_with_store(tmp_path, monkeypatch, "missed-heartbeat")
++    monkeypatch.setattr(holder, "_ACTIVITY_WRITE_PATIENCE_S", 0.1)
++    missed, ran = [], []
++    real = holder._write_sql
++
++    def write_sql(sql, *args, **kwargs):
++        try:
++            return real(sql, *args, **kwargs)
++        except Exception:
++            if "last_activity_at" in sql:
++                missed.append(sql)
++            raise
++    monkeypatch.setattr(holder, "_write_sql", write_sql)
++
++    def handler(_args):
++        blocker = _hold(holder, 1.5)
++        agent._touch_activity("terminal command running", force_persist=True)
++        ran.append(True)
++        blocker.join(10)
++        return '{"result":"ok"}'
++    _register(monkeypatch, handler)
++    responses = [_mock_response(content="", finish_reason="tool_calls",
++                                tool_calls=[_mock_tool_call(arguments='{"query":"one"}')]),
++                 _mock_response(content="done")]
++    agent.client.chat.completions.create.side_effect = lambda *a, **k: responses.pop(0)
++    try:
++        started = time.monotonic()
++        reply = agent.run_conversation("Look it up")
++        took = time.monotonic() - started
++    finally:
++        db.close()
++    assert missed and ran == [True], "the heartbeat write was not refused"
++    assert reply["final_response"] == "done" and took < 30
++    assert [m["role"] for m in _durable_messages(path, "missed-heartbeat")] == ["user", "assistant", "tool", "assistant"]
+diff --git a/tools/terminal_tool.py b/tools/terminal_tool.py
+index 3d09e6bd..21c39f2c 100644
+--- a/tools/terminal_tool.py
++++ b/tools/terminal_tool.py
+@@ -1119,7 +1119,7 @@ from tools.terminal_tool_guards import (
+     _foreground_background_guidance, _safe_command_preview, _validate_workdir,
+     gateway_lifecycle_block, locked_skill_block, self_repo_block, trailing_amp_background_command,
+ )
+-from tools.terminal_tool_background import _YIELDED_NOTE, spawn_background_process, yield_to_background_handler
++from tools.terminal_tool_background import _YIELDED_NOTE, capped_note, foreground_cap, spawn_background_process, yield_to_background_handler
+ from tools.terminal_tool_result import _cwd_fallback_note, finalize_foreground_result
+ 
+ 
+@@ -1496,7 +1496,8 @@ def _bounded_pre_exec_block(command: str, *, env: Any, plan: _ExecPlan, workdir:
+     """:func:`_pre_exec_block` under the command's deadline (its psutil probe has wedged for an hour, #111922); no verdict
+     fails CLOSED. ``env=None`` (a sandbox not started yet) is guarded through a cwd-only stand-in; /stop still reaches it."""
+     env = SimpleNamespace(cwd=plan.cwd, host_cwd=plan.host_cwd) if env is None else env
+-    timeout = max(plan.effective_timeout, _PRE_EXEC_GUARD_MIN_TIMEOUT_S)
++    # hyperhermes: never past the foreground cap either (terminal.timeout may be an hour).
++    timeout = max(min(plan.effective_timeout, FOREGROUND_MAX_TIMEOUT), _PRE_EXEC_GUARD_MIN_TIMEOUT_S)
+     token = acting_for_tid.set(threading.current_thread().ident)
+     try:
+         bounded = run_bounded_sync(lambda: _pre_exec_block(command, env=env, env_type=plan.env_type, cwd=plan.cwd,
+@@ -1597,12 +1598,15 @@ def _run_foreground(
+             from terminal_backends.process_registry_restart import foreground_owner
+             with foreground_owner(command=command, cwd=command_cwd, task_id=eff, owner_task_id=task_id or eff,
+                                   session_key=session_key):
+-                result = env.execute(
+-                    command, timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
+-                    allow_cwd_fallback=not workdir,
+-                    **_yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
+-                                    task_id=task_id, session_key=session_key),
+-                )
++                yield_kwargs = _yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
++                                             task_id=task_id, session_key=session_key)
++                # hyperhermes: over the cap only when the call named no timeout and terminal.timeout is higher.
++                over_cap = bool(yield_kwargs) and effective_timeout > FOREGROUND_MAX_TIMEOUT
++                with foreground_cap(FOREGROUND_MAX_TIMEOUT if over_cap else None) as cap:
++                    result = env.execute(
++                        command, timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
++                        allow_cwd_fallback=not workdir, **yield_kwargs,
++                    )
+             break
+         except Exception as e:
+             # A backend exception (e.g. an SSH connect timeout) never reached an exit status, so it
+@@ -1621,13 +1625,17 @@ def _run_foreground(
+             return _error_json(_redact_terminal_error_text(f"Command execution failed: {type(e).__name__}: {e}"))
+ 
+     if result.get("yielded_session_id"):  # handed to the background: no exit status yet
+-        _note = _YIELDED_NOTE
++        _note, _notified = _YIELDED_NOTE, True
+         if result.get("hermes_restart_handover"):
+             from terminal_backends.process_registry_restart import HANDOVER_NOTE as _note
++        elif cap.reached:
++            _note, _notified = capped_note(FOREGROUND_MAX_TIMEOUT)
++            logger.warning("Foreground command still running after %ds, moved to the background as %s (task %s)",
++                           FOREGROUND_MAX_TIMEOUT, result["yielded_session_id"], eff)
+         return json.dumps({
+             "output": result.get("output", ""), "exit_code": None, "error": None,
+             "status": "yielded_to_background", "session_id": result["yielded_session_id"],
+-            "pid": result.get("pid"), "notify_on_complete": True, "note": _note,
++            "pid": result.get("pid"), "notify_on_complete": _notified, "note": _note,
+             **({"cwd_fallback": note} if (note := _cwd_fallback_note(result.get("cwd_fallback"))) else {}),
+         }, ensure_ascii=False)
+     if metered:
+diff --git a/tools/terminal_tool_background.py b/tools/terminal_tool_background.py
+index f8e5179e..64776bc8 100644
+--- a/tools/terminal_tool_background.py
++++ b/tools/terminal_tool_background.py
+@@ -8,8 +8,10 @@ monkeypatch points authoritative.
+ import json
+ import logging
+ import sys
++import threading
+ from typing import Any, List, Optional
+ 
++from tools.context import consume_yield, is_thread_yield_requested, request_yield
+ from tools.user_device.routes import current_call
+ 
+ logger = logging.getLogger("tools.terminal_tool")
+@@ -300,6 +302,72 @@ _YIELDED_NOTE = (
+     "process_manage(action='poll'|'wait'|'log', session_id=...) to check on this command."
+ )
+ 
++# hyperhermes: the call named no timeout and reached the foreground cap (``foreground_cap``).
++_CAPPED_NOTE = (
++    "This command has been running for {cap}s, the longest a foreground call may block, so it was moved to the "
++    "background WITHOUT being killed and is still running. Do NOT run it again. Nothing ends it any more: if it hangs "
++    "(waiting for a lock, a queue or input; its own redirections may hide the message), kill it with "
++    "process_manage(action='kill', session_id=...). {delivery}"
++)
++_CAPPED_WAIT = "block on it with process_manage(action='wait', session_id=..., timeout=120), repeating the wait while it runs"
++_CAPPED_NOTIFIED = "You will be notified when it exits; go on with other work, or read it with action='log'."
++_CAPPED_ONE_SHOT = (
++    f"This is a one-shot run: it waits only a limited time for the command after your final answer. If you need the "
++    f"result, {_CAPPED_WAIT}, before you give that answer."
++)
++_CAPPED_WAIT_ONLY = (
++    f"No completion notice reaches you, and it may be killed when you finish: before that, {_CAPPED_WAIT}, or kill it "
++    "(a subagent can also hand it to its parent with action='handoff')."
++)
++_ASK_AGAIN_S = 30.0
++
++
++def capped_note(cap: int) -> tuple[str, bool]:
++    """``(note, whether a completion notice reaches the caller)`` for a command moved by :class:`foreground_cap`."""
++    from tools.process_registry_wait_policy import _can_deliver_completion, finite_turn_delivers_completions  # health: allow PLC0415 -- lazy like the gateway imports here
++    notified = _can_deliver_completion()
++    delivery = (_CAPPED_WAIT_ONLY if not notified else
++                _CAPPED_ONE_SHOT if finite_turn_delivers_completions() else _CAPPED_NOTIFIED)
++    return _CAPPED_NOTE.format(cap=cap, delivery=delivery), notified
++
++
++class foreground_cap:
++    """hyperhermes: around one foreground ``env.execute`` on this thread: after *seconds* the command is asked to
++    yield to the background, as for a user's message, and again every ``_ASK_AGAIN_S`` should a hand-off fail.
++    ``None``: no cap. ``reached`` (after the block): this request moved the command, not a user's message.
++
++    A call that names more than the cap goes to the background at once; one that names no timeout used to block for
++    ``terminal.timeout`` instead, up to an hour in a headless run, with nothing in the log or the transcript."""
++
++    def __init__(self, seconds: Optional[float]) -> None:
++        self.reached = False
++        self._seconds, self._tid = seconds, threading.get_ident()
++        self._lock, self._over, self._asked = threading.Lock(), threading.Event(), False
++
++    def _ask(self) -> None:
++        pause = self._seconds
++        while not self._over.wait(pause):
++            pause = _ASK_AGAIN_S
++            with self._lock:
++                if self._over.is_set():
++                    return
++                if self._asked and not is_thread_yield_requested(self._tid):
++                    self.reached = True  # the last request was taken; the command is moving, or its hand-off failed
++                self._asked = True
++                request_yield(self._tid)
++
++    def __enter__(self) -> "foreground_cap":
++        if self._seconds is not None:
++            threading.Thread(target=self._ask, name="terminal-foreground-cap", daemon=True).start()
++        return self
++
++    def __exit__(self, *_exc: Any) -> None:
++        with self._lock:
++            self._over.set()
++            # A request nobody took must not move the next command.
++            if self._asked and not consume_yield(self._tid):
++                self.reached = True
++
+ 
+ def yield_to_background_handler(
+     *, command: str, env_type: str, cwd: Optional[str], effective_task_id: str,

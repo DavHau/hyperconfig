@@ -20,5 +20,10 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/agent/test_terminal_timeout_keeps_turn.py"
     "tests/agent/test_terminal_approval_batch.py"
     "tests/agent/test_interrupt_issuer_attribution.py"
+    # hermes-foreground-cap-without-timeout.patch, with the tests of the two paths it uses
+    "tests/tools/test_foreground_cap_yields.py"
+    "tests/tools/test_terminal_foreground_timeout_cap.py"
+    "tests/tools/test_terminal_yield_to_background.py"
+    "tests/tools/test_busy_message_yields_command.py"
   ];
 }
