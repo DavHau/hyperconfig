@@ -223,6 +223,25 @@ with sync_playwright() as p:
         page.goto(PDS + "/")
         expect(page.locator("#hostname")).to_have_text("pds.davhau.com")
 
+    @step("a sign-in that cannot start is shown, not repeated")
+    def _(page):
+        tries = []
+
+        def refuse(route):
+            tries.append(1)
+            route.fulfill(status=500, json={"error": "server_error", "error_description": "No sign-in now"})
+        page.route("**/oauth/par", refuse)
+        page.goto(f"{PDS}/app/login")
+        for n in (1, 2):
+            expect(page.locator(".login-page .message.error")).to_have_text("No sign-in now")
+            page.wait_for_timeout(1000)
+            assert len(tries) == n, len(tries)
+            if n == 1:
+                page.get_by_role("button", name="Retry").click()
+        page.unroute("**/oauth/par")
+        page.get_by_role("button", name="Retry").click()
+        page.get_by_role("button", name="Pocket ID").wait_for()
+
     @step("account pages")
     def _(page):
         page.goto(f"{PDS}/app/login")  # goes on to the sign-in by itself

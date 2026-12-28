@@ -83,6 +83,11 @@
 # tranquil 0.10.0 knows no tos_uri or policy_uri: check them the same way if
 # a bump starts to show them. Drop each part upstream ships.
 #
+# /app/login starts a sign-in by itself. In tranquil 0.10.0 a failed start
+# (server error, rate limit) was repeated at once, without limit;
+# ./tranquil-login-retry.patch shows the error and a retry button instead.
+# Not upstream; drop it once tranquil stops the loop.
+#
 # nginx adds the headers tranquil does not send: a Content-Security-Policy
 # (`pageHeaders`; on /xrpc/ the one tranquil gives its blobs, which only
 # matters to someone opening an answer as a page), nosniff and a
@@ -336,7 +341,10 @@ in
           enable_caddy_on_demand_tls = false;
         };
         frontend.dir = pkgs.tranquil-pds-frontend.overrideAttrs (old: {
-          patches = (old.patches or [ ]) ++ [ ./tranquil-frontend-links.patch ];
+          patches = (old.patches or [ ]) ++ [
+            ./tranquil-frontend-links.patch
+            ./tranquil-login-retry.patch
+          ];
         });
         firehose.crawlers = [ ];
         cache.ripple.bind_addr = "127.0.0.1:0";

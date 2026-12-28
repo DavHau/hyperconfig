@@ -1,0 +1,129 @@
+diff --git a/src/routes/Login.svelte b/src/routes/Login.svelte
+index f2cb11d..a9b3a5d 100644
+--- a/src/routes/Login.svelte
++++ b/src/routes/Login.svelte
+@@ -27,6 +27,9 @@
+   let resendingCode = $state(false)
+   let resendMessage = $state<string | null>(null)
+   let autoRedirectAttempted = $state(false)
++  // An attempt unmounts this page (App shows the loading state), so a failed
++  // one comes back as the auth error of a fresh page: then wait for the user.
++  let signInError = $state<string | null>(null)
+ 
+   const auth = $derived(getAuthState())
+ 
+@@ -40,6 +43,10 @@
+ 
+   $effect(() => {
+     if (auth.kind === 'error') {
++      // 'unauthorized': a saved session expired, that still signs in anew
++      if (auth.savedAccounts.length === 0 && auth.error.type !== 'unauthorized') {
++        signInError = auth.error.message
++      }
+       toast.error(auth.error.message)
+       clearError()
+     }
+@@ -50,7 +57,7 @@
+     const loading = isLoading()
+     const hasError = auth.kind === 'error'
+ 
+-    if (!loading && !hasError && accounts.length === 0 && pageState.kind === 'login' && !autoRedirectAttempted) {
++    if (!loading && !hasError && accounts.length === 0 && pageState.kind === 'login' && !autoRedirectAttempted && signInError === null) {
+       autoRedirectAttempted = true
+       loginWithOAuth()
+     }
+@@ -194,8 +201,12 @@
+         <p class="or-divider">{$_('login.signInToAnother')}</p>
+       {/if}
+ 
++      {#if signInError !== null}
++        <div class="message error">{signInError}</div>
++      {/if}
++
+       <button type="button" class="lg" style="width: 100%" onclick={handleOAuthLogin} disabled={submitting || loading}>
+-        {submitting ? $_('login.redirecting') : $_('login.button')}
++        {submitting ? $_('login.redirecting') : signInError !== null ? $_('oauth.error.tryAgain') : $_('login.button')}
+       </button>
+ 
+       <p class="forgot-links">
+diff --git a/src/tests/LoginRetry.test.ts b/src/tests/LoginRetry.test.ts
+new file mode 100644
+index 0000000..ea0a3df
+--- /dev/null
++++ b/src/tests/LoginRetry.test.ts
+@@ -0,0 +1,75 @@
++import { beforeEach, describe, expect, it } from "vitest";
++import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
++import App from "../App.svelte";
++import {
++  clearMocks,
++  jsonResponse,
++  mockEndpoint,
++  setupFetchMock,
++  setupIndexedDBMock,
++} from "./mocks.ts";
++import { _testSetState } from "../lib/auth.svelte.ts";
++
++const slow = { timeout: 5000 };
++const pause = () => new Promise((resolve) => setTimeout(resolve, 500));
++
++// App, not Login alone: an attempt unmounts the page and a failure mounts a
++// new one, which must not start over.
++describe("Login page when starting the sign-in fails", () => {
++  let requests = 0;
++  let status = 500;
++
++  beforeEach(() => {
++    clearMocks();
++    setupFetchMock();
++    setupIndexedDBMock();
++    localStorage.clear();
++    globalThis.location.href = "http://localhost:3000/";
++    requests = 0;
++    status = 500;
++    mockEndpoint("/oauth/par", () => {
++      requests++;
++      return status !== 200
++        ? jsonResponse({ error_description: "No sign-in now" }, status)
++        : jsonResponse({ request_uri: "urn:mock:request" });
++    });
++  });
++
++  it.each([500, 401, 429])("waits for the button after a %i", async (code) => {
++    status = code;
++    const { container } = render(App);
++    const error = () => container.querySelector(".login-page .message.error");
++    await waitFor(() => expect(error()).toHaveTextContent("No sign-in now"), slow);
++    await pause();
++    expect(requests).toBe(1);
++
++    await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
++    await waitFor(() => expect(requests).toBe(2), slow);
++    await waitFor(() => expect(error()).toHaveTextContent("No sign-in now"), slow);
++    await pause();
++    expect(requests).toBe(2);
++
++    status = 200;
++    await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
++    await waitFor(() =>
++      expect(globalThis.location.href).toContain(
++        "/oauth/authorize?client_id=",
++      ), slow);
++    expect(requests).toBe(3);
++  }, 30000);
++
++  it("starts nothing after a sign-in came back with an error", async () => {
++    _testSetState({
++      session: null,
++      loading: false,
++      error: "State mismatch",
++      savedAccounts: [],
++    });
++    const { container } = render(App);
++    await waitFor(() =>
++      expect(container.querySelector(".login-page .message.error"))
++        .toHaveTextContent("State mismatch"), slow);
++    await pause();
++    expect(requests).toBe(0);
++  }, 30000);
++});

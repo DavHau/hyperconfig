@@ -3,7 +3,7 @@
 # through SSO and consent to its code; Deny returns to the app; a link or
 # redirect address of an unknown scheme is neither passed on by the server
 # nor used by two of the pages (consent, sign-up); a native app's own scheme
-# is accepted; the security
+# is accepted; a sign-in that cannot start is shown, not repeated; the security
 # headers; no page trips the Content-Security-Policy (start page, sign-in,
 # sign-up, consent, the account pages, the cookie page iPhones get), which
 # does stop an inline script; the XRPC API's CORS answers are unchanged.
