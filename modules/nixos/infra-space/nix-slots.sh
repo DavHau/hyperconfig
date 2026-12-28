@@ -13,6 +13,21 @@
 #       itself (only the run in progress is finished first).
 #   nix-slot --deploy ...   the same in the deploys' line (deploy tools only)
 #   nix-slot --list         who runs and who waits
+#   nix-slot --repair "WHY" -- CMD...    or NIX_SLOT_REPAIR="WHY" for one run
+#       every heavy run in CMD starts at once: no line, no place, no look at
+#       the memory; a deploy in it takes no place either (the deploy lock
+#       stays). ONLY for work that repairs the nix line, the build path or
+#       the deploy path (Dave, 2026-12-28: a fix for the line that waits in
+#       the line is a deadlock), and for its checks. Anything else that is
+#       urgent waits like the rest. WHY is needed (8 characters or more): it
+#       is in --list and in the journal (journalctl -t nix-slot-repair).
+#       It holds for everything CMD starts, also what goes on after it. Two
+#       locks can still make a repair wait: the deploy lock, and in `clan`
+#       the secrets store's. So who has that one never waits for a place:
+#   NIX_SLOT_LOCK=<pid of who has it> (the `clan` wrapper, ../guest.nix, only)
+#       a line for each holder, in @slotDir@/locks, 3 runs at once and no look
+#       at the memory: its runs wait only for each other (clan starts a build
+#       per machine), not for those a killed holder left behind.
 #
 # There is no slot file to take and no lock. A place is a ticket in
 # @slotDir@/agents or @slotDir@/deploys, a file named by its time and its
@@ -34,14 +49,14 @@
 # fairness among honest agents: another name is another owner.
 #
 # Deploys (nix-slot --deploy, or NIX_SLOT_DEPLOY=1 for a single run;
-# auto-deploy, deploy-parallel.sh and a clan run that holds the secrets
-# store's lock) have their own line and never look at the agents': they
-# wait only while @maxDeploys@ other deploys have a place. The agents get what is
+# auto-deploy, deploy-parallel.sh) have their own line and never look at
+# the agents': they wait only while @maxDeploys@ other deploys have a place. The agents get what is
 # left of @slots@ places, at least one, always one less than all. A single
 # deploy run gets one place more: its caller may hold the deploy lock those
 # with a place wait for. So there can be more than @slots@ runs while deploys
 # are busy: at most the @maxDeploys@ + 1 of the deploys beside the agents' one, or
-# beside the agents' @slots@ - 1 until those that were there first end.
+# beside the agents' @slots@ - 1 until those that were there first end. The 3 of
+# a clan with the secrets store's lock and the repairs come on top.
 #
 # Memory: places count runs, but one `nix build` of five systems took 17 GB
 # on 2026-12-28 and the container hit its limit. So an agent's heavy run
@@ -54,10 +69,15 @@
 # no nix right now holds nobody up). It is an estimate: a run
 # that grows beyond it can still end in the OOM killer, which says so.
 #
+# Repairs leave a ticket in @slotDir@/repairs, for --list and so that the
+# agents' next run counts a fresh one's memory. They are the last of the
+# heavy runs the OOM killer takes (@oomAdj@ less 200).
+#
 # What this does not hold against (all agents are the same user): a script
 # that sets NIX_SLOT_HELD, calls the real nix by its store path or claims
-# to be a deploy gets past the limit; one that means harm can delete
-# tickets or kill. Only claiming to be a deploy can make a deploy wait.
+# to be a deploy or a repair gets past the limit; one that means harm can delete
+# tickets or kill. Only claiming to be a deploy or to have the secrets
+# store's lock can make a deploy wait.
 #
 # Nested calls never wait: a heavy run exports NIX_SLOT_HELD, and any nix
 # started below it passes through (builders never see it: nix clears their
@@ -110,6 +130,7 @@ alive() {
 running() {
   local t n=0
   for t in "$dir/$1"/r.*; do
+    [ "$1" != locks ] || [ "${t##*.}" = "$NIX_SLOT_LOCK" ] || continue
     if [ "$t" != "$ticket" ] && alive "$t"; then n=$((n + 1)); fi
   done
   echo "$n"
@@ -124,7 +145,7 @@ room() {
   done 2>/dev/null <@memStat@
   [ "$used" -gt 0 ] || return 0
   printf -v now '%(%s)T' -1
-  for t in "$dir"/{agents,deploys}/r.* "$dir"/{agents,deploys}/p.*/r.*; do
+  for t in "$dir"/{agents,deploys,repairs,locks}/r.* "$dir"/{agents,deploys}/p.*/r.*; do
     # a nix-slot is no run itself: those inside it count
     if [ "$t" = "$ticket" ] || [ -d "$(place_line "$t")" ] || ! owned "$t"; then continue; fi
     # renamed when it started
@@ -155,6 +176,7 @@ fits() { # LINE
   tight=
   case $1 in
     */p.*) [ "$(running "$1")" = 0 ] && roomy "$1" ;;
+    locks) [ "$(running locks)" -lt 3 ] ;;
     deploys) [ "$(running deploys)" -lt $((@maxDeploys@ + single)) ] ;;
     *)
       d=$(running deploys)
@@ -171,6 +193,7 @@ first() { # LINE: nobody before us waits (a stopped process doesn't count)
   # a single deploy run passes the deploys that wait without the lock
   [ "$1$single" != deploys1 ] || return 0
   for t in "$dir/$1"/w.*; do
+    [ "$1" != locks ] || [ "${t##*.}" = "$NIX_SLOT_LOCK" ] || continue
     [ "$t" != "$ticket" ] || return 0
     if alive "$t" && [ "$state" != T ]; then return 1; fi
   done
@@ -237,10 +260,11 @@ take() {
     date_ticket
   else
     at=$(date +%s%N)
+    [ "$line" != locks ] || owner=$NIX_SLOT_LOCK
   fi
   id=$at.$$.$since${owner:+.$owner}
   ticket=$dir/$line/w.$id
-  { printf 'pid %s since %(%H:%M)T: %s\n' "$$" -1 "$(printf %s "$2" | tr '\n' ' ' | cut -c1-160)" >"$ticket"; } 2>/dev/null || ticket=''
+  { printf 'pid %s since %(%H:%M)T: %s\n' "$$" -1 "$(plain "$2" 160)" >"$ticket"; } 2>/dev/null || ticket=''
   [ -z "${order:-}" ] || exec {order}<&-
   [ -n "$ticket" ] || return 1
   # shellcheck disable=SC2064 # this line's values
@@ -283,6 +307,28 @@ take() {
   ticket=
   return 1
 }
+# plain TEXT MAX: on one line, without control characters
+plain() { printf %s "$1" | tr '[:cntrl:]' ' ' | cut -c1-"$2"; }
+# repair_ok: NIX_SLOT_REPAIR says why, else exit 2 (a repair that silently
+# waited in line would be the worst answer; so an empty one is refused too)
+repair_ok() {
+  local why
+  NIX_SLOT_REPAIR=$(plain "$NIX_SLOT_REPAIR" 100)
+  why=${NIX_SLOT_REPAIR//[[:space:]]/}
+  [ "${#why}" -lt 8 ] || return 0
+  echo "$cmd: a repair needs its reason (8 characters or more), e.g. --repair \"slot line stuck: places never freed\"; only for repairs of the nix line, the build path or the deploy path" >&2
+  exit 2
+}
+# at_once WHAT WHY: a repair's ticket, which waits for nothing. No
+# directory, no ticket: it runs all the same.
+at_once() {
+  local t since
+  for t in "$dir"/repairs/r.*; do alive "$t" || :; done
+  started $$
+  ticket=$dir/repairs/r.$(date +%s%N).$$.$since
+  { printf 'pid %s since %(%H:%M)T: %s (%s)\n' "$$" -1 "$(plain "$1" 160)" "$2" >"$ticket"; } 2>/dev/null || ticket=''
+  adj_max=$((@oomAdj@ - 200))
+}
 # This shell waits for nix, and the place is its own: whatever nix leaves
 # behind (ssh ControlMaster, daemonized helpers) keeps nothing. A SIGTERM to
 # this wrapper ends nix; if this is killed, nix ends too (parent-death
@@ -297,8 +343,8 @@ heavy_run() {
     # memory-priorities.nix, T3), not the wrappers that wait or watch: they
     # hold no memory to win back. Raising needs no privilege; never lowers
     # a higher one.
-    if read -r adj </proc/self/oom_score_adj 2>/dev/null && [ "$adj" -lt @oomAdj@ ]; then
-      echo @oomAdj@ >/proc/self/oom_score_adj 2>/dev/null || :
+    if read -r adj </proc/self/oom_score_adj 2>/dev/null && [ "$adj" -lt "$adj_max" ]; then
+      echo "$adj_max" >/proc/self/oom_score_adj 2>/dev/null || :
     fi
     trap - TERM INT HUP
     # a background job ignores Ctrl-C; nix doesn't
@@ -330,15 +376,19 @@ heavy_run() {
 
 ticket=
 state=
+adj_max=@oomAdj@
 # why there is no room, and since when we are next without it
 tight=
 tight_since=
 single=0
 
+# part of a file name
+NIX_SLOT_LOCK=${NIX_SLOT_LOCK//[!0-9]/}
+
 if [ "$cmd" = nix-slot ]; then
   line=agents max=@maxAgent@ name='' want=''
   usage() {
-    echo "usage: nix-slot [--deploy] [--max <n>[s|m|h]] [--name TEXT] -- CMD... | nix-slot --list" >&2
+    echo "usage: nix-slot [--deploy | --repair WHY] [--max <n>[s|m|h]] [--name TEXT] -- CMD... | nix-slot --list" >&2
     exit 2
   }
   while [ $# -gt 0 ]; do
@@ -346,8 +396,9 @@ if [ "$cmd" = nix-slot ]; then
       --deploy) line=deploys max=@maxDeploy@ ;;
       --max) want=${2:-x}; shift ;;
       --name) name=${2:-}; shift ;;
+      --repair) export NIX_SLOT_REPAIR=${2:-}; repair_ok; shift ;;
       --list)
-        for l in deploys agents; do
+        for l in repairs locks deploys agents; do
           for t in "$dir/$l"/[rw].*; do
             alive "$t" || continue
             { read -r text <"$t"; } 2>/dev/null || continue
@@ -370,6 +421,14 @@ if [ "$cmd" = nix-slot ]; then
     case ${BASH_REMATCH[2]} in m) s=$((s * 60)) ;; h) s=$((s * 3600)) ;; esac
     if [ "$s" -gt "$max" ]; then echo "nix-slot: --max is at most $max s here" >&2; else max=$s; fi
   fi
+  # a repair takes no place: each heavy run in it starts by itself
+  if [ -n "${NIX_SLOT_REPAIR+x}" ]; then
+    repair_ok
+    unset NIX_SLOT_HELD NIX_PLACE
+    exec "$@"
+  fi
+  # nor does who has a lock that others wait for
+  [ -z "${NIX_SLOT_LOCK:-}" ] || exec "$@"
   # in a place already: that one. A deploy never settles for an agent's.
   if [ "$line" = agents ] && [ -n "${NIX_SLOT_HELD:-}" ]; then exec "$@"; fi
   case ${NIX_PLACE:-} in
@@ -459,9 +518,20 @@ if [ -z "${NIX_SLOT_HELD:-}" ]; then
 fi
 [ "$heavy" = 1 ] || exec "$real" "$@"
 
+if [ -n "${NIX_SLOT_REPAIR+x}" ]; then
+  repair_ok
+  at_once "nix $*" "repair: $NIX_SLOT_REPAIR"
+  # beside it, for 2 s at most: a journal that hangs holds no repair up
+  (timeout -k 1 2 @logger@ -t nix-slot-repair -- "pid $$: $NIX_SLOT_REPAIR: $(plain "nix $*" 300)" &) </dev/null >/dev/null 2>&1
+  heavy_run "$@"
+fi
+if [ -n "${NIX_SLOT_LOCK:-}" ]; then
+  take locks "nix $*" || :
+  heavy_run "$@"
+fi
+
 # Inside a nix-slot: in its place, one heavy run at a time. What claims to
-# be a deploy inside an agent's (clan with the secrets store's lock) goes to
-# the deploys' line: never behind that agent's build.
+# be a deploy inside an agent's goes to the deploys' line: never behind that agent's build.
 case ${NIX_SLOT_DEPLOY:+deploy}:${NIX_PLACE:-} in
   *: | "deploy:$dir/agents"/*) ;;
   *)

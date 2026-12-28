@@ -28,6 +28,7 @@
   # seconds a run waits for memory at most
   tightMax ? 600,
   memStat ? "/sys/fs/cgroup/memory.stat",
+  logger ? "${pkgs.util-linux}/bin/logger",
   # oom_score_adj of a running heavy nix
   oomAdj ? 700,
 }:
@@ -53,6 +54,7 @@ let
               "@maxDeploys@"
               "@maxAgent@"
               "@maxDeploy@"
+              "@logger@"
               "@oomAdj@"
               "@turn@"
               "@limitGiB@"
@@ -70,6 +72,7 @@ let
                 maxDeploys
                 maxAgent
                 maxDeploy
+                logger
                 oomAdj
                 turn
                 limitGiB

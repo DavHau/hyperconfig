@@ -167,11 +167,14 @@ let
       # under clan (secretsPush below). No checkout: the pull below says so.
       if git_dir=$(${pkgs.git}/bin/git -C "$store" rev-parse --absolute-git-dir 2>/dev/null); then
         exec 9>"$git_dir/clan-secrets-sync.lock"
-        ${pkgs.util-linux}/bin/flock 9
+        ${pkgs.util-linux}/bin/flock -n 9 || {
+          echo "clan: waiting for another clan run's lock on the secrets store" >&2
+          ${pkgs.util-linux}/bin/flock 9
+        }
         export CLAN_SECRETS_SYNC_LOCKED=1
-        # every deploy's clan waits for this lock, so whoever has it never
-        # waits behind the agents' builds (./nix-slots.sh)
-        export NIX_SLOT_DEPLOY=1
+        # every deploy's and repair's clan waits for this lock, so whoever
+        # has it waits in no line but its own (./nix-slots.sh)
+        export NIX_SLOT_LOCK=$$
       fi
       if ${config.systemd.package}/bin/systemctl is-failed --quiet ${pushUnit}; then
         {
@@ -506,11 +509,14 @@ in
       # before guest-base's plain nix (same files otherwise)
       (lib.hiPrio slotNix)
     ];
-    # The two lines of ./nix-slots.sh (a ticket file per run).
+    # The lines of ./nix-slots.sh (a ticket file per run), and the tickets
+    # of the repairs, which wait for nobody.
     systemd.tmpfiles.rules = [
       "d ${slotNix.slotDir} 0755 root root -"
       "d ${slotNix.slotDir}/agents 1777 root root -"
       "d ${slotNix.slotDir}/deploys 1777 root root -"
+      "d ${slotNix.slotDir}/repairs 1777 root root -"
+      "d ${slotNix.slotDir}/locks 1777 root root -"
     ];
 
     # The checkouts each instance works in (cloneService above).

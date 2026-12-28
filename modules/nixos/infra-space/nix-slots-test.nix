@@ -20,6 +20,9 @@
 # Turns: one run of another owner goes between ten of one; dead tickets
 # delay nobody and are removed, living ones stay; --help and an expression
 # that loads nothing don't wait.
+# Repairs (--repair, NIX_SLOT_REPAIR) start at once, whatever runs, waits or
+# fills the memory, also when the journal hangs, and so does a deploy in one;
+# without a reason they don't. So does who has the secrets store's lock.
 #
 # Nothing here depends on how fast the builder is: a `long` run lasts until
 # `go NAME`, so what must not wait for it is given 60 s, and what must wait
@@ -59,6 +62,8 @@ let
     slotDir = "/build/slots";
     maxAgent = 600;
     oomAdj = 1000;
+    # a journal that hangs
+    logger = pkgs.writeShellScript "logger" ''echo "$*" >> /build/journal; exec sleep 600'';
   };
   # the same line with a memory limit: 34 GiB, 12 for a run
   memSlots = tightMax: import ./nix-slots.nix {
@@ -469,6 +474,67 @@ pkgs.runCommand "nix-slots-test"
     ! grep -q "running without one" /build/bigowner.err || { echo "FAILED: no place for a long owner name"; exit 1; }
     echo "ok: no debt from early starts, planted and long names do nothing"
 
+    # every place of the agents and of the deploys is taken, and each line
+    # has a waiter: a repair starts at once, alone, in a sequence, and as a
+    # deploy, also inside an agent's place whose run goes on
+    soon || { echo "FAILED: tickets left behind"; ls -A /build/slots/*; exit 1; }
+    : > $CALLS
+    for i in 1 2; do nix build long-ra$i & done
+    started "build long-ra1"; started "build long-ra2"
+    for i in 1 2 3; do NIX_SLOT_DEPLOY=1 nix build long-rd$i & done
+    for i in 1 2 3; do started "build long-rd$i"; done
+    nix eval rwait 2>/build/rwait.err & w1=$!
+    NIX_SLOT_DEPLOY=1 nix eval rwait2 2>/build/rwait2.err & w2=$!
+    until_ "grep -q waiting /build/rwait.err && grep -q waiting /build/rwait2.err"
+    # before there is a directory for its tickets, too
+    NIX_SLOT_REPAIR="the line is stuck" timeout 60 nix eval rep0 2>/build/rep.err || { echo "FAILED: a repair without its directory"; cat /build/rep.err; exit 1; }
+    mkdir /build/slots/repairs
+    NIX_SLOT_REPAIR="the line is stuck" timeout 60 nix eval rep1 2>>/build/rep.err || { echo "FAILED: a repair waits"; exit 1; }
+    timeout 60 nix-slot --repair "the line is stuck" -- sh -c 'nix eval rep2 & nix eval rep3; wait' 2>>/build/rep.err || { echo "FAILED: a repair's sequence waits"; exit 1; }
+    timeout 60 nix-slot --repair "the line is stuck" -- nix-slot --deploy -- sh -c 'NIX_SLOT_DEPLOY=1 nix eval rep4' 2>>/build/rep.err || { echo "FAILED: a deploy in a repair waits"; exit 1; }
+    for i in 1 2 3 4; do grep -qx "eval rep$i" $CALLS || { echo "FAILED: rep$i did not run"; exit 1; }; done
+    ! grep -q waiting /build/rep.err || { echo "FAILED: a repair waited:"; cat /build/rep.err; exit 1; }
+    # it is listed with its reason, and the OOM killer takes it later
+    NIX_SLOT_REPAIR="the line is stuck" nix build long-rep5 & r=$!
+    started "build long-rep5"
+    nix-slot --list > /build/list
+    grep -q "^repairs runs .*long-rep5 (repair: the line is stuck)" /build/list || { echo "FAILED: --list:"; cat /build/list; exit 1; }
+    [ "$(cat "/build/adj/build long-rep5")" = 800 ] || [ "$base" -gt 800 ] || { echo "FAILED: a repair's oom_score_adj $(cat "/build/adj/build long-rep5")"; exit 1; }
+    until_ 'grep -q "nix-slot-repair -- pid .*the line is stuck: nix build long-rep5" /build/journal' || { echo "FAILED: a repair is not in the journal"; cat /build/journal; exit 1; }
+    # clan with the secrets store's lock, which a repair's clan waits for,
+    # starts at once as well, also inside a deploy whose build goes on
+    # (no line for it yet, then with one); its runs wait only for each other
+    NIX_SLOT_LOCK=1 timeout 60 nix eval lock0 2>/dev/null || { echo "FAILED: a lock's holder without its line"; exit 1; }
+    mkdir /build/slots/locks
+    NIX_SLOT_LOCK=1 timeout 60 nix-slot -- nix eval lock1 2>/dev/null || { echo "FAILED: a lock's holder waits for a place"; exit 1; }
+    for i in 1 2 3 4 5; do NIX_SLOT_LOCK=1 nix build long-lk$i 2>/dev/null & done
+    until_ '[ "$(ls /build/slots/locks | grep -c "^r")" = 3 ] && [ "$(ls /build/slots/locks | grep -c "^w")" = 2 ]' || { echo "FAILED: not 3 of a lock's 5 runs at once:"; ls /build/slots/locks; exit 1; }
+    sleep 1
+    [ "$(grep -c "build long-lk" $CALLS)" = 3 ] || { echo "FAILED: more than 3 of a lock's runs at once"; exit 1; }
+    # the next holder does not wait for what the last one left behind
+    NIX_SLOT_LOCK=2 timeout 60 nix eval lock2 2>/dev/null || { echo "FAILED: a lock's holder waits for an earlier one's runs"; exit 1; }
+    go long-lk{1..5}
+    # control characters don't reach the ticket
+    NIX_SLOT_REPAIR="$(printf 'line\033[2J\r\nstuck')" nix build long-rep6 & r=$!
+    started "build long-rep6"
+    nix-slot --list > /build/list
+    ! grep -q "$(printf '[\033\r]')" /build/list && grep -q "long-rep6 (repair: line" /build/list || { echo "FAILED: control characters in --list"; exit 1; }
+    # no reason, no repair: said at once, nothing runs
+    rc=0; NIX_SLOT_REPAIR= timeout 60 nix eval noreason 2>/dev/null || rc=$?
+    [ "$rc" = 2 ] || { echo "FAILED: an empty NIX_SLOT_REPAIR: rc $rc"; exit 1; }
+    for why in "" x "         "; do
+      rc=0; timeout 60 nix-slot --repair "$why" -- nix eval noreason 2>/build/noreason.err || rc=$?
+      [ "$rc" = 2 ] && grep -q "needs its reason" /build/noreason.err || { echo "FAILED: a repair without a reason: rc $rc"; exit 1; }
+    done
+    rc=0; NIX_SLOT_REPAIR=x timeout 60 nix eval noreason 2>/dev/null || rc=$?
+    [ "$rc" = 2 ] && ! grep -q noreason $CALLS || { echo "FAILED: NIX_SLOT_REPAIR=x: rc $rc"; exit 1; }
+    kill -0 $w1 && kill -0 $w2 || { echo "FAILED: a repair gave somebody a place"; exit 1; }
+    go long-ra1 long-ra2 long-rd1 long-rd2 long-rd3 long-rep5 long-rep6
+    wait
+    soon || { echo "FAILED: tickets left behind"; ls -A /build/slots/*; exit 1; }
+    [ -z "$(ls -A /build/slots/repairs)" ] || { echo "FAILED: a repair's ticket is left"; exit 1; }
+    echo "ok: a repair waits for nobody"
+
     # memory: with 25 of 34 GiB in use an agent's run waits, says why, and
     # starts when there is room; a deploy's starts at once
     # (without any patience first: only memory can end these waits)
@@ -491,6 +557,15 @@ pkgs.runCommand "nix-slots-test"
     nix build long-y1 & started "build long-y1"
     if timeout 2 nix eval y2 2>/dev/null; then echo "FAILED: a fresh run's memory is not reserved"; exit 1; fi
     go long-y1
+    wait
+    # a repair looks at no memory either, and its fresh run counts for the
+    # agents' next one
+    gib 33
+    NIX_SLOT_REPAIR="the line is stuck" timeout 60 nix eval tight-repair || { echo "FAILED: a repair waits for memory"; exit 1; }
+    gib 11
+    NIX_SLOT_REPAIR="the line is stuck" nix build long-yr & started "build long-yr"
+    if timeout 2 nix eval yr2 2>/dev/null; then echo "FAILED: a repair's memory is not counted"; exit 1; fi
+    go long-yr
     wait
     # no numbers, no check
     rm /build/memory.stat
