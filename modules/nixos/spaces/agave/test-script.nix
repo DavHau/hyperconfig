@@ -160,9 +160,14 @@
       # an import cut off between the moves: nothing starts, and repeating it keeps the state from before
       I = "/var/lib/agave-import"
       space_root(name, "systemctl stop agave.service agave-setup.service agave-tenant-keys.service")
+      # The assert below failed once (2026-12-28), state not recorded. Guess, not reproduced: stopped
+      # moments after its start it ended as failed, which a start its condition skips leaves as is.
+      print("agave.service after the stop:", runit("agave.service", "ActiveState"), runit("agave.service", "Result"))
+      space_root(name, "systemctl reset-failed agave.service")
       space_root(name, f"sh -c 'rm -r {I}/previous {I}/imported && mkdir -p {I}/previous/var/lib && mv /var/lib/agave {I}/previous/var/lib/ && touch {I}/previous/var/lib/agave/before && mkdir /var/lib/agave && touch {I}/moving'")
       space_root(name, "systemctl start agave.service")
-      assert runit("agave.service", "ActiveState") == "inactive"
+      state_now = runit("agave.service", "ActiveState")
+      assert state_now == "inactive", state_now
       host.fail(f"nixos-container run {name} -- agave-export")
       rc, out = imp("--replace")
       assert rc == 0, out
