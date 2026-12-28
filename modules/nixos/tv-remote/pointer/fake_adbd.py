@@ -1,6 +1,6 @@
 """A TV for tests: adb's wire protocol and, behind it, a stand-in for PointerService that notes what it is told.
 
-Usage: fake_adbd.py <port> <log>; as a module: FakeAdbd(log).start(). Accepts one key and never a new one.
+Usage: fake_adbd.py <port> <log> [address]; as a module: FakeAdbd(log).start(). Accepts one key and never a new one.
 """
 
 import asyncio
@@ -21,8 +21,8 @@ class FakeAdbd:
         self.push_s = 0  # a slow TV
         self.tasks = set()
 
-    async def start(self, port=0):
-        self.server = await asyncio.start_server(self.client, "127.0.0.1", port)
+    async def start(self, port=0, host="127.0.0.1"):
+        self.server = await asyncio.start_server(self.client, host, port)
         self.port = self.server.sockets[0].getsockname()[1]
         return self
 
@@ -117,7 +117,7 @@ class FakeAdbd:
 
 
 async def main():
-    fake = await FakeAdbd(sys.argv[2]).start(int(sys.argv[1]))
+    fake = await FakeAdbd(sys.argv[2]).start(int(sys.argv[1]), *sys.argv[3:])
     with contextlib.suppress(asyncio.CancelledError):
         await fake.server.serve_forever()
 

@@ -282,7 +282,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/firefox-translations/webgpu.nix — Firefox prefs that turn on WebGPU (`navigator.gpu`) in Dave's Firefox. <- modules/home-manager/firefox.nix, m/firefox-translations/check.nix, m/firefox-translations/default.nix
 - modules/nixos/firefox-translations/webgpu_check.py — Behaviour check for ./webgpu.nix: <- m/firefox-translations/check.nix
 - modules/nixos/fleet-deploy-guard/access-test.nix — VM test (check agave-fleet-access) of what Agave's deploy role puts on every machine: <- flake.nix
-- modules/nixos/fleet-deploy-guard/default.nix — fleet-deploy-guard: two deployers (Hermes' infra agent and Dave's Agave, docs/agave.md "Two deployers") deploy the flee… <- m/common.nix, m/fleet-deploy-guard/access-test.nix, m/pebble-link/test.nix
+- modules/nixos/fleet-deploy-guard/default.nix — fleet-deploy-guard: two deployers (Hermes' infra agent and Dave's Agave, docs/agave.md "Two deployers") deploy the flee… <- m/common.nix, m/fleet-deploy-guard/access-test.nix, m/pebble-link/test.nix, m/tv-remote/pointer/chain-test.nix
 - modules/nixos/fleet-deploy-guard/fleet-deploy-guard.sh — !/usr/bin/env bash fleet-deploy-guard: <- m/fleet-deploy-guard/default.nix, m/fleet-deploy-guard/test.nix
 - modules/nixos/fleet-deploy-guard/test.nix — ./fleet-deploy-guard.sh with a local repository standing in for GitHub: <- flake.nix
 - modules/nixos/framework-fan/fan_floor.py — - <- m/framework-fan/test.nix
@@ -344,7 +344,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/public-members.nix — Every member of ./members.nix with its mesh address and its container's pinned host key, from the members' public clan… <- m/infra-space/default.nix, m/spaces/public.nix
 - modules/nixos/infra-space/review-jobs.nix — The infra agent's weekly reviews: <- m/infra-space/hermes.nix
 - modules/nixos/infra-space/security-jobs.nix — The security nights of the infra agent: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/infra-space/review-jobs.nix
-- modules/nixos/infra-space/test-clan-stub.nix — What clan provides to ./default.nix in the VM tests (./test.nix, ./agent-tools-test.nix, ../pebble-link/test.nix): <- m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/pebble-link/test.nix, m/pebble-workshop/test.nix
+- modules/nixos/infra-space/test-clan-stub.nix — What clan provides to ./default.nix in the VM tests (./test.nix, ./agent-tools-test.nix, ../pebble-link/test.nix): <- m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/pebble-link/test.nix, m/pebble-workshop/test.nix, m/tv-remote/pointer/chain-test.nix
 - modules/nixos/infra-space/test-oidc.py — - <- m/infra-space/test.nix
 - modules/nixos/infra-space/test-toolsets.py — - <- m/infra-space/test.nix
 - modules/nixos/infra-space/test.nix — ./default.nix on two members and ./fleet-access.nix on a third machine: <- flake.nix, m/infra-space/guest.nix, m/infra-space/job-doctor.nix
@@ -476,7 +476,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/owntracks/skill/SKILL.md — "Where is Dave right now (or recently)? Read the location his phone reports (OwnTracks via Home Assistant): position, ac <- m/owntracks/agents.nix, m/owntracks/test.nix
 - modules/nixos/p2p-ssh-iroh/default.nix — The fallback SSH route's dumbpipe (clan-core's p2p-ssh-iroh service: <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/p2p-ssh-iroh/test.nix — The fallback SSH route (./default.nix) survives packets it can't accept. <- flake.nix
-- modules/nixos/pebble-link/default.nix — Remote control of a Pebble watch through the phone that holds its Bluetooth connection: <- machines/som/pebble-link.nix, m/infra-space/agent-tools.nix, m/pebble-link/test.nix, m/spaces/pebble-workshop.nix, m/voice-sophon/default.nix
+- modules/nixos/pebble-link/default.nix — Remote control of a Pebble watch through the phone that holds its Bluetooth connection: <- machines/som/pebble-link.nix, m/infra-space/agent-tools.nix, m/pebble-link/test.nix, m/spaces/pebble-workshop.nix, m/tv-remote/pointer/chain-test.nix, m/voice-sophon/default.nix
 - modules/nixos/pebble-link/release.nix — Signs an update of the phone app without a deploy of this host: <- m/pebble-link/default.nix
 - modules/nixos/pebble-link/stamp-apk.sh — !/usr/bin/env bash stamp-apk IN OUT <config.json: <- m/pebble-link/default.nix, m/pebble-link/test.nix
 - modules/nixos/pebble-link/test.nix — ./release.nix with the real signing module, a throwaway key and a git server in place of GitHub (VM: <- flake.nix
@@ -673,7 +673,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/tribler/test.nix — ./web.nix in ../lan-front's vhosts against a stub Tribler (checks.x86_64-linux.tribler), as som serves it, in a NixOS c… <- flake.nix
 - modules/nixos/tribler/web.nix — Tribler's HTTP exposure, shared by ./default.nix and ./test.nix (checks.x86_64-linux.tribler), so the test exercises th… <- m/tribler/default.nix, m/tribler/test.nix
 - modules/nixos/tribler/skill/SKILL.md — Search torrent metadata on this host's Tribler (P2P-gossiped index) and compare its discovery rate with bitmagnet. Use w <- m/tribler/default.nix
-- modules/nixos/tv-remote/default.nix — The living-room TV (TCL C755 "Smart TV Pro", Google TV 14) fully remote-controlled by Home Assistant on cm-pi, and thro… <- m/tv-remote/home-assistant.nix, m/tv-remote/test.nix
+- modules/nixos/tv-remote/default.nix — The living-room TV (TCL C755 "Smart TV Pro", Google TV 14) fully remote-controlled by Home Assistant on cm-pi, and thro… <- m/tv-remote/home-assistant.nix, m/tv-remote/pointer/chain-test.nix, m/tv-remote/test.nix
 - modules/nixos/tv-remote/ha_seed.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix, m/voice-gateway/ha-aircon.nix
 - modules/nixos/tv-remote/home-assistant.nix — cm-pi's part of ./default.nix: <- cm-pi, m/tv-remote/default.nix
 - modules/nixos/tv-remote/live_test.py — -
@@ -688,11 +688,12 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/tv-remote/test_tv_play.py — -
 - modules/nixos/tv-remote/tv_control.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix, m/tv-remote/mouse.nix, m/tv-remote/pointer/default.nix
 - modules/nixos/tv-remote/tv_play.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix, m/tv-remote/mouse.nix, m/tv-remote/pointer/default.nix
-- modules/nixos/tv-remote/pointer/default.nix — The watch's arm moves an arrow on the TV: <- cm-pi
+- modules/nixos/tv-remote/pointer/chain-test.nix — VM test (check tv-pointer-chain): <- flake.nix
+- modules/nixos/tv-remote/pointer/default.nix — The watch's arm moves an arrow on the TV: <- cm-pi, m/tv-remote/pointer/chain-test.nix
 - modules/nixos/tv-remote/pointer/dex.nix — PointerService.java for the TV, as the one file app_process starts. <- modules/flake-parts/pebble-link.nix
-- modules/nixos/tv-remote/pointer/fake_adbd.py — - <- m/tv-remote/pointer/default.nix
-- modules/nixos/tv-remote/pointer/front.nix — som's half of ./default.nix: <- machines/som/pebble-link.nix, m/pebble-link/default.nix
-- modules/nixos/tv-remote/pointer/port.nix — - <- m/tv-remote/pointer/default.nix, m/tv-remote/pointer/front.nix
+- modules/nixos/tv-remote/pointer/fake_adbd.py — - <- m/tv-remote/pointer/chain-test.nix, m/tv-remote/pointer/default.nix
+- modules/nixos/tv-remote/pointer/front.nix — som's half of ./default.nix: <- machines/som/pebble-link.nix, m/pebble-link/default.nix, m/tv-remote/pointer/chain-test.nix
+- modules/nixos/tv-remote/pointer/port.nix — - <- m/tv-remote/pointer/chain-test.nix, m/tv-remote/pointer/default.nix, m/tv-remote/pointer/front.nix
 - modules/nixos/tv-remote/pointer/test_tv_pointer.py — - <- m/tv-remote/pointer/default.nix
 - modules/nixos/tv-remote/pointer/token.nix — What proves to the bridge (./default.nix, cm-pi) that a session comes from pebble-link's daemon (./front.nix, som), whi… <- m/tv-remote/pointer/default.nix, m/tv-remote/pointer/front.nix
 - modules/nixos/tv-remote/pointer/tv_pointer.py — - <- m/tv-remote/pointer/default.nix

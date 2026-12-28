@@ -610,6 +610,11 @@
           tv-remote = import ./modules/nixos/tv-remote/test.nix {
             pkgs = checkPkgs;
           };
+          # The watch's pointer through the units of som and cm-pi, over IPv6,
+          # to a TV that speaks adb (VM).
+          tv-pointer-chain = import ./modules/nixos/tv-remote/pointer/chain-test.nix {
+            pkgs = checkPkgs;
+          };
           # The voice bench's deterministic part (cases, Thai numbers, mock
           # HA + aircon script, the voice guards, the brain baseline's loop); the model suite is
           # the app voice-bench (tools/voice-bench).

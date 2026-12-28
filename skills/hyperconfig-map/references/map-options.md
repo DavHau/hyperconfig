@@ -14,7 +14,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - browser.enable: hyperhermes/modules/browser/options.nix
 - clan.core: machines/bam/nextcloud-test.nix, modules/clan/oidc/test.nix, modules/nixos/agave-tunnel-test.nix
 - clan.core.postgresql: modules/nixos/atproto-pds/test-parts.nix
-- clan.core.settings: modules/nixos/pebble-workshop/test.nix, modules/nixos/spaces/test.nix
+- clan.core.settings: modules/nixos/pebble-workshop/test.nix, modules/nixos/spaces/test.nix, modules/nixos/tv-remote/pointer/chain-test.nix
 - clan.core.settings.directory: modules/nixos/infra-space/agent-tools-test.nix, modules/nixos/ipv4-forward-slots-test/default.nix
 - clan.core.state: modules/nixos/atproto-pds/test-parts.nix, modules/nixos/headwind-mdm/test.nix
 - clan.core.vars: modules/nixos/clan-vars-restart-units-test.nix
