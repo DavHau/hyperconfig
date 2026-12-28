@@ -7,6 +7,8 @@
 # ../../modules/nixos/monitoring-alerts.nix.
 { lib, ... }:
 {
+  imports = [ ../../modules/nixos/nix-build-scratch ];
+
   # /tmp on disk (zroot/root/nobackup/tmp, ./disko.nix), emptied at boot,
   # and a private /tmp and /var/tmp per user: users with ssh access must
   # not see each other's temp files. /var/tmp: zroot/root/nobackup/var-tmp,
@@ -14,6 +16,10 @@
   # (hyper.perUserTmp.quota) until Dave decides.
   hyper.zfsEphemeralTmp.dataset = "zroot/root/nobackup/tmp";
   hyper.perUserTmp.enable = true;
+
+  # Build directories: fsyncs of the test programs in nix builds were most of
+  # what the pool's log had to write (../../modules/nixos/nix-build-scratch).
+  hyper.nixBuildScratch.dataset = "zroot/root/nobackup/nix-builds";
 
   # Space homes are agent workspaces (clones, omp worktrees): scratch,
   # one dataset each, no snapshots, no backup (docs/storage-layout.md).

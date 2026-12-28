@@ -90,6 +90,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.mullvadEgress.dns.services: modules/nixos/mullvad-egress/dns.nix
 - hyper.mullvadEgress.dns.upstream: modules/nixos/mullvad-egress/dns.nix
 - hyper.nixBuildEgress: modules/nixos/zt-eu-lan-guard/nix-build-egress.nix
+- hyper.nixBuildScratch: modules/nixos/nix-build-scratch/default.nix
 - hyper.nuvioAddon: modules/nixos/nuvio-addon/default.nix
 - hyper.nuvioAddon.enable: modules/nixos/webtor/native-test.nix
 - hyper.oidc: modules/clan/oidc/default.nix

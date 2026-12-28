@@ -29,7 +29,8 @@ in
   # /tmp. Nix's default today; pinned so a default change can't move the
   # multi-GB CUDA/VM build trees elsewhere. (The 11-16 "No space left on
   # device" in nvcc was the whole pool full, store growth, not this dir.)
-  nix.settings.build-dir = "/nix/var/nix/builds";
+  # ./nix-build-scratch puts them on a dataset of their own.
+  nix.settings.build-dir = lib.mkDefault "/nix/var/nix/builds";
 
   hyper.nixBuildEgress = {
     enable = true;

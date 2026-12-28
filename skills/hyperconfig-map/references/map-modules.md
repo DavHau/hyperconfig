@@ -445,8 +445,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/niri-spaces/niri-render-binds.py — !/usr/bin/env python3 <- m/niri-spaces/niri.nix
 - modules/nixos/niri-spaces/niri.nix — Vendored from the `spaces` flake input (github:generational-infrastructure/spaces-os). <- m/niri-spaces/desktop-profile.nix
 - modules/nixos/nix-build-debug/nix-build-debug.sh — ! /usr/bin/env bash
+- modules/nixos/nix-build-scratch/default.nix — Nix' build directories on a ZFS dataset of their own where fsync costs nothing (sync=disabled). <- machines/som/storage.nix, m/nix-build-scratch/test.nix
+- modules/nixos/nix-build-scratch/test.nix — checks.x86_64-linux.nix-build-scratch: <- flake.nix
 - modules/nixos/nix-daemon-reaper/build-dirs.sh — nix-build-dirs-clean (./default.nix, hourly): <- m/nix-daemon-reaper/default.nix
-- modules/nixos/nix-daemon-reaper/default.nix — Safety net for nix-daemon (every machine, ../common.nix): <- m/common.nix, m/fast-nix-gc/default.nix, m/nix-daemon-reaper/test.nix
+- modules/nixos/nix-daemon-reaper/default.nix — Safety net for nix-daemon (every machine, ../common.nix): <- m/common.nix, m/fast-nix-gc/default.nix, m/nix-build-scratch/default.nix, m/nix-build-scratch/test.nix, m/nix-daemon-reaper/test.nix
 - modules/nixos/nix-daemon-reaper/reaper.py — Reaps nix-daemon workers whose client is gone and writes worker/gc.lock metrics (./default.nix). <- m/nix-daemon-reaper/default.nix
 - modules/nixos/nix-daemon-reaper/test.nix — VM test of ./default.nix (check nix-daemon-reaper) and of the free-space GC in ../fast-nix-gc, on one machine with its… <- flake.nix
 - modules/nixos/nixpkgs-fixes/mupdf-clang-cindex.py — clang >= 22 (the bindings these scripts expect are older): <- m/nixpkgs-fixes.nix

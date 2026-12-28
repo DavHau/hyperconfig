@@ -42,6 +42,7 @@ Pool zroot 1.81T. 162 datasets, ~1376 snapshots.
 | `nobackup/scratch/<u>/{cache,containers,sbox-state}` | 81 | no | no | in the user's quota | entity-storage |
 | `zroot/root/slots/<slot>` | 7 | yes | per slot | refquota | container-slots-storage (hyperhermes) |
 | `nobackup/slots/<slot>` | 7 | no | no | quota | container-slots-storage |
+| `nobackup/nix-builds` (nix' build directories, no fsync: `modules/nixos/nix-build-scratch`) | 1 | no | no | - | the module, at a switch |
 | `nobackup/tmp` (/tmp), `nobackup/{bigfiles,temp}` (empty, Dave's desktop leftovers), parents, `zroot/reserved` | 11 | no | no | - | disko |
 
 The big item: `/var/lib/spaces/geninf-space/home` lived in `zroot/root`,
