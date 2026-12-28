@@ -22,6 +22,7 @@ let
     label_replace(count by (instance) (up{instance!~"${noDisks}"} == 1), "part", "${part}", "", "")
       unless on (instance, part) time() - disk_health_last_run_timestamp_seconds < 10800'';
 
+  readTime = "(rate(disk_io_read_seconds_total[6h]) / (rate(disk_io_reads_total[6h]) > 1))";
   delayed24h = "(disk_delayed_corrected_errors - min_over_time(disk_delayed_corrected_errors[1d]))";
 in
 {
@@ -111,6 +112,33 @@ in
       for = "5m";
       severity = "warning";
       summary = "${disk}: {{ with .Values.A }}{{ .Value }}{{ end }} reads or writes in a day needed a retry, over ten times its normal rate: an early sign of wear";
+    }
+    {
+      uid = "disk-slow";
+      title = "Disk much slower than its siblings";
+      # raidz waits for its slowest disk. Time per read against the pool's
+      # faster quarter: over twice that, of two disks over three times. Under
+      # 1 read/s or 20 ms it is noise. Since boot, 2026-12-28: bam 50, 50, 58
+      # and 144 ms (a self-test ran on that one), nas' 11 HDDs 1.9 to 2.9 ms.
+      expr = named "${readTime} > 0.02 and ${readTime} > on (instance, pool, type) group_left () 2 * quantile by (instance, pool, type) (0.25, ${readTime})";
+      for = "1h";
+      severity = "warning";
+      summary = "${disk} took {{ with .Values.A }}{{ humanizeDuration .Value }}{{ end }} per read over 6 h, far more than its pool's faster disks, and holds the pool up. A self-test running (smartctl -l selftest)? Else suspect wear, heat or the cable";
+    }
+    {
+      uid = "host-io-stalled";
+      title = "Host waits for its disks";
+      # PSI "full": nothing that wanted to run could, all waited for a disk.
+      # 12-06 to 12-28 2026: over 30 % for 91 h on bam (12-24 on, the case
+      # this is for) and 6 h on som (12-27); no other host passed 8 %.
+      # Roaming machines do not send the series. Every host's value, not only
+      # offenders, so keepFiringFor holds while bam swings around 30.
+      expr = "rate(node_pressure_io_stalled_seconds_total[6h]) * 100";
+      threshold = 30;
+      for = "1h";
+      keepFiringFor = "6h";
+      severity = "warning";
+      summary = "{{ .Labels.instance }}: everything waited for a disk {{ with .Values.A }}{{ humanize .Value }}{{ end }} % of the last 6 h. Which disk: zpool iostat -vl 5; who: /proc/<pid>/io, for an NFS server its clients";
     }
     {
       uid = "zfs-vdev-errors";

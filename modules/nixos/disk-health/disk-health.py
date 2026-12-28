@@ -20,6 +20,7 @@ import sys
 import time
 
 STATE = os.environ.get("DISK_HEALTH_STATE", "/var/lib/disk-health")
+DISKSTATS = "/proc/diskstats"
 DAY = 86400
 
 # Vdev states as numbers: one series per disk whose value changes, instead of
@@ -212,7 +213,7 @@ def survey():
         raise SystemExit("lsblk gave no answer")
     disks, by_path = scan_disks(json.loads(out), set(real.values()), load("disks.json"))
     for disk in disks.values():
-        disk.update(pool="", guids=[])
+        disk.update(pool="", guids=[], scrubbed=False)
     for name, leaf in members:
         serial = by_path.get(real.get(leaf["guid"]))
         # A path can be taken over by another disk (sdX names); only a vdev
@@ -221,7 +222,16 @@ def survey():
             disk = disks[serial]
             disk["pool"] = ",".join(sorted(set(filter(None, disk["pool"].split(","))) | {name}))
             disk["guids"].append(leaf["guid"])
+            if disk["type"] == "hdd" and leaf["state"] != "AVAIL":
+                disk["scrubbed"] = True
     return disks, members, pools, by_path, real
+
+
+def read_times():
+    """{kernel name: (reads completed, seconds spent on them)} since boot."""
+    with open(DISKSTATS) as f:
+        rows = [line.split() for line in f]
+    return {r[2]: (int(r[3]), int(r[6]) / 1000) for r in rows}
 
 
 def left_pool(known, imported, guids):
@@ -242,6 +252,7 @@ def fast(now):
     guids = {leaf["guid"] for _, leaf in members}
     m = Metrics()
     owner = {g: s for s, d in known.items() for g in d.get("guids", [])}
+    times = read_times()
 
     for serial in sorted(set(present) | set(known)):
         here = present.get(serial)
@@ -255,6 +266,11 @@ def fast(now):
         m.add("disk_info", 1, serial=serial, model=disk["model"], wwn=disk["wwn"],
               type=disk["type"], pool=pool)
         m.add("disk_present", int(bool(here)), serial=serial)
+        # Only pool members have siblings to compare with (disk-slow).
+        if here and here["pool"]:
+            reads, seconds = times.get(os.path.basename(here["path"]), (None, None))
+            m.add("disk_io_reads_total", reads, serial=serial, pool=pool, type=here["type"])
+            m.add("disk_io_read_seconds_total", seconds, serial=serial, pool=pool, type=here["type"])
 
     for pool, leaf in members:
         vdev = os.path.basename(leaf.get("path") or leaf["name"])
@@ -498,8 +514,9 @@ def smart(now):
                        if s not in present and (d.get("retired") or left_pool(d, imported, guids))]:
             del known[serial]
     tests = load("selftests.json")
+    scrubbed = scrubbed_disks(present)
     for serial in present:
-        for kind in ("short", "long"):
+        for kind in ("short",) if serial in scrubbed else ("short", "long"):
             # None passed yet: counted from when we first saw the disk.
             m.add("disk_selftest_ok_timestamp_seconds",
                   tests.get(serial, {}).get("ok", {}).get(kind, known.get(serial, {}).get("testable_since")),
@@ -559,12 +576,22 @@ def fits(seconds, now, next_backup):
     return now + seconds < next_backup
 
 
-def next_due(tests, serials, now):
+def scrubbed_disks(present):
+    """Pool HDDs get no long test: the monthly scrub reads all their data, and
+    checks it. On a busy pool a long test runs for days, and raidz waits for
+    its slowest disk: bam's disk under test needed 144 ms a read, the others
+    50 to 58 (2026-12). Spares, and disks of a pool that is not imported, are
+    not scrubbed and keep it."""
+    return {s for s, d in present.items() if d["scrubbed"]}
+
+
+def next_due(tests, serials, now, scrubbed=frozenset()):
     """The most overdue (serial, kind); short tests go first."""
     for kind in ("short", "long"):
         due = [(t.get("ok", {}).get(kind, 0), s) for s in serials
                for t in [tests.get(s, {})]
-               if now - t.get("ok", {}).get(kind, 0) >= DUE[kind]
+               if not (kind == "long" and s in scrubbed)
+               and now - t.get("ok", {}).get(kind, 0) >= DUE[kind]
                and now >= t.get("retry", {}).get(kind, 0)]
         for _, serial in sorted(due):
             yield serial, kind
@@ -612,6 +639,7 @@ def selftest(now):
 def tick(now, present, tests, scan):
     running = tests.get("running")
     battery = on_battery()
+    scrubbed = scrubbed_disks(present)
     if running:
         serial, kind = running["serial"], running["kind"]
         entry = tests.setdefault(serial, {})
@@ -624,9 +652,14 @@ def tick(now, present, tests, scan):
                     and result != "running")
         ours = not finished and now_running in (kind, "unknown") and now - running["started"] < GIVE_UP
         if how == "ok" and ours:
-            if battery or scan:
-                print(f"{serial}: stopping the {kind} test ({'on battery' if battery else 'scrub'})")
-                run(["smartctl", "-X", disk["path"]])
+            unwanted = kind == "long" and serial in scrubbed
+            if battery or scan or unwanted:
+                why = "on battery" if battery else "scrub" if scan else "its pool is scrubbed"
+                print(f"{serial}: stopping the {kind} test ({why})")
+                rc, _ = run(["smartctl", "-X", disk["path"]])
+                if rc is None or rc & 0b111:
+                    print(f"{serial}: not stopped (smartctl exit {rc}), trying again")
+                    return
                 del tests["running"]  # due again as soon as that is over
             return
         if how != "ok" and now - running["started"] < GIVE_UP:
@@ -647,7 +680,7 @@ def tick(now, present, tests, scan):
     if battery or scan or backup_running():
         return
     backup = next_backup_start()
-    for serial, kind in next_due(tests, present, now):
+    for serial, kind in next_due(tests, present, now, scrubbed):
         path = present[serial]["path"]
         how, j = smartctl(path, *READ)
         entry = tests.setdefault(serial, {})

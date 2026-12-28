@@ -9,11 +9,13 @@
 
   Units, all ./disk-health.py:
   - disk-health (every minute, laptops 5): which known disks are there, each
-    pool disk's ZFS state and error counters, the last scrub's result.
+    pool disk's ZFS state, error counters and read times, the last scrub's
+    result.
   - disk-health-smart (every 30 min): SMART values. A disk in standby is not
     woken; its last values are repeated.
   - disk-health-selftest (every 10 min): starts at most one test per machine
-    at a time, short ones weekly, long ones monthly. Not on battery, not
+    at a time, short ones weekly, long ones monthly (not on HDDs in a ZFS
+    pool: the scrub reads them, and the test slows them). Not on battery, not
     while a scrub, resilver or borg backup (own or incoming) runs; a test is
     stopped when a scrub starts or the charger is unplugged, and repeated
     later. Long tests end before the next own backup, except on disks that
@@ -73,7 +75,7 @@ in
       disk-health = {
         unit = "disk-health";
         interval = if roaming then "5min" else "1min";
-        keep = "disk_(info|present)|disk_health_.*|zfs_vdev_.*|zfs_scrub_.*|zfs_pool_data_errors";
+        keep = "disk_(info|present)|disk_io_.*|disk_health_.*|zfs_vdev_.*|zfs_scrub_.*|zfs_pool_data_errors";
         files = [
           {
             file = "disks.prom";

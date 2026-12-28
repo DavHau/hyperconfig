@@ -12,10 +12,15 @@ let
         {
           name = "t";
           rules =
-            map (r: {
-              alert = r.uid;
-              inherit (r) expr for;
-            }) health.rules
+            map (
+              r:
+              {
+                alert = r.uid;
+                expr = if r ? threshold then "(${r.expr}) > ${toString r.threshold}" else r.expr;
+                inherit (r) for;
+              }
+              // lib.optionalAttrs (r ? keepFiringFor) { keep_firing_for = r.keepFiringFor; }
+            ) health.rules
             ++ [
               {
                 alert = "zpool";
@@ -151,6 +156,46 @@ let
             (at "1d" "disk-corrected-errors-rising" [ ])
             (at "48h" "disk-corrected-errors-rising" [ labels ])
           ]
+        )
+        # bam 2026-12-28 (ms per read of its four disks), then the slow one
+        # recovers; two more without reads must not hide it. Silent: a spread
+        # at 2 to 8 ms, a nearly idle pool, HDDs beside an SSD.
+        (case
+          (lib.concatLists (
+            lib.mapAttrsToList
+              (serial: d: [
+                (s "disk_info" { inherit serial; inherit (d) pool; model = "M"; } "1x2000")
+                (s "disk_io_reads_total" { inherit serial; inherit (d) pool; type = d.type or "hdd"; } "0+${toString d.reads}x400")
+                (s "disk_io_read_seconds_total" { inherit serial; inherit (d) pool; type = d.type or "hdd"; } d.seconds)
+              ])
+              {
+                A = { pool = "tank"; reads = 18000; seconds = "0+2592x100 259200+900x300"; };
+                B = { pool = "tank"; reads = 18000; seconds = "0+900x400"; };
+                C = { pool = "tank"; reads = 18000; seconds = "0+1044x400"; };
+                D = { pool = "tank"; reads = 18000; seconds = "0+900x400"; };
+                E = { pool = "tank"; reads = 0; seconds = "0x400"; };
+                E2 = { pool = "tank"; reads = 0; seconds = "0x400"; };
+                F = { pool = "quick"; reads = 18000; seconds = "0+34x400"; };
+                G = { pool = "quick"; reads = 18000; seconds = "0+140x400"; };
+                H = { pool = "idle"; reads = 60; seconds = "0+1x400"; };
+                I = { pool = "idle"; reads = 60; seconds = "0+9x400"; };
+                J = { pool = "mixed"; reads = 18000; seconds = "0+9x400"; type = "ssd"; };
+                K = { pool = "mixed"; reads = 18000; seconds = "0+900x400"; };
+              }
+          ))
+          [
+            (at "12h" "disk-slow" [ (labels // { type = "hdd"; }) ])
+            (at "40h" "disk-slow" [ ])
+          ]
+        )
+        # Stalled 13 % (bam before 12-24), 50 % for two hours, 50 % for 17 h,
+        # over: it goes on firing for six hours after the average fell.
+        (case
+          [ (s "node_pressure_io_stalled_seconds_total" { } "0+78x100 7878+300x11 11256+78x99 19278+300x99 48978x200") ]
+          (
+            map (t: at t "host-io-stalled" [ ]) [ "16h" "18h" "19h" "20h" "22h" "34h" "61h" ]
+            ++ map (t: at t "host-io-stalled" [ { instance = "h"; } ]) [ "50h" "60h" ]
+          )
         )
         (case
           [

@@ -46,7 +46,7 @@ class Host:
         if cmd[0] == "lsblk":
             return 0, json.dumps({"blockdevices": [
                 {"name": d["dev"], "path": f"/dev/{d['dev']}", "type": "disk", "tran": d.get("tran", "sas"),
-                 "rm": False, "rota": True, "size": 4000787030016, "model": "M1", "serial": s, "wwn": "0x5",
+                 "rm": False, "rota": d.get("rota", True), "size": 4000787030016, "model": "M1", "serial": s, "wwn": "0x5",
                  "children": [{"name": f"{d['dev']}1", "path": f"/dev/{d['dev']}1", "type": "part"}]}
                 for s, d in self.disks.items() if not d.get("gone")]})
         if cmd[0] == "zpool":
@@ -68,7 +68,7 @@ class Host:
                 return disk.get("refuse", 0), ""
             if "-X" in cmd:
                 self.started.append((disk["dev"], "stop"))
-                return 0, ""
+                return disk.get("refuse", 0), ""
             return (3, "") if disk.get("asleep") else (0, json.dumps(disk["json"]))
         if cmd[0] == "systemctl" and cmd[1] == "list-units":
             return 0, "borgbackup-job-nas.service loaded activating" if self.backup else ""
@@ -86,6 +86,10 @@ class Case(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         dh.STATE = self.tmp.name
+        dh.DISKSTATS = f"{self.tmp.name}/diskstats"
+        with open(dh.DISKSTATS, "w") as f:  # bam's sdc
+            f.write("   8  0 sda 646625 12 51449528 94407250 480798 0 12460912 30001795 0 20606092 0\n"
+                    "   8  1 sda1 1 0 1 1 1 0 1 1 0 1 0\n")
 
     def host(self, **disks):
         h = Host(disks)
@@ -170,6 +174,14 @@ class Metrics(Case):
         self.assertEqual(f['zfs_vdev_state_code{pool="tank",serial="A",vdev="sda1",model="M1"}'], "0")
         self.assertEqual(f['zfs_scrub_repaired_bytes{pool="tank"}'], "524288")
         self.assertEqual(f['zfs_scrub_last_end_timestamp_seconds{pool="tank"}'], str(NOW - 5 * DAY))
+
+    def test_read_times_of_pool_disks(self):
+        self.disks()
+        dh.smart(NOW)
+        f = series(dh.fast(NOW))
+        self.assertEqual(f['disk_io_reads_total{serial="A",pool="tank",type="hdd"}'], "646625")
+        self.assertEqual(f['disk_io_read_seconds_total{serial="A",pool="tank",type="hdd"}'], "94407.25")
+        self.assertFalse([k for k in f if k.startswith("disk_io_") and 'serial="A"' not in k])  # B: no line, C: no pool
 
     def test_offline_and_gone(self):
         h = self.disks()
@@ -360,6 +372,62 @@ class SelfTest(Case):
         for serial in "AB":
             self.assertEqual(set(dh.load("selftests.json")[serial]["ok"]), {"short", "long"})
         self.assertIn('kind="long"', dh.smart(self.now))
+
+    def test_no_long_test_on_scrubbed_hdds(self):
+        h = self.disks()
+        h.disks["A"]["guid"] = "10"
+        dh.smart(NOW)
+        ok = {"ok": {"short": NOW}}
+        dh.save("selftests.json", {"A": ok, "B": ok})
+        self.tick()
+        self.assertEqual(h.started, [("sdb", "long")])
+        self.finish(h.disks["B"], kind=2)
+        self.tick()
+        self.assertEqual(len(h.started), 1)
+        s = dh.smart(self.now)
+        self.assertNotIn('disk_selftest_ok_timestamp_seconds{serial="A",kind="long"}', s)
+        self.assertIn('disk_selftest_ok_timestamp_seconds{serial="B",kind="long"}', s)
+
+    def test_running_short_test_on_scrubbed_hdd_goes_on(self):
+        h = self.disks()
+        h.disks["A"]["guid"] = "10"
+        self.tick()
+        h.disks["A"]["json"]["scsi_self_test_0"] = {"code": {"value": 1}, "result": {"value": 15}}
+        self.tick()
+        self.assertEqual(h.started, [("sda", "short")])  # no -X
+
+    def test_long_test_stays_where_no_scrub_reads(self):
+        """A pool SSD, a hot spare, a pool that is not imported."""
+        for disk in ({"guid": "10", "rota": False}, {"guid": "10", "state": "AVAIL"}, {}):
+            h = self.disks()
+            h.disks["A"]["guid"] = "10"
+            dh.smart(NOW)
+            h.disks["A"].pop("guid")
+            h.disks["A"].update(disk)
+            dh.save("selftests.json", {s: {"ok": {"short": NOW}} for s in "AB"})
+            self.tick()
+            self.assertEqual(h.started, [("sda", "long")], disk)
+
+    def test_running_long_test_on_scrubbed_hdd_is_stopped(self):
+        """As found on bam when this came in."""
+        h = self.disks()
+        h.disks["A"]["guid"] = "10"
+        before = dh.test_entries(h.disks["A"]["json"])[0]
+        h.disks["A"]["json"]["scsi_self_test_0"] = {"code": {"value": 2}, "result": {"value": 15}}
+        ok = {"ok": {"short": NOW, "long": NOW}}
+        dh.save("selftests.json", {"A": {"ok": {"short": NOW}}, "B": ok, "running": {
+            "serial": "A", "kind": "long", "started": NOW - DAY, "before": before}})
+        h.disks["A"]["refuse"] = 4
+        self.tick()
+        self.assertIn("running", dh.load("selftests.json"))
+        h.disks["A"]["refuse"] = 0
+        h.started.clear()
+        self.tick()
+        self.assertEqual(h.started, [("sda", "stop")])
+        h.disks["A"]["json"]["scsi_self_test_0"] = {"code": {"value": 2}, "result": {"value": 1}}
+        self.tick()
+        self.assertEqual(len(h.started), 1)
+        self.assertIn('disk_selftest_failed{serial="A"} 0', dh.smart(self.now))
 
     def test_waits_while_running(self):
         h = self.disks()

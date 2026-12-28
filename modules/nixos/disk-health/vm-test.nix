@@ -66,6 +66,7 @@ pkgs.testers.runNixOSTest {
         for i in (1, 2, 3):
             has(f, rf'zfs_vdev_state_code{{pool="tank",serial="POOL{i}",.*}} 0')
             has(f, rf'disk_info{{serial="POOL{i}",.*pool="tank"}} 1')
+            has(f, rf'disk_io_reads_total{{serial="POOL{i}",pool="tank",type="virtual"}} [1-9]\d*')
         has(f, r'disk_present{serial="NVME1"} 1')
 
     with subtest("scrub result"):

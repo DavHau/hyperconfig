@@ -22,7 +22,8 @@
 #   - disks (./disk-health/rules.nix): a pool disk not ONLINE, a disk gone,
 #     failing or losing sectors, unrepaired scrub errors (critical); too
 #     hot, worn, many retries, repaired ZFS errors, scrub overdue, disks
-#     not monitored (warning)
+#     not monitored, a disk over twice as slow as its pool's others, a host
+#     waiting for its disks > 30 % of 6 h (warning)
 #   - laptops (./laptop-health/rules.nix): battery losing capacity fast or
 #     kept full on the charger, hot inside for hours, none of it
 #     reported (warning); a sleeping laptop is no alert
