@@ -86,6 +86,8 @@
   },
   "mcp_servers": {
     "home-assistant": {
+      "reconnect_interval": 2,
+      "keepalive_interval": 30,
       "tools": {
         "exclude": [
           "assist_satellite__HassBroadcast",
@@ -106,7 +108,9 @@
         ]
       }
     },
-    "voice-gateway": {}
+    "voice-gateway": {
+      "reconnect_interval": 2
+    }
   },
   "plugins": {
     "enabled": [

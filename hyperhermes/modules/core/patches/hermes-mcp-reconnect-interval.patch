@@ -1,0 +1,347 @@
+hyperhermes: mcp_servers.<n>.reconnect_interval, an HTTP server that is not parked while it is away.
+
+A server that is away for longer than five attempts is parked for 300 s, then
+longer: its tools are gone although it is back after half a minute. With
+reconnect_interval (seconds, at least 1) hermes tries again at that interval
+for as long as the server cannot be reached, also at the first connect and
+through the errors of a web server that is still starting. A connect closes
+the circuit breaker (as upstream) and registers the tools anew (parking did
+that before), and each keepalive compares them: a server that has just
+started may not offer all of them yet. A server that answers the ping but not
+the tool list is therefore connected anew. Permanent errors (rejected credentials) still park, a
+server switched off in the config is not asked. Unset, or a stdio server: as
+upstream.
+
+diff --git a/tests/tools/test_mcp_reconnect_interval.py b/tests/tools/test_mcp_reconnect_interval.py
+--- /dev/null
++++ b/tests/tools/test_mcp_reconnect_interval.py
+@@ -0,0 +1,212 @@
++"""``reconnect_interval``: a server that went away is tried again at that interval, never parked."""
++
++import asyncio
++import json
++import time
++
++import pytest
++
++from tools.mcp import models
++from tools.mcp.connection import MCPServerTask
++
++
++class Server:
++    """A small MCP endpoint on a fixed port that can go away, come back, or answer 404 while it starts."""
++
++    def __init__(self):
++        self.srv, self.port, self.status, self.hits, self.tools = None, 0, 200, 0, ["old"]
++
++    async def _serve(self, r, w):
++        try:
++            while True:
++                head = await r.readuntil(b"\r\n\r\n")
++                size = next((int(h.split(b":")[1]) for h in head.split(b"\r\n") if h.lower().startswith(b"content-length:")), 0)
++                msg = json.loads(await r.readexactly(size)) if size else {}
++                self.hits += 1
++                res = {"initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
++                                      "serverInfo": {"name": "t", "version": "1"}},
++                       "tools/list": {"tools": [{"name": t, "inputSchema": {"type": "object"}} for t in self.tools]}, "ping": {}}
++                status, body = 202, b""
++                if self.status != 200 or not head.startswith(b"POST"):
++                    status = self.status if self.status != 200 else 405
++                elif msg.get("id") is not None:
++                    out = {"result": res[msg["method"]]} if msg["method"] in res else {"error": {"code": -32601, "message": "no"}}
++                    status, body = 200, json.dumps({"jsonrpc": "2.0", "id": msg["id"], **out}).encode()
++                w.write(b"HTTP/1.1 %d X\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % (status, len(body)) + body)
++                await w.drain()
++        except (asyncio.IncompleteReadError, ConnectionError):
++            pass
++        finally:
++            w.close()
++
++    async def up(self):
++        self.srv = await asyncio.start_server(self._serve, "127.0.0.1", self.port)
++        self.port = self.srv.sockets[0].getsockname()[1]
++
++    async def down(self):
++        self.srv.close()
++        self.srv.close_clients()
++        await asyncio.sleep(0)
++
++
++async def _until(cond, seconds):
++    end = time.monotonic() + seconds
++    while not cond():
++        assert time.monotonic() < end, "timed out"
++        await asyncio.sleep(0.02)
++
++
++def _journey(monkeypatch, body, **config):
++    # Upstream parks after its retries; two instead of five, so the control parks soon.
++    monkeypatch.setattr(models, "_MAX_RECONNECT_RETRIES", 2)
++    monkeypatch.setattr(MCPServerTask, "_still_configured_enabled", lambda self: True)
++
++    async def run():
++        server, task = Server(), MCPServerTask("t")
++        await server.up()
++        runner = asyncio.ensure_future(task.run({"url": f"http://127.0.0.1:{server.port}/mcp", **config}))
++        try:
++            await _until(lambda: task.session is not None and task._ready.is_set(), 20)
++            await body(server, task)
++        finally:
++            task._shutdown_event.set()
++            await asyncio.wait({runner}, timeout=10)
++            runner.cancel()
++            await server.down()
++    asyncio.run(run())
++
++
++async def _away(server, task):
++    await server.down()
++    task._reconnect_event.set()  # what a failed tool call asks for
++    await _until(lambda: task.session is None, 5)
++
++
++def test_back_within_the_interval_however_long_it_was_away(monkeypatch):
++    async def body(server, task):
++        await _away(server, task)
++        await asyncio.sleep(6)  # past upstream's retries
++        assert not task._was_parked
++        await server.up()
++        t0 = time.monotonic()
++        await _until(lambda: task.session is not None and task._ready.is_set(), 4)
++        assert time.monotonic() - t0 < 3
++    _journey(monkeypatch, body, reconnect_interval=1)
++
++
++def test_a_404_while_it_starts_is_not_final(monkeypatch):
++    async def body(server, task):
++        await _away(server, task)
++        server.status = 404
++        await server.up()
++        await asyncio.sleep(3)
++        assert task.session is None and not task._was_parked
++        server.status = 200
++        await _until(lambda: task.session is not None and task._ready.is_set(), 4)
++    _journey(monkeypatch, body, reconnect_interval=1)
++
++
++def test_a_restarted_server_may_offer_other_tools(monkeypatch):
++    monkeypatch.setattr(models, "_MIN_KEEPALIVE_INTERVAL", 1)
++
++    async def body(server, task):
++        names = lambda: [n.rsplit("__", 1)[-1] for n in task._registered_tool_names]  # noqa: E731
++        await task._refresh_tools()
++        assert names() == ["old"]
++        await _away(server, task)
++        server.tools = ["new"]
++        await server.up()
++        await _until(lambda: names() == ["new"], 6)
++        task._mark_session_proven()  # as a tool call does
++        server.tools = ["new", "late"]  # what it had not loaded yet at the connect
++        await _until(lambda: names() == ["new", "late"], 6)
++        refreshed = []
++        monkeypatch.setattr(task, "_refresh_tools", lambda: refreshed.append(1))
++        hits = server.hits
++        await _until(lambda: server.hits >= hits + 4, 9)  # two more keepalives, nothing new
++        assert not refreshed
++    _journey(monkeypatch, body, reconnect_interval=1, keepalive_interval=2)
++
++
++def test_a_server_that_was_away_at_the_start_connects(monkeypatch):
++    monkeypatch.setattr(MCPServerTask, "_still_configured_enabled", lambda self: True)
++
++    async def run():
++        server, task = Server(), MCPServerTask("t")
++        await server.up()
++        server.status = 503
++        runner = asyncio.ensure_future(task.run({"url": f"http://127.0.0.1:{server.port}/mcp", "reconnect_interval": 1}))
++        try:
++            await asyncio.sleep(4)
++            assert task.session is None and not task._was_parked
++            server.status = 200
++            await _until(lambda: task.session is not None and task._ready.is_set() and task._error is None, 5)
++        finally:
++            task._shutdown_event.set()
++            await asyncio.wait({runner}, timeout=10)
++            runner.cancel()
++            await server.down()
++    asyncio.run(run())
++
++
++def test_not_asked_while_switched_off(monkeypatch):
++    async def body(server, task):
++        await _away(server, task)
++        monkeypatch.setattr(task, "_still_configured_enabled", lambda: False)
++        await asyncio.sleep(1.5)
++        hits = server.hits
++        await server.up()
++        await asyncio.sleep(1.5)
++        task._reconnect_event.set()  # a tool call's wake
++        await asyncio.sleep(1.5)
++        assert server.hits == hits and task.session is None
++        monkeypatch.setattr(task, "_still_configured_enabled", lambda: True)
++        await _until(lambda: task.session is not None, 4)
++    _journey(monkeypatch, body, reconnect_interval=1)
++
++
++def test_a_tool_list_that_hangs_does_not_hold_the_server_up(monkeypatch):
++    from tools.mcp import connection
++    monkeypatch.setattr(models, "_MIN_KEEPALIVE_INTERVAL", 1)
++    monkeypatch.setattr(connection, "_KEEPALIVE_RPC_TIMEOUT", 0.5)
++
++    async def body(server, task):
++        hung = []
++
++        async def refresh():
++            async with task._rpc_lock:
++                hung.append(task.session)
++                await asyncio.sleep(3600)
++        real, task._refresh_tools = task._refresh_tools, refresh
++        await _until(lambda: hung, 5)
++        task._refresh_tools = real
++        await _until(lambda: task.session not in (None, hung[0]) and not task._rpc_lock.locked(), 6)
++    _journey(monkeypatch, body, reconnect_interval=1, keepalive_interval=1)
++
++
++def test_rejected_credentials_still_park(monkeypatch):
++    async def body(server, task):
++        await _away(server, task)
++        server.status = 401
++        await server.up()
++        await _until(lambda: task._was_parked, 15)
++        hits = server.hits
++        await asyncio.sleep(3)
++        assert server.hits == hits
++    _journey(monkeypatch, body, reconnect_interval=1)
++
++
++def test_without_it_the_server_is_parked_as_upstream(monkeypatch):
++    async def body(server, task):
++        await _away(server, task)
++        await _until(lambda: task._was_parked, 20)
++    _journey(monkeypatch, body)
++
++
++@pytest.mark.parametrize("value, expected", [(2, 2.0), (0.2, 1.0), (0, None), (-1, None), (True, None), ("2", None), (None, None)])
++def test_values(value, expected):
++    task = MCPServerTask("t")
++    task._config = {"url": "http://127.0.0.1/mcp", "reconnect_interval": value}
++    assert task._reconnect_interval() == expected
++    task._config = {"command": "x", "reconnect_interval": value}
++    assert task._reconnect_interval() is None
+diff --git a/tools/mcp/connection.py b/tools/mcp/connection.py
+--- a/tools/mcp/connection.py
++++ b/tools/mcp/connection.py
+@@ -148,6 +148,8 @@
+         # cause when the SDK reports only ``Server returned an error response``.
+         self._http_rejection: dict = {}
+         self._was_parked: bool = False
++        self._interval_retrying: bool = False  # hyperhermes: reconnect_interval at work
++        self._kept_tools: Optional[list] = None  # and what the last keepalive saw registered
+         self._park_reason: Optional[str] = None
+         self._last_park_line: Optional[str] = None
+         self._auth_park: Optional[tuple] = None
+@@ -503,6 +505,8 @@
+                     try:
+                         async with self._rpc_lock:
+                             await self._keepalive_probe()
++                        if self._reconnect_interval() is not None:
++                            await asyncio.wait_for(self._keep_tools(), timeout=2 * _KEEPALIVE_RPC_TIMEOUT)
+                     except Exception as exc:
+                         root = _unwrap_exception_group(exc)
+                         logger.warning(
+@@ -758,7 +762,15 @@
+             self._reconnect_retries, budget.backoff = 0, 1.0
+         else:
+             self._reconnect_retries += 1
+-            if self._reconnect_retries > _models._MAX_RECONNECT_RETRIES:
++            interval = self._reconnect_interval()
++            if interval is not None:
++                if self._reconnect_retries == 2:
++                    logger.warning("MCP server '%s' drops every new session, trying again every %.0fs", self.name, interval)
++                if self._reconnect_retries > 1:  # the first reconnect is immediate
++                    self._ready.clear()
++                    self.session = None
++                    return await self._retry_at_interval(interval)
++            elif self._reconnect_retries > _models._MAX_RECONNECT_RETRIES:
+                 self._log_park(
+                     "MCP server '%s': %d consecutive reconnects without a healthy session (rapid-drop budget "
+                     "exhausted), parking; will self-probe after %ds, backing off to 1h, until it recovers "
+@@ -791,6 +803,37 @@
+         self._ready.clear()
+         return True
+ 
++    def _reconnect_interval(self) -> Optional[float]:
++        """hyperhermes ``mcp_servers.<n>.reconnect_interval`` (HTTP servers): seconds between attempts to reach a
++        server that went away, for as long as it takes (at least 1); None: upstream's backoff and parking."""
++        if not self._is_http():
++            return None
++        value = (self._config or {}).get("reconnect_interval")
++        if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
++            return None
++        return max(1.0, float(value))
++
++    async def _keep_tools(self) -> None:
++        """At each keepalive: register the server's tools anew when they are not the ones seen last. One that
++        had just started may have offered only some of them at the connect."""
++        if not self._advertises_tools():
++            return
++        async with self._rpc_lock:
++            tools = await _paginate_full_list(self.session.list_tools, "tools", self.name)
++        if tools != self._kept_tools:
++            await self._refresh_tools()
++            self._kept_tools = tools
++
++    async def _retry_at_interval(self, interval: float) -> bool:
++        """Wait one interval (a tool call's wake ends it early), then try again; False on shutdown.
++        Not while the server is switched off in the config or gone from it."""
++        while True:
++            outcome = await self._wait_for_reconnect_or_shutdown(timeout=interval)
++            if outcome == "shutdown":
++                return False
++            if self._still_configured_enabled():
++                return True
++
+     async def _backoff_sleep(self, budget: _RetryBudget) -> None:
+         outcome = await self._wait_for_reconnect_or_shutdown(timeout=_jittered(budget.backoff))
+         if outcome == "reconnect":
+@@ -810,6 +853,24 @@
+                 root,
+             )
+             self._recycled_reason = None
++        interval = self._reconnect_interval()
++        # A 404 is transient here: a web server that is starting has no MCP endpoint yet. Rejected credentials
++        # and other permanent errors still park.
++        if interval is not None and failure_class == "transient" and not self._shutdown_event.is_set():
++            if not self._interval_retrying:
++                self._interval_retrying = True
++                logger.warning("MCP server '%s' is away, trying again every %.0fs: %s: %s",
++                               self.name, interval, type(root).__name__, root)
++            if not self._ever_connected:
++                self._publish_error(exc)
++            else:
++                self._ready.clear()
++            if not await self._retry_at_interval(interval):
++                return False
++            if not self._ever_connected:
++                self._error = None
++                self._ready.clear()
++            return True
+         if not self._ever_connected:
+             return await self._on_initial_connect_error(exc, root, failure_class, budget)
+         self._ready.clear()
+@@ -1090,7 +1151,15 @@
+         self._in_connect_attempt = False
+         self._reconnect_event.clear()
+         self._ready.set()
++        # Parking is what made upstream register the tools anew; a restarted server may offer others.
++        if self._ever_connected and self._reconnect_interval() is not None:
++            self._schedule_tools_refresh()
++        self._kept_tools = None
+         self._ever_connected = True
++        self._error = None if self._reconnect_interval() is not None else self._error
++        if self._interval_retrying:
++            self._interval_retrying = False
++            logger.warning("MCP server '%s' is back", self.name)
+         _models._reset_server_error(self.name)
+         self._session_proven = False
+         events_task = _events.start_refresh_task(self)

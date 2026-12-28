@@ -193,5 +193,8 @@
     # The guard that keeps other processes from deleting a live store's -wal
     # counts a reopened writer once and drops the count of a failed open.
     ./patches/hermes-lock-guard-count.patch
+    # After mcp-lazy (tools/mcp/connection.py): a server that is tried again
+    # at a fixed interval instead of being parked.
+    ./patches/hermes-mcp-reconnect-interval.patch
   ];
 }

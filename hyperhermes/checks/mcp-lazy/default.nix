@@ -14,6 +14,8 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
   name = "hyperhermes-mcp-lazy-check";
   tests = [
     "tests/tools/test_mcp_schema_cache_absent_ttl.py"
+    # hermes-mcp-reconnect-interval.patch
+    "tests/tools/test_mcp_reconnect_interval.py"
     "tests/tools/mcp/test_mcp_trust_and_capabilities.py"
   ];
 }
