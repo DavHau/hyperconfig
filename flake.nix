@@ -349,6 +349,12 @@
             unit =
               self.nixosConfigurations.edi.config.systemd.services.p2p-ssh-iroh-p2p-ssh-iroh.serviceConfig;
           };
+          # No routes or DNS from other members of a ZeroTier network.
+          zerotier-no-ra = import ./modules/nixos/zerotier-no-ra/test.nix {
+            pkgs = checkPkgs;
+            # with the network controller, which the test needs
+            zerotierone = self.nixosConfigurations.edi.config.services.zerotierone.package;
+          };
           # Patched yggdrasil: a no-transit node carries only its own traffic.
           yggdrasil-no-transit = import ./modules/nixos/yggdrasil/test.nix {
             pkgs = checkPkgs;

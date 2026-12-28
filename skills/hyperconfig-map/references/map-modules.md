@@ -813,6 +813,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/yggdrasil/test-resume.nix — ./default.nix's yggdrasil across a laptop's suspend, in VMs. <- flake.nix
 - modules/nixos/yggdrasil/test-stale-path.nix — ./ironwood-stale-path.patch (./default.nix) in VMs: <- flake.nix
 - modules/nixos/yggdrasil/test.nix — ./default.nix (patched yggdrasil, `hyper.yggdrasil.noTransit`) in VMs: <- flake.nix
+- modules/nixos/zerotier-no-ra/default.nix — Takes no routes or name servers from other members of a ZeroTier network. <- modules/flake-parts/nixosConfigurations.nix, m/zerotier-no-ra/test.nix
+- modules/nixos/zerotier-no-ra/test.nix — ./default.nix in VMs with a real ZeroTier network: <- flake.nix
 - modules/nixos/zfs-growth/default.nix — Who holds what in a ZFS pool, for the alert that names what fills it (./rule.nix). <- modules/flake-parts/nixosConfigurations.nix, m/per-user-tmp/default.nix
 - modules/nixos/zfs-growth/rule.nix — "Pool filling: who": the alert naming what fills a ZFS pool, for ../monitoring-alerts.nix (its `rule` takes this attrse… <- m/monitoring-alerts.nix, m/zfs-growth/test.nix
 - modules/nixos/zfs-growth/test.nix — ./rule.nix through promtool (check zfs-growth): <- flake.nix
