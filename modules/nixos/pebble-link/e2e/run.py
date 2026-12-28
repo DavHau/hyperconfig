@@ -141,22 +141,22 @@ http {{
 """)
         return self.spawn("nginx", "nginx", "-e", "stderr", "-p", self.dir, "-c", self.dir / "nginx.conf")
 
-    def linkd_start(self):
+    def linkd_start(self, host="10.0.2.2"):
         for d in ("phone", "ctl", "linkd"):
             (self.dir / d).mkdir(exist_ok=True)
-        return self.spawn("linkd", sys.executable, E["PEBBLE_LINKD"], "--state", self.dir / "linkd", "--host", "10.0.2.2",
+        return self.spawn("linkd", sys.executable, E["PEBBLE_LINKD"], "--state", self.dir / "linkd", "--host", host,
                           "--phone-socket", self.dir / "phone/sock", "--control-socket", self.dir / "ctl/sock",
                           "--voice-socket", self.dir / "voice.sock")
 
-    def apk(self):
-        config = {"host": "10.0.2.2", "port": TLS_PORT, "certificates": [(self.dir / "tls.crt").read_text()]}
+    def apk(self, host="10.0.2.2", out="app.apk"):
+        config = {"host": host, "port": TLS_PORT, "certificates": [(self.dir / "tls.crt").read_text()]}
         sh(E["STAMP_APK"], self.a.apk, self.dir / "unsigned.apk", input=json.dumps(config))
         ks = self.dir / "test.p12"
         if not ks.exists():
             sh("keytool", "-genkeypair", "-keystore", ks, "-storetype", "PKCS12", "-storepass", "testtest", "-alias", "hermes",
                "-keyalg", "EC", "-groupname", "secp256r1", "-validity", "100", "-dname", "CN=e2e")
-        sh("apksigner", "sign", "--ks", ks, "--ks-pass", "pass:testtest", "--ks-key-alias", "hermes", "--out", self.dir / "app.apk", self.dir / "unsigned.apk")
-        return self.dir / "app.apk"
+        sh("apksigner", "sign", "--ks", ks, "--ks-pass", "pass:testtest", "--ks-key-alias", "hermes", "--out", self.dir / out, self.dir / "unsigned.apk")
+        return self.dir / out
 
     def phone_start(self, fresh=True):
         avd = self.dir / "avd/e2e.avd"
@@ -372,14 +372,14 @@ def test(e):
         e.linkd_start()
         until("link back", 360, lambda: e.ctl("devices")["connected"] and e.connected())
 
+    def stop(name):
+        _, p = child = next(c for c in e.children if c[0] == name)
+        p.terminate()
+        p.wait(20)
+        e.children.remove(child)
+
     def reconnect():
         """How long the phone needs once the server is back. Every case is measured before one fails the test."""
-        def stop(name):
-            _, p = child = next(c for c in e.children if c[0] == name)
-            p.terminate()
-            p.wait(20)
-            e.children.remove(child)
-
         def nap(seconds):
             end = time.monotonic() + seconds
             while time.monotonic() < end:
@@ -479,6 +479,22 @@ def test(e):
         until("watch back", 240, e.connected)
         assert PKG not in e.shell("dumpsys activity activities | grep -E 'ResumedActivity'", check=False), "an activity was opened"
         return out["outcome"]
+
+    def another_host():
+        """Another person's app, same id and key: the server doesn't send it, and the phone doesn't install it."""
+        other = str(e.apk("other.example", "other.apk"))
+        pid = e.shell(f"pidof {PKG}")
+        assert "belongs to 'other.example'" in e.ctl("update-app", other, fail=True)
+        # A server that takes it for its own, so that only the phone is left to refuse
+        stop("linkd")
+        e.linkd_start("other.example")
+        until("link back", 240, e.connected)
+        err = e.ctl("update-app", other, fail=True)
+        assert "the APK belongs to other.example, this app to 10.0.2.2" in err, err
+        stop("linkd")
+        e.linkd_start()
+        until("link back", 240, e.connected)
+        assert e.shell(f"pidof {PKG}") == pid, "the app was restarted"
 
     def refusals():
         # An official bundle relabelled as a recovery image; the original is for the real board.
@@ -1076,6 +1092,7 @@ def test(e):
     step("doze", doze)
     step("network lost and back", network)
     step("server restarted", servers)
+    step("no app of another host", another_host)
     step("app updates itself without a tap", update)
     if e.a.soak:
         step("long doze", soak)

@@ -37,8 +37,9 @@ never connects to the server of another, and the key of a phone counts at one se
 The socket gets into a space as a single file (`../spaces/host-sockets.nix`): a confined space reaches no port of som.
 
 An app of one person would install over another's, as id and signing key are the same, and the phone would then ask the other
-server. So the daemon reads the host in an APK (`--host`) and sends the phone only its own. Over adb nothing checks: look at
-the file's name there.
+server. So the daemon (`--host`) and the app (`SelfUpdate.kt`) refuse an APK that names another host. An install past them
+is checked by nobody: over adb look at the file's name, in a browser or Obtainium take `pebble-link-<digit>...` for the
+instance without a person and `pebble-link-<person>-...` for the others. A new host name for an instance needs adb once.
 
 Through its release socket a space can keep one evaluation of som busy, which is no more than it can ask of som's nix-daemon
 anyway.
