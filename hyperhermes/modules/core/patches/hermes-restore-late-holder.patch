@@ -1,0 +1,119 @@
+A restore never unlinks a store that is in use.
+
+When SQLite's backup API cannot write a snapshot into a database, the
+restore replaces the file and deletes its -wal and -shm. It refused when
+another process held the store, but looked before it copied and verified
+the snapshot, which takes seconds to minutes for a large one. A process
+that opened the store meanwhile lost its files and wrote on into a
+deleted WAL. It looks again right before the unlink. Both copies of the
+fallback: the store admin's and hermes_cli's for other databases.
+
+diff --git a/hermes_cli/backup_restore.py b/hermes_cli/backup_restore.py
+index 17c06aa..6075621 100644
+--- a/hermes_cli/backup_restore.py
++++ b/hermes_cli/backup_restore.py
+@@ -360,6 +360,14 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
+                     logger.error("Refusing unlink+move restore of %s: no verified copy of %s", dst, src)
+                     return False
+                 tmp.chmod(src.stat().st_mode)
++                # hyperhermes: again, right before the unlink. Copying and verifying a large snapshot takes
++                # seconds to minutes, and a process that opened the store meanwhile would lose its files.
++                holders = admin.foreign_holders()
++                if holders:
++                    tmp.unlink(missing_ok=True)
++                    logger.error("Refusing unlink+move restore of %s: opened by another process meanwhile (%s). "
++                                 "Stop it and retry.", dst, holders)
++                    return False
+                 dst.unlink(missing_ok=True)
+                 # Drop the destination's sidecars before installing the
+                 # snapshot. The snapshot is a checkpointed ``sqlite3.backup()``
+diff --git a/persistence/sqlite/admin/_backup.py b/persistence/sqlite/admin/_backup.py
+index 2fbeb45..7af4e5f 100644
+--- a/persistence/sqlite/admin/_backup.py
++++ b/persistence/sqlite/admin/_backup.py
+@@ -609,6 +609,13 @@ def _replace_db_file(src: Path, dst: Path, before_publish: Optional[Callable[[],
+                 except Exception as exc:  # health: allow BLE001 -- any failure stops the publication
+                     logger.error("Restore of %s stopped before publication: %s", dst, exc)
+                     return False
++            # hyperhermes: again, right before the unlink. Copying and verifying a large snapshot takes
++            # seconds to minutes, and a process that opened the store meanwhile would lose its files.
++            holders = foreign_state_db_holders(target)
++            if holders:
++                logger.error("Refusing unlink+move restore of %s: opened by another process meanwhile (%s). "
++                             "Stop it and retry.", dst, holders)
++                return False
+             target.unlink(missing_ok=True)
+             # Drop the destination's sidecars before installing the
+             # snapshot. The staged copy is a checkpointed ``sqlite3.backup()``
+diff --git a/tests/persistence_sqlite/admin/test_restore_late_holder.py b/tests/persistence_sqlite/admin/test_restore_late_holder.py
+new file mode 100644
+index 0000000..710c114
+--- /dev/null
++++ b/tests/persistence_sqlite/admin/test_restore_late_holder.py
+@@ -0,0 +1,66 @@
++"""hyperhermes: a process that opens the store while a restore still copies its snapshot keeps its files.
++
++The unlink+move fallback scanned for holders once, before it copied and verified the snapshot, and unlinked
++the store with its -wal and -shm afterwards.
++"""
++
++import sqlite3
++import subprocess
++import sys
++
++import pytest
++
++from hermes_cli import backup_restore, backup_sqlite
++from persistence.sqlite.admin import _backup
++
++
++def _make_db(path, marker):
++    with sqlite3.connect(path) as conn:
++        conn.execute("CREATE TABLE t (v TEXT)")
++        conn.execute("INSERT INTO t VALUES (?)", (marker,))
++    conn.close()
++
++
++@pytest.fixture
++def opener():
++    """Start a process that holds a path open; it ends with the test."""
++    started = []
++
++    def start(path):
++        child = subprocess.Popen([sys.executable, "-c", "import sys; f = open(sys.argv[1], 'rb'); print(1, flush=True); sys.stdin.read()",
++                                  str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
++        started.append(child)
++        assert child.stdout.readline()
++
++    yield start
++    for child in started:
++        child.stdin.close()
++        child.wait(30)
++        child.stdout.close()
++
++
++@pytest.mark.parametrize("module, owner, name", [(_backup, _backup, "state.db"), (backup_restore, backup_sqlite, "projects.db")])
++@pytest.mark.parametrize("late", [True, False])
++def test_fallback_restore_refuses_a_holder_that_came_while_it_copied(tmp_path, monkeypatch, opener, module, owner, name, late):
++    src, dst = tmp_path / "snapshot.db", tmp_path / name
++    _make_db(src, "snapshot")
++    _make_db(dst, "live")
++    with open(dst, "r+b") as fh:  # a damaged header makes the backup-API route fail into the fallback
++        fh.write(b"\x00" * 100)
++    before, inode = dst.read_bytes(), dst.stat().st_ino
++    real = owner._safe_copy_db
++
++    def copy(*args, **kwargs):
++        if late:
++            opener(dst)
++        return real(*args, **kwargs)
++
++    monkeypatch.setattr(owner, "_safe_copy_db", copy)
++    assert module._restore_db_pages(src, dst) is (not late)
++    if late:
++        assert (dst.read_bytes(), dst.stat().st_ino) == (before, inode)
++        assert not list(tmp_path.glob(".*snap_restore*"))
++    else:
++        with sqlite3.connect(dst) as conn:
++            assert conn.execute("SELECT v FROM t").fetchone() == ("snapshot",)
++        conn.close()

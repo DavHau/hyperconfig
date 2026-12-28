@@ -186,5 +186,9 @@
     ./patches/hermes-restart-handover-settle.patch
     # auto_resume.py only: a deadline that is not today names its day.
     ./patches/hermes-auto-resume-times-name-the-day.patch
+    # A restore that replaces a database file looks for processes holding it
+    # again right before it unlinks the file and its -wal/-shm: one that
+    # opened it while the snapshot was copied and verified lost its files.
+    ./patches/hermes-restore-late-holder.patch
   ];
 }

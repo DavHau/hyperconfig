@@ -44,6 +44,10 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py"
     "tests/persistence_sqlite/core/test_state_db_corrupt_quarantine.py"
     "tests/persistence_sqlite/core/test_retired_wal_generation_capture.py"
+    # hermes-restore-late-holder.patch, and upstream's tests of the same fallback
+    "tests/persistence_sqlite/admin/test_restore_late_holder.py"
+    "tests/persistence_sqlite/admin/test_restore_holder_scan.py"
+    "tests/hermes_cli/test_restore_own_holder_guard.py"
     "tests/persistence_sqlite/core/test_wal_active_confirmed.py"
     "tests/persistence_sqlite/core/test_database_pragmas.py"
     # hermes-stuck-guard-planned-restarts.patch, and upstream's tests of the guard and of a local route's receipt

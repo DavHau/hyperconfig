@@ -47,8 +47,39 @@
       borg-job-nas extract ::<archive> home/<agent> \
         var/lib/hermes/<agent>/state/.hermes      # or .../<agent>/home
     The databases come from var/lib/hermes-backup/<agent>/dump/ (the
-    live *.db are excluded); stop hermes-agent-<agent> before putting
-    one back.
+    live *.db are excluded). Put one back through SQLite, never with
+    cp or mv: another process may hold the live one open, and its -wal
+    belongs to the old file (cp gave a malformed database, or the old
+    rows again). As root, A=<agent>, H=<its HERMES_HOME>:
+    1. Stop what opens it, sockets first, then their open connections
+       (each starts the dashboard again as long as it runs):
+         systemctl stop "hermes-*-fwd-$A.socket"
+         systemctl stop "hermes-*-fwd-$A@*.service"
+         systemctl stop hermes-dashboard-pending-$A \
+           hermes-dashboard-$A hermes-agent-$A
+    2. Give the agent the copy ($T is root's), then work as the agent
+       in a shell with sqlite3:
+         install -m 600 -o $A <copy> $H/restore-copy.db
+         runuser -u $A -- nix-shell -p sqlite
+         cd <HERMES_HOME>
+    3. Look at the copy, keep the live one, put the copy back. The file:
+       URI matters: without it a mistyped name is created, and the store
+       is emptied with exit 0. Go on only if the first says ok and a
+       plausible count:
+         sqlite3 "file:$PWD/restore-copy.db?mode=ro" \
+           'PRAGMA integrity_check; SELECT count(*) FROM messages'
+         sqlite3 state.db ".backup 'before-$(date +%s).db'"
+         sqlite3 -cmd '.timeout 60000' state.db \
+           ".restore 'file:$PWD/restore-copy.db?mode=ro'"
+    4. Only if the live file is damaged and 3 refuses it: stop the
+       agent's running commands too, as root:
+         systemctl --user -M "$A@" stop 'hermes-worker-*.scope' \
+           'hermes-fg-*.scope'
+       check that
+       `fuser state.db state.db-wal state.db-shm` (psmisc) names nobody,
+       move state.db, state.db-wal and state.db-shm away together,
+       repeat the last command.
+    5. Remove restore-copy.db, start the sockets and both units again.
     Never `borgbackup-restore` / `clan backups restore` for this: they
     cd / and extract over the live tree. Remove $T afterwards.
   - Last test restore: 2026-12-06, som-nas-2026-12-06T04:31:47, ok
