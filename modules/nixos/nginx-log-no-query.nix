@@ -24,8 +24,9 @@
 # strict-origin`: else the 502 page's favicon request would bring the
 # callback's address along (the PDS logs none of its requests' errors).
 # ../clan/oidc/callback-log-check.nix asserts both for each callback registered
-# with Pocket ID, on edi and on som. Home Assistant's own sign-in returns its
-# code to whatever page was open, so no location can be singled out there.
+# with Pocket ID, on edi, on som and on bam (Nextcloud, behind edi). Home
+# Assistant's own sign-in returns its code to whatever page was open, so no
+# location can be singled out there.
 {
   services.nginx.commonHttpConfig = ''
     map $request $log_request_no_query {

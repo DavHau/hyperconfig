@@ -12,7 +12,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - ashift: machines/amy/disko.nix, machines/som/disko.nix
 - barToggle: modules/clan/remote-building/default.nix
 - browser.enable: hyperhermes/modules/browser/options.nix
-- clan.core: modules/clan/oidc/test.nix, modules/nixos/agave-tunnel-test.nix
+- clan.core: machines/bam/nextcloud-test.nix, modules/clan/oidc/test.nix, modules/nixos/agave-tunnel-test.nix
 - clan.core.postgresql: modules/nixos/atproto-pds/test-parts.nix
 - clan.core.settings: modules/nixos/spaces/test.nix
 - clan.core.settings.directory: modules/nixos/infra-space/agent-tools-test.nix, modules/nixos/ipv4-forward-slots-test/default.nix
@@ -29,6 +29,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - domain: modules/clan/wireguard/default.nix
 - encGuard: machines/nas/automount/enc-guard.nix
 - files: modules/clan/oidc/test.nix, modules/nixos/atproto-pds/test-parts.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/nuvio-addon/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
+- hyper: machines/bam/nextcloud-test.nix
 - hyper.afk.defaultModel: modules/nixos/afk.nix
 - hyper.afk.extraSkills: modules/nixos/afk.nix
 - hyper.afk.pinnedSettings: modules/nixos/afk.nix

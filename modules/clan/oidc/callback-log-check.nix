@@ -4,7 +4,8 @@
 # and send `Referrer-Policy: strict-origin`; a vhost that logs only `emerg`
 # as a whole needs neither. Callbacks no vhost here answers are skipped: the
 # nginx that takes them from outside is another machine's. One behind it that
-# knows the site under another name (bam's Nextcloud) is not seen.
+# knows the site under another name is seen only if its vhost lists the public
+# name in serverAliases, as bam's Nextcloud does.
 #
 # Hosts match by serverName (or the vhost's name) and serverAliases; a `*`
 # label in a callback stands for any one label. Such a pattern also covers

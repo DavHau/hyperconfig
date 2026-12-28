@@ -8,6 +8,7 @@
 # user_oidc refuses to start a login on what looks like http, so requests
 # arriving from edi (its yggdrasil address, a public clan var) are treated
 # as https. Direct http://bam.d:82 use is unaffected.
+# Test: ./nextcloud-test.nix.
 {config, lib, pkgs, inputs, ...}:
 let
   oidc = config.hyper.oidc.clients.nextcloud;
@@ -19,6 +20,8 @@ let
     file = "address";
   };
 in {
+  imports = [ ../../modules/nixos/nginx-log-no-query.nix ];
+
   services.nextcloud = {
     enable = true;
     # Nextcloud upgrades one major version at a time: bump this by one
@@ -49,16 +52,41 @@ in {
     folders = [ "/var/lib/nextcloud/config" "/var/lib/nextcloud/data" ];
   };
 
-  services.nginx.virtualHosts.${config.services.nextcloud.hostName}.listen = [
-    {
-      addr = "0.0.0.0";
-      port = 82;
-    }
-    {
-      addr = "[::]";
-      port = 82;
-    }
-  ];
+  services.nginx.virtualHosts.${config.services.nextcloud.hostName} = {
+    listen = [
+      {
+        addr = "0.0.0.0";
+        port = 82;
+      }
+      {
+        addr = "[::]";
+        port = 82;
+      }
+    ];
+    # the name edi asks for; modules/clan/oidc's check of the sign-in's
+    # callback finds this vhost by it
+    serverAliases = [ "nc.davhau.com" ];
+    # The sign-in's code is in the query (the module imported above). Straight
+    # to PHP, with the parameters Nextcloud reads, as nixpkgs' `.php` location
+    # sets them: a redirect into that location would log its errors there.
+    # Nextcloud's own log still has the whole address when it warns or fails
+    # during the callback; a normal sign-in logs nothing at its level.
+    locations."= /apps/user_oidc/code".extraConfig = ''
+      error_log stderr emerg;
+      add_header_inherit merge;
+      add_header Referrer-Policy strict-origin always;
+      include ${config.services.nginx.package}/conf/fastcgi.conf;
+      fastcgi_param SCRIPT_NAME /index.php;
+      fastcgi_param SCRIPT_FILENAME $document_root/index.php;
+      fastcgi_param PATH_INFO /apps/user_oidc/code;
+      fastcgi_param HTTPS ${if config.services.nextcloud.https then "on" else "off"};
+      fastcgi_param modHeadersAvailable true;
+      fastcgi_param front_controller_active true;
+      fastcgi_pass unix:${config.services.phpfpm.pools.nextcloud.socket};
+      fastcgi_intercept_errors on;
+      fastcgi_read_timeout ${toString config.services.nextcloud.fastcgiTimeout}s;
+    '';
+  };
 
   # The provider lives in the database; `user_oidc:provider` is an upsert,
   # so re-running it on every activation keeps it declarative. The secret

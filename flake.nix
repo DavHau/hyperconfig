@@ -402,6 +402,10 @@
             pkgs = checkPkgs;
             inherit (inputs) hyperhermes;
           };
+          # bam's Nextcloud: the sign-in's callback works and is not logged.
+          nextcloud-callback-log = import ./machines/bam/nextcloud-test.nix {
+            pkgs = checkPkgs;
+          };
           # Dave's PDS on som: accounts, did:web, password var, port gate.
           atproto-pds = import ./modules/nixos/atproto-pds/test.nix {
             pkgs = checkPkgs;
