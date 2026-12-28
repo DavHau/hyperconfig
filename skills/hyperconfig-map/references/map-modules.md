@@ -497,6 +497,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/pebble-link/stamp-apk.sh — !/usr/bin/env bash stamp-apk IN OUT <config.json: <- m/pebble-link/default.nix, m/pebble-link/test.nix
 - modules/nixos/pebble-link/test.nix — ./release.nix with the real signing module, a throwaway key and a git server in place of GitHub (VM: <- flake.nix
 - modules/nixos/pebble-link/android/dev.sh — pebble-link-dev [release/debug]: <- m/pebble-link/android/package.nix
+- modules/nixos/pebble-link/android/jvm-test.nix — The phone app's unit tests that need no Android (check pebble-link-app-units): <- flake.nix
 - modules/nixos/pebble-link/android/package.nix — The phone app of the Pebble link, unsigned and zip-aligned: <- modules/flake-parts/pebble-link.nix
 - modules/nixos/pebble-link/android/link/src/test/resources/hrv_reference.py — -
 - modules/nixos/pebble-link/apps/buildPebbleApp.nix — buildPebbleApp: turns a C face or app into a .pbw that is the same byte for byte on every build (../server/declared.py… <- m/pebble-link/apps/default.nix, m/pebble-workshop/default.nix, m/voice-gateway/pebble/package.nix

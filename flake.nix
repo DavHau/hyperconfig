@@ -658,6 +658,11 @@
             pkgs = checkPkgs;
             unstamped = self.packages.x86_64-linux.pebble-link-apk;
           };
+          # Its unit tests that need no Android: whose app an update is, which
+          # port is adb's.
+          pebble-link-app-units = import ./modules/nixos/pebble-link/android/jvm-test.nix {
+            pkgs = checkPkgs;
+          };
           # auto-deploy's reboot guard: own pending reboot ok, Tang peer's not.
           # The fleet deploy guard (docs/agave.md, "Two deployers"): claims,
           # leases, older revisions and force-pushes against a local main.
