@@ -2,7 +2,8 @@
 # passes its code, state and request_uri through the query, and nginx's
 # default format (`combined`) writes that to /var/log/nginx/access.log, in
 # the request and again in the Referer. Same fields as `combined`; whatever
-# follows a `?` in those two is left out, the `?` stays.
+# follows a `?` in those two is left out, the `?` stays. Imported by both
+# roles of ../clan/oidc, so by every machine with a Pocket ID client.
 #
 # Set at http level, so it also covers the port 80 redirect servers, which
 # take no extraConfig. A vhost or location with an access_log of its own

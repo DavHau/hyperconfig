@@ -25,7 +25,7 @@
 #     2 h) and holds the signed APK under a fresh random name per window
 #     (URL in /run/headwind-mdm-enroll.url, root only); 404 otherwise. Each request is logged
 #     to the journal (`journalctl -t headwind_enroll`), without its query
-#     (../nginx-log-no-query.nix, which the caller imports).
+#     (../nginx-log-no-query.nix, from ../../clan/oidc's client role).
 #   - `locations`: everything else (the admin web UI, its REST API,
 #     uploads), behind ../lan-front's pocket-id gate; Headwind's own login
 #     (password from clan vars) comes after that. /rest/internal/ (the

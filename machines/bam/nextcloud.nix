@@ -20,8 +20,6 @@ let
     file = "address";
   };
 in {
-  imports = [ ../../modules/nixos/nginx-log-no-query.nix ];
-
   services.nextcloud = {
     enable = true;
     # Nextcloud upgrades one major version at a time: bump this by one
@@ -66,11 +64,15 @@ in {
     # the name edi asks for; modules/clan/oidc's check of the sign-in's
     # callback finds this vhost by it
     serverAliases = [ "nc.davhau.com" ];
-    # The sign-in's code is in the query (the module imported above). Straight
-    # to PHP, with the parameters Nextcloud reads, as nixpkgs' `.php` location
-    # sets them: a redirect into that location would log its errors there.
-    # Nextcloud's own log still has the whole address when it warns or fails
-    # during the callback; a normal sign-in logs nothing at its level.
+    # The sign-in's code is in the query
+    # (../../modules/nixos/nginx-log-no-query.nix). Straight to PHP, with the
+    # parameters Nextcloud reads, as nixpkgs' `.php` location sets them: a
+    # redirect into that location would log its errors there.
+    # Nextcloud writes REQUEST_URI into each entry of its own log and has no
+    # setting against it, so it gets the address without the query here; the
+    # parameters come from QUERY_STRING. The traces of logged exceptions have no
+    # arguments, as nixpkgs' php.ini sets zend.exception_ignore_args. (At
+    # loglevel 0, debug, user_oidc logs the code itself.)
     locations."= /apps/user_oidc/code".extraConfig = ''
       error_log stderr emerg;
       add_header_inherit merge;
@@ -79,6 +81,7 @@ in {
       fastcgi_param SCRIPT_NAME /index.php;
       fastcgi_param SCRIPT_FILENAME $document_root/index.php;
       fastcgi_param PATH_INFO /apps/user_oidc/code;
+      fastcgi_param REQUEST_URI /apps/user_oidc/code;
       fastcgi_param HTTPS ${if config.services.nextcloud.https then "on" else "off"};
       fastcgi_param modHeadersAvailable true;
       fastcgi_param front_controller_active true;

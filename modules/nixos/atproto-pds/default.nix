@@ -104,9 +104,10 @@
 # build time, so a bump carries its own (checks.atproto-pds-browser).
 #
 # The sign-in pages carry request_uri, code, state and tokens in their query:
-# the host's access log leaves queries out (../nginx-log-no-query.nix), and
-# this vhost's error log, which would quote them, is as good as off (`emerg`;
-# a PDS that does not answer still shows as 502 in the access log). tranquil
+# the host's access log leaves queries out (../nginx-log-no-query.nix, which
+# comes with ../../clan/oidc's client role), and this vhost's error log, which
+# would quote them, is as good as off (`emerg`; a PDS that does not answer
+# still shows as 502 in the access log). tranquil
 # 0.10.0 names the request_uri in its journal when a sign-up or the issue of a
 # code fails; it stays usable for 10 minutes, and once somebody signed in with
 # it, it can be renewed, again and again, at most an hour after it expired.
@@ -220,8 +221,6 @@ let
       '';
 in
 {
-  imports = [ ../nginx-log-no-query.nix ];
-
   options.hyper.atprotoPds = {
     enable = lib.mkEnableOption "our own atproto PDS (tranquil-pds) with PDS-hosted did:web accounts";
 

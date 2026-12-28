@@ -12,6 +12,7 @@
 #   nginx's access log names the sign-in's paths without their queries, the
 #   proxy's journal has none either; with the proxy down, nginx's error log
 #   does not quote its callback's.
+#   client: a machine with the client role only leaves queries out as well.
 #   broken: pocket-id never gets ready: the boot still completes, and the
 #   proxy retries (`activating`, which the sso-unit-restart-loop alert reads)
 #   instead of failing for good.
@@ -80,48 +81,52 @@ let
     printf '%s\n' "$facts" > $out
   '';
 
+  clanVars = {
+    options.clan.core = {
+      settings.directory = lib.mkOption { default = null; };
+      vars.generators = lib.mkOption {
+        type = lib.types.attrsOf (
+          lib.types.submodule (
+            { name, ... }:
+            let
+              generator = name;
+            in
+            {
+              freeformType = lib.types.attrsOf lib.types.anything;
+              options.files = lib.mkOption {
+                type = lib.types.attrsOf (
+                  lib.types.submodule (
+                    { name, ... }:
+                    {
+                      freeformType = lib.types.attrsOf lib.types.anything;
+                      options.path = lib.mkOption {
+                        type = lib.types.str;
+                        default = "/run/test-vars/${generator}/${name}";
+                      };
+                    }
+                  )
+                );
+              };
+            }
+          )
+        );
+      };
+    };
+  };
+
   machine =
     { config, ... }:
     {
       imports = [
         (roleModule "server")
         (roleModule "client")
+        clanVars
         ../../nixos/wyoming-local-speech/voices-sso.nix
       ];
       # Not under test: DNS records, the backup. clan's vars: each
       # generator's script is run at boot.
       options.services.porkbun = lib.mkOption { type = lib.types.anything; };
       options.hyper.backupDumps = lib.mkOption { type = lib.types.anything; };
-      options.clan.core = {
-        settings.directory = lib.mkOption { default = null; };
-        vars.generators = lib.mkOption {
-          type = lib.types.attrsOf (
-            lib.types.submodule (
-              { name, ... }:
-              let
-                generator = name;
-              in
-              {
-                freeformType = lib.types.attrsOf lib.types.anything;
-                options.files = lib.mkOption {
-                  type = lib.types.attrsOf (
-                    lib.types.submodule (
-                      { name, ... }:
-                      {
-                        freeformType = lib.types.attrsOf lib.types.anything;
-                        options.path = lib.mkOption {
-                          type = lib.types.str;
-                          default = "/run/test-vars/${generator}/${name}";
-                        };
-                      }
-                    )
-                  );
-                };
-              }
-            )
-          );
-        };
-      };
       config = {
         _module.args.inputs = {
           inherit hyperhermes;
@@ -170,6 +175,17 @@ pkgs.testers.runNixOSTest {
   globalTimeout = 600;
 
   containers.edi = machine;
+  containers.client = {
+    imports = [
+      (roleModule "client")
+      clanVars
+    ];
+    services.nginx = {
+      enable = true;
+      virtualHosts.app.locations."/".return = "204";
+    };
+    environment.systemPackages = [ pkgs.curl ];
+  };
   containers.broken = {
     imports = [ machine ];
     services.pocket-id.package = pkgs.writeShellScriptBin "pocket-id" "exec ${pkgs.coreutils}/bin/sleep infinity";
@@ -211,6 +227,12 @@ pkgs.testers.runNixOSTest {
         assert show(edi, "oauth2-proxy", "NRestarts") == "0"
         assert show(edi, "pocket-id-reconcile", "Result") == "success"
         edi.succeed("journalctl -u pocket-id-reconcile | grep -F Finished")
+
+    with subtest("the client role alone keeps queries out of the access log"):
+        client.wait_for_unit("nginx.service")
+        client.succeed("curl -sf 'http://127.0.0.1/callback?code=marker-client'")
+        client.wait_until_succeeds("grep -F 'GET /callback?' /var/log/nginx/access.log", timeout=10)
+        assert "marker-client" not in client.succeed("cat /var/log/nginx/access.log"), "a client machine logs queries"
 
     with subtest("the logs have the sign-in's paths without their queries"):
         edi.succeed("curl -s -o /dev/null -e 'https://${issuerHost}/login?state=marker-referer' 'https://${issuerHost}/authorize?state=marker-state'")

@@ -90,6 +90,8 @@ pkgs.testers.runNixOSTest {
       clanStub
       secrets
       ssoPieces
+      # on som from the oidc client role
+      ../nginx-log-no-query.nix
     ];
     hyper.atprotoPds = {
       enable = true;

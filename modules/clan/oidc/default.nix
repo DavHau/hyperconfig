@@ -414,6 +414,10 @@ in
             server = lib.head (lib.attrValues roles.server.machines);
           in
           {
+            # sign-in queries stay out of the access log of every machine with
+            # a client; its services need not import this themselves
+            imports = [ ../../nixos/nginx-log-no-query.nix ];
+
             options.hyper.oidc = {
               issuer = lib.mkOption {
                 type = lib.types.str;
