@@ -19,7 +19,13 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     pkgs.git
     pkgs.stdenv.cc
   ];
+  # All of upstream's storage tests with ours among them, for every change to a
+  # patch that touches persistence/ (hermes-store-contention,
+  # hermes-restore-late-holder, ...): a failure there has to be looked at, none
+  # is known and accepted.
+  shards = 12;
   tests = [
+    "tests/persistence_sqlite"
     "tests/tools/test_background_restart_safe.py"
     "tests/tools/test_restart_safe_dashboard_handover.py"
     "tests/tools/test_subagent_restart_durability.py"
@@ -41,15 +47,8 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/tools/test_busy_store_restart.py"
     "tests/agent/test_turn_facade_lease.py"
     "tests/agent/test_tool_call_incremental_persistence.py"
-    "tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py"
-    "tests/persistence_sqlite/core/test_state_db_corrupt_quarantine.py"
-    "tests/persistence_sqlite/core/test_retired_wal_generation_capture.py"
-    # hermes-restore-late-holder.patch, and upstream's tests of the same fallback
-    "tests/persistence_sqlite/admin/test_restore_late_holder.py"
-    "tests/persistence_sqlite/admin/test_restore_holder_scan.py"
+    # hermes-restore-late-holder.patch: upstream's test of the same fallback
     "tests/hermes_cli/test_restore_own_holder_guard.py"
-    "tests/persistence_sqlite/core/test_wal_active_confirmed.py"
-    "tests/persistence_sqlite/core/test_database_pragmas.py"
     # hermes-stuck-guard-planned-restarts.patch, and upstream's tests of the guard and of a local route's receipt
     "tests/gateway/test_stuck_guard_planned_restart.py"
     "tests/hermes_cli/test_oneshot_planned_restarts.py"
@@ -68,7 +67,6 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/tools/test_auto_resume_times.py"
     # Upstream's own tests of what v2 changes: lease holders, auto-continue, the notification turn claim.
     "tests/neutral/test_neutral_helpers.py"
-    "tests/persistence_sqlite/coordination/test_lease_pid_namespace.py"
     "tests/tui_gateway/test_auto_continue.py"
     "tests/tui_gateway/test_notification_turn_release.py"
   ];

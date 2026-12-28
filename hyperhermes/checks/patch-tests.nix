@@ -22,6 +22,9 @@
   tests,
   # Shell run after pytest passed, in the same build (cwd: the tests' src).
   extra ? "",
+  # Split the test files over this many processes, for long lists. Fixed per
+  # check, so that the same files share a process on every machine.
+  shards ? 1,
   nativeBuildInputs ? [ ],
 }:
 let
@@ -34,28 +37,8 @@ let
     pp.hypothesis
   ];
   patches = (import ../modules/core/package-patches.nix).hermesWheelPatches;
-  runner = pkgs.writeText "run-pytest.py" ''
-    import os
-    import sys
-
-    import pytest
-
-    import agent.vault_store as vault_store
-    import persistence.core.io_guard as io_guard
-
-    vault_store.BROKER_DIR = "/nonexistent/hermes-vault"
-    # The package is installed elsewhere than this tests/ tree: name the tree's files as upstream's
-    # lock guard lists them (tests/...).
-    roots = (*io_guard._root_prefixes(), os.getcwd() + os.sep)
-    io_guard._root_prefixes = lambda: roots
-    # The wheel leaves that list out.
-    with open("${hermes-agent}/persistence/core/io_guard_allowlist.txt", encoding="utf-8") as f:
-        known = frozenset(line for line in map(str.strip, f) if line and not line.startswith("#"))
-    io_guard.allowlist = lambda: known
-    # A test's multiprocessing "spawn" child imports this file again: it must not run the suite.
-    if __name__ == "__main__":
-        sys.exit(pytest.main(sys.argv[1:]))
-  '';
+  # Named `pytest`, by which hermes knows a test run (the file's docstring).
+  runner = pkgs.runCommand "patch-tests-runner" { } "install -D ${./patch-tests-runner.py} $out/pytest";
 in
 pkgs.runCommand name
   {
@@ -72,7 +55,9 @@ pkgs.runCommand name
     '') patches}
     # the user-facing texts some tests compare (else they see message keys)
     export HERMES_BUNDLED_LOCALES=${hermes-agent}/locales
-    PYTHONPATH=${pytestPath} ${py} ${runner} -q -p no:cacheprovider \
+    export PATCH_TESTS_SHARDS=${toString shards}
+    export PATCH_TESTS_IO_ALLOWLIST=${hermes-agent}/persistence/core/io_guard_allowlist.txt
+    PYTHONPATH=${pytestPath} ${py} ${runner}/pytest -q -pno:cacheprovider \
       ${pkgs.lib.concatStringsSep " " tests} 2>&1 | tee $out
     [ "''${PIPESTATUS[0]}" = 0 ]
     ${extra}

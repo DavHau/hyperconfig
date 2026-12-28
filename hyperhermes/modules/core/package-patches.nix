@@ -190,5 +190,8 @@
     # again right before it unlinks the file and its -wal/-shm: one that
     # opened it while the snapshot was copied and verified lost its files.
     ./patches/hermes-restore-late-holder.patch
+    # The guard that keeps other processes from deleting a live store's -wal
+    # counts a reopened writer once and drops the count of a failed open.
+    ./patches/hermes-lock-guard-count.patch
   ];
 }

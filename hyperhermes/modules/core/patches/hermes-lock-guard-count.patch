@@ -1,0 +1,142 @@
+A store's lock guard is counted once per handle.
+
+The WAL lock guard counts the handles of a process per file; the last one
+to close lifts it. Two ways left a count behind that nothing dropped: a
+writer that went away without close() and was replaced by the next write
+(the reopen started a new record instead of passing on the old one, as
+hold() asks) or by nothing (close() then skipped the guard), and an open
+that failed after it had taken the guard. The next handle's guard then
+outlived its close, for the life of the process as a rule, because the
+header probe keeps a descriptor of the file.
+
+No code path found does the first; upstream's
+test_a_new_writer_connection_runs_the_table_step_again does, and made two
+tests of test_wal_lock_guard_lifecycle.py fail in the same process.
+
+diff --git a/persistence/sqlite/_holder.py b/persistence/sqlite/_holder.py
+index c933fbc..8a4c141 100644
+--- a/persistence/sqlite/_holder.py
++++ b/persistence/sqlite/_holder.py
+@@ -478,6 +478,7 @@ class StoreHolder:
+             raise
+         finally:
+             if not initialization_complete:
++                _lockguard.release(self._wal_lock_guard)  # hyperhermes: no close() follows that would
+                 conn, self._conn = self._conn, None
+                 self._close_connection_quietly(conn)
+             else:
+@@ -1056,7 +1057,9 @@ class StoreHolder:
+                 f"this worker finished — #94736) and the automatic reopen failed: {exc}"
+             ) from exc
+         if self._wal_active:  # a reopened writer is a live generation holder like the first open
+-            self._wal_lock_guard = _lockguard.hold(self.db_path)
++            # hyperhermes: goes on with this handle's record, as hold() asks. A new one forgot the count of a
++            # writer that went away without close(), and the file's guard then outlived its last handle.
++            self._wal_lock_guard = _lockguard.hold(self.db_path, self._wal_lock_guard)
+         return conn
+ 
+     def _execute_write(  # health: allow CC -- lock retry, rollback and repair share one deadline
+@@ -1778,6 +1781,8 @@ class StoreHolder:
+                     # Only a clean close ends the generation; retain the recorded
+                     # identity when retiring an unsafe handle.
+                     self._db_sidecar_identity = {}
++            # hyperhermes: also for a writer that is already gone; empty after the release above
++            _lockguard.release(self._wal_lock_guard, connection_open=False)
+         self._read_budget.unregister(self)  # idempotent: a never-registered (failed-init) handle is a no-op
+ 
+     def __del__(self) -> None:
+diff --git a/persistence/sqlite/_state/lockguard.py b/persistence/sqlite/_state/lockguard.py
+index 7b0d190..a3f1299 100644
+--- a/persistence/sqlite/_state/lockguard.py
++++ b/persistence/sqlite/_state/lockguard.py
+@@ -171,7 +171,7 @@ def hold(db_path, held: Optional[Held] = None) -> Held:
+     return held
+ 
+ 
+-def release(held: Held) -> None:
++def release(held: Held, *, connection_open: bool = True) -> None:
+     """Drop this handle's claim. The last handle on an inode unlocks the range on every descriptor
+     still referencing it. Call BEFORE the handle's own close so SQLite's close-time reset sees only
+     real holders: a sibling process's intact locks still refuse the unlink, and a true last close
+@@ -180,7 +180,10 @@ def release(held: Held) -> None:
+     The OFD copy is swapped back for the POSIX lock SQLite believes it still holds (a stray close
+     cancelled the real one): unlocked outright, the still-open connection would let a sibling's
+     close take EXCLUSIVE and unlink ``-wal``/``-shm`` under it before its own close runs. SQLite's
+-    close upgrades or drops that process-owned lock itself, so a true last close is unaffected."""
++    close upgrades or drops that process-owned lock itself, so a true last close is unaffected.
++
++    hyperhermes: ``connection_open=False`` for a handle whose connection is already gone. No close follows
++    that would drop the POSIX lock, so none is taken."""
+     if not supported() or not held:
+         return
+     with _LOCK:
+@@ -198,7 +201,8 @@ def release(held: Held) -> None:
+         try:
+             for fd, ident in _own_fds_for(set(to_unlock)):
+                 start, length = to_unlock[ident]
+-                _ofd_lock(fd, _F_RDLCK, start, length, cmd=_F_SETLK)  # never refused: our OFD lock excludes writers
++                if connection_open:
++                    _ofd_lock(fd, _F_RDLCK, start, length, cmd=_F_SETLK)  # never refused: our OFD lock excludes writers
+                 _ofd_lock(fd, _F_UNLCK, start, length)
+         except OSError:
+             pass
+diff --git a/tests/persistence_sqlite/core/test_wal_lock_guard_lifecycle.py b/tests/persistence_sqlite/core/test_wal_lock_guard_lifecycle.py
+index 2b15e47..07d6b67 100644
+--- a/tests/persistence_sqlite/core/test_wal_lock_guard_lifecycle.py
++++ b/tests/persistence_sqlite/core/test_wal_lock_guard_lifecycle.py
+@@ -48,6 +48,55 @@ def test_reopened_writer_is_guarded_again(tmp_path, monkeypatch):
+     assert _foreign_exclusive_ok(str(db.db_path))  # a true last close lifts the guard
+ 
+ 
++def test_reopen_without_a_close_is_counted_once(tmp_path, monkeypatch):
++    """hyperhermes: a writer that went away without close() is replaced by the next write. Counted anew, the
++    handle kept a claim nothing drops: the file's guard was never lifted before a later last close."""
++    pin_wal(monkeypatch)
++    db = make_db(tmp_path / "state.db", "s", "seed")
++    require_wal(db)
++    with db._lock:
++        db._close_connection_quietly(db._conn)
++        db._conn = None
++    append_message(db, "s", role="user", content="on a new connection")
++    assert db._wal_lock_guard and set(lg._HANDLES.values()) == {1}
++    assert not _foreign_exclusive_ok(str(db.db_path))
++    db.close()
++    assert not lg._HANDLES
++    assert _foreign_exclusive_ok(str(db.db_path))
++
++
++def test_close_without_a_writer_drops_its_guard(tmp_path, monkeypatch):
++    """hyperhermes: the writer went away without close() and nothing wrote since."""
++    pin_wal(monkeypatch)
++    db = make_db(tmp_path / "state.db", "s", "seed")
++    require_wal(db)
++    with db._lock:
++        db._close_connection_quietly(db._conn)
++        db._conn = None
++    assert lg._HANDLES
++    db.close()
++    assert not lg._HANDLES
++    assert _foreign_exclusive_ok(str(db.db_path)), "close() left a lock that nothing drops"
++
++
++def test_failed_open_drops_its_guard(tmp_path, monkeypatch):
++    """hyperhermes: an open that fails after its guard was taken closes the connection without close()."""
++    pin_wal(monkeypatch)
++    db = make_db(tmp_path / "state.db", "s", "seed")
++    require_wal(db)
++    db.close()
++
++    def fail(self):
++        assert lg._HANDLES, "the guard was not taken yet: this tests nothing"
++        raise OSError("made up")
++
++    with monkeypatch.context() as patched:
++        patched.setattr(StoreHolder, "_record_db_file_identity", fail)
++        with pytest.raises(OSError, match="made up"):
++            StoreHolder(tmp_path / "state.db")
++    assert not lg._HANDLES
++
++
+ def test_guard_never_outlives_the_handle_under_fd_reuse(tmp_path, monkeypatch):
+     """A+B live -> close A (its fd number is recycled by C) -> close B: C must still be guarded,
+     and once C closes nothing may be left locked."""
