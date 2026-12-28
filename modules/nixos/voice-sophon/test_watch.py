@@ -12,10 +12,10 @@ import struct
 import numpy as np
 import pytest
 from aiohttp import WSMsgType, web
-from aiohttp.test_utils import TestClient, TestServer
 
 import bridge as b
 import loud
+import simclock
 import test_device as td  # replaces Silero and the speaker model with stand-ins
 import watch as w
 from watch_bench import SimWatch
@@ -70,10 +70,9 @@ class Watch(SimWatch):
 
 async def setup(tmp_path, script=(), cfg_extra=None):
     client, fake, rest = await td.setup(tmp_path, script)
-    cfg = {"upstream": f"ws://127.0.0.1:{rest[0].port}/v1/realtime", "askSocket": str(tmp_path / "ask.sock"),
+    cfg = {"upstream": "ws://sophon/v1/realtime", "upstreamSocket": rest[0].path, "askSocket": str(tmp_path / "ask.sock"),
            "tokenFile": "/nonexistent", **FAST, **(cfg_extra or {})}
-    watches = TestClient(TestServer(w.app(b.Bridge(cfg), cfg)))
-    await watches.start_server()
+    watches = await simclock.Served(w.app(b.Bridge(cfg), cfg), str(tmp_path / "watch.sock")).start()
     return watches, client, fake, rest
 
 
@@ -100,7 +99,7 @@ def case(tmp_path, script, body, cfg=None, **kw):
             await x.close()
             await watches.close()
             await td.teardown(client, rest)
-    asyncio.run(t())
+    simclock.run(t())
 
 
 # --- codec, resampler, time ---------------------------------------------------
@@ -248,7 +247,7 @@ def test_how_loud_follows_the_noise_around():
         x.echo.audible = lambda: True
         await x.on_audio(119, [frame])  # or sounds
         assert len(x.around) == 4
-    asyncio.run(lost())
+    simclock.run(lost())
 
 
 def test_loud_comes_from_the_configuration(tmp_path):
@@ -455,7 +454,7 @@ def test_what_is_dropped_is_not_shown():
         c.drop()
         assert not c.said and c.now is None
 
-    asyncio.run(run())
+    simclock.run(run())
 
 
 def test_words_follow_the_second_stream_and_go_with_a_flush():
@@ -490,7 +489,7 @@ def test_words_follow_the_second_stream_and_go_with_a_flush():
         await d.on_upstream({"type": "response.output_audio_transcript.done", "response_id": "b", "transcript": "No deltas."})
         assert x.caption.of("b").text == "No deltas."
 
-    asyncio.run(run())
+    simclock.run(run())
 
 
 def test_the_next_stream_counts_from_the_end_of_the_last():
@@ -511,7 +510,7 @@ def test_the_next_stream_counts_from_the_end_of_the_last():
         await x.pump()
         assert not x.streams and x.done == x.total > 0
 
-    asyncio.run(run())
+    simclock.run(run())
 
 
 @pytest.mark.parametrize("how", ["cancelled", "silence", "goodbye"])
@@ -542,7 +541,7 @@ def test_the_words_left_at_an_end(how):
         else:
             assert not x.caption.said and x.caption.pieces(float("inf")) == []
 
-    asyncio.run(run())
+    simclock.run(run())
 
 
 def test_ids_of_a_dropped_response_are_not_taken():
@@ -667,7 +666,7 @@ def test_heard_in_the_silent_rest_of_a_reply(tmp_path):
     async def heard(audible):
         out = await w.Everyone(echo=lambda: audible).process([(tone(0.02, 330), True, None)], playing=True)
         return np.abs(out[0][0]).max()
-    assert asyncio.run(heard(False)) > 3 * 330 >= asyncio.run(heard(True))
+    assert simclock.run(heard(False)) > 3 * 330 >= simclock.run(heard(True))
 
 
 def test_an_unreported_question_is_waited_for_and_its_answer_played(tmp_path):
@@ -711,7 +710,7 @@ def test_an_unreported_question_is_waited_for_and_its_answer_played(tmp_path):
         told = x.up.sent[-2]["session"]["instructions"]
         assert "aircon to 27" in told and "carried out" not in told and "asks for it again, pass it on" in told
         await x.end_conversation("stopped")
-    asyncio.run(t())
+    simclock.run(t())
 
 
 def test_loudness():
@@ -836,7 +835,7 @@ def test_unreachable_engine_bad_version_garbage(tmp_path):
     async def body(x, fake, client, watches):
         await x.until("state", (w.ENDED, w.ENGINE))
 
-    case(tmp_path, [], body, {"upstream": "ws://127.0.0.1:1/v1/realtime"})
+    case(tmp_path, [], body, {"upstreamSocket": str(tmp_path / "nobody.sock")})
 
     async def others(x, fake, client, watches):
         y = Watch(await watches.ws_connect("/v1/watch", headers={"X-Device": KEY}))
@@ -878,7 +877,7 @@ def test_a_flood_a_deaf_peer_and_a_restart_end_the_conversation(tmp_path, monkey
 
     async def restart(x, fake, client, watches):
         await x.until("state", (w.LISTENING, 0))
-        closing = asyncio.ensure_future(watches.server.app.shutdown())
+        closing = asyncio.ensure_future(watches.app.shutdown())
         await x.until("state", (w.ENDED, w.ENGINE), timeout=1)
         await closing
 
@@ -897,7 +896,7 @@ def test_a_flood_a_deaf_peer_and_a_restart_end_the_conversation(tmp_path, monkey
     case(tmp_path, [], flood, {"conversationIdle": 6.0})
     case(tmp_path, [], slow_dial, {"conversationIdle": 6.0})
     case(tmp_path, [], restart, {"conversationIdle": 6.0})
-    asyncio.run(deaf())
+    simclock.run(deaf())
 
 
 def test_a_second_start_replaces_the_first(tmp_path):

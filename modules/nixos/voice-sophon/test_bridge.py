@@ -7,13 +7,13 @@ import asyncio
 import json
 
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
 
 import bridge as b
+import simclock
 
 
 def run(coro):
-    return asyncio.run(coro)
+    return simclock.run(coro)
 
 
 async def setup(tmp_path, ask_reply="Aircon set to 26 degrees."):
@@ -37,8 +37,7 @@ async def setup(tmp_path, ask_reply="Aircon set to 26 degrees."):
 
     sophon = web.Application()
     sophon.router.add_get("/v1/realtime", fake_sophon)
-    s_srv = TestServer(sophon)
-    await s_srv.start_server()
+    s_srv = await simclock.Served(sophon, str(tmp_path / "sophon.sock")).start()
     ask = web.Application()
     ask.router.add_post("/v1/ask", fake_ask)
     sock = str(tmp_path / "ask.sock")
@@ -47,9 +46,8 @@ async def setup(tmp_path, ask_reply="Aircon set to 26 degrees."):
     await web.UnixSite(runner, sock).start()
     tok = tmp_path / "token"
     tok.write_text("t0k\n")
-    cfg = {"upstream": f"ws://127.0.0.1:{s_srv.port}/v1/realtime", "askSocket": sock, "tokenFile": str(tok)}
-    client = TestClient(TestServer(b.app(cfg)))
-    await client.start_server()
+    cfg = {"upstream": "ws://sophon/v1/realtime", "upstreamSocket": s_srv.path, "askSocket": sock, "tokenFile": str(tok)}
+    client = await simclock.Served(b.app(cfg), str(tmp_path / "bridge.sock")).start()
     return client, seen, (s_srv, runner)
 
 

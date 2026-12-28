@@ -1,9 +1,9 @@
 """Unit tests of the Voice PE listener (./device.py via bridge.device_app)
 with a fake Sophon (an energy speech detector over the mic audio it gets,
 scripted replies) and a simulated device (va_client with barge_in: its mic
-streams 16 ms frames in real time, the speaker's echo leaks into it while
+streams 16 ms frames, the speaker's echo leaks into it while
 a reply plays, its follow-up window sends "flush" when it expires).
-Run: python -m pytest test_device.py"""
+Time is simulated (./simclock.py). Run: python -m pytest test_device.py"""
 
 import asyncio
 import base64
@@ -13,10 +13,10 @@ from collections import deque
 
 import numpy as np
 from aiohttp import WSMsgType, web
-from aiohttp.test_utils import TestClient, TestServer
 
 import bridge as b
 import device as d
+import simclock
 
 
 class LevelVad:
@@ -50,8 +50,7 @@ class FakeEmbed:
         if self.fail:
             raise RuntimeError("model broken")
         if self.delay:
-            import time as _t
-            _t.sleep(self.delay)
+            simclock.sleep(self.delay)
         x = np.asarray(x, np.float32)
         hf = float(np.mean(np.diff(x) ** 2)) / (float(np.mean(x * x)) + 1e-12)
         return np.array([1.0, 0.0] if hf > 1.0 else [0.0, 1.0], np.float32)
@@ -71,7 +70,7 @@ FAST = {"idleGrace": 0.2, "leadinWait": 1.0, "answerWait": 1.0, "conversationIdl
 
 
 def run(coro):
-    return asyncio.run(coro)
+    return simclock.run(coro)
 
 
 def fw_phase(msg: str):
@@ -333,8 +332,7 @@ async def setup(tmp_path, script=(), cfg_extra=None):
 
     sophon = web.Application()
     sophon.router.add_get("/v1/realtime", fake.handler)
-    s_srv = TestServer(sophon)
-    await s_srv.start_server()
+    s_srv = await simclock.Served(sophon, str(tmp_path / "sophon.sock")).start()
     ask = web.Application()
     ask.router.add_post("/v1/ask", fake_ask)
     sock = str(tmp_path / "ask.sock")
@@ -343,10 +341,9 @@ async def setup(tmp_path, script=(), cfg_extra=None):
     await web.UnixSite(runner, sock).start()
     tok = tmp_path / "token"
     tok.write_text("t0k")
-    cfg = {"upstream": f"ws://127.0.0.1:{s_srv.port}/v1/realtime", "askSocket": sock, "tokenFile": str(tok),
+    cfg = {"upstream": "ws://sophon/v1/realtime", "upstreamSocket": s_srv.path, "askSocket": sock, "tokenFile": str(tok),
            **FAST, **(cfg_extra or {})}
-    client = TestClient(TestServer(b.device_app(cfg)))
-    await client.start_server()
+    client = await simclock.Served(b.device_app(cfg), str(tmp_path / "device.sock")).start()
     return client, fake, (s_srv, runner)
 
 

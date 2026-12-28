@@ -114,6 +114,7 @@ let
     cp ${./loud.py} loud.py
     cp ${./watch.py} watch.py
     cp ${./watch_bench.py} watch_bench.py
+    cp ${./simclock.py} simclock.py
     cp ${./test_watch.py} test_watch.py
     cp ${./test_aec.py} test_aec.py
     cp ${./test_bridge.py} test_bridge.py
@@ -121,6 +122,9 @@ let
     cp ${./test_gate.py} test_gate.py
     cp ${./test_speaker.py} test_speaker.py
     cp -r ${./testdata} testdata
+    # The speech model's 4 threads spin while they wait for each other: on a busy host it hardly gets on.
+    # It asks for 4 by itself, so OMP_NUM_THREADS does not reach it.
+    export OMP_THREAD_LIMIT=1
     VOICE_SOPHON_SPEAKER_MODEL=${speakerModel} python -m pytest -q -p no:cacheprovider test_aec.py test_bridge.py test_device.py test_gate.py test_speaker.py
     VOICE_SOPHON_SPEEX=${speex} python -m pytest -q -p no:cacheprovider test_watch.py
     cat > $out/bin/voice-sophon-bridge <<EOF

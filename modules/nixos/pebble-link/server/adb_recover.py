@@ -95,10 +95,12 @@ class TlsOnly:
     After STLS adb ignores a demand for the old signature.
     """
 
+    SECONDS = 4  # for the far end to connect and to speak
+
     def __init__(self, address, port):
         self.target = (address, port)
         self.listener = socket.create_server(("127.0.0.1", 0))
-        self.listener.settimeout(20)
+        self.listener.settimeout(5 * self.SECONDS)
         self.serial = f"127.0.0.1:{self.listener.getsockname()[1]}"
         self.tls = False
         threading.Thread(target=self.run, daemon=True).start()
@@ -107,7 +109,7 @@ class TlsOnly:
         # The listener stays open, unanswered: a freed port could be taken by another process here.
         try:
             near = self.listener.accept()[0]
-            with near, socket.create_connection(self.target, 4) as far:
+            with near, socket.create_connection(self.target, self.SECONDS) as far:
                 try:
                     threading.Thread(target=self.pump, args=(near, far), daemon=True).start()
                     first = read(far, 24)

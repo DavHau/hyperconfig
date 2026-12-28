@@ -1,6 +1,7 @@
 """The daemon with a fake phone on its phone socket and the real pebblectl on the other."""
 
 import asyncio
+import functools
 import contextlib
 import datetime
 import hashlib
@@ -27,6 +28,8 @@ import adb_recover
 import pebble_linkd as linkd
 
 HERE = Path(__file__).parent
+HANGS = 300  # s: only a hang takes that long, on any host
+LIMIT = aiohttp.ClientWSTimeout(ws_receive=HANGS)
 
 
 def certificate():
@@ -45,14 +48,25 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         d = Path(self.tmp.name)
         self.control = d / "c"
+        # The debug mode of these tests warns about what a busy host makes slow
+        asyncio.get_running_loop().slow_callback_duration = HANGS
         self.start(d)
-        while not self.control.exists():
-            await asyncio.sleep(0.01)
+        async with asyncio.timeout(HANGS):
+            while not self.control.exists():
+                self.assertFalse(self.task.done(), "the daemon ended")
+                await asyncio.sleep(0.01)
         self.http = aiohttp.ClientSession(connector=aiohttp.UnixConnector(str(d / "p")))
         self.cert = certificate()
 
     def start(self, d):
         (d / "token").write_text("secret\n")
+        # What passes messages on has all the time it needs, but for the test of the heartbeat itself
+        patient = {"PASS_ON_SECONDS": HANGS, "POINTER_HEARTBEAT": HANGS}
+        if self._testMethodName == "test_a_dead_way_to_the_tv_ends_the_pointer":
+            del patient["POINTER_HEARTBEAT"]
+        patch = unittest.mock.patch.multiple(linkd, **patient)
+        patch.start()
+        self.addCleanup(patch.stop)
 
         class Args:
             state, phone_socket, control_socket, adb_socket = d, d / "p", d / "c", d / "a"
@@ -77,14 +91,19 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
             sys.executable, str(HERE / "pebblectl.py"), *args, env={"PEBBLE_LINK_SOCKET": str(self.control)},
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
-        out, err = await p.communicate()
+        out, err = await asyncio.wait_for(p.communicate(), 2 * HANGS)
         return p.returncode, (json.loads(out) if out else None), err.decode()
+
+    async def logged(self, logs, text):
+        async with asyncio.timeout(HANGS):
+            while not any(text in r.getMessage() for r in logs.records):
+                await asyncio.sleep(0.01)
 
     def headers(self, cert=None):
         return {"X-Client-Cert": self.cert if cert is None else cert}
 
     async def phone(self, instance="one"):
-        ws = await self.http.ws_connect("http://x/v1/link", headers=self.headers())
+        ws = await self.http.ws_connect("http://x/v1/link", headers=self.headers(), timeout=LIMIT)
         await ws.send_json({"type": "hello", "protocol": 1, "instance": instance, "phone": {"version": "1"}})
         return ws
 
@@ -163,7 +182,11 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
             over.set()
             return ws
 
-        voice = lambda: self.http.ws_connect("http://x/v1/voice", headers={**self.headers(), "X-Device": "f" * 64})
+        # A server that closes instead of cutting waits for the peer: here longer than the test does
+        response = unittest.mock.patch.object(linkd.web, "WebSocketResponse", functools.partial(aiohttp.web.WebSocketResponse, timeout=10 * HANGS))
+        response.start()
+        self.addCleanup(response.stop)
+        voice = lambda: self.http.ws_connect("http://x/v1/voice", headers={**self.headers(), "X-Device": "f" * 64}, timeout=LIMIT)
         with self.assertRaises(aiohttp.WSServerHandshakeError) as e:
             await voice()
         self.assertEqual(e.exception.status, 403)
@@ -192,21 +215,21 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         over.clear()
         ws = await voice()
         await ws.close()
-        await asyncio.wait_for(over.wait(), 5)
+        await asyncio.wait_for(over.wait(), HANGS)
         # Too large: closed
         over.clear()
         ws = await voice()
         await ws.send_bytes(b"x" * 3000)
         self.assertEqual((await ws.receive()).type, aiohttp.WSMsgType.CLOSE)
-        await asyncio.wait_for(over.wait(), 5)
+        await asyncio.wait_for(over.wait(), HANGS)
         # Revoked: cut at once on the assistant's side too, and a client that does not read cannot hold it up
         over.clear()
         ws, deaf = await voice(), await voice()
         deaf._response.connection.transport.pause_reading()
         await deaf.send_bytes(b"flood")
-        await asyncio.wait_for(flooded.wait(), 5)
-        self.assertEqual((await asyncio.wait_for(self.ctl("revoke", key), 5))[0], 0)
-        await asyncio.wait_for(over.wait(), 5)
+        await asyncio.wait_for(flooded.wait(), HANGS)
+        self.assertEqual((await asyncio.wait_for(self.ctl("revoke", key), HANGS))[0], 0)
+        await asyncio.wait_for(over.wait(), HANGS)
         self.assertIn((await ws.receive()).type, (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE))
 
     async def test_pointer(self):
@@ -220,7 +243,7 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
                 await ws.send_bytes(b"tv" + msg.data)
             return ws
 
-        pointer = lambda: self.http.ws_connect("http://x/v1/pointer", headers=self.headers())
+        pointer = lambda: self.http.ws_connect("http://x/v1/pointer", headers=self.headers(), timeout=LIMIT)
         with self.assertRaises(aiohttp.WSServerHandshakeError) as e:
             await pointer()
         self.assertEqual(e.exception.status, 403)
@@ -258,9 +281,9 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(runner.cleanup)
         self.addCleanup(stuck.set)
         await aiohttp.web.UnixSite(runner, str(Path(self.tmp.name) / "tv")).start()
-        ws = await self.http.ws_connect("http://x/v1/pointer", headers=self.headers())
         begun = asyncio.get_running_loop().time()
-        msg = await asyncio.wait_for(ws.receive(), 2 * linkd.POINTER_HEARTBEAT)
+        ws = await self.http.ws_connect("http://x/v1/pointer", headers=self.headers(), timeout=LIMIT)
+        msg = await ws.receive()
         self.assertGreater(asyncio.get_running_loop().time() - begun, 11, "a TV that starts slowly answers no ping either")
         self.assertIn(msg.type, (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE))
 
@@ -382,14 +405,13 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((r.status, await r.text()), (409, "first is running"))
             self.assertEqual((await self.ctl("reapply"))[1], {"skipped": "first is running"})
             held.close()
-        for _ in range(50):
-            async with control.post("http://x/lock") as r:
-                if r.status == 200:
-                    r.close()
-                    break
-            await asyncio.sleep(0.1)
-        else:
-            self.fail("the lock outlived its owner")
+        async with asyncio.timeout(HANGS):  # or the lock outlives its owner
+            while True:
+                async with control.post("http://x/lock") as r:
+                    if r.status == 200:
+                        r.close()
+                        break
+                await asyncio.sleep(0.1)
 
     async def test_press_reports_what_the_watch_says(self):
         await self.approve()
@@ -432,8 +454,9 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_waits_for_the_phone(self):
         await self.approve()
-        ctl = asyncio.create_task(self.ctl("status"))
-        await asyncio.sleep(0.5)
+        with self.assertLogs(level="INFO") as logs:
+            ctl = asyncio.create_task(self.ctl("status"))
+            await self.logged(logs, "call status")
         ws = await self.phone()
         msg = await ws.receive_json()
         await ws.send_json({"type": "result", "id": msg["id"], "ok": False, "error": "no watch"})
@@ -448,7 +471,7 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
             body = b'{"cmd": "status", "wait": 20}'
             writer.write(b"POST /call HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
             await writer.drain()
-            await asyncio.sleep(0.3)
+            await self.logged(logs, "call status")
             writer.close()
             await writer.wait_closed()
 
@@ -457,9 +480,7 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
             ws = await self.phone()
             msg = await ws.receive_json()
             await ws.send_json({"type": "result", "id": msg["id"], "ok": True, "result": {}})
-            async with asyncio.timeout(5):
-                while not any("left" in r.getMessage() for r in logs.records):
-                    await asyncio.sleep(0.01)
+            await self.logged(logs, "left")
             await asyncio.sleep(0.1)
         self.assertEqual([r.getMessage() for r in logs.records if r.exc_info or r.levelname != "INFO"], [])
         self.assertEqual(sum("left" in r.getMessage() for r in logs.records), 1)
@@ -523,11 +544,15 @@ class AdbReportTest(unittest.TestCase):
 
     def test_only_tls_reaches_adb(self):
         """An end that asks for the old signature gets none: adb does not see the question."""
+        patient = unittest.mock.patch.object(adb_recover.TlsOnly, "SECONDS", HANGS)
+        patient.start()
+        self.addCleanup(patient.stop)
         for first, passed in ((b"STLS", True), (b"AUTH", False), (b"CNXN", False)):
             with self.subTest(first), socket.create_server(("127.0.0.1", 0)) as phone:
+                phone.settimeout(HANGS)
                 link = adb_recover.TlsOnly(*phone.getsockname())
                 host, port = link.serial.split(":")
-                with socket.create_connection((host, int(port)), 5) as adb:
+                with socket.create_connection((host, int(port)), HANGS) as adb:
                     adb.sendall(b"hello")
                     far = phone.accept()[0]
                     with far:

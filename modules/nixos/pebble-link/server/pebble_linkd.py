@@ -43,6 +43,7 @@ PRESET_TTL = 600
 PING_SECONDS = 240
 PONG_SECONDS = 60
 ACK_SECONDS = 30
+PASS_ON_SECONDS = 5
 ADB_SECONDS = 110
 # The largest voice message is about 700 bytes.
 # Seconds; aiohttp gives up after one and a half. The bridge answers no ping while the TV starts, and the watch waits 12 s for that.
@@ -308,11 +309,11 @@ class Server:
         socket, path, headers = self.passed_on[name]
         if socket is None:
             raise web.HTTPNotFound(text=f"no {name} here")
-        async with ClientSession(connector=UnixConnector(str(socket)), timeout=ClientTimeout(total=None, connect=5)) as http:
+        async with ClientSession(connector=UnixConnector(str(socket)), timeout=ClientTimeout(total=None, connect=PASS_ON_SECONDS)) as http:
             try:
                 there = await asyncio.wait_for(
                     http.ws_connect(f"http://{name}{path}", headers={"X-Device": fpr, **headers}, max_msg_size=MAX_VOICE,
-                                    heartbeat=self.heartbeats.get(name)), 5
+                                    heartbeat=self.heartbeats.get(name)), PASS_ON_SECONDS
                 )
             except (ClientError, OSError, TimeoutError) as e:
                 log.warning("%s: %s", name, type(e).__name__)

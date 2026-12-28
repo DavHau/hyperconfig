@@ -724,6 +724,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/voice-sophon/device.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/device_bench.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/loud.py — - <- m/voice-sophon/default.nix
+- modules/nixos/voice-sophon/simclock.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/speaker.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/test_aec.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/test_bridge.py — - <- m/voice-sophon/default.nix
