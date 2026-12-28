@@ -308,6 +308,14 @@ and the nightly jobs (som only), and Claude through TeamClaude (a
 gateway on som): pick an OpenRouter or p0 model in afk (`/model`)
 meanwhile.
 
+## Long commands
+
+Anything over a few minutes: `agent-run --name <topic> --repeat -- <cmd>`
+(skill `long-jobs`), not a bare `systemd-run --user`: a som deploy or reboot
+restarts this container and ends every process, and only agent-run starts the
+job again or says in its log that it was cut off. Without `--repeat` for
+deploys and anything else that must not run twice.
+
 ## Telling another agent what changed (hermes-notify)
 
 After you deployed a fix an agent's session was waiting on, tell that

@@ -199,6 +199,8 @@
         # An agent's crash-looping unit and unprotected program reach it as
         # one message each; what a profile holds stays quiet (VM).
         upkeep = import ./checks/upkeep { inherit pkgs self; };
+        # agent-run: an agent's long jobs across a reboot and a power cut (VM).
+        long-jobs = import ./checks/long-jobs { inherit pkgs self; };
         # agents.<name>.paused: switches exit 0, the others' user units
         # still reload, a paused agent's units and manager stay down.
         paused = import ./checks/paused { inherit pkgs self; };

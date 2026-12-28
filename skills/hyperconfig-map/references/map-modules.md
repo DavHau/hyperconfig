@@ -855,6 +855,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/core/hardening.nix — The systemd settings services.hyperhermes.hardening adds to every agent's gateway and dashboard units and its account's… <- hyperhermes/modules/core/options.nix
 - hyperhermes/modules/core/locked-config.nix — lockedConfig (services.hyperhermes.agents.<name>.lockedConfig): <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/locked-pins.py — - <- hyperhermes/modules/core/locked-config.nix
+- hyperhermes/modules/core/long-jobs.nix — Agents' long jobs across a restart of the host or container: <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/model-supersede.py — - <- hyperhermes/modules/core/agent-config.nix, hyperhermes/modules/core/options.nix
 - hyperhermes/modules/core/options.nix — The agent registry `services.hyperhermes.agents` and the host-wide collection points every agent's config.yaml, .env an… <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/package-patches.nix — The hermes wheel patches, in the order they apply (fuzz 0). <- hyperhermes/modules/core/package.nix
@@ -878,6 +879,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/core/vault-preapprove-cli.py — - <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/vault_items.py — - <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/vault_secrets.py — - <- hyperhermes/modules/core/vault-broker.nix
+- hyperhermes/modules/core/long-jobs/SKILL.md — Run a command that takes minutes to hours (build, test, download, conversion) so that it survives your own restarts and  <- hyperhermes/modules/core/long-jobs.nix
+- hyperhermes/modules/core/long-jobs/agent-run.py — - <- hyperhermes/modules/core/long-jobs/package.nix
+- hyperhermes/modules/core/long-jobs/agent_run_test.py — - <- hyperhermes/modules/core/long-jobs/package.nix
+- hyperhermes/modules/core/long-jobs/package.nix — agent-run (./agent-run.py) with its unit tests. <- hyperhermes/modules/core/long-jobs/unit.nix
+- hyperhermes/modules/core/long-jobs/unit.nix — agent-run on PATH and its user unit, which looks after the jobs a restart cut off when a user's manager comes up. <- hyperhermes/modules/core/long-jobs.nix
 - hyperhermes/modules/core/software/SKILL.md — Get a program or library this host lacks, without root. Use whenever a command is not found, a task needs a tool, compil <- hyperhermes/modules/core/software.nix
 - hyperhermes/modules/core/software/adopt-nix-profile.py — - <- hyperhermes/modules/core/software.nix
 - hyperhermes/modules/core/software/flake-registry.nix — The global flake registry (NixOS/flake-registry) as a store file, for nix.settings.flake-registry: <- hyperhermes/modules/core/software.nix

@@ -1,0 +1,32 @@
+# agent-run on PATH and its user unit, which looks after the jobs a restart
+# cut off when a user's manager comes up. (../long-jobs.nix; on its own in
+# ../../../checks/long-jobs.)
+{ config, pkgs, ... }:
+let
+  tool = import ./package.nix {
+    inherit pkgs;
+    systemd = config.systemd.package;
+  };
+in
+{
+  environment.systemPackages = [ tool ];
+  systemd.user.services.agent-run-resume = {
+    description = "Jobs of agent-run that a restart cut off: start again or note it";
+    wantedBy = [ "default.target" ];
+    restartIfChanged = false;
+    unitConfig = {
+      ConditionPathExists = "%h/.local/state/agent-run";
+      StartLimitIntervalSec = "2h";
+      StartLimitBurst = 6;
+    };
+    serviceConfig = {
+      Type = "oneshot";
+      # The jobs want a system that is up (network, mounts), at most 3 min.
+      ExecStartPre = "-${pkgs.coreutils}/bin/timeout 180 ${config.systemd.package}/bin/systemctl --system is-system-running --wait --quiet";
+      ExecStart = "${tool}/bin/agent-run _resume";
+      TimeoutStartSec = "15min";
+      Restart = "on-failure";
+      RestartSec = "1min";
+    };
+  };
+}

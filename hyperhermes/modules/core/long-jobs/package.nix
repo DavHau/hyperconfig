@@ -1,0 +1,20 @@
+# agent-run (./agent-run.py) with its unit tests.
+{ pkgs, systemd }:
+pkgs.runCommand "agent-run"
+  {
+    nativeBuildInputs = [
+      pkgs.makeWrapper
+      pkgs.python3
+    ];
+    meta.mainProgram = "agent-run";
+  }
+  ''
+    cp ${./agent-run.py} agent_run.py
+    cp ${./agent_run_test.py} agent_run_test.py
+    python3 -m unittest -v agent_run_test
+    makeWrapper ${pkgs.python3}/bin/python3 $out/bin/agent-run \
+      --add-flags "-I ${./agent-run.py}" \
+      --set AGENT_RUN_SELF $out/bin/agent-run \
+      --set AGENT_RUN_SYSTEMCTL ${systemd}/bin/systemctl \
+      --set AGENT_RUN_SYSTEMD_RUN ${systemd}/bin/systemd-run
+  ''
