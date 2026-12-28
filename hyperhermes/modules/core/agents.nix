@@ -309,7 +309,7 @@ let
       # Before every start: end a gateway of this home that runs outside
       # the unit (./reap-stray-gateway.py). Never fails the start.
       reapStrayGateway = ''
-        ${pkgs.python3}/bin/python3 ${./reap-stray-gateway.py} ${hermesHome} hermes-agent-${user}.service 30 \
+        ${pkgs.python3}/bin/python3 -P ${./reap-stray-gateway.py} ${hermesHome} hermes-agent-${user}.service 30 \
           || echo "hermes: stray-gateway check failed; starting anyway" >&2
       '';
       # Before every start: apply (or drop, when they no longer match)
@@ -323,7 +323,7 @@ let
         for memory_home in "$1" "$1"/profiles/*; do
           pending=("$memory_home"/pending/memory/*.json)
           [ ''${#pending[@]} -gt 0 ] || continue
-          HERMES_HOME="$memory_home" ${ac.hermesPackage.hermesVenv}/bin/python3 ${./replay-memory-pending.py} "$memory_home" \
+          HERMES_HOME="$memory_home" ${ac.hermesPackage.hermesVenv}/bin/python3 -P ${./replay-memory-pending.py} "$memory_home" \
             || echo "hermes: replaying staged memory writes in $memory_home failed" >&2
         done
       '';
@@ -842,7 +842,7 @@ let
             RemainAfterExit = true;
             User = user;
             Group = "users";
-            ExecCondition = "${pkgs.python3}/bin/python3 ${./dashboard-pending.py} ${hermesHome}";
+            ExecCondition = "${pkgs.python3}/bin/python3 -P ${./dashboard-pending.py} ${hermesHome}";
             ExecStart = "+${config.systemd.package}/bin/systemctl start --no-block hermes-dashboard-${user}.service";
           }
           // cfg.backendBindRules user;

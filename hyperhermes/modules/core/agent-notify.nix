@@ -54,7 +54,7 @@ let
     fi
     export HERMES_NOTIFY_AGENTS=${targets}
     export HERMES_NOTIFY_SYSTEMCTL=${pkgs.systemd}/bin/systemctl
-    exec ${pkgs.python3}/bin/python3 ${./agent-notify-cli.py} "$@"
+    exec ${pkgs.python3}/bin/python3 -P ${./agent-notify-cli.py} "$@"
   '';
 in
 {

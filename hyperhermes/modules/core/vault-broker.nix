@@ -287,7 +287,10 @@ in
             # before the agent's units start, as they wait for this unit.
             # "+": outside the sandbox below (/run is read-only in it)
             ExecStartPre = "+${pkgs.coreutils}/bin/install -m 0644 -o root -g root /dev/null ${markerOf user}";
-            ExecStart = "${python} ${./vault-migrate.py} ${user} ${toString a.uid} ${homeOf user} ${socketOf user}";
+            # -P: without it python lists the script's directory, the whole
+            # /nix/store, at its first import (240k entries on som: 6 s of
+            # CPU each, and 16 at once ran into the timeout, 2026-12-29)
+            ExecStart = "${python} -P ${./vault-migrate.py} ${user} ${toString a.uid} ${homeOf user} ${socketOf user}";
             # Bounded: the agent's units wait for it (Wants, so a failure
             # or timeout does not keep them down); the script's own lock
             # wait is 10 s.

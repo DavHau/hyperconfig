@@ -21,7 +21,7 @@ let
   cfg = config.services.hyperhermes;
 
   ocrCli = pkgs.writeShellScriptBin "ocr" ''
-    OCR_URL=${lib.escapeShellArg cfg.browser.ocr.baseUrl} exec ${lib.getExe pkgs.python3} ${./ocr-cli.py} "$@"
+    OCR_URL=${lib.escapeShellArg cfg.browser.ocr.baseUrl} exec ${lib.getExe pkgs.python3} -P ${./ocr-cli.py} "$@"
   '';
 
   skill = import ../../lib/agent-skill.nix pkgs {

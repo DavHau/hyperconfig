@@ -104,7 +104,7 @@ in
         # As the agent (the unit's User=), after core's preStart made the home.
         preStart = lib.mkOrder 1900 ''
           HERMES_HOME=${hlib.stateDir user}/.hermes ${pkgs.coreutils}/bin/timeout 30s \
-            ${cfg.package.hermesVenv}/bin/python3 ${./cron-jobs.py} ${spec} \
+            ${cfg.package.hermesVenv}/bin/python3 -P ${./cron-jobs.py} ${spec} \
             || echo "hermes: declaring the cron jobs failed; starting anyway" >&2
         '';
       }
