@@ -313,6 +313,6 @@ in a directory `hass` can read:
     <python> live_test.py <tv-remote.json> start film --autoplay-off "<title>"
     <python> live_test.py <tv-remote.json> start video
 
-`<python>` and `<tv-remote.json>` stand in `systemctl cat
-tv-remote-keepalive`. Requests through the voice agent really play and leave
+`<python>` and `<tv-remote.json>` stand in
+`/etc/tv-remote/tv-control`. Requests through the voice agent really play and leave
 their entries.

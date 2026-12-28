@@ -31,7 +31,13 @@ let
       ./tv_play.py
     ];
   };
-  tvControl = "${python.interpreter} ${helper}/tv_control.py ${helperConfig}";
+  tvControl = pkgs.writeShellScript "tv-control" ''
+    exec ${python.interpreter} ${helper}/tv_control.py ${helperConfig} "$@"
+  '';
+  # What Home Assistant calls: a path that stays the same, so that a change of
+  # the helper alone leaves the package below, and with it the unit, as it is
+  # (2026-12-28: such a deploy stopped Home Assistant for 30 s in mid-request).
+  tvControlPath = "/etc/tv-remote/tv-control";
   packageFile = pkgs.writeText "tv_remote.yaml" (builtins.toJSON package);
 
   # Every script calls the one shell command and returns the helper's JSON
@@ -63,7 +69,7 @@ let
   playArgs = "{{ {'title': title | default(''), 'kind': kind | default(''), 'app': app | default(''), 'season': season | default(none), 'episode': episode | default(none), 'muted': muted | default(false)} | to_json | base64_encode }}";
 
   package = {
-    shell_command.tv_control = "${tvControl} {{ action }} {{ arg | default('') }}";
+    shell_command.tv_control = "${tvControlPath} {{ action }} {{ arg | default('') }}";
     script = {
       tv_open_app = script "TV open app" "Only open an app on the living-room TV (Fernseher) by name, e.g. YouTube, Netflix, Kodi, Plex, Nuvio, SmartTube: exactly the app that was named (YouTube is not SmartTube). It plays nothing: to play or watch something use tv_play. tv_status lists the installed apps." {
         app = {
@@ -220,6 +226,7 @@ in
   };
 
   services.home-assistant.extraComponents = [ "shell_command" ];
+  environment.etc."tv-remote/tv-control".source = tvControl;
 
   systemd.services.home-assistant = {
     # In HA's own start (as hass), so a restart always sees the new
