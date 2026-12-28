@@ -52,7 +52,7 @@
   # dave.nix's laptop default of 10G, and backs off when the store has
   # nothing to give (the agents' data fills it).
   hyper.fastNixGc = {
-    # above what the agents' checks leave free (50 GiB) plus the largest one, and
+    # above what the agents' checks leave free (40 GiB) plus the largest one, and
     # their results go after an hour (../../modules/nixos/remote-checks)
     freeBelow = 90 * 1000 * 1000 * 1000;
     freeTarget = 115 * 1000 * 1000 * 1000;

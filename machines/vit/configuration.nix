@@ -45,7 +45,8 @@
   # Agents' storage tiers and scratch: ./storage.nix.
 
   # infra-space's evals and checks; its GPU and voice services come first.
-  hyper.remoteChecks.enable = true;
+  # 40, not 50: about 60 GiB is what the GC reaches here, and a build needs 15 on top.
+  hyper.remoteChecks = { enable = true; keepDiskGiB = 40; };
 
   hyper.dubWorker = { enable = true; models.enable = true; }; # docs/ai-dubbing.md
   # Local STT/TTS for Home Assistant on cm-pi (iGPU + CPU, never the NVIDIA card).
