@@ -269,7 +269,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/exec-usage/default.nix — Exec usage: which installed programs get run, so the config can be slimmed. <- m/dave.nix
 - modules/nixos/exec-usage/infra-unused.py — - <- m/exec-usage/default.nix
 - modules/nixos/exec-usage/tracer.py — - <- m/exec-usage/default.nix
-- modules/nixos/fast-nix-gc/default.nix — Fleet-wide store GC (imported by ../common.nix, so every machine gets it): <- m/common.nix, m/disk-hygiene/default.nix, m/guest-gcroots/default.nix, m/guest-gcroots/test.nix, m/nix-daemon-reaper/default.nix, m/nix-daemon-reaper/test.nix
+- modules/nixos/fast-nix-gc/default.nix — Fleet-wide store GC (imported by ../common.nix, so every machine gets it): <- m/common.nix, m/disk-hygiene/default.nix, m/guest-gcroots/default.nix, m/guest-gcroots/test.nix, m/nix-daemon-reaper/default.nix, m/nix-daemon-reaper/test.nix, m/remote-checks/default.nix
 - modules/nixos/fast-nix-gc/guest-roots.sh — with-guest-gcroots COMMAND... <- m/fast-nix-gc/default.nix, m/guest-gcroots/default.nix
 - modules/nixos/fast-nix-gc/pressure.sh — fast-nix-gc-pressure BELOW TARGET KEEP_RECENT MIN_GAIN MIN_INTERVAL MAX_INTERVAL FLOOR FLOOR_KEEP_RECENT (./default.nix… <- m/fast-nix-gc/default.nix
 - modules/nixos/fast-nix-gc/test-images.sh — nix-test-images-clean (./default.nix, every 10 min): <- m/fast-nix-gc/default.nix
@@ -329,7 +329,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/default.nix — infra-space: a NixOS container on every member machine (./members.nix), identical on each, from which the fleet is mana… <- amy, som, m/infra-space/agent-tools-test.nix, m/infra-space/dashboard.nix, m/infra-space/fleet-access.nix, m/infra-space/gcroots.nix, m/infra-space/guest.nix, m/infra-space/hermes.nix, +11
 - modules/nixos/infra-space/fleet-access.nix — infra-space's root access on every clan machine (wired via the `sshd` instance's server extraModules in modules/flake-p… <- modules/flake-parts/nixosConfigurations.nix, m/agave-root-access.nix, m/agave-tunnel-test.nix, m/fleet-deploy-guard/access-test.nix, m/infra-space/default.nix, m/infra-space/test.nix, m/telegram-send/default.nix
 - modules/nixos/infra-space/gcroots.nix — GC roots on this host for systems built from the infra-space guest (a host module, imported by ./default.nix; <- m/guest-gcroots/default.nix, m/infra-space/default.nix
-- modules/nixos/infra-space/guest.nix — The system inside the infra-space container (./default.nix sets the options below from the host side). <- m/infra-space/default.nix, m/infra-space/gcroots.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix, m/spaces/client.nix, m/spaces/guest-base.nix
+- modules/nixos/infra-space/guest.nix — The system inside the infra-space container (./default.nix sets the options below from the host side). <- m/infra-space/default.nix, m/infra-space/gcroots.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix, m/remote-checks/default.nix, m/spaces/client.nix, m/spaces/guest-base.nix
 - modules/nixos/infra-space/hermes.nix — The infra-space's hermes agent, inside the container (./default.nix appends this to the guest's modules on every member… <- m/infra-space/agent-tools-guest.nix, m/infra-space/auto-deploy.nix, m/infra-space/dashboard.nix, m/infra-space/decisions.nix, m/infra-space/default.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/patch-watch.nix, m/infra-space/voice-api.nix
 - modules/nixos/infra-space/inputs-bump.nix — The weekly bump of every other flake input and followable pin of hyperconfig, run by the infra-space agent (./inputs-bu… <- m/infra-space/hermes.nix
 - modules/nixos/infra-space/job-doctor.nix — job-doctor: notices automatically that a scheduled job failed and has the infra agent fix it, without Dave (2026-12-11:… <- m/infra-space/agent-job.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix
@@ -514,6 +514,12 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/recurring-tasks/registry.nix — The fleet's recurring tasks, as data: <- m/infra-space/agent-job.nix, m/monitoring-alerts.nix, m/recurring-tasks/default.nix
 - modules/nixos/recurring-tasks/test.nix — ./default.nix on one machine with an nspawn guest: <- flake.nix, m/recurring-tasks/default.nix
 - modules/nixos/recurring-tasks/test_recurring_tasks.py — - <- m/recurring-tasks/default.nix
+- modules/nixos/remote-checks/client.py — - <- m/remote-checks/default.nix, m/remote-checks/package.nix
+- modules/nixos/remote-checks/default.nix — Runs the agents' evaluations and checks of pushed commits on this machine (vit), so that they don't wait in som's nix l… <- vit, m/remote-checks/vm-test.nix
+- modules/nixos/remote-checks/package.nix — The two programs of ./default.nix: <- m/infra-space/guest.nix, m/remote-checks/default.nix, m/remote-checks/test.nix, m/remote-checks/vm-test.nix
+- modules/nixos/remote-checks/server.py — - <- m/remote-checks/default.nix, m/remote-checks/package.nix
+- modules/nixos/remote-checks/test.nix — Test of ./server.py and ./client.py without a VM (check remote-checks; <- flake.nix, m/remote-checks/default.nix
+- modules/nixos/remote-checks/vm-test.nix — VM test of ./default.nix (check remote-checks-vm), what ./test.nix can't show: <- flake.nix
 - modules/nixos/residential-proxy/default.nix — Residential proxy for som's hermes agents: <- machines/som/hermes-agents.nix
 - modules/nixos/residential-proxy/gateway.py — - <- m/residential-proxy/service.nix
 - modules/nixos/residential-proxy/service.nix — The residential proxy gateway's mechanism (./gateway.py as a unit), without clan: <- m/residential-proxy/default.nix, m/residential-proxy/test.nix

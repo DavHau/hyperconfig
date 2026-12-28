@@ -101,6 +101,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.providerKeyPaths: modules/nixos/provider-keys.nix
 - hyper.providerKeys: modules/nixos/provider-keys.nix
 - hyper.recurringTasks: modules/nixos/recurring-tasks/default.nix
+- hyper.remoteChecks: modules/nixos/remote-checks/default.nix
 - hyper.residentialProxy: modules/nixos/residential-proxy/service.nix
 - hyper.rgbOff.colorfulArgb: modules/nixos/rgb-off.nix
 - hyper.rgbOff.dramMode: modules/nixos/rgb-off.nix

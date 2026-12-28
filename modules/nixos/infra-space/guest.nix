@@ -506,6 +506,11 @@ in
       clanWrapper
       secretsSync
       gcroot
+      # evals and checks on vit, here only when that is down or full
+      (import ../remote-checks/package.nix {
+        inherit pkgs;
+        host = "vit.d";
+      }).client
       # before guest-base's plain nix (same files otherwise)
       (lib.hiPrio slotNix)
     ];

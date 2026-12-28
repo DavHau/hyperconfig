@@ -807,6 +807,13 @@
           nix-slots = import ./modules/nixos/infra-space/nix-slots-test.nix {
             pkgs = checkPkgs;
           };
+          # Agents' evals and checks on vit: queue, limits, restarts, fallback.
+          remote-checks = import ./modules/nixos/remote-checks/test.nix {
+            pkgs = checkPkgs;
+          };
+          remote-checks-vm = import ./modules/nixos/remote-checks/vm-test.nix {
+            pkgs = checkPkgs;
+          };
           # The bump's no-overlap check against a scratch state.db.
           nixpkgs-bump-busy = import ./modules/nixos/infra-space/nixpkgs-bump/busy-test.nix {
             pkgs = checkPkgs;
