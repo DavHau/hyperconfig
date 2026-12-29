@@ -33,6 +33,10 @@
 #   - after a backend restart the subagent rows of the chat's previous
 #     runtime end with their runs instead of showing as running
 #     (./patches/desktop-superseded-subagents.patch);
+#   - a queue the user's Stop paused goes on with their next message in the
+#     chat, oldest first, and an Esc that closes something else neither stops
+#     the turn nor pauses the queue
+#     (./patches/desktop-queue-unpark-on-send.patch);
 #   - the wrapper symlinks the renderer instead of copying it (below);
 #   - no extraEnv/extraRun: nothing here sets them.
 #
@@ -132,6 +136,14 @@ let
         apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx
       install -m644 ${hermesSrc}/apps/desktop/src/app/chat/session-tile-actions.test.ts \
         apps/desktop/src/app/chat/session-tile-actions.test.ts
+      # ./patches/desktop-queue-unpark-on-send.patch updates the paused label
+      # in one of upstream's queue tests; the others guard what it builds on.
+      for t in store/composer-queue.test.ts app/chat/composer/queue-slot.test.tsx \
+        app/chat/composer/queue-hold.test.ts \
+        app/chat/composer/hooks/use-composer-queue.test.tsx \
+        app/chat/composer/hooks/use-composer-submit.test.tsx; do
+        install -m644 ${hermesSrc}/apps/desktop/src/$t apps/desktop/src/$t
+      done
     '';
 
     # `hermes-desktop hermes://session/<id>` opens that chat, and a second
@@ -160,6 +172,8 @@ let
       ./patches/desktop-messages-revalidate.patch
       # Finished subagents leave the panel after a backend restart.
       ./patches/desktop-superseded-subagents.patch
+      # Writing on in a chat releases the queue an earlier Stop paused.
+      ./patches/desktop-queue-unpark-on-send.patch
     ];
 
     buildPhase = ''
@@ -237,6 +251,18 @@ let
         node node_modules/vitest/vitest.mjs run --project ui \
           src/store/superseded-subagents.test.ts \
           src/app/chat/composer/status-stack/superseded-subagents.test.tsx
+        # ./patches/desktop-queue-unpark-on-send.patch: any message of the
+        # user's own releases a paused queue in order; Stop still holds it;
+        # an Esc that closes something else does neither.
+        node node_modules/vitest/vitest.mjs run --project ui \
+          src/app/chat/composer/paused-queue-release.test.tsx \
+          src/app/chat/composer/hooks/paused-queue-order.test.tsx \
+          src/app/session/hooks/use-prompt-actions/queue-release.test.tsx \
+          src/store/composer-queue.test.ts \
+          src/app/chat/composer/queue-slot.test.tsx \
+          src/app/chat/composer/queue-hold.test.ts \
+          src/app/chat/composer/hooks/use-composer-queue.test.tsx \
+          src/app/chat/composer/hooks/use-composer-submit.test.tsx
         # ./patches/desktop-links-external.patch's guest-click rule. Setting
         # HERMES_PYTHON skips the project's interpreter lookup (unused here).
         HERMES_PYTHON=false node node_modules/vitest/vitest.mjs run --project electron \

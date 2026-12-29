@@ -1,0 +1,1812 @@
+What upstream lacks (hermes-agent v1.1.0, apps/desktop): Stop (or Esc) during a
+turn pauses the chat's queued messages. Only queueing another message, Resume,
+or acting on the queued row itself ended that pause. A message the user then
+sent directly, as a new turn or as a steer into the running one, overtook the
+queued one and left it paused, for as long as they went on writing.
+
+This patch: whatever the user sends in that chat ends the pause.
+- Typed into an idle chat, the new message lines up behind the paused ones and
+  they go together, oldest first (use-composer-submit.ts sendOrHold).
+- A steer, a redirect, /steer, an edit, a spoken message or a typed or spoken
+  answer to a question card (not a clicked one, nor an approval) ends the pause once
+  the backend took it; the queue then goes on when the turn ends
+  (store/composer-queue.ts parkReleaser, use-prompt-actions/queue-release.ts). A
+  gateway that holds the queue itself is asked to release it.
+- A refused send, a hidden note, a generated goal resume, or a Stop pressed
+  while the message was still on its way leave a pause this app made as it is.
+  Words that come back refused after such a Stop wait in the queue, paused,
+  unless the user has written on since.
+  Stop still never rolls into the next queued message. (A gateway that holds
+  the queue itself releases it on any prompt.submit: its rule, not changed.)
+- A restored send (outcome unknown) held in the queue goes out alone, under its
+  own submission id and never as a steer, so the gateway still recognises it as
+  a repeat.
+- Esc in the composer that something else used, that belongs to an open app
+  layer, or that closes a completion list without rows neither stops the turn
+  nor pauses the queue. The window-level Esc already yielded.
+- The panel says that Stop paused the queue and that the next message ends it.
+
+Not covered: a chat whose queue moves to a new runtime id while a steer is still
+unanswered can, in some orders, pause or release once too often.
+
+Tests: src/app/chat/composer/paused-queue-release.test.tsx,
+src/app/chat/composer/hooks/paused-queue-order.test.tsx and
+src/app/session/hooks/use-prompt-actions/queue-release.test.tsx.
+
+diff --git a/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx b/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
+new file mode 100644
+index 00000000..8102463f
+--- /dev/null
++++ b/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
+@@ -0,0 +1,203 @@
++// @vitest-environment jsdom
++// What a release of a paused queue must not do: send a row twice, change a retry's identity, or lift a
++// Stop newer than the message that releases it (store/composer-queue.ts parkReleaser).
++import { act, cleanup, renderHook } from '@testing-library/react'
++import { afterEach, beforeEach, expect, it, vi } from 'vitest'
++
++import {
++  $parkedQueueSessions,
++  $queuedPromptsBySession,
++  compileQueuedDrainBatch,
++  enqueueQueuedPrompt,
++  getQueuedPrompts,
++  isQueueParked,
++  isSteerableEntry,
++  migrateQueuedPrompts,
++  parkQueuedPrompts,
++  parkReleaser,
++  reconcileOwnerQueueHold,
++  stopWatcher
++} from '@/store/composer-queue'
++import { setSessionsLoading } from '@/store/session'
++
++import { useComposerQueue } from './use-composer-queue'
++
++const KEY = 'paused-queue-order'
++const add = (text: string, key = KEY) => enqueueQueuedPrompt(key, { attachments: [], text })!
++
++function mountQueue(sent: Pick<Parameters<typeof useComposerQueue>[0], 'onSteer' | 'onSubmit'>, onCancel = vi.fn()) {
++  return renderHook(
++    ({ busy }) =>
++      useComposerQueue({
++        activeQueueSessionKey: KEY,
++        attachments: [],
++        busy,
++        clearDraft: vi.fn(),
++        draftRef: { current: '' },
++        focusInput: vi.fn(),
++        loadIntoComposer: vi.fn(),
++        onCancel,
++        queueEditRef: { current: null },
++        queueSessionKey: KEY,
++        sessionId: 'rt-paused-queue-order',
++        ...sent
++      }),
++    { initialProps: { busy: true } }
++  )
++}
++
++const settle = () => act(async () => void (await new Promise(resolve => setTimeout(resolve, 60))))
++
++beforeEach(() => {
++  window.localStorage.clear()
++  $queuedPromptsBySession.set({})
++  $parkedQueueSessions.set({})
++  setSessionsLoading(false)
++})
++
++afterEach(() => {
++  cleanup()
++  setSessionsLoading(true)
++})
++
++it('does not send a steered row again when its turn settled before the steer was acknowledged', async () => {
++  const row = add('row')
++  parkQueuedPrompts(KEY)
++  let acknowledge!: () => void
++  const acknowledged = new Promise<void>(resolve => (acknowledge = resolve))
++  const onSubmit = vi.fn(async (_text: string) => true)
++
++  // As redirectPrompt does: release once accepted, resolve some microtasks later.
++  const onSteer = async () => {
++    const release = parkReleaser(KEY)
++    await acknowledged
++    release()
++
++    for (let i = 0; i < 5; i += 1) {
++      await Promise.resolve()
++    }
++
++    return true
++  }
++
++  const hook = mountQueue({ onSteer, onSubmit })
++
++  let steered!: Promise<boolean>
++  await act(async () => void (steered = Promise.resolve(hook.result.current.steerQueuedNow(row.id)) as Promise<boolean>))
++  add('next')
++  hook.rerender({ busy: false })
++
++  await act(async () => {
++    acknowledge()
++    await steered
++    await new Promise(resolve => setTimeout(resolve, 60))
++  })
++
++  // The row went as the steer; what waited behind it still goes, alone.
++  expect(onSubmit.mock.calls.map(([text]) => text)).toEqual(['next'])
++  expect(getQueuedPrompts(KEY)).toEqual([])
++})
++
++it('sends a retry held behind paused messages alone, under its own submission id', () => {
++  const older = add('older')
++  enqueueQueuedPrompt(KEY, { attachments: [], id: 'retry-id', retry: true, text: 'uncertain' })
++  add('newer')
++
++  // Nor as a steer, which carries no submission id.
++  expect(getQueuedPrompts(KEY).map(isSteerableEntry)).toEqual([true, false, true])
++  expect(compileQueuedDrainBatch(getQueuedPrompts(KEY), older.id)?.entries).toHaveLength(1)
++  expect(compileQueuedDrainBatch(getQueuedPrompts(KEY), 'retry-id')).toMatchObject({
++    submissionId: 'retry-id',
++    transportText: 'uncertain'
++  })
++})
++
++it('follows a queue through several key moves, and knows an older Stop from a newer one', () => {
++  add('older', 'key-a')
++  parkQueuedPrompts('key-a')
++  const release = parkReleaser('key-a')
++  const stopped = stopWatcher('key-c')
++  migrateQueuedPrompts('key-a', 'key-b')
++  migrateQueuedPrompts('key-b', 'key-c')
++
++  // The Stop is older than both: it is not news, and the message releases it where the queue is now.
++  expect(isQueueParked('key-c')).toBe(true)
++  expect(stopped()).toBe(false)
++  release()
++  expect(isQueueParked('key-c')).toBe(false)
++
++  // Back to where it started, stopped after the message left.
++  const late = parkReleaser('key-c')
++  const seen = stopWatcher('key-c')
++  parkQueuedPrompts('key-c')
++  migrateQueuedPrompts('key-c', 'key-a')
++  late()
++  expect(isQueueParked('key-a')).toBe(true)
++  expect(seen()).toBe(true)
++})
++
++it("does not take the owner's echo of an earlier Stop for a newer one", () => {
++  add('older')
++  parkQueuedPrompts(KEY)
++  const release = parkReleaser(KEY)
++  reconcileOwnerQueueHold(KEY, true)
++
++  // True: the owner holds the queue, so the caller asks it to resume.
++  expect(release()).toBe(true)
++  reconcileOwnerQueueHold(KEY, false)
++})
++
++it('keeps the pause when a hidden note or a generated resume is queued', () => {
++  add('older')
++  parkQueuedPrompts(KEY)
++  enqueueQueuedPrompt(KEY, { attachments: [], displayKind: 'hidden', text: 'note' })
++  enqueueQueuedPrompt(KEY, { attachments: [], goalResume: 'goal', text: 'resume' })
++  expect(isQueueParked(KEY)).toBe(true)
++
++  add('typed')
++  expect(isQueueParked(KEY)).toBe(false)
++})
++
++it('leaves a row paused whose steer was refused after a Stop', async () => {
++  const row = add('row')
++  let answer!: (accepted: boolean) => void
++  const onCancel = vi.fn()
++  const onSubmit = vi.fn(async (_text: string) => true)
++  const onSteer = () => new Promise<boolean>(resolve => (answer = resolve))
++  const hook = mountQueue({ onSteer, onSubmit }, onCancel)
++
++  let delivered!: Promise<unknown>
++  await act(async () => void (delivered = Promise.resolve(hook.result.current.deliverQueuedNow(row.id))))
++  act(() => void parkQueuedPrompts(KEY))
++  await act(async () => {
++    answer(false)
++    await delivered
++  })
++  hook.rerender({ busy: false })
++  await settle()
++
++  expect(onCancel).not.toHaveBeenCalled()
++  expect(onSubmit).not.toHaveBeenCalled()
++  expect(isQueueParked(KEY)).toBe(true)
++})
++
++it('waits for every steered row before it drains the rest', async () => {
++  const rows = [add('one'), add('two')]
++  const answers: ((accepted: boolean) => void)[] = []
++  const onSubmit = vi.fn(async (_text: string) => true)
++  const onSteer = () => new Promise<boolean>(resolve => void answers.push(resolve))
++  const hook = mountQueue({ onSteer, onSubmit })
++
++  const steered: Promise<unknown>[] = []
++  await act(async () => void rows.forEach(row => steered.push(Promise.resolve(hook.result.current.steerQueuedNow(row.id)))))
++  hook.rerender({ busy: false })
++  await act(async () => answers[0]!(true))
++  await settle()
++  expect(onSubmit).not.toHaveBeenCalled()
++
++  await act(async () => answers[1]!(true))
++  await act(async () => void (await Promise.all(steered)))
++  await settle()
++  expect(onSubmit).not.toHaveBeenCalled()
++  expect(getQueuedPrompts(KEY)).toEqual([])
++})
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
+index 8b40cfc2..5865b212 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
++++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
+@@ -20,6 +20,7 @@ import {
+   isSteerableEntry,
+   MAX_AUTO_DRAIN_ATTEMPTS,
+   migrateQueuedPrompts,
++  parkReleaser,
+   pinQueuedDrainBatch,
+   promoteQueuedPrompt,
+   type QueuedPromptEntry,
+@@ -28,6 +29,7 @@ import {
+   resolveQueuedPromptTransport,
+   serverOwnsComposerQueue,
+   shouldAutoDrain,
++  stopWatcher,
+   unparkQueuedPrompts,
+   updateQueuedPrompt,
+   withQueueDrainClaim
+@@ -243,6 +245,9 @@ export function useComposerQueue({
+   currentQueueKeyRef.current = activeQueueSessionKey
+   const prevQueueKeyRef = useRef(activeQueueSessionKey)
+   const drainingQueueRef = useRef(false)
++  // Rows on their way into the running turn. The steer itself releases a paused queue, before the row is
++  // removed: the auto-drain must not take that row then.
++  const steeringRowsRef = useRef(new Set<string>())
+   // The row a send-now promoted while busy: the settle drain sends it alone, as the per-row send it is.
+   const sendNowIdRef = useRef<null | string>(null)
+   const drainFailuresRef = useRef(new Map<string, number>())
+@@ -564,7 +569,7 @@ export function useComposerQueue({
+     }
+ 
+     const entry = enqueueQueuedPrompt(activeQueueSessionKey, {
+-      id: submissionId,
++      ...(submissionId ? { id: submissionId, retry: true as const } : {}),
+       interruptTurn: interrupt,
+       ...frozen,
+       ...replyParam,
+@@ -640,6 +645,8 @@ export function useComposerQueue({
+ 
+           pinQueuedDrainBatch(drainQueueSessionKey, sent)
+ 
++          const releaseQueue = parkReleaser(drainQueueSessionKey)
++
+           const accepted = await Promise.resolve(
+             onSubmit(sent.transportText, {
+               attachments: sent.attachments,
+@@ -685,7 +692,8 @@ export function useComposerQueue({
+           // so the remaining entries follow. Manual drains (Enter on an empty
+           // composer, the per-row send arrow) are exactly the resume gestures a
+           // parked queue waits for; the auto path only reaches here unparked.
+-          unparkQueuedPrompts(drainQueueSessionKey)
++          // A Stop pressed while this send was in flight keeps its park.
++          releaseQueue()
+ 
+           return true
+         })
+@@ -785,21 +793,31 @@ export function useComposerQueue({
+       }
+ 
+       triggerHaptic('submit')
++      const releaseQueue = parkReleaser(activeQueueSessionKey)
+ 
+-      const accepted = await Promise.resolve(onSteer(resolved.transportText))
++      steeringRowsRef.current.add(id)
+ 
+-      // Rejected (turn already settling, gateway said no): leave the entry
+-      // queued exactly where it was — the settle drain picks it up, so the
+-      // words are never lost. Only a delivered redirect consumes the entry.
+-      if (!accepted) {
+-        return false
++      try {
++        const accepted = await Promise.resolve(onSteer(resolved.transportText))
++
++        // Rejected (turn already settling, gateway said no): leave the entry
++        // queued exactly where it was — the settle drain picks it up, so the
++        // words are never lost. Only a delivered redirect consumes the entry.
++        if (!accepted) {
++          return false
++        }
++
++        drainFailuresRef.current.delete(id)
++        removeQueuedPrompt(activeQueueSessionKey, id)
++      } finally {
++        steeringRowsRef.current.delete(id)
++        // A turn that settled meanwhile found the drain held: look again.
++        setDrainRetryTick(tick => tick + 1)
+       }
+ 
+-      drainFailuresRef.current.delete(id)
+-      removeQueuedPrompt(activeQueueSessionKey, id)
+       // A steer is the same "keep it moving" intent as a manual send — a park
+       // from an earlier Stop must not hold back what's left of the queue.
+-      unparkQueuedPrompts(activeQueueSessionKey)
++      releaseQueue()
+ 
+       return true
+     },
+@@ -846,12 +864,15 @@ export function useComposerQueue({
+       }
+ 
+       steeringIdsRef.current.add(id)
++      const stoppedSince = stopWatcher(activeQueueSessionKey)
+       const steered = await steerQueuedUnlessPaused(id).finally(() => steeringIdsRef.current.delete(id))
+ 
+-      // Settled while we asked: the idle auto-drain already owns the entry.
++      // Settled while we asked: the idle auto-drain already owns the entry. Stopped while we asked: it
++      // stays, paused.
+       return (
+         steered ||
+-        (busyRef.current &&
++        (!stoppedSince() &&
++          busyRef.current &&
+           getQueuedPrompts(activeQueueSessionKey!).some(e => e.id === id) &&
+           sendQueuedUnlessPaused(id))
+       )
+@@ -859,6 +880,14 @@ export function useComposerQueue({
+     [activeQueueSessionKey, busy, sendQueuedUnlessPaused, sessionLoading, steerQueuedUnlessPaused]
+   )
+ 
++  // Writing on after a Stop is fresh intent: entries that used up their attempts before it get new ones,
++  // or the message that released the queue would wait behind them for good. Runs before the drain below.
++  useEffect(() => {
++    if (!queueParked) {
++      drainFailuresRef.current.clear()
++    }
++  }, [queueParked])
++
+   // Edge-independent auto-drain: send the head (and everything queued behind it,
+   // as one message) whenever the session is idle and the queue is non-empty, bounding retries so a thrown/rejected onSubmit (e.g.
+   // a stale-session 404) can't strand the entry permanently nor spin-loop. The
+@@ -866,7 +895,14 @@ export function useComposerQueue({
+   const autoDrainNext = useCallback(() => {
+     // A planned transition of the profile's backend holds the queue like a running turn; it drains once
+     // the transition has completed.
+-    if (backendSwitching || busy || queueParked || drainingQueueRef.current || !activeQueueSessionKey) {
++    if (
++      backendSwitching ||
++      busy ||
++      queueParked ||
++      drainingQueueRef.current ||
++      queuedPrompts.some(entry => steeringRowsRef.current.has(entry.id)) ||
++      !activeQueueSessionKey
++    ) {
+       return
+     }
+ 
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts
+index 443931e4..06a3c036 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts
++++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts
+@@ -1,6 +1,7 @@
+ import { SLASH_COMMAND_RE } from '@hermes/shared'
+ import { type RefObject, useEffect, useLayoutEffect, useRef } from 'react'
+ 
++import { releaseQueueOnAnswer } from '@/app/session/hooks/use-prompt-actions/queue-release'
+ import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
+ import { translateNow, useI18n } from '@/i18n'
+ import { isSlashCommandText } from '@/lib/chat-runtime'
+@@ -22,7 +23,13 @@ import {
+ import { type ComposerDraftRetry, draftRetry } from '@/store/composer-draft-retry'
+ import { resetBrowseState } from '@/store/composer-input-history'
+ import { journalOutgoingSend, type OutgoingSend } from '@/store/composer-outbox'
+-import { enqueueQueuedPrompt, type QueuedPromptEntry, serverOwnsComposerQueue } from '@/store/composer-queue'
++import {
++  enqueueQueuedPrompt,
++  type QueuedPromptEntry,
++  sendsBehindParkedQueue,
++  serverOwnsComposerQueue,
++  stopWatcher
++} from '@/store/composer-queue'
+ import { hasConnectionRequest, skipConnectionRequest } from '@/store/connection-request'
+ import { mintSubmissionId } from '@/store/fresh-submission-ids'
+ import { notify } from '@/store/notifications'
+@@ -382,11 +389,15 @@ export function useComposerSubmit({
+           const queueKey = activeQueueSessionKeyRef.current
+ 
+           // External requests contain only text; the unsent draft and its attachments stay in the composer.
++          // Refused after a Stop pressed meanwhile, it waits behind that Stop.
++          const stoppedSince = stopWatcher(queueKey)
++
+           const enqueue = (key: string | null = queueKey, id?: string) =>
+             void enqueueQueuedPrompt(key, {
+               text,
+               attachments: [],
+-              ...(id ? { id } : {}),
++              parked: stoppedSince(),
++              ...(id ? { id, retry: true as const } : {}),
+               ...(displayKind ? { displayKind } : {})
+             })
+ 
+@@ -401,6 +412,14 @@ export function useComposerSubmit({
+           }
+ 
+           if (!current.busy) {
++            // A request the user clicked, or a plugin's submit ("as if the user typed it"), like a typed
++            // message (sendOrHold): behind what a Stop paused.
++            if (!displayKind && sendsBehindParkedQueue(queueKey)) {
++              enqueue()
++
++              return
++            }
++
+             // Explicitly no attachments: the send must not pick up the draft's files. A rejected
+             // visible request goes to the queue (sendable, editable), never over the user's draft:
+             // under its own submission id (a rejection can follow an uncertain delivery, and the
+@@ -487,13 +506,18 @@ export function useComposerSubmit({
+   // The profile's backend restarts (the same backend and sessions come back): a message waits in the
+   // chat's LOCAL queue, also with the connection down, and drains once the backend is back
+   // (use-composer-queue). A slash command still runs at once.
++  // Likewise behind messages an earlier Stop paused: writing on releases them, oldest first, and this
++  // message goes with them. Sent directly it would overtake them and leave them paused for good.
+   const sendOrHold = (
+     text: string,
+     sent: ComposerAttachment[],
+     retry?: ComposerDraftRetry,
+     replyTo?: ReplyTarget
+   ) => {
+-    if (backendTransition !== 'restarting' || isSlashCommandText(text)) {
++    if (
++      isSlashCommandText(text) ||
++      (backendTransition !== 'restarting' && !sendsBehindParkedQueue(activeQueueSessionKey))
++    ) {
+       dispatchSubmit(text, sent, undefined, {
+         ...(retry ? { submission_id: retry.id } : {}),
+         ...(replyTo ? { replyTo } : {})
+@@ -502,7 +526,7 @@ export function useComposerSubmit({
+       return
+     }
+ 
+-    if (!holdForRestart(text, sent, retry?.id, replyTo)) {
++    if (!holdInQueue(text, sent, retry?.id, replyTo)) {
+       // Not held (a terminal selection is gone, or no queue yet): nothing went out, so the words come back.
+       stashAt(draftScopeRef.current, text, sent)
+       loadIntoComposer(text, sent)
+@@ -513,12 +537,12 @@ export function useComposerSubmit({
+     }
+   }
+ 
+-  const holdForRestart = (text: string, sent: ComposerAttachment[], id?: string, replyTo?: ReplyTarget) => {
++  const holdInQueue = (text: string, sent: ComposerAttachment[], id?: string, replyTo?: ReplyTarget) => {
+     const frozen = freezeQueuedDraftText(text, t.composer)
+     const held = Boolean(
+       frozen &&
+       enqueueQueuedPrompt(activeQueueSessionKey, {
+-        ...(id ? { id } : {}),
++        ...(id ? { id, retry: true as const } : {}),
+         text: frozen.text,
+         attachments: sent,
+         ...(frozen.displayText ? { displayText: frozen.displayText } : {}),
+@@ -636,7 +660,10 @@ export function useComposerSubmit({
+       }
+     }
+ 
+-    if (!attachments.length && !slashCommand && answerParkedCard(sessionId ?? '', text.trim(), restore)) {
++    // A delivered answer releases a queue an earlier Stop paused, like any other message of the user's.
++    const releaseQueue = releaseQueueOnAnswer(activeQueueSessionKey, sessionId)
++
++    if (!attachments.length && !slashCommand && answerParkedCard(sessionId ?? '', text.trim(), restore, releaseQueue)) {
+       triggerHaptic('submit')
+       resetBrowseState(sessionId)
+       clearDraft()
+@@ -930,11 +957,15 @@ export function useComposerSubmit({
+     const hasTerminalTransport = frozen.displayText !== frozen.transportText
+     const canonical = serverOwnsComposerQueue(sessionId ?? activeQueueSessionKey)
+ 
++    const stoppedSince = stopWatcher(activeQueueSessionKey)
++
+     const keep = () => {
++      const parked = stoppedSince()
++
+       if (!activeQueueSessionKey) {
+         loadIntoComposer(frozen.displayText, [])
+         stashAt(submittedScope, frozen.displayText, [])
+-      } else if (canonical) {
++      } else if (canonical && !parked) {
+         // `fromQueue` skips the submit-side freeze, so hand it the frozen transport.
+         dispatchSubmit(frozen.transportText, [], undefined, {
+           ...(hasTerminalTransport ? { displayText: frozen.displayText } : {}),
+@@ -943,9 +974,11 @@ export function useComposerSubmit({
+           storedSessionId: activeQueueSessionKey
+         })
+       } else {
++        // After a Stop pressed meanwhile the words wait here, paused: a submit would release the owner's hold.
+         enqueueQueuedPrompt(activeQueueSessionKey, {
+           text: frozen.displayText,
+           attachments: [],
++          parked,
+           ...(hasTerminalTransport ? { displayText: frozen.displayText, frozenTransport: frozen.transportText } : {})
+         })
+       }
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
+index 20fca38c..d5608a7a 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
++++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
+@@ -5,6 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
+ import { $apiRequestScope, type OwnerScope } from '@/api/client'
+ import { useSessionView } from '@/app/chat/session-view'
+ import type { GatewayRequester } from '@/app/contrib/types'
++import { releaseQueueOnAnswer } from '@/app/session/hooks/use-prompt-actions/queue-release'
+ import { useI18n } from '@/i18n'
+ import { chatMessageText } from '@/lib/chat-messages'
+ import { triggerHaptic } from '@/lib/haptics'
+@@ -317,7 +318,8 @@ export function useComposerVoice({
+ 
+   /** Clarify questions and approvals this chat's turn blocks on, asked and answered by voice. */
+   const voicePrompts: VoicePrompts = {
+-    answer: answerVoicePrompt,
++    answer: (prompt, transcript) =>
++      answerVoicePrompt(prompt, transcript, releaseQueueOnAnswer(sessionKey, prompt.sessionId)),
+     pending: () => pendingVoicePrompt(sessionId),
+     speech: prompt =>
+       voicePromptSpeech(prompt, {
+diff --git a/apps/desktop/src/app/chat/composer/index.tsx b/apps/desktop/src/app/chat/composer/index.tsx
+index 6391fd99..bba4ef4b 100644
+--- a/apps/desktop/src/app/chat/composer/index.tsx
++++ b/apps/desktop/src/app/chat/composer/index.tsx
+@@ -24,6 +24,7 @@ import { useI18n } from '@/i18n'
+ import { chatMessageText } from '@/lib/chat-messages'
+ import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
+ import { DATA_IMAGE_URL_RE } from '@/lib/embedded-images'
++import { isTopEscapeLayer } from '@/lib/escape-layers'
+ import { triggerHaptic } from '@/lib/haptics'
+ import { $touchPointer } from '@/lib/touch-interaction'
+ import { useStoreSelector } from '@/lib/use-session-slice'
+@@ -439,6 +440,12 @@ function handleComposerEscape(event: KeyboardEvent<HTMLDivElement>, state: {
+   sessionLoading: boolean
+   voiceStatus: 'idle' | 'recording' | 'transcribing'
+ }): void {
++  // One Escape does one thing. It already closed something (Radix marks the event), or an app layer is
++  // open whose window listener runs after this handler (escape-layers.ts): the turn and its queue go on.
++  if (event.defaultPrevented || !isTopEscapeLayer(0)) {
++    return
++  }
++
+   // Editing a queued turn → Esc cancels the edit, restoring the prior draft.
+   if (state.queueEdit) {
+     event.preventDefault()
+@@ -741,7 +748,8 @@ export const ChatBar = memo(function ChatBar({
+   // queued text also seemed to vanish, since the collapsed panel row was its
+   // only trace). Interrupts that exist to advance the queue (send-now-while-
+   // busy) call the raw onCancel and keep draining on settle. Parked entries
+-  // stay in the panel until resumed, sent, edited, or deleted.
++  // stay in the panel until resumed, sent, edited, or deleted, or until the user's
++  // next message in this chat releases them (parkReleaser, sendsBehindParkedQueue).
+   // A live voice call's in-flight requests (set once the voice engine below is mounted).
+   const cancelVoicePendingRef = useRef<(() => void) | undefined>(undefined)
+   // Likewise an Enter still waiting for the busy policy (use-composer-submit).
+@@ -1452,6 +1460,16 @@ export const ChatBar = memo(function ChatBar({
+       return
+     }
+ 
++    // The completion list is open without a row to pick (still loading, or no matches): Esc closes it,
++    // as it does a list with rows above, and never also stops the turn.
++    if (event.key === 'Escape' && trigger && !argStageEmpty) {
++      event.preventDefault()
++      triggerKeyConsumedRef.current = true
++      closeTrigger()
++
++      return
++    }
++
+     if (event.key === 'Escape') {
+       handleComposerEscape(event, {
+         awaitingInput,
+diff --git a/apps/desktop/src/app/chat/composer/paused-queue-release.test.tsx b/apps/desktop/src/app/chat/composer/paused-queue-release.test.tsx
+new file mode 100644
+index 00000000..b71d515d
+--- /dev/null
++++ b/apps/desktop/src/app/chat/composer/paused-queue-release.test.tsx
+@@ -0,0 +1,228 @@
++// @vitest-environment jsdom
++// A queue the user's Stop paused must not stay paused while they go on writing in the same chat, and an
++// Escape that closes something else must not pause it. The real composer, typed into and driven by keys.
++import { AssistantRuntimeProvider, useExternalStoreRuntime } from '@assistant-ui/react'
++import type { ThreadMessageLike } from '@assistant-ui/react'
++import { act, cleanup, createEvent, fireEvent, render, screen } from '@testing-library/react'
++import { MemoryRouter } from 'react-router'
++import { afterEach, beforeEach, expect, it, vi } from 'vitest'
++
++import { I18nProvider } from '@/i18n'
++import { ESCAPE_PRIORITY, pushEscapeLayer } from '@/lib/escape-layers'
++import { mainComposerScope } from '@/store/composer'
++import {
++  $parkedQueueSessions,
++  $queuedPromptsBySession,
++  enqueueQueuedPrompt,
++  getQueuedPrompts,
++  isQueueParked,
++  parkQueuedPrompts
++} from '@/store/composer-queue'
++import { setSessionsLoading } from '@/store/session'
++
++import { RICH_INPUT_SLOT } from './rich-editor'
++import type { ChatBarState } from './types'
++
++import { ChatBar } from './index'
++
++vi.mock('@/app/session/hooks/use-busy-input-mode', () => ({ useBusyInputMode: () => 'steer' }))
++
++const KEY = 'stored-paused-queue-release'
++
++const state: ChatBarState = {
++  model: { canSwitch: false, model: '', provider: '' },
++  tools: { enabled: false, label: '' },
++  voice: { enabled: false, active: false }
++}
++
++const sent = { onCancel: vi.fn(), onSteer: vi.fn(async () => true), onSubmit: vi.fn(async (_text: string) => true) }
++
++function Harness({ busy }: { busy: boolean }) {
++  const runtime = useExternalStoreRuntime({
++    convertMessage: (message: ThreadMessageLike) => message,
++    isRunning: false,
++    messages: [] as ThreadMessageLike[],
++    onNew: async () => {}
++  })
++
++  return (
++    <AssistantRuntimeProvider runtime={runtime}>
++      <MemoryRouter>
++        <I18nProvider configClient={null} initialLocale="en">
++          <ChatBar
++            busy={busy}
++            disabled={false}
++            gateway={null}
++            onCancel={sent.onCancel}
++            onSteer={sent.onSteer}
++            onSubmit={sent.onSubmit}
++            queueSessionKey={KEY}
++            sessionId="rt-paused-queue-release"
++            state={state}
++          />
++        </I18nProvider>
++      </MemoryRouter>
++    </AssistantRuntimeProvider>
++  )
++}
++
++const settle = (ms = 50) => act(() => new Promise<void>(resolve => window.setTimeout(resolve, ms)))
++
++async function mount(busy: boolean) {
++  const view = render(<Harness busy={busy} />)
++  const editor = view.container.querySelector<HTMLElement>(`[data-slot="${RICH_INPUT_SLOT}"]`)!
++  editor.tabIndex = 0
++  await settle()
++
++  return { ...view, editor, setBusy: (next: boolean) => view.rerender(<Harness busy={next} />) }
++}
++
++async function type(editor: HTMLElement, text: string) {
++  await act(async () => {
++    editor.focus()
++    editor.textContent = text
++    const range = window.document.createRange()
++    range.selectNodeContents(editor)
++    range.collapse(false)
++    window.getSelection()?.removeAllRanges()
++    window.getSelection()?.addRange(range)
++    fireEvent.input(editor)
++    fireEvent.keyUp(editor, { key: text.at(-1) })
++  })
++}
++
++const press = (editor: HTMLElement, key: string) => act(async () => void fireEvent.keyDown(editor, { key }))
++const queued = () => getQueuedPrompts(KEY).map(({ text }) => text)
++
++beforeEach(() => {
++  // The queue drains only once the session list is there; without this every "nothing was sent" is empty.
++  setSessionsLoading(false)
++  window.localStorage.clear()
++  $queuedPromptsBySession.set({})
++  $parkedQueueSessions.set({})
++  Object.values(sent).forEach(mock => mock.mockClear())
++})
++
++afterEach(() => {
++  cleanup()
++  setSessionsLoading(true)
++  mainComposerScope.clear()
++  $queuedPromptsBySession.set({})
++  $parkedQueueSessions.set({})
++})
++
++it('sends the paused message first and the new one with it, when the user writes on in an idle chat', async () => {
++  enqueueQueuedPrompt(KEY, { attachments: [], text: 'older queued' })
++  parkQueuedPrompts(KEY)
++  const { editor } = await mount(false)
++
++  // The Stop still holds: nothing goes by itself.
++  expect(sent.onSubmit).not.toHaveBeenCalled()
++
++  await type(editor, 'newer typed')
++  await press(editor, 'Enter')
++
++  await vi.waitFor(() => expect(queued()).toEqual([]))
++  const text = sent.onSubmit.mock.calls.map(([part]) => part).join('\n')
++  expect(text).toContain('older queued')
++  expect(text.indexOf('newer typed')).toBeGreaterThan(text.indexOf('older queued'))
++  expect(text.match(/newer typed/g)).toHaveLength(1)
++  expect(isQueueParked(KEY)).toBe(false)
++})
++
++it('does not roll from an explicit Stop into the next queued message', async () => {
++  const { editor, setBusy } = await mount(true)
++  await act(async () => void enqueueQueuedPrompt(KEY, { attachments: [], text: 'queued' }))
++  await press(editor, 'Escape')
++
++  expect(sent.onCancel).toHaveBeenCalledTimes(1)
++  setBusy(false)
++  await settle(150)
++
++  expect(sent.onSubmit).not.toHaveBeenCalled()
++  expect(queued()).toEqual(['queued'])
++  // The panel says who paused it and what ends the pause.
++  expect(screen.getByRole('button', { name: /paused by Stop, goes with your next message/ })).toBeTruthy()
++})
++
++it('leaves the turn and the queue alone when Escape closes an open app layer', async () => {
++  const { editor } = await mount(true)
++  await act(async () => void enqueueQueuedPrompt(KEY, { attachments: [], text: 'queued' }))
++  const close = pushEscapeLayer(ESCAPE_PRIORITY.overlay)
++
++  try {
++    await press(editor, 'Escape')
++  } finally {
++    close()
++  }
++
++  expect(sent.onCancel).not.toHaveBeenCalled()
++  expect(isQueueParked(KEY)).toBe(false)
++})
++
++it('leaves the turn and the queue alone when something else already used the Escape', async () => {
++  const { editor } = await mount(true)
++  await act(async () => void enqueueQueuedPrompt(KEY, { attachments: [], text: 'queued' }))
++
++  await act(async () => {
++    const event = createEvent.keyDown(editor, { key: 'Escape' })
++    event.preventDefault()
++    fireEvent(editor, event)
++  })
++
++  expect(sent.onCancel).not.toHaveBeenCalled()
++  expect(isQueueParked(KEY)).toBe(false)
++})
++
++it('closes a completion list without matches on Escape, and stops nothing', async () => {
++  const { container, editor } = await mount(true)
++  await act(async () => void enqueueQueuedPrompt(KEY, { attachments: [], text: 'queued' }))
++  await type(editor, 'see @zzzz-no-such-file')
++  const drawer = () => container.ownerDocument.querySelector('[data-slot="composer-completion-drawer"]')
++  await vi.waitFor(() => expect(drawer()).not.toBeNull())
++  // The key-up's own look at the text runs a tick later and would open the list again.
++  await settle()
++
++  await press(editor, 'Escape')
++
++  expect(drawer()).toBeNull()
++  expect(sent.onCancel).not.toHaveBeenCalled()
++  expect(isQueueParked(KEY)).toBe(false)
++})
++
++it('holds the words of a refused steer, and the queue, behind a Stop pressed while it was on its way', async () => {
++  let answer!: (accepted: boolean) => void
++  sent.onSteer.mockImplementationOnce(() => new Promise<boolean>(resolve => (answer = resolve)))
++  const { editor, setBusy } = await mount(true)
++  await act(async () => void enqueueQueuedPrompt(KEY, { attachments: [], text: 'older queued' }))
++  await type(editor, 'steer words')
++  await press(editor, 'Enter')
++  expect(sent.onSteer).toHaveBeenCalledTimes(1)
++
++  await press(editor, 'Escape')
++  expect(sent.onCancel).toHaveBeenCalledTimes(1)
++  await act(async () => answer(false))
++  setBusy(false)
++  await settle(150)
++
++  expect(sent.onSubmit).not.toHaveBeenCalled()
++  expect(queued()).toEqual(['older queued', 'steer words'])
++  expect(isQueueParked(KEY)).toBe(true)
++})
++
++it('lets the words of a refused steer go on once the user has written on after the Stop', async () => {
++  let answer!: (accepted: boolean) => void
++  sent.onSteer.mockImplementationOnce(() => new Promise<boolean>(resolve => (answer = resolve)))
++  const { editor, setBusy } = await mount(true)
++  await type(editor, 'steer words')
++  await press(editor, 'Enter')
++  await press(editor, 'Escape')
++  await act(async () => void enqueueQueuedPrompt(KEY, { attachments: [], text: 'written after the Stop' }))
++  await act(async () => answer(false))
++  setBusy(false)
++
++  await vi.waitFor(() => expect(queued()).toEqual([]))
++  const text = sent.onSubmit.mock.calls.map(([part]) => part).join('\n')
++  expect(text).toContain('written after the Stop')
++  expect(text).toContain('steer words')
++})
+diff --git a/apps/desktop/src/app/chat/composer/queue-panel.tsx b/apps/desktop/src/app/chat/composer/queue-panel.tsx
+index 24fa6c8c..349adc45 100644
+--- a/apps/desktop/src/app/chat/composer/queue-panel.tsx
++++ b/apps/desktop/src/app/chat/composer/queue-panel.tsx
+@@ -171,7 +171,13 @@ export function QueuePanel({
+   const lostEntries = entries.filter(entry => entry.serverStatus === 'unknown')
+   const paused = parked || lostEntries.length > 0
+   const automaticCount = entries.filter(entry => entry.automatic).length
+-  const label = paused ? c.queuedPaused(entries.length) : c.queued(entries.length)
++  // A Stop's pause says who made it and what ends it, without a hover.
++  const label =
++    lostEntries.length > 0
++      ? c.queuedPaused(entries.length)
++      : parked
++        ? c.queuedPausedByStop(entries.length)
++        : c.queued(entries.length)
+ 
+   return (
+     <StatusSection
+diff --git a/apps/desktop/src/app/chat/composer/queue-slot.test.tsx b/apps/desktop/src/app/chat/composer/queue-slot.test.tsx
+index 2f3bd3c0..78a073d2 100644
+--- a/apps/desktop/src/app/chat/composer/queue-slot.test.tsx
++++ b/apps/desktop/src/app/chat/composer/queue-slot.test.tsx
+@@ -163,7 +163,7 @@ it('guards held-only, empty, missing-key, reordered, unheld-lost, local, and loa
+   ])
+   heldOnly.rerender({ busy: false, drainNextQueued, gateway: { request } as unknown as HermesGateway, queueParked: true })
+   expect(screen.getByRole('button', { name: en.composer.workerCheckAgain })).toBeTruthy()
+-  expect(screen.getByRole('button', { name: en.composer.queuedPaused(1) })).toBeTruthy()
++  expect(screen.getByRole('button', { name: en.composer.queuedPausedByStop(1) })).toBeTruthy()
+   fireEvent.click(screen.getByRole('button', { name: en.composer.queueResume }))
+   await vi.waitFor(() => expect(drainNextQueued).toHaveBeenCalledTimes(1))
+   expect(request).not.toHaveBeenCalledWith('prompt.resolve_unknown', expect.anything())
+diff --git a/apps/desktop/src/app/chat/session-tile-actions.ts b/apps/desktop/src/app/chat/session-tile-actions.ts
+index aee93a4e..f85bef1d 100644
+--- a/apps/desktop/src/app/chat/session-tile-actions.ts
++++ b/apps/desktop/src/app/chat/session-tile-actions.ts
+@@ -22,6 +22,7 @@ import { triggerHaptic } from '@/lib/haptics'
+ import { isGatewayStagedKind } from '@/lib/media-attachments'
+ import type { VoiceAside } from '@/lib/voice-aside'
+ import type { ComposerAttachment } from '@/store/composer'
++import { parkReleaser } from '@/store/composer-queue'
+ import { resetSessionBackground } from '@/store/composer-status'
+ import { confirm } from '@/store/confirm'
+ import { notify, notifyError } from '@/store/notifications'
+@@ -49,6 +50,7 @@ import type { SessionInfo } from '@/types/hermes'
+ import type { GatewayRequester } from '../contrib/types'
+ import { uploadComposerAttachment } from '../session/hooks/use-prompt-actions'
+ import { isStaleTargetError } from '../session/hooks/use-prompt-actions'
++import { composerQueueKeyFor, releaseQueueOnCorrection } from '../session/hooks/use-prompt-actions/queue-release'
+ import {
+   applyBranchVisibility,
+   applyReloadOptimistic,
+@@ -451,6 +453,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+         return false
+       }
+ 
++      const releaseQueue = releaseQueueOnCorrection(storedIdRef.current, sessionId, requestSessionGateway)
++
+       try {
+         const { result } = await withSessionNotFoundResume(
+           sessionId,
+@@ -467,6 +471,11 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+           }
+         )
+ 
++        // Words the user spoke; a setup note is not theirs.
++        if (result?.status === 'queued' && voiceAside) {
++          releaseQueue()
++        }
++
+         return result?.status === 'queued'
+       } catch {
+         return false
+@@ -517,6 +526,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+             : state
+         })
+ 
++      const releaseQueue = releaseQueueOnCorrection(storedIdRef.current, sessionId, requestSessionGateway)
++
+       try {
+         const { result } = await withSessionNotFoundResume(
+           sessionId,
+@@ -539,6 +550,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+             mutate(state => sealAcceptedCorrection(state, messageId))
+           }
+ 
++          releaseQueue()
+           triggerHaptic('submit')
+ 
+           return true
+@@ -554,6 +566,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+             moveOptimisticMessageToEnd()
+           }
+ 
++          releaseQueue()
+           triggerHaptic('submit')
+ 
+           return true
+@@ -838,6 +851,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+       }
+ 
+       const sessionId = runtimeIdRef.current
++      const releaseQueue = parkReleaser(composerQueueKeyFor(storedIdRef.current, sessionId))
+ 
+       clearSessionTodos(sessionId)
+       resetSessionBackground(sessionId)
+@@ -866,6 +880,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+             plan.truncateRowId === undefined ? undefined : { targetRowId: plan.truncateRowId }
+           )
+         )
++        releaseQueue()
+       } catch (err) {
+         update(state => ({
+           ...state,
+diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
+index 91302759..ce235720 100644
+--- a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
++++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
+@@ -26,7 +26,7 @@ import {
+   setComposerAttachmentUploadState,
+   updateComposerAttachment
+ } from '@/store/composer'
+-import { serverOwnsComposerQueue } from '@/store/composer-queue'
++import { parkReleaser, serverOwnsComposerQueue } from '@/store/composer-queue'
+ import { resetSessionBackground } from '@/store/composer-status'
+ import { confirm } from '@/store/confirm'
+ import { holdPrompt } from '@/store/held-prompt'
+@@ -64,6 +64,7 @@ import type { CreateBackendSessionForSend } from '../use-session-actions/create-
+ import type { BranchTarget } from '../use-session-actions/options'
+ 
+ import { uploadComposerMedia } from './attach-media'
++import { composerQueueKeyFor, releaseQueueOnCorrection } from './queue-release'
+ import {
+   appendMidTurnUserMessage,
+   applyBranchVisibility,
+@@ -1015,6 +1016,8 @@ export function usePromptActions({
+         return false
+       }
+ 
++      const releaseQueue = releaseQueueOnCorrection(target.storedSessionId, target.sessionId, target.requestGateway)
++
+       // Accepted whether the live turn was redirected in place or queued for
+       // the next turn (the build window, before the agent is wired) — either
+       // way the correction reaches the model, so record it once as a real user
+@@ -1064,6 +1067,7 @@ export function usePromptActions({
+               updateSessionState(id, state => sealAcceptedCorrection(state, messageId))
+             }
+ 
++            releaseQueue()
+             triggerHaptic('submit')
+ 
+             return true
+@@ -1081,6 +1085,7 @@ export function usePromptActions({
+               moveOptimisticMessageToEnd()
+             }
+ 
++            releaseQueue()
+             triggerHaptic('submit')
+ 
+             return true
+@@ -1148,6 +1153,8 @@ export function usePromptActions({
+         return false
+       }
+ 
++      const releaseQueue = releaseQueueOnCorrection(target.storedSessionId, target.sessionId, target.requestGateway)
++
+       const send = async (id: string): Promise<boolean> => {
+         const response = await target.requestGateway<SessionRedirectResponse>('session.steer', {
+           session_id: id,
+@@ -1161,6 +1168,11 @@ export function usePromptActions({
+       try {
+         const { result } = await withSessionNotFoundResume(target.sessionId, target.storedSessionId, send, target)
+ 
++        // Words the user spoke; a setup note is not theirs.
++        if (result && voiceAside) {
++          releaseQueue()
++        }
++
+         return result
+       } catch {
+         return false
+@@ -1681,6 +1693,7 @@ export function usePromptActions({
+       }
+ 
+       const { messages, plan } = planned
++      const releaseQueue = parkReleaser(composerQueueKeyFor(selectedStoredSessionIdRef.current, sessionId))
+ 
+       // Sending an edit is a revert: rewind to this prompt and re-run with the
+       // new text (submitRewindPrompt interrupts a live turn first). Same as
+@@ -1719,6 +1732,7 @@ export function usePromptActions({
+         )
+ 
+         applySurvivorRowIds(sessionId, survivorRowIds)
++        releaseQueue()
+       } catch (err) {
+         let surfaced: unknown = err
+         let unavailable = isCompressedAwayError(err)
+@@ -1730,6 +1744,8 @@ export function usePromptActions({
+           const retried = await retryStaleEdit(sessionId, edited, plan, messages)
+ 
+           if (retried === 'done') {
++            releaseQueue()
++
+             return
+           }
+ 
+diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.test.tsx b/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.test.tsx
+new file mode 100644
+index 00000000..0b6d7229
+--- /dev/null
++++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.test.tsx
+@@ -0,0 +1,163 @@
++// @vitest-environment jsdom
++// Whatever the user sends into a chat releases the queue an earlier Stop paused there: a new turn, a
++// steer, a redirect. A refused send, a hidden note and a Stop pressed meanwhile do not.
++import { cleanup, renderHook } from '@testing-library/react'
++import { act } from 'react'
++import { afterEach, beforeEach, expect, it, vi } from 'vitest'
++
++import { MAIN_COMPOSER_SCOPE } from '@/app/chat/composer/scope'
++import { useSessionTileActions } from '@/app/chat/session-tile-actions'
++import {
++  $parkedQueueSessions,
++  $queuedPromptsBySession,
++  enqueueQueuedPrompt,
++  getQueuedPrompts,
++  isQueueParked,
++  parkQueuedPrompts,
++  reconcileOwnerQueueHold
++} from '@/store/composer-queue'
++import { $busy, setMessages } from '@/store/session'
++import { $sessionStates, setSessionTileDelegate } from '@/store/session-states'
++
++import { actRender, Harness, type HarnessHandle, RUNTIME_SESSION_ID } from './index-test-utils'
++import { clearSingleFlightSessionResumeState } from './single-flight-resume'
++
++vi.mock('@/hermes', () => ({
++  getLatestSessionMessages: vi.fn(async () => ({ messages: [], session_id: 'session' })),
++  getProfiles: vi.fn(async () => ({ profiles: [] })),
++  getSession: vi.fn(),
++  PROMPT_SUBMIT_REQUEST_TIMEOUT_MS: 1_800_000,
++  setApiRequestProfile: vi.fn(),
++  transcribeAudio: vi.fn()
++}))
++
++const request = vi.fn(async (_method: string, _params?: Record<string, unknown>): Promise<unknown> => ({}))
++
++beforeEach(() => {
++  window.localStorage.clear()
++  clearSingleFlightSessionResumeState()
++  $busy.set(false)
++  setMessages([])
++  $queuedPromptsBySession.set({})
++  $parkedQueueSessions.set({})
++  request.mockReset()
++  request.mockImplementation(async (_method, params) => ({ status: 'queued', submission_id: params?.submission_id }))
++})
++
++afterEach(() => {
++  cleanup()
++  reconcileOwnerQueueHold(RUNTIME_SESSION_ID, false)
++  $queuedPromptsBySession.set({})
++  $parkedQueueSessions.set({})
++})
++
++function pause(key = RUNTIME_SESSION_ID) {
++  enqueueQueuedPrompt(key, { attachments: [], text: 'older queued' })
++  parkQueuedPrompts(key)
++  expect(isQueueParked(key)).toBe(true)
++}
++
++type Correct = (text: string, mode: 'interrupt' | 'steer') => Promise<boolean>
++
++async function mount(): Promise<HarnessHandle & { redirectPrompt: Correct }> {
++  let handle: HarnessHandle | null = null
++  await actRender(
++    <Harness onReady={h => (handle = h)} refreshSessions={async () => undefined} requestGateway={request as never} />
++  )
++
++  return handle! as never
++}
++
++it.each(['steer', 'interrupt'] as const)('a %s into the running turn releases the queue and keeps its message', async mode => {
++  const handle = await mount()
++  pause()
++
++  expect(await handle.redirectPrompt('go on', mode)).toBe(true)
++  expect(isQueueParked(RUNTIME_SESSION_ID)).toBe(false)
++  expect(getQueuedPrompts(RUNTIME_SESSION_ID).map(({ text }) => text)).toEqual(['older queued'])
++})
++
++it('a steer the turn did not take leaves the queue paused', async () => {
++  const handle = await mount()
++  pause()
++  request.mockImplementation(async () => ({ status: 'rejected' }))
++
++  expect(await handle.redirectPrompt('go on', 'steer')).toBe(false)
++  expect(isQueueParked(RUNTIME_SESSION_ID)).toBe(true)
++})
++
++it('a new turn of the user releases the queue, a hidden note does not', async () => {
++  const handle = await mount()
++  pause()
++
++  expect(await handle.submitText('note', { attachments: [], displayKind: 'hidden' } as never)).toBe(true)
++  expect(isQueueParked(RUNTIME_SESSION_ID)).toBe(true)
++
++  expect(await handle.submitText('typed')).toBe(true)
++  expect(isQueueParked(RUNTIME_SESSION_ID)).toBe(false)
++})
++
++it('a Stop pressed while the message was still on its way keeps the queue paused', async () => {
++  const handle = await mount()
++  pause()
++  request.mockImplementation(async () => {
++    parkQueuedPrompts(RUNTIME_SESSION_ID)
++
++    return { status: 'queued' }
++  })
++
++  expect(await handle.redirectPrompt('go on', 'steer')).toBe(true)
++  expect(isQueueParked(RUNTIME_SESSION_ID)).toBe(true)
++})
++
++it('asks an owner that holds the queue itself to release it after a steer', async () => {
++  const handle = await mount()
++  reconcileOwnerQueueHold(RUNTIME_SESSION_ID, true)
++
++  expect(await handle.redirectPrompt('go on', 'steer')).toBe(true)
++  await vi.waitFor(() =>
++    expect(request).toHaveBeenCalledWith('prompt.resume_queue', expect.objectContaining({ session_id: RUNTIME_SESSION_ID }))
++  )
++})
++
++it('a steer from a session tile releases that tile’s queue only', async () => {
++  const stored = 'stored-tile-queue-release'
++  setSessionTileDelegate({ updateSession: vi.fn() } as never)
++  pause(stored)
++  pause('another-chat')
++
++  const { result } = renderHook(() =>
++    useSessionTileActions({
++      requestGateway: request as never,
++      runtimeId: 'rt-tile-queue-release',
++      scope: MAIN_COMPOSER_SCOPE,
++      storedSessionId: stored
++    })
++  )
++
++  expect(await act(async () => result.current.steerPrompt('go on', 'steer'))).toBe(true)
++  expect(isQueueParked(stored)).toBe(false)
++  expect(isQueueParked('another-chat')).toBe(true)
++})
++
++it('/steer refused after a Stop waits with the queue, paused', async () => {
++  const handle = await mount()
++  pause()
++  $sessionStates.set({ [RUNTIME_SESSION_ID]: { busy: true } as never })
++  request.mockImplementation(async method => {
++    if (method === 'session.steer') {
++      parkQueuedPrompts(RUNTIME_SESSION_ID)
++
++      return { status: 'rejected' }
++    }
++
++    return {}
++  })
++
++  await handle.submitText('/steer refused words')
++  $sessionStates.set({})
++
++  expect(request).toHaveBeenCalledWith('session.steer', expect.anything())
++  expect(getQueuedPrompts(RUNTIME_SESSION_ID).map(({ text }) => text)).toEqual(['older queued', 'refused words'])
++  expect(isQueueParked(RUNTIME_SESSION_ID)).toBe(true)
++})
+diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.ts
+new file mode 100644
+index 00000000..e4474491
+--- /dev/null
++++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.ts
+@@ -0,0 +1,48 @@
++import { resumeHeldQueue } from '@/app/chat/composer/discard-lost-prompt'
++import { parkReleaser } from '@/store/composer-queue'
++import { activeGateway } from '@/store/gateway'
++import { $sessions, resolveComposerSessionKey } from '@/store/session'
++import { $sessionStates } from '@/store/session-states'
++
++import type { GatewayRequest } from './utils'
++
++/** The composer queue key the queue panel reads for this target. */
++export function composerQueueKeyFor(
++  storedSessionId: null | string | undefined,
++  runtimeId: null | string | undefined
++): null | string {
++  const stored = storedSessionId ?? (runtimeId ? $sessionStates.get()[runtimeId]?.storedSessionId : null) ?? null
++
++  return resolveComposerSessionKey(stored, $sessions.get()) || stored || runtimeId || null
++}
++
++/**
++ * A correction the user sends into the running turn releases a queue an earlier Stop paused, like any
++ * other message of theirs. Call as it leaves; call the result once the turn took it. An owner that holds
++ * the queue itself lifts its hold on `prompt.submit` only, so for a correction it is asked. If it
++ * refuses, the panel goes on saying "paused", with its Resume.
++ */
++export function releaseQueueOnCorrection(
++  storedSessionId: null | string | undefined,
++  runtimeId: string,
++  request: GatewayRequest
++): () => void {
++  const key = composerQueueKeyFor(storedSessionId, runtimeId)
++  const release = parkReleaser(key)
++
++  return () => {
++    if (release() && key) {
++      resumeHeldQueue(runtimeId, key, request).catch(error => console.warn('[queue-release]', error))
++    }
++  }
++}
++
++/** The same for words that answer a card the turn waits on, typed or spoken: call the result once delivered. */
++export function releaseQueueOnAnswer(
++  queueKey: null | string | undefined,
++  runtimeId: null | string | undefined
++): (() => void) | undefined {
++  const gateway = activeGateway()
++
++  return runtimeId && gateway ? releaseQueueOnCorrection(queueKey, runtimeId, gateway.request.bind(gateway)) : undefined
++}
+diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts
+index 78c35e29..a3709bbb 100644
+--- a/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts
++++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts
+@@ -4,11 +4,12 @@ import type { ClientSessionState, SessionRedirectResponse } from '@/app/types'
+ import { runtimeTranslations } from '@/i18n/runtime'
+ import type { ChatMessage } from '@/lib/chat-messages'
+ import { setComposerDraft } from '@/store/composer'
+-import { enqueueQueuedPrompt, getQueuedPrompts, serverOwnsComposerQueue } from '@/store/composer-queue'
++import { enqueueQueuedPrompt, getQueuedPrompts, serverOwnsComposerQueue, stopWatcher } from '@/store/composer-queue'
+ import { $sessions, resolveComposerSessionKey } from '@/store/session'
+ import { $sessionStates } from '@/store/session-states'
+ import { flushStreamDeltas } from '@/store/stream-delta-flush'
+ 
++import { releaseQueueOnCorrection } from './queue-release'
+ import { sealLiveStream } from './rewind'
+ import type { createSlashMessage } from './slash-message'
+ import type { SubmissionDestination } from './submission-destination'
+@@ -291,10 +292,12 @@ export function sessionCommandHandlers<C extends { arg: string }>(env: SessionCo
+ 
+   // The next-turn queue the composer uses while busy: the owner's durable FIFO for a canonical
+   // session (a `queued` admission), the local composer queue otherwise.
+-  async function enqueue(out: SlashOutput, text: string): Promise<boolean> {
++  // `parked`: a Stop pressed since the words left holds them, here also for a canonical session (a submit
++  // would release the owner's hold).
++  async function enqueue(out: SlashOutput, text: string, parked = false): Promise<boolean> {
+     const { sessionId, storedSessionId } = out
+ 
+-    const accepted = serverOwnsComposerQueue(storedSessionId ?? sessionId)
++    const accepted = !parked && serverOwnsComposerQueue(storedSessionId ?? sessionId)
+       ? await submitPromptText(text, {
+           destination,
+           fromQueue: true,
+@@ -302,7 +305,7 @@ export function sessionCommandHandlers<C extends { arg: string }>(env: SessionCo
+           storedSessionId,
+           ...(env.attachments?.length ? { attachments: env.attachments } : {})
+         })
+-      : Boolean(enqueueQueuedPrompt(queueKeyFor(out), { attachments: env.attachments ?? [], text }))
++      : Boolean(enqueueQueuedPrompt(queueKeyFor(out), { attachments: env.attachments ?? [], parked, text }))
+ 
+     if (accepted) {
+       env.onMessageAccepted?.()
+@@ -424,6 +427,8 @@ export function sessionCommandHandlers<C extends { arg: string }>(env: SessionCo
+       }
+ 
+       let accepted = false
++      const stoppedSince = stopWatcher(queueKeyFor(out))
++      const releaseQueue = releaseQueueOnCorrection(out.storedSessionId, out.sessionId, requestGateway)
+ 
+       try {
+         const params = env.prepareSlashMessage
+@@ -442,6 +447,7 @@ export function sessionCommandHandlers<C extends { arg: string }>(env: SessionCo
+       }
+ 
+       if (accepted) {
++        releaseQueue()
+         env.onMessageAccepted?.()
+         // The notice marks where the steer arrived: seal the live reply above it so the
+         // output the model writes after reading the steer streams below, not above it.
+@@ -453,7 +459,7 @@ export function sessionCommandHandlers<C extends { arg: string }>(env: SessionCo
+ 
+       // The owner answered that it did not take the steer: the turn ended before it landed
+       // (#64578). Definitively undelivered, so the words and files become the next turn.
+-      out.render((await enqueue(out, text)) ? copy().steerRejected : unsent(`/steer ${text}`, copy().queueFailed))
++      out.render((await enqueue(out, text, stoppedSince())) ? copy().steerRejected : unsent(`/steer ${text}`, copy().queueFailed))
+     },
+     queue: async (ctx: C) => {
+       const out = await env.withSlashOutput(ctx)
+diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/submit.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/submit.ts
+index 4fa12fb4..8092492a 100644
+--- a/apps/desktop/src/app/session/hooks/use-prompt-actions/submit.ts
++++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/submit.ts
+@@ -23,7 +23,7 @@ import {
+   patchMainComposerAttachmentOccurrence,
+   revokeDiscardedAttachmentPreviews
+ } from '@/store/composer'
+-import { queuePausedOnLostTurn, serverOwnsComposerQueue } from '@/store/composer-queue'
++import { parkReleaser, queuePausedOnLostTurn, serverOwnsComposerQueue } from '@/store/composer-queue'
+ import { takeFreshSubmissionId } from '@/store/fresh-submission-ids'
+ import { retainGatewayForAgent } from '@/store/gateway'
+ import { $hudMode } from '@/store/hud'
+@@ -68,6 +68,7 @@ import {
+   removePreparedSubmission,
+   writePreparedSubmission
+ } from './prepared-submissions'
++import { composerQueueKeyFor } from './queue-release'
+ import { registerRecoveredRuntime, singleFlightSessionResume, takeRecoveredRuntime } from './single-flight-resume'
+ import { captureSubmissionDestination, destinationAfterCreate, sameAuthorityPublishedOwner } from './submission-destination'
+ import {
+@@ -486,8 +487,7 @@ type SubmitReceipt = Pick<PromptSubmitResult, 'forwarded' | 'user_row_id'> & {
+ /** A refusal the backend issued before admitting anything, so an identityless retry cannot duplicate a turn. */
+ /** Same composer queue key the queue panel and queue-if-busy read for this target. */
+ function pausedOnLostTurn(storedSessionId: null | string | undefined, runtimeId: null | string): boolean {
+-  const stored = storedSessionId ?? (runtimeId ? $sessionStates.get()[runtimeId]?.storedSessionId : null) ?? null
+-  const queueKey = resolveComposerSessionKey(stored, $sessions.get()) || stored || runtimeId
++  const queueKey = composerQueueKeyFor(storedSessionId, runtimeId)
+ 
+   return Boolean(queueKey && queuePausedOnLostTurn(queueKey))
+ }
+@@ -815,6 +815,13 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
+         targetStartedInCurrentView = true
+       }
+ 
++      // A message of the user's own releases a queue an earlier Stop paused, once it is accepted.
++      // Hidden notes and generated resumes are nobody's message.
++      const releaseQueue =
++        options?.displayKind === 'hidden' || options?.goalResume
++          ? undefined
++          : parkReleaser(composerQueueKeyFor(targetStoredSessionId, sessionId))
++
+       const captured =
+         options?.destination ?? captureSubmissionDestination(targetStoredSessionId ?? sessionId, ambientRequestGateway)
+ 
+@@ -1674,6 +1681,10 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
+           acceptedByServer = true
+           showAcceptedInterrupt(result, receiptSessionId, targetStoredSessionId, updateSessionState, seedTurn)
+           noteAcceptedPromptSubmit(receiptSessionId)
++
++          if (!isNoTurnReceipt(legacyAccepted, result)) {
++            releaseQueue?.()
++          }
+         } catch (firstErr) {
+           if (firstErr instanceof SessionRecoveryAborted) {
+             console.warn('[submit-drift-abort]', firstErr.reason, { phase: 'post-resume-retry' })
+diff --git a/apps/desktop/src/components/chat/status-section.tsx b/apps/desktop/src/components/chat/status-section.tsx
+index b07ed1a1..834ed4e2 100644
+--- a/apps/desktop/src/components/chat/status-section.tsx
++++ b/apps/desktop/src/components/chat/status-section.tsx
+@@ -47,7 +47,9 @@ export function StatusSection({
+         >
+           <DisclosureCaret className="shrink-0" open={!collapsed} size="1em" />
+           {icon && <span className="status-section-icon flex shrink-0 items-center">{icon}</span>}
+-          <span className="min-w-0 truncate">{label}</span>
++          <span className="min-w-0 truncate" title={typeof label === 'string' ? label : undefined}>
++            {label}
++          </span>
+           {collapsedIndicator && <span className="flex shrink-0 items-center">{collapsedIndicator}</span>}
+         </button>
+         {accessory && <div className="flex shrink-0 items-center gap-1">{accessory}</div>}
+diff --git a/apps/desktop/src/i18n/ar_chat.ts b/apps/desktop/src/i18n/ar_chat.ts
+index b3648760..e5c2e171 100644
+--- a/apps/desktop/src/i18n/ar_chat.ts
++++ b/apps/desktop/src/i18n/ar_chat.ts
+@@ -175,6 +175,7 @@ export const arChat = {
+     attach: 'إرفاق',
+     queued: count => `${count} في الطابور`,
+     queuedAutomatic: count => `${count} تلقائي`,
++    queuedPausedByStop: count => `${count} في قائمة الانتظار — أوقفها الإيقاف مؤقتًا، تُرسل مع رسالتك التالية`,
+     queueAutomaticNote: 'تلقائي، ليس منك',
+     attachmentOnly: 'إرفاق فقط',
+     emptyTurn: 'اكتب رسالة أو أرفق ملفا.',
+diff --git a/apps/desktop/src/i18n/de.ts b/apps/desktop/src/i18n/de.ts
+index b2c63bdd..e48e70f4 100644
+--- a/apps/desktop/src/i18n/de.ts
++++ b/apps/desktop/src/i18n/de.ts
+@@ -4320,6 +4320,7 @@ export const deOverrides = {
+     queued: count => `${count} eingereiht`,
+     queuedPaused: count => `${count} eingereiht — pausiert`,
+     queuedAutomatic: count => `${count} automatisch`,
++    queuedPausedByStop: count => `${count} eingereiht — durch Stopp pausiert, geht mit deiner nächsten Nachricht raus`,
+     queueAutomaticNote: 'Automatisch, nicht von dir',
+     attachmentOnly: 'Nur-Anhang-Turn',
+     emptyTurn: 'Leerer Turn',
+diff --git a/apps/desktop/src/i18n/en.ts b/apps/desktop/src/i18n/en.ts
+index da599da4..323449fe 100644
+--- a/apps/desktop/src/i18n/en.ts
++++ b/apps/desktop/src/i18n/en.ts
+@@ -3779,6 +3779,7 @@ export const en: Translations = {
+     queued: count => `${count} Queued`,
+     queuedPaused: count => `${count} Queued — paused`,
+     queuedAutomatic: count => `${count} automatic`,
++    queuedPausedByStop: count => `${count} Queued — paused by Stop, goes with your next message`,
+     queueAutomaticNote: 'Automatic, not from you',
+     attachmentOnly: 'Attachment-only turn',
+     emptyTurn: 'Empty turn',
+diff --git a/apps/desktop/src/i18n/es.ts b/apps/desktop/src/i18n/es.ts
+index 46757501..73698ab2 100644
+--- a/apps/desktop/src/i18n/es.ts
++++ b/apps/desktop/src/i18n/es.ts
+@@ -4312,6 +4312,7 @@ export const esOverrides = {
+     queued: count => `${count} en cola`,
+     queuedPaused: count => `${count} en cola — en pausa`,
+     queuedAutomatic: count => `${count} ${count === 1 ? 'automático' : 'automáticos'}`,
++    queuedPausedByStop: count => `${count} en cola — en pausa por Detener, se envía con tu próximo mensaje`,
+     queueAutomaticNote: 'Automático, no es tuyo',
+     attachmentOnly: 'Turno solo con adjunto',
+     emptyTurn: 'Turno vacío',
+diff --git a/apps/desktop/src/i18n/fr.ts b/apps/desktop/src/i18n/fr.ts
+index e32f5b92..a3c506a3 100644
+--- a/apps/desktop/src/i18n/fr.ts
++++ b/apps/desktop/src/i18n/fr.ts
+@@ -4327,6 +4327,7 @@ export const frOverrides = {
+     queued: count => `${count} en file d'attente`,
+     queuedPaused: count => `${count} en file d'attente — en pause`,
+     queuedAutomatic: count => `${count} automatique${count === 1 ? '' : 's'}`,
++    queuedPausedByStop: count => `${count} en file d'attente — en pause (Arrêter), part avec votre prochain message`,
+     queueAutomaticNote: 'Automatique, ne vient pas de vous',
+     attachmentOnly: 'Tour avec seulement des pièces jointes',
+     emptyTurn: 'Tour vide',
+diff --git a/apps/desktop/src/i18n/ja.ts b/apps/desktop/src/i18n/ja.ts
+index 220b0092..077c6466 100644
+--- a/apps/desktop/src/i18n/ja.ts
++++ b/apps/desktop/src/i18n/ja.ts
+@@ -2903,6 +2903,7 @@ export const jaOverrides = {
+     queued: count => `${count} 件キュー済み`,
+     queuedPaused: count => `${count} 件キュー済み — 一時停止中`,
+     queuedAutomatic: count => `自動 ${count} 件`,
++    queuedPausedByStop: count => `${count} 件キュー済み — 停止により一時停止中、次のメッセージと一緒に送信`,
+     queueAutomaticNote: '自動追加（あなたの送信ではありません）',
+     attachmentOnly: '添付のみのターン',
+     emptyTurn: '空のターン',
+diff --git a/apps/desktop/src/i18n/ru.ts b/apps/desktop/src/i18n/ru.ts
+index 78887e72..b994bd65 100644
+--- a/apps/desktop/src/i18n/ru.ts
++++ b/apps/desktop/src/i18n/ru.ts
+@@ -3120,6 +3120,7 @@ export const ruOverrides = {
+     queued: count => `${count} в очереди`,
+     queuedPaused: count => `${count} в очереди — пауза`,
+     queuedAutomatic: count => `автоматических: ${count}`,
++    queuedPausedByStop: count => `${count} в очереди — пауза после «Стоп», уйдёт со следующим сообщением`,
+     queueAutomaticNote: 'Автоматически, не от вас',
+     attachmentOnly: 'Ход только с вложениями',
+     emptyTurn: 'Пустой ход',
+diff --git a/apps/desktop/src/i18n/types.ts b/apps/desktop/src/i18n/types.ts
+index b4d1e1d1..63084c3b 100644
+--- a/apps/desktop/src/i18n/types.ts
++++ b/apps/desktop/src/i18n/types.ts
+@@ -3283,6 +3283,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
+     queued: (count: number) => string
+     queuedPaused: (count: number) => string
+     queuedAutomatic: (count: number) => string
++    queuedPausedByStop: (count: number) => string
+     queueAutomaticNote: string
+     attachmentOnly: string
+     emptyTurn: string
+diff --git a/apps/desktop/src/i18n/zh-hant_chat.ts b/apps/desktop/src/i18n/zh-hant_chat.ts
+index 684a8db7..7e8aad9c 100644
+--- a/apps/desktop/src/i18n/zh-hant_chat.ts
++++ b/apps/desktop/src/i18n/zh-hant_chat.ts
+@@ -192,6 +192,7 @@ export const zhHantChat = {
+     queued: count => `${count} 個排隊中`,
+     queuedPaused: count => `${count} 個排隊中 — 已暫停`,
+     queuedAutomatic: count => `${count} 個自動`,
++    queuedPausedByStop: count => `${count} 個排隊中 — 已被停止操作暫停，將隨下一則訊息傳送`,
+     queueAutomaticNote: '自動加入，並非由你傳送',
+     attachmentOnly: '僅附件回合',
+     emptyTurn: '空回合',
+diff --git a/apps/desktop/src/i18n/zh.ts b/apps/desktop/src/i18n/zh.ts
+index 8f43f3c9..81df911b 100644
+--- a/apps/desktop/src/i18n/zh.ts
++++ b/apps/desktop/src/i18n/zh.ts
+@@ -3760,6 +3760,7 @@ export const zhOverrides = {
+     queued: count => `${count} 条排队`,
+     queuedPaused: count => `${count} 条排队 — 已暂停`,
+     queuedAutomatic: count => `${count} 条自动`,
++    queuedPausedByStop: count => `${count} 条排队 — 已被停止操作暂停，将随下一条消息发送`,
+     queueAutomaticNote: '自动添加，并非由你发送',
+     attachmentOnly: '仅附件回合',
+     emptyTurn: '空回合',
+diff --git a/apps/desktop/src/store/composer-queue.ts b/apps/desktop/src/store/composer-queue.ts
+index cd2be3e9..cb57c45e 100644
+--- a/apps/desktop/src/store/composer-queue.ts
++++ b/apps/desktop/src/store/composer-queue.ts
+@@ -76,6 +76,9 @@ export interface QueuedPromptEntry {
+    *  whose ack was lost resends that exact batch, so an entry queued after it never changes it. */
+   drainBatch?: string[]
+   interruptTurn?: boolean
++  /** A restored send whose first outcome is unknown: it goes out alone, so its `id` stays the submission
++   *  id the owner deduplicates by. */
++  retry?: true
+   /** The message this queued prompt replies to; sent as `reply_to` when it drains. */
+   replyTo?: ReplyTarget
+   attachments: ComposerAttachment[]
+@@ -90,6 +93,9 @@ export interface EnqueueQueuedPromptPayload {
+   interruptTurn?: boolean
+   /** Stable id to reuse (a canonical submission id), else one is minted. */
+   id?: string
++  retry?: true
++  /** The user pressed Stop after these words left and before they came back refused: that Stop holds them. */
++  parked?: boolean
+   text: string
+   attachments: ComposerAttachment[]
+   displayText?: string
+@@ -194,9 +200,10 @@ const toPersistedEntry = (entry: QueuedPromptEntry): QueuedPromptEntry => {
+ /** Whether a queued entry can ride a mid-turn redirect: text-only, non-empty,
+  *  not a slash command — the same gate `steerDraft` applies to the live draft
+  *  (attachments can't ride a redirect; slash commands execute, not steer).
+- *  A quote reply can't either: the steer wire has no reply target. */
++ *  A quote reply can't either: the steer wire has no reply target, nor the submission id a
++ *  retry needs. */
+ export const isSteerableEntry = (
+-  entry: Pick<QueuedPromptEntry, 'attachments' | 'replyTo' | 'text' | 'serverStatus'>
++  entry: Pick<QueuedPromptEntry, 'attachments' | 'replyTo' | 'retry' | 'text' | 'serverStatus'>
+ ): boolean => {
+   const text = entry.text.trim()
+ 
+@@ -205,6 +212,7 @@ export const isSteerableEntry = (
+     Boolean(text) &&
+     entry.attachments.length === 0 &&
+     !entry.replyTo &&
++    !entry.retry &&
+     !SLASH_COMMAND_RE.test(text)
+   )
+ }
+@@ -224,7 +232,7 @@ export interface QueuedDrainBatch {
+ // A command executes, a hidden note is a setup line and a quote reply carries one target:
+ // each is a turn of its own, never joined into a batch.
+ const drainsAlone = (entry: QueuedPromptEntry) =>
+-  Boolean(entry.interruptTurn || entry.displayKind || entry.goalResume || entry.replyTo) ||
++  Boolean(entry.interruptTurn || entry.displayKind || entry.goalResume || entry.replyTo || entry.retry) ||
+   [entry.text, entry.displayText ?? ''].some(text => SLASH_COMMAND_RE.test(text.trimStart()))
+ 
+ // 53-bit string hash: names a batch by its members, so a retry of the same batch keeps its id.
+@@ -386,12 +394,36 @@ export const simulateComposerQueueReloadForTests = (): void => {
+ /**
+  * Sessions whose queue the user explicitly halted (Stop button / Esc). A parked
+  * queue is skipped by both auto-drain paths until the user acts on it again —
+- * resume, send-now, a manual drain, queueing a fresh prompt, or emptying the
+- * queue all unpark. Deliberately in-memory only: a fresh app process starts
++ * resume, send-now, a manual drain, any message of their own in that chat, or
++ * emptying the queue all unpark. Deliberately in-memory only: a fresh app process starts
+  * unparked, so restored-entry semantics stay a separate concern.
+  */
+ export const $parkedQueueSessions = atom<Record<string, true>>({})
+ 
++// One clock orders what happens to a session's queue: the user's last Stop, the last time their own input
++// (or Resume) released it, and where it moved. Words on their way compare against the time they left, so a
++// Stop pressed meanwhile keeps its park, unless the user has written on since.
++let queueClock = 0
++const stoppedAt = new Map<string, number>()
++const releasedAt = new Map<string, number>()
++const movedTo = new Map<string, { at: number; to: string }>()
++
++const noteStop = (sid: string) => stoppedAt.set(sid, ++queueClock)
++const noteRelease = (sid: string) => releasedAt.set(sid, ++queueClock)
++const stopStands = (sid: string) => (stoppedAt.get(sid) ?? 0) > (releasedAt.get(sid) ?? 0)
++
++/** The key this queue has now, following the moves made since `since`. */
++const currentKeyOf = (sid: string, since: number): string => {
++  let key = sid
++
++  for (let move = movedTo.get(key); move && move.at > since; move = movedTo.get(key)) {
++    key = move.to
++    since = move.at
++  }
++
++  return key
++}
++
+ const setParked = (sid: string, parked: boolean) => {
+   const current = $parkedQueueSessions.get()
+ 
+@@ -538,6 +570,7 @@ export const enqueueQueuedPrompt = (
+   const entry: QueuedPromptEntry = {
+     id: payload.id ?? nextId(),
+     ...(payload.interruptTurn && { interruptTurn: true }),
++    ...(payload.retry && { retry: true as const }),
+     text: payload.text,
+     ...(payload.displayText ? { displayText: payload.displayText } : {}),
+     ...(payload.displayKind ? { displayKind: payload.displayKind } : {}),
+@@ -560,8 +593,13 @@ export const enqueueQueuedPrompt = (
+   mutateSession(sid, queue => [...queue.map(e => (e.drainFailures ? { ...e, drainFailures: undefined } : e)), entry])
+   // Queueing a new prompt is fresh intent to keep the conversation moving —
+   // a park from an earlier Stop must not hold this (or the entries ahead of
+-  // it) back.
+-  setParked(sid, false)
++  // it) back. A hidden note and a generated resume are nobody's intent and leave it.
++  if (payload.parked) {
++    setParked(sid, true)
++  } else if (!payload.displayKind && !payload.goalResume) {
++    noteRelease(sid)
++    setParked(sid, false)
++  }
+ 
+   return entry
+ }
+@@ -847,8 +885,12 @@ export const migrateQueuedPrompts = (fromKey: string | null | undefined, toKey:
+   if ($parkedQueueSessions.get()[from]) {
+     setParked(from, false)
+     setParked(to, true)
++    // The Stop moves with its age: a message that left after it still releases it.
++    stoppedAt.set(to, Math.max(stoppedAt.get(to) ?? 0, stoppedAt.get(from) ?? 0))
+   }
+ 
++  movedTo.set(from, { at: ++queueClock, to })
++
+   return true
+ }
+ 
+@@ -877,6 +919,10 @@ export const parkQueuedPrompts = (key: string | null | undefined): boolean => {
+   const sid = sidOf(key)
+   const queue = sid ? queueFor(sid) : []
+ 
++  if (sid) {
++    noteStop(sid)
++  }
++
+   if (!sid || queue.length === 0 || (!ownerHoldsQueue.has(sid) && queue.every(entry => entry.serverStatus))) {
+     return false
+   }
+@@ -898,9 +944,15 @@ export const reconcileOwnerQueueHold = (key: string | null | undefined, held: un
+   ownerHoldsQueue.add(sid)
+ 
+   if (held) {
++    // Not the echo of the Stop that parked it here: a message sent since then still releases that one.
++    if (!ownerHeld.has(sid) && !stopStands(sid)) {
++      noteStop(sid)
++    }
++
+     ownerHeld.add(sid)
+     setParked(sid, true)
+   } else if (ownerHeld.delete(sid)) {
++    noteRelease(sid)
+     setParked(sid, false)
+   }
+ }
+@@ -910,10 +962,64 @@ export const unparkQueuedPrompts = (key: string | null | undefined): void => {
+   const sid = sidOf(key)
+ 
+   if (sid) {
++    noteRelease(sid)
+     setParked(sid, false)
+   }
+ }
+ 
++/**
++ * The release a message of the user's own carries: call this as the message leaves, and the returned
++ * function once the backend took it. It lifts the park an earlier Stop left (whoever goes on writing in
++ * the chat wants the queue to move), but not the park of a Stop pressed meanwhile. A hold the owner keeps
++ * is the owner's to lift: returns true then, and the panel follows its next snapshot.
++ */
++export const parkReleaser = (key: string | null | undefined): (() => boolean) => {
++  const sid = sidOf(key)
++  const left = queueClock
++
++  return () => {
++    const target = sid && currentKeyOf(sid, left)
++
++    if (!target || (stoppedAt.get(target) ?? 0) > left) {
++      return false
++    }
++
++    noteRelease(target)
++
++    if (ownerHeld.has(target)) {
++      return true
++    }
++
++    setParked(target, false)
++
++    return false
++  }
++}
++
++/** Call as words leave; the returned function tells whether a Stop pressed since then still stands (the
++ *  user has not written on after it). */
++export const stopWatcher = (key: string | null | undefined): (() => boolean) => {
++  const sid = sidOf(key)
++  const left = queueClock
++
++  return () => {
++    const target = sid && currentKeyOf(sid, left)
++
++    return Boolean(target && (stoppedAt.get(target) ?? 0) > left && stopStands(target))
++  }
++}
++
++/**
++ * Whether a message sent now must line up behind this session's parked local entries, so that it
++ * releases them in the order they were written instead of overtaking them. Not behind an entry that can
++ * no longer be sent (its `@terminal` selection is gone): that one would hold the new message as well.
++ */
++export const sendsBehindParkedQueue = (key: string | null | undefined): boolean => {
++  const local = isQueueParked(key) ? getQueuedPrompts(key).filter(entry => !entry.serverStatus) : []
++
++  return local.length > 0 && local.every(entry => resolveQueuedPromptTransport(entry).ok)
++}
++
+ export const isQueueParked = (key: string | null | undefined): boolean => {
+   const sid = sidOf(key)
+ 
+diff --git a/apps/desktop/src/store/parked-card-answers.ts b/apps/desktop/src/store/parked-card-answers.ts
+index 71b46fec..4ce6aee8 100644
+--- a/apps/desktop/src/store/parked-card-answers.ts
++++ b/apps/desktop/src/store/parked-card-answers.ts
+@@ -53,16 +53,23 @@ export function registerParkedCardAnswer(id: string, kind: ParkedCardKind): () =
+ /**
+  * Offer composer text to every card waiting on `sessionId`, in registration order. True when one
+  * took it as its answer: the composer then neither sends nor steers the text, and `onFailed` runs
+- * if that answer never reaches the backend, so the composer can give the words back.
++ * if that answer never reaches the backend, so the composer can give the words back; `onDelivered` once it did.
+  */
+-export function answerParkedCard(sessionId: string, text: string, onFailed: () => void = () => {}): boolean {
++export function answerParkedCard(
++  sessionId: string,
++  text: string,
++  onFailed: () => void = () => {},
++  onDelivered: () => void = () => {}
++): boolean {
+   for (const kind of kindsFor(sessionId)) {
+     const sent = kind.answer(sessionId, text)
+ 
+     if (sent) {
+       void sent
+         .then(delivered => {
+-          if (!delivered) {
++          if (delivered) {
++            onDelivered()
++          } else {
+             onFailed()
+           }
+         })
+diff --git a/apps/desktop/src/store/voice-prompts.ts b/apps/desktop/src/store/voice-prompts.ts
+index b718ce8a..c14cdadc 100644
+--- a/apps/desktop/src/store/voice-prompts.ts
++++ b/apps/desktop/src/store/voice-prompts.ts
+@@ -191,8 +191,13 @@ async function answerSpokenApproval(sessionId: string, choice: 'deny' | 'once'):
+ }
+ 
+ /** Answer the prompt with what the user said. False when the words do not answer it (an approval
+- *  needs a yes or a no) or it is already gone. A clarify takes a named choice, else the words. */
+-export async function answerVoicePrompt(prompt: VoicePrompt, transcript: string): Promise<boolean> {
++ *  needs a yes or a no) or it is already gone. A clarify takes a named choice, else the words;
++ *  `onDelivered` runs once that answer reached the backend. */
++export async function answerVoicePrompt(
++  prompt: VoicePrompt,
++  transcript: string,
++  onDelivered?: () => void
++): Promise<boolean> {
+   if (pendingVoicePrompt(prompt.sessionId)?.key !== prompt.key) {
+     return false
+   }
+@@ -205,5 +210,5 @@ export async function answerVoicePrompt(prompt: VoicePrompt, transcript: string)
+ 
+   const answer = spokenChoice(transcript, prompt.choices) ?? transcript.trim()
+ 
+-  return Boolean(answer) && answerParkedCard(prompt.sessionId, answer)
++  return Boolean(answer) && answerParkedCard(prompt.sessionId, answer, undefined, onDelivered)
+ }
