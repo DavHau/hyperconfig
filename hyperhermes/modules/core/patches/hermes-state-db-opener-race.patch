@@ -1,0 +1,231 @@
+hermes v1.1.0: opening the session store survives the moment in which its last
+other connection closes.
+
+Symptom: now and then an open failed with FileNotFoundError for state.db-wal
+or state.db-shm, and the process went on without a session store. Seen as a
+rare failure of upstream's
+test_concurrent_openers_zero_byte_startup_serialization; the test is right.
+
+Cause: SQLite removes both files when the last connection closes, and a close
+takes no startup lock. An opener meeting it failed in two places:
+- _secure_state_db_files saw the file, then could not set its mode any more.
+  A sidecar that is gone needs no mode; that is no error now. A main file that
+  goes away still is one, and a link swapped in is still refused.
+- refuse_deleted_wal_generation found the closing process still holding the
+  unlinked file and took it for a lost write-ahead log ("FATAL: session
+  storage stopped writing"). It now looks again for up to a second and refuses
+  only what is still held then. Nothing is opened before a look finds no
+  holder, so the protection is the same.
+
+`hermes sessions recover` had the same gap when it looks at the files' sizes.
+
+Measured with four processes opening and closing one store: 25 failures of the
+first and 9 of the second kind in 26,731 opens before, none in 74,828 after.
+
+diff --git a/persistence/sqlite/_holder.py b/persistence/sqlite/_holder.py
+index 8a4c1412..491b48ac 100644
+--- a/persistence/sqlite/_holder.py
++++ b/persistence/sqlite/_holder.py
+@@ -215,7 +215,14 @@ def _secure_state_db_files(db_path: Path, *, create_main: bool = False) -> None:
+             raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+         if not stat.S_ISREG(st.st_mode):
+             continue
+-        _chmod_pinned_inode(path, 0o600)
++        try:
++            _chmod_pinned_inode(path, 0o600)
++        except FileNotFoundError:
++            # hyperhermes: the last other connection closed since the lstat, and SQLite removed its sidecars. Gone is
++            # what the lstat may find, too; SQLite makes the next ones with the main file's mode. Closing takes no
++            # startup lock, so this meets any opener. The main file never goes away like that: that stays an error.
++            if path == main_path:
++                raise
+ 
+ 
+ def _close_time_checkpoint_configurable() -> bool:
+diff --git a/persistence/sqlite/_state/dbfile.py b/persistence/sqlite/_state/dbfile.py
+index c5afe8d2..9a614b5e 100644
+--- a/persistence/sqlite/_state/dbfile.py
++++ b/persistence/sqlite/_state/dbfile.py
+@@ -377,11 +377,25 @@ def iter_deleted_sqlite_sidecar_holders(db_path) -> list[tuple[int, str]]:
+     return holders
+ 
+ 
++# hyperhermes: how long a holder of a deleted sidecar may take to let go of it before it counts as a lost generation.
++_CLOSING_GRACE_S = 1.0
++_CLOSING_POLL_S = 0.02
++
++
+ def refuse_deleted_wal_generation(db_path) -> None:
+     """Raise if any process holds a deleted WAL/SHM generation for *db_path*; called
+-    *before* ``sqlite3.connect`` so a second opener cannot mint a replacement WAL inode."""
++    *before* ``sqlite3.connect`` so a second opener cannot mint a replacement WAL inode.
++
++    hyperhermes: SQLite's own last close unlinks the sidecars and closes its descriptor a moment later, so a scan in
++    between sees the same as for a lost generation. That one stays, a close is over in no time: refuse only what is
++    still held after a short wait. Nothing is opened before a scan finds no holder."""
+     from persistence.sqlite._state.errors import _DELETED_WAL_GENERATION_MSG, DeletedWalGenerationError
+-    if not iter_deleted_sqlite_sidecar_holders(db_path):
++    deadline = time.monotonic() + _CLOSING_GRACE_S
++    while iter_deleted_sqlite_sidecar_holders(db_path):
++        if time.monotonic() >= deadline:
++            break
++        time.sleep(_CLOSING_POLL_S)
++    else:
+         return
+     logger.error(_DELETED_WAL_GENERATION_MSG)
+     raise DeletedWalGenerationError(_DELETED_WAL_GENERATION_MSG)
+diff --git a/persistence/sqlite/admin/_recovery.py b/persistence/sqlite/admin/_recovery.py
+index fd067649..24c5774d 100644
+--- a/persistence/sqlite/admin/_recovery.py
++++ b/persistence/sqlite/admin/_recovery.py
+@@ -104,9 +104,11 @@ def _source_fingerprint(source: Path) -> dict[str, dict[str, int]]:
+     fingerprint: dict[str, dict[str, int]] = {}
+     for suffix in _SIDECAR_SUFFIXES:
+         path = _sidecar_path(source, suffix)
+-        if path.exists():
++        try:
+             stat = path.stat()
+-            fingerprint[suffix or "main"] = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
++        except FileNotFoundError:  # hyperhermes: also a sidecar that the last other close removes right now
++            continue
++        fingerprint[suffix or "main"] = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+     return fingerprint
+ 
+ 
+diff --git a/tests/persistence_sqlite/core/test_opener_meets_last_close.py b/tests/persistence_sqlite/core/test_opener_meets_last_close.py
+new file mode 100644
+index 00000000..74552303
+--- /dev/null
++++ b/tests/persistence_sqlite/core/test_opener_meets_last_close.py
+@@ -0,0 +1,131 @@
++"""hyperhermes: a store opened in the moment its last other connection closes.
++
++SQLite removes ``-wal`` and ``-shm`` when the last connection closes. An opener that had just seen one of them failed
++with FileNotFoundError, and its process went on without a session store. Seen once as a failure of
++test_concurrent_openers_zero_byte_startup_serialization, where the second opener met the first one's close. In the same
++moment an opener could also take the sidecar still held by the closing process for a lost WAL generation.
++"""
++
++import os
++import stat
++import threading
++from pathlib import Path
++
++import pytest
++
++from persistence.sqlite import _holder
++from persistence.sqlite._holder import StoreHolder, _secure_state_db_files
++from persistence.sqlite._state import dbfile
++from persistence.sqlite._state.errors import DeletedWalGenerationError
++
++pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX modes only")
++
++
++def _once_seen(monkeypatch, path, then):
++    """Run ``then`` once, between the opener's look at ``path`` (its lstat) and its use of it."""
++    real, calls = _holder._chmod_pinned_inode, []
++
++    def chmod(p, mode):
++        if Path(p) == path and not calls:
++            calls.append(p)
++            then()
++        real(p, mode)
++
++    monkeypatch.setattr(_holder, "_chmod_pinned_inode", chmod)
++    return calls
++
++
++@pytest.mark.parametrize("sidecar", ["-wal", "-shm"])
++def test_an_opener_survives_the_last_close_of_another(tmp_path, monkeypatch, sidecar):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    db = tmp_path / "state.db"
++    first = StoreHolder(db)
++    first._conn.execute("CREATE TABLE kept (x)")
++    first._conn.execute("INSERT INTO kept VALUES (1)")
++    path = tmp_path / f"state.db{sidecar}"
++    gone = []
++
++    def close():
++        first.close()
++        gone.append(not path.exists())
++
++    met = _once_seen(monkeypatch, path, close)
++    second = StoreHolder(db)
++    try:
++        assert met and gone == [True], "the close did not land in the window this test is about"
++        assert second._conn.execute("SELECT x FROM kept").fetchone()[0] == 1
++        second._conn.execute("INSERT INTO kept VALUES (2)")
++        for name in ("state.db", "state.db-wal", "state.db-shm"):
++            assert stat.S_IMODE((tmp_path / name).stat().st_mode) == 0o600
++    finally:
++        second.close()
++
++
++def test_a_main_file_that_goes_away_is_still_an_error(tmp_path, monkeypatch):
++    db = tmp_path / "state.db"
++    db.touch()
++    _once_seen(monkeypatch, db, db.unlink)
++    with pytest.raises(FileNotFoundError):
++        _secure_state_db_files(db)
++
++
++def test_a_link_swapped_in_for_a_sidecar_is_still_refused(tmp_path, monkeypatch):
++    db, wal, target = tmp_path / "state.db", tmp_path / "state.db-wal", tmp_path / "other"
++    for path in (db, wal, target):
++        path.touch()
++    target.chmod(0o644)
++
++    def swap():
++        wal.unlink()
++        wal.symlink_to(target)
++
++    met = _once_seen(monkeypatch, wal, swap)
++    if hasattr(os, "O_PATH"):
++        with pytest.raises(OSError, match="symbolic links"):
++            _secure_state_db_files(db)
++        assert met
++    assert stat.S_IMODE(target.stat().st_mode) == 0o644
++
++
++def test_a_recovery_reads_a_store_whose_last_other_connection_closes(tmp_path, monkeypatch):
++    from persistence.sqlite.admin import _recovery
++    db, wal = tmp_path / "state.db", tmp_path / "state.db-wal"
++    db.write_bytes(b"x")
++    wal.write_bytes(b"x")
++    real = Path.exists
++
++    def exists(path, **kwargs):
++        there = real(path, **kwargs)
++        if path == wal and there:
++            wal.unlink()
++        return there
++
++    monkeypatch.setattr(Path, "exists", exists)
++    assert _recovery._source_fingerprint(db)["main"]["size"] == 1
++
++
++@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
++def test_a_sidecar_still_held_by_a_close_in_progress_does_not_refuse_the_open(tmp_path):
++    """SQLite unlinks ``-shm`` and closes its descriptor right after: seen in between, it is no lost generation."""
++    db, shm = tmp_path / "state.db", tmp_path / "state.db-shm"
++    shm.write_bytes(b"x")
++    held = open(shm, "rb")
++    shm.unlink()
++    assert dbfile.iter_deleted_sqlite_sidecar_holders(db)
++    closing = threading.Timer(0.2, held.close)
++    closing.start()
++    try:
++        dbfile.refuse_deleted_wal_generation(db)
++        assert held.closed
++    finally:
++        closing.join()
++
++
++@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
++def test_a_lost_generation_that_stays_held_is_still_refused(tmp_path):
++    db, wal = tmp_path / "state.db", tmp_path / "state.db-wal"
++    wal.write_bytes(b"x")
++    with open(wal, "rb"):
++        wal.unlink()
++        with pytest.raises(DeletedWalGenerationError):
++            dbfile.refuse_deleted_wal_generation(db)
