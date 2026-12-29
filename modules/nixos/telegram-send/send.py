@@ -9,7 +9,7 @@ Bounds: at most DAILY_MAX messages a day (Asia/Bangkok date; a request
 that went out counts, sent or not), each cut to MAX_UNITS UTF-16 code
 units (Telegram's 4096 limit is counted in those, not code points).
 
-Exit codes, as fleet-alert-digest's: 0 sent; EXIT_NOT_SENT (1) surely
+Exit codes: 0 sent; EXIT_NOT_SENT (10, not 1: ./status.sh) surely
 not sent (DNS/connect/TLS error before the request, or a 4xx refusal):
 a retry is safe; EXIT_MAYBE_SENT (3) the request went out without a
 good answer (timeout, 5xx): a retry could send it twice;
@@ -34,7 +34,7 @@ MAX_UNITS = 4096
 DAILY_MAX = 20
 MAX_INPUT = 64 * 1024
 BKK = timezone(timedelta(hours=7))
-EXIT_NOT_SENT = 1
+EXIT_NOT_SENT = 10
 EXIT_MAYBE_SENT = 3
 EXIT_RATE_LIMITED = 4
 

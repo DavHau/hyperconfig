@@ -80,6 +80,15 @@
   ./nixpkgs-bump.nix (wants/after the gateway, restartIfChanged off,
   explicit zone).
 
+  A start of either that a shutdown dropped is made up for once
+  (./agent-job-lost.nix), and ./job-doctor.nix's scan reports one that
+  stays lost. A curation counts as done at its end, so one cut off half
+  way starts over. A brief cut off before it is sent goes out after the
+  restart. Whatever starts the unit (a restart, Restart=, an agent, a
+  person), at most one goes out per 09:00: ${briefDir}/.sent names the
+  morning and is on disk before the send; it is taken back only when the
+  brief surely did not go out. To send one more: remove that file.
+
   A failed run of either unit shows as a stale recurring task
   (../recurring-tasks reads the guest's units from som's host): a
   warning in the next digest. A failed brief also shows as no message;
@@ -100,6 +109,30 @@ let
   contract = "/var/lib/infra-space/decisions";
   curateDir = "${home}/decisions-curate";
   briefDir = "${home}/decisions-brief";
+  startsOf = import ./agent-job-lost.nix { inherit config lib pkgs; };
+  curateStarts = startsOf {
+    name = "decisions-curate";
+    logDir = curateDir;
+    why = "was cut off or never started";
+  };
+  briefStarts = startsOf {
+    name = "decisions-brief";
+    logDir = briefDir;
+    why = "was cut off or never started";
+    # one lost yesterday isn't sent shortly before today's
+    soon = 4 * 3600;
+    # done: sent, maybe sent, nothing to say (0) or edi's daily cap (4)
+    unfinished = pkgs.writeShellScript "decisions-brief-unfinished" ''
+      case "''${EXIT_STATUS:-}" in 0 | 4) exit 1 ;; esac
+      case "$(${pkgs.coreutils}/bin/cat ${briefDir}/.sent 2>/dev/null)" in
+        "$(${briefMorning}) "*) exit 1 ;;
+      esac
+    '';
+  };
+  # The morning a brief is for: 09:00 to 09:00.
+  briefMorning = pkgs.writeShellScript "decisions-brief-morning" ''
+    TZDIR=${pkgs.tzdata}/share/zoneinfo TZ=Asia/Bangkok ${pkgs.coreutils}/bin/date -d '9 hours ago' +%F
+  '';
 
   cli = pkgs.writers.writePython3Bin "decision" { flakeIgnore = [ "E501" ]; } (
     lib.replaceStrings [ "@DIR@" ] [ contract ] (builtins.readFile ./decisions/decision.py)
@@ -176,6 +209,19 @@ let
     mkdir -p ${briefDir}
     exec 9>${briefDir}/.lock
     flock -n 9 || { echo "decisions-brief: another run holds the lock" >&2; exit 1; }
+    morning=$(${briefMorning})
+    case "$(cat ${briefDir}/.sent 2>/dev/null)" in
+      "$morning sent")
+        echo "decisions-brief: the brief of $morning went out already, nothing sent"
+        exit 0 ;;
+      "$morning sending")
+        echo "decisions-brief: the brief of $morning may have arrived, not sent again (${briefDir}/.sent)" >&2
+        exit 3 ;;
+    esac
+    note() {
+      echo "$morning $1" >${briefDir}/.sent.tmp && sync ${briefDir}/.sent.tmp &&
+        mv -T ${briefDir}/.sent.tmp ${briefDir}/.sent && sync ${briefDir}
+    }
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     digest=()
@@ -207,29 +253,39 @@ let
       send | send-nostamp) ;;
       *) echo "decisions-brief: unknown send verb '$verb'" >&2; exit 1 ;;
     esac
+    # From here on it may have arrived. No note, no send: it could go out
+    # twice.
+    if ! note sending; then
+      rm -f ${briefDir}/.sent
+      echo "decisions-brief: cannot write ${briefDir}/.sent; not sent" >&2
+      exit 1
+    fi
     timeout 180 ${sendScript} "$verb" <"$tmp/text"
     rc=$?
     case $rc in
       0) ;;
-      3 | 124 | 255)
-        # 3: edi's EXIT_MAYBE_SENT; 124 (timeout) and 255 (ssh's own
-        # error, e.g. the link dropped mid-send) can come after the
-        # message went out. No retry (Restart= would send twice);
-        # the notices stay for tomorrow.
-        echo "decisions-brief: send ended with $rc; it may have arrived" >&2
-        exit 3 ;;
       4)
+        rm -f ${briefDir}/.sent
         echo "decisions-brief: edi's daily message cap is used up; not sent" >&2
         exit 4 ;;
-      *)
-        # surely not sent (edi's 1: Telegram refused or away): Restart=
-        # retries. An unreachable edi is ssh's 255 above, not retried:
-        # nothing is stamped then, so edi's 09:30 digest still goes out.
+      1 | 2)
+        # surely not sent (edi's 1: Telegram refused or away; 2: the verb
+        # was refused): Restart= retries.
+        rm -f ${briefDir}/.sent
         echo "decisions-brief: sending failed (exit $rc)" >&2
         exit 1 ;;
+      *)
+        # 3: edi's EXIT_MAYBE_SENT; 124 (timeout), 255 (ssh's own error,
+        # e.g. the link dropped mid-send) and a send killed by a signal
+        # can come after the message went out. No retry (Restart= would
+        # send twice); the notices stay for tomorrow. An unreachable edi
+        # is a 255, too: nothing is stamped then, so edi's 09:30 digest
+        # still goes out.
+        echo "decisions-brief: send ended with $rc; it may have arrived" >&2
+        exit 3 ;;
     esac
-    # Telegram accepted it: from here on never exit 1 (a retry would
-    # send it again).
+    # Telegram accepted it: from here on never exit 1.
+    note sent || true
     mapfile -t sent < <(jq -r '.notices[]' "$tmp/brief.json")
     if [ "''${#sent[@]}" -gt 0 ]; then
       if ! ${bin} --by morning-brief notice --sent "''${sent[@]}"; then
@@ -294,14 +350,25 @@ in
       description = ''
         Shell command sending its stdin (the brief, plain text) to Dave;
         `$1` is `send` (the brief carries the digest: edi skips its own)
-        or `send-nostamp` (it does not). Exit 3, 124 or 255 = it may have
-        arrived, 4 = edi's daily cap (none retried).
+        or `send-nostamp` (it does not). Exit 1 or 2 = surely not sent
+        (retried), 4 = edi's daily cap, anything else but 0 = it may have
+        arrived (neither is retried).
       '';
     };
   };
 
   config = {
-    environment.systemPackages = [ decision ];
+    environment.systemPackages = [
+      decision
+      curateStarts.lost
+      briefStarts.lost
+    ];
+    infraSpace.lostRuns = {
+      decisions-curate = lib.getExe curateStarts.lost;
+      decisions-brief = lib.getExe briefStarts.lost;
+    };
+    systemd.services.decisions-curate-resume = curateStarts.resume;
+    systemd.services.decisions-brief-resume = briefStarts.resume;
 
     systemd.tmpfiles.rules = [
       "d ${store} 0700 ${user} ${user} -"
@@ -327,6 +394,7 @@ in
         Group = user;
         WorkingDirectory = home;
         ExecStart = curate;
+        ExecStopPost = curateStarts.stopPost;
         TimeoutStartSec = "2h";
       };
     };
@@ -357,6 +425,7 @@ in
         Group = user;
         WorkingDirectory = home;
         ExecStart = brief;
+        ExecStopPost = briefStarts.stopPost;
         TimeoutStartSec = "15min";
         # edi's send refused or Telegram away: try again, then give up
         # for the day (a failed unit; the notices stay for tomorrow).

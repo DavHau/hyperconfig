@@ -210,5 +210,14 @@ class Dispatch(unittest.TestCase):
             self.assertIn("refused", err)
 
 
+class Status(unittest.TestCase):
+    def test_only_the_scripts_own_word_means_not_sent(self):
+        """systemd-run's own 1 (timeout, out of memory) can come after the message went out."""
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "status.sh")
+        got = {rc: subprocess.run(["bash", script, str(rc)], stderr=subprocess.DEVNULL).returncode
+               for rc in (0, send.EXIT_NOT_SENT, send.EXIT_MAYBE_SENT, send.EXIT_RATE_LIMITED, 1, 2, 137, 143, 255)}
+        self.assertEqual(got, {0: 0, 10: 1, 3: 3, 4: 4, 1: 3, 2: 3, 137: 3, 143: 3, 255: 3})
+
+
 if __name__ == "__main__":
     unittest.main()

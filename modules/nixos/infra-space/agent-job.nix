@@ -15,6 +15,7 @@
     description  the unit's
     calendar     OnCalendar, with an explicit time zone (the guest is UTC);
                  null: no timer, another unit starts it (./patch-watch.nix)
+                 and touches <logDir>/.requested before it does
     prompt       text of the query (the rule about claims, `claimRule`, is added)
     promptHook   shell run before the query is written; may append lines
                  to "$query" (the bump's CM_PI_BUILD)
@@ -82,7 +83,8 @@
   A start that was still queued when the container stopped is gone
   without a trace, although the timer counts it as done. The run touches
   <logDir>/.started when it starts and when it ends; a timer stamp newer
-  than that is a lost run (./agent-job-lost.sh). `<name>-resume.service`
+  than that, or a newer <logDir>/.requested of the unit that starts the
+  job, is a lost run (./agent-job-lost.nix). `<name>-resume.service`
   looks at every boot and every switch, starts it once and leaves a line
   for the brief; ./job-doctor.nix's scan reports one that is still lost.
 
@@ -271,38 +273,14 @@ let
   quietCase = verdictCase quietVerdicts;
 
   marker = "${logDir}/.running";
-  stamp = "/var/lib/systemd/timers/stamp-${name}.timer";
-  # The run started (or ended): it stands for every time the timer fired so
-  # far, also when the clock was set back since.
-  markStarted = pkgs.writeShellScript "${name}-mark-started" ''
-    ${pkgs.coreutils}/bin/touch ${logDir}/.started
-    [ ! ${stamp} -nt ${logDir}/.started ] || ${pkgs.coreutils}/bin/touch -r ${stamp} ${logDir}/.started
-  '';
-  lost = pkgs.writeShellApplication {
-    name = "${name}-lost";
-    runtimeInputs = [
-      pkgs.coreutils
-      config.systemd.package
-    ];
-    bashOptions = [
-      "nounset"
-      "pipefail"
-    ];
-    text =
-      builtins.replaceStrings
-        [
-          "@stamp@"
-          "@logDir@"
-          "@name@"
-          "@checkout@"
-        ]
-        [
-          stamp
-          logDir
-          name
-          checkout
-        ]
-        (builtins.readFile ./agent-job-lost.sh);
+  starts = import ./agent-job-lost.nix { inherit config lib pkgs; } {
+    inherit
+      name
+      logDir
+      checkout
+      marker
+      user
+      ;
   };
   interrupted = pkgs.writeShellApplication {
     name = "${name}-interrupted";
@@ -374,7 +352,7 @@ let
     fi
     # It started (header, Restarts). Only after the marker: a run cut off
     # in between is started again by either of the two.
-    ${markStarted}
+    ${starts.markStarted}
     case $irc in
       0) ;;
       1) resume= ;;
@@ -479,7 +457,7 @@ let
     fi
     # the run ended on its own: nothing to resume, and the timer firing
     # meanwhile meant this run
-    ${markStarted}
+    ${starts.markStarted}
     rm -f ${marker}
     ${lib.optionalString (quietVerdicts != [ ]) ''
       # Nothing to tell Dave: hide this run's session from the dashboard's
@@ -508,12 +486,12 @@ in
     verdict
     follow
     interrupted
-    lost
+    starts.lost
   ];
 
   infraSpace.agentJobs.${name} = {
     inherit logDir verdictTag okVerdicts;
-    lost = lib.getExe lost;
+    lost = lib.getExe starts.lost;
   };
 
   systemd.services."${name}-failed-notice" = {
@@ -553,13 +531,7 @@ in
       Group = user;
       WorkingDirectory = home;
       ExecStart = run;
-      # stopped by hand or timed out: nothing to resume; stopped by a
-      # shutdown (container restart, reboot): the marker stays (Restarts)
-      ExecStopPost = pkgs.writeShellScript "${name}-stop-post" ''
-        [ "$(${config.systemd.package}/bin/systemctl is-system-running 2>/dev/null)" != stopping ] || exit 0
-        ${pkgs.coreutils}/bin/rm -f ${marker}
-        [ ! -d ${logDir} ] || ${markStarted}
-      '';
+      ExecStopPost = starts.stopPost;
       # the wait for other jobs is not taken off the run's own time
       TimeoutStartSec = "${timeout} ${
         toString (waitTimeout + (if sharedLock != null then lockTimeout else 0))
@@ -567,38 +539,7 @@ in
     };
   };
 
-  # At the container's start and at every switch (it is inactive then, so
-  # its target starts it): a run the restart or reboot cut off goes on, a
-  # start it dropped is made up for (header, Restarts), but only once the
-  # guest has finished booting. The guest's systemd reports READY to the
-  # host when its job queue is empty, and a running oneshot is a queued job, --no-block or not: started
-  # during the boot, the run (hours) kept container@infra-space
-  # "activating" until its TimeoutStartSec (5 min), which killed the
-  # container and the run, three boots in a row (2026-12-25 03:09-03:24).
-  # Type=exec, so that this wait is no queued job itself.
-  systemd.services."${name}-resume" = {
-    description = "Resume ${name} if a restart cut its last run off or dropped its start";
-    wantedBy = [ "multi-user.target" ];
-    serviceConfig = {
-      Type = "exec";
-      ExecStart = pkgs.writeShellScript "${name}-resume" ''
-        # non-zero when some unit failed (degraded): booted all the same
-        # (a wait that itself failed starts the run early, better than never)
-        ${config.systemd.package}/bin/systemctl is-system-running --wait || true
-        # the job's own timer may have run it meanwhile
-        if [ ! -e ${marker} ]; then
-          as() { ${pkgs.util-linux}/bin/setpriv --reuid ${user} --regid ${user} --init-groups "$@"; }
-          fired=$(as ${lib.getExe lost}) || exit 0
-          at=$(${tz} ${pkgs.coreutils}/bin/date -d "@$fired" '+%F %H:%M')
-          echo "${name}: the run due $at never started: starting it now"
-          as ${pkgs.coreutils}/bin/timeout 60 /run/current-system/sw/bin/decision --by ${name} notice --source ${name} \
-            "${name}: the run due $at never started (its start was dropped); starting it now" ||
-            echo "${name}: the brief's notice failed" >&2
-        fi
-        exec ${config.systemd.package}/bin/systemctl start --no-block ${name}.service
-      '';
-    };
-  };
+  systemd.services."${name}-resume" = starts.resume;
 
   systemd.timers.${name} = lib.mkIf (calendar != null) {
     wantedBy = [ "timers.target" ];

@@ -7,7 +7,8 @@
 # boot, also when that start is dropped again; a start cancelled in the
 # running system is caught up by the next switch; a run cut off half way
 # goes on once; a timer that fires during a run means that run; a job seen
-# for the first time is not started; a clock set back repeats nothing.
+# for the first time is not started; a clock set back repeats nothing; a job
+# another unit starts (.requested) is made up for the same way.
 { pkgs }:
 let
   inherit (pkgs) lib;
@@ -29,6 +30,19 @@ pkgs.testers.runNixOSTest {
           description = "Test job";
           # never by itself; `fire` below makes the real timer fire
           calendar = "2099-01-01 00:00:00 UTC";
+          prompt = "go";
+          verdictTag = "JOB";
+          okVerdicts = [ "done" ];
+          waitTimeout = 5;
+        })
+        # started by another unit, no timer (./patch-watch.nix)
+        (import ./agent-job.nix {
+          inherit config lib pkgs;
+          inputs.hyperhermes.lib.lockedHermesHome = _: state;
+        } {
+          name = "alarm";
+          description = "Test job without a timer";
+          calendar = null;
           prompt = "go";
           verdictTag = "JOB";
           okVerdicts = [ "done" ];
@@ -219,5 +233,21 @@ pkgs.testers.runNixOSTest {
         switch(f"{base}/specialisation/other")
         resumed()
         assert lines("runs") == 7 and not queued()
+
+    with subtest("a job another unit starts: a shutdown drops its start, it is made up for once"):
+        n = lines("runs")
+        machine.succeed("touch /var/lib/gate-closed && systemctl stop hermes-agent-infra.service")
+        # as the triggers do: note the request, then start
+        machine.succeed("runuser -u infra -- mkdir -p /home/infra/alarm && runuser -u infra -- touch /home/infra/alarm/.requested && systemctl start --no-block alarm.service")
+        machine.shutdown()
+        machine.start()
+        machine.succeed("rm /var/lib/gate-closed")
+        machine.wait_for_unit("multi-user.target")
+        done(n + 1)
+        machine.wait_until_succeeds("systemctl show -p ActiveState --value alarm.service | grep -qx inactive", timeout=60)
+        machine.fail("runuser -u infra -- alarm-lost")
+        boot()
+        machine.wait_until_succeeds("systemctl show -p ActiveState --value alarm-resume.service | grep -qx inactive", timeout=120)
+        assert lines("runs") == n + 1, lines("runs")
   '';
 }

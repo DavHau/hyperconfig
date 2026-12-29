@@ -3,9 +3,10 @@
 
   scan      print {"failures": [...], "errors": [...]} as JSON: the guest's
             failed units (every agent job's, the decision units', any
-            other), the agent jobs whose timer fired but whose run never
-            started (../agent-job-lost.sh), the stale recurring tasks (`recurring-json`, Mimir's
-            view of ../../recurring-tasks) and the failing or overdue
+            other), the jobs whose start was asked for but whose run never
+            began (../agent-job-lost.nix), the stale recurring tasks
+            (`recurring-json`, Mimir's view of ../../recurring-tasks) and
+            the failing or overdue
             hermes cron jobs of Dave's own agents on som (read-only, by
             running this file there as `cron-read`). A source that cannot
             be read is an entry in "errors", never a failure.
@@ -13,7 +14,7 @@
             (its key not handled in the last HANDLED_FOR), no run is
             going, the last trigger was MIN_GAP ago or more and fewer than
             MAX_PER_DAY triggers happened in 24 h. job-doctor's own units
-            are never failures (no loops).
+            are never failures (no loops), only a dropped start of it is.
   mark      scan, print it, and record all failures as handled and this
             as a start (job-doctor's own run, its prompt hook: the
             daily sweep then counts as a start too)
@@ -98,12 +99,11 @@ def systemctl_show(unit):
 
 
 def lost_runs(commands, runner, now, errors):
-    """{job: its <job>-lost command} -> failures: the timer fired, the run
-    never started, no unit failed."""
+    """{job: its <job>-lost command} -> failures: a start was asked for, the
+    run never started, no unit failed."""
     out = []
     for job, cmd in sorted((commands or {}).items()):
-        if f"{job}.service" in SELF:
-            continue
+        # job-doctor's own counts, too: it never ran, so this is no loop
         rc, text = runner([cmd], timeout=60)
         if rc is None:
             errors.append(f"lost runs of {job}: not run: {text}"[:ERR_MAX])
@@ -112,7 +112,7 @@ def lost_runs(commands, runner, now, errors):
             continue
         due = datetime.fromtimestamp(int(text), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         out.append({"key": f"lost:{job}:{text.strip()}", "source": "lost", "name": f"{job}.service",
-                    "why": f"its timer fired {due}, the run never started"})
+                    "why": f"its start was due {due}, the run never started"})
     return out
 
 
@@ -404,6 +404,20 @@ def unit_going(unit, now=None, runner=None):
     return ok and at.isdigit() and 0 <= (now or time.time()) - int(at) < JUST_DONE
 
 
+def note_request(path):
+    """Before the start, which is noted as done although a shutdown can still
+    drop it: a request newer than the run's own mark is a lost run
+    (../agent-job-lost.nix)."""
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(path, "a"):
+            os.utime(path)
+    except OSError as e:
+        log(f"{path}: {e}")
+
+
 def locked(path):
     """An exclusive flock beside the state file (trigger and mark both write it)."""
     fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
@@ -447,6 +461,7 @@ def _trigger(cfg, result, now, busy, start):
     go, why, st = decide(st, result["failures"], now, is_busy, cfg.get("max_per_day", MAX_PER_DAY))
     log(why)
     if go:
+        note_request(cfg.get("requested"))
         if start:
             ok = start()
         else:

@@ -620,6 +620,18 @@ class Feeds(Base):
 
 
 class Runs(Base):
+    def test_the_request_is_noted_before_the_start_and_only_for_a_start(self):
+        f = self.f
+        asked = f.cfg["requested"] = os.path.join(f.tmp, "patch-alarm", ".requested")
+        f.unit("activating")
+        f.check("12-16T21:30", space=OLD)
+        self.assertFalse(os.path.exists(asked), "busy: no start, no request")
+        f.unit()
+        f.put("refuse", "")
+        f.check("12-16T21:50", space=OLD)
+        self.assertEqual((f.rc, f.starts()), (1, 0))
+        self.assertTrue(os.path.exists(asked), "noted before the start is tried")
+
     def test_busy_booting_refused_failed(self):
         f = self.f
         f.unit("activating")

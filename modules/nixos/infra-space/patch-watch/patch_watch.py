@@ -971,6 +971,15 @@ def start(state, cfg, now):
     log(("starting a run: " if go else "no run: ") + why)
     if not go:
         return 0
+    # First, as mark_started below notes the run as done although a shutdown
+    # can still drop its start (../agent-job-lost.nix).
+    if cfg.get("requested"):
+        try:
+            os.makedirs(os.path.dirname(cfg["requested"]), mode=0o700, exist_ok=True)
+            with open(cfg["requested"], "a"):
+                os.utime(cfg["requested"])
+        except OSError as e:
+            log(f"{cfg['requested']}: {e}")
     rc, _, err = run([*cfg["systemctl"], "start", "--no-block", cfg["job"]], 30)
     if rc != 0:
         # not marked as started: the next check tries again, and this unit

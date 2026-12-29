@@ -268,8 +268,8 @@ class Lost(unittest.TestCase):
                        "cve-watch": (1, ""),               # ran
                        "auto-deploy": (0, f"{int(NOW) - 60}\n"),  # fresh: the switch catches it up
                        "broken": (0, "nonsense"), "gone": (None, "no such file"),
-                       "job-doctor": (0, f"{old}\n")})     # never itself
-        self.assertEqual([f["name"] for f in r["failures"]], ["process-review.service"])
+                       "job-doctor": (0, f"{old}\n")})     # itself, too: it never ran, so no loop
+        self.assertEqual([f["name"] for f in r["failures"]], ["job-doctor.service", "process-review.service"])
         self.assertEqual(r["failures"][0]["source"], "lost")
         self.assertEqual(r["errors"], ["lost runs of gone: not run: no such file"])
 
@@ -307,6 +307,27 @@ class Trigger(unittest.TestCase):
                 self.assertEqual(jd.cmd_trigger(cfg, NOW + 9000, busy=lambda: False, start=lambda: False), 1)
                 self.assertEqual(jd.cmd_trigger(cfg, NOW + 9001, busy=lambda: False, start=lambda: starts.append(1) or True), 0)
                 self.assertEqual(len(starts), 2)
+            finally:
+                jd.systemctl_list_failed, jd.systemctl_show = orig
+
+
+class Request(unittest.TestCase):
+    def test_the_request_is_noted_before_the_start_and_only_for_a_start(self):
+        with tempfile.TemporaryDirectory() as d:
+            asked = os.path.join(d, "job-doctor", ".requested")
+            cfg = {"state": os.path.join(d, "state.json"), "requested": asked}
+            orig = (jd.systemctl_list_failed, jd.systemctl_show)
+            jd.systemctl_list_failed = lambda: "x.service loaded failed failed\n"
+            jd.systemctl_show = lambda u: {"StateChangeTimestamp": "t1"}
+            seen = []
+            try:
+                jd.cmd_trigger(cfg, NOW, busy=lambda: True, start=lambda: self.fail("busy"))
+                self.assertFalse(os.path.exists(asked))
+                jd.cmd_trigger(cfg, NOW, busy=lambda: False, start=lambda: seen.append(os.path.exists(asked)) or True)
+                self.assertEqual(seen, [True])
+                os.utime(asked, (1, 1))
+                jd.cmd_trigger(cfg, NOW + 1, busy=lambda: False, start=lambda: self.fail("nothing new"))
+                self.assertEqual(os.stat(asked).st_mtime, 1)
             finally:
                 jd.systemctl_list_failed, jd.systemctl_show = orig
 

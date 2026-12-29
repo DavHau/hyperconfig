@@ -159,7 +159,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.ztEuLanGuard: modules/nixos/zt-eu-lan-guard/default.nix
 - hyper.ztMemberApi: modules/nixos/zt-member-api/default.nix
 - hyper.ztMemberApiTokens.clients: modules/nixos/zt-member-api/tokens.nix
-- infraSpace: modules/nixos/infra-space/guest.nix
+- infraSpace: modules/nixos/infra-space/decisions-lost-test.nix, modules/nixos/infra-space/guest.nix
 - infraSpace.agentJobs: modules/nixos/infra-space/agent-job-lost-test.nix, modules/nixos/infra-space/hermes.nix
 - infraSpace.agentTools: modules/nixos/infra-space/agent-tools-guest.nix
 - infraSpace.hermes.dashboard: modules/nixos/infra-space/hermes.nix
@@ -167,6 +167,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - infraSpace.hermes.extraToolsets: modules/nixos/infra-space/hermes.nix
 - infraSpace.hermes.skills: modules/nixos/infra-space/hermes.nix
 - infraSpace.jobDoctor: modules/nixos/infra-space/job-doctor.nix
+- infraSpace.lostRuns: modules/nixos/infra-space/job-doctor.nix
 - infraSpace.patchWatch: modules/nixos/infra-space/patch-watch.nix
 - infraSpace.secretPrompt: modules/nixos/infra-space/secret-prompt/default.nix
 - infraSpace.voiceApi: modules/nixos/infra-space/voice-api.nix

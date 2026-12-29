@@ -10,8 +10,9 @@
       or a not-ok verdict, which fails the unit; their OnFailure= starts
       the trigger at once), decisions-curate and -brief and anything else
       failed in the guest (seen by the trigger's 15-min timer);
-    - the agent jobs whose timer fired but whose run never started
-      (./agent-job-lost.sh) and that no boot or switch caught up within
+    - the agent jobs, decisions-curate and -brief whose start was asked
+      for (by their timer or another unit) but whose run never began
+      (./agent-job-lost.nix) and that no boot or switch caught up within
       30 min: no unit failed, so nothing else shows it;
     - the fleet's stale recurring tasks (../recurring-tasks: edi's
       `recurring-json`, Mimir's view, over the brief's ssh);
@@ -21,7 +22,8 @@
       home as that agent's user (a forked child, as ../recurring-tasks
       does); no error text (agents write it from outside input). Other
       people's agents are not read (Dave: theirs are theirs).
-  job-doctor's own units are never failures (no loops).
+  job-doctor's own units are never failures (no loops), but a start of its
+  own that was dropped is.
 
   Trigger, debounced (`job-doctor-scan trigger`, job-doctor-trigger
   .service): started by every agent job's OnFailure= (./agent-job.nix
@@ -102,7 +104,9 @@ let
         cfg.cronHost
       ];
       cron_homes = cfg.cronHomes;
-      lost = lib.mapAttrs (_: j: j.lost) config.infraSpace.agentJobs;
+      lost = lib.mapAttrs (_: j: j.lost) config.infraSpace.agentJobs // config.infraSpace.lostRuns;
+      # touched before job-doctor.service is started (./agent-job-lost.nix)
+      requested = "${home}/job-doctor/.requested";
       max_per_day = cfg.maxStartsPerDay;
     }
   );
@@ -145,6 +149,11 @@ let
   };
 in
 {
+  options.infraSpace.lostRuns = lib.mkOption {
+    type = lib.types.attrsOf lib.types.str;
+    default = { };
+    description = "Unit name -> its `<name>-lost` command (./agent-job-lost.nix), for jobs that are no ./agent-job.nix job; the scan reports a run that stays lost.";
+  };
   options.infraSpace.jobDoctor = {
     cronHost = lib.mkOption {
       type = lib.types.str;

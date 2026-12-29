@@ -999,6 +999,8 @@ pkgs.testers.runNixOSTest {
           def brief_run(expect_ok=True):
               # many starts here: past the unit's StartLimitBurst otherwise
               guest_root(memberA, "systemctl reset-failed decisions-brief.service")
+              # at most one goes out per morning (./decisions.nix)
+              guest(memberA, "rm -f /home/infra/decisions-brief/.sent")
               if expect_ok:
                   guest_root(memberA, "systemctl start decisions-brief.service")
               else:

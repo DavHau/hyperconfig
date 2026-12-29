@@ -157,7 +157,7 @@ in
   };
 
   # The daily repair sweep of failed jobs (../infra-space/job-doctor.nix);
-  # job-doctor-scan never reports this one (no loops): the brief does.
+  # job-doctor-scan never reports its failure (no loops): the brief does.
   job-doctor = infraSpace // {
     unit = "job-doctor.service";
     runSlo = h 26;

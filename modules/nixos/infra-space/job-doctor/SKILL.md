@@ -38,8 +38,11 @@ handle into it: date, job, cause, fix (commit), verified how.
   `ssh som.d 'nixos-container run infra-space -- ...'` when infra may not
   start it), then judge its next log. Agent jobs run for hours: start it,
   record it in your notes, and verify at the next run instead of waiting.
-- **lost** (an agent job's timer fired, but its run never started and no
-  boot or switch caught it up; there is no log of it): run `<job>-lost`
+  decisions-brief sends Dave a message: it refuses a second one for the
+  same morning (exit 3: the first may have arrived). Leave it at that, never
+  remove `~/decisions-brief/.sent`; `systemctl reset-failed` it.
+- **lost** (a job's start was asked for, by its timer or another unit, but
+  its run never began and no boot or switch caught it up): run `<job>-lost`
   first (exit 1: it started meanwhile, start nothing), else start it as
   above, once, and find out what dropped the start (`journalctl _PID=1` around
   the time in `why`: a stop, a cancelled job, an unmet condition).

@@ -321,10 +321,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/agent-job-follow.sh — <job>-follow <session-id> <log>: <- m/infra-space/agent-job-resume-test.nix, m/infra-space/agent-job.nix, m/infra-space/nixpkgs-bump.nix
 - modules/nixos/infra-space/agent-job-interrupted.sh — <job>-interrupted: was this agent job's last run (./agent-job.nix) cut off by a container restart or reboot, and which… <- m/infra-space/agent-job-resume-test.nix, m/infra-space/agent-job.nix
 - modules/nixos/infra-space/agent-job-lost-test.nix — ./agent-job.nix on a real systemd: <- flake.nix
-- modules/nixos/infra-space/agent-job-lost.sh — <job>-lost: did this agent job's timer (./agent-job.nix) fire without its run ever starting? Exit 0 and the time it fir… <- m/infra-space/agent-job.nix, m/infra-space/job-doctor.nix
+- modules/nixos/infra-space/agent-job-lost.nix — A run of a job in this guest whose start was asked for but which never began: <- m/infra-space/agent-job.nix, m/infra-space/decisions.nix, m/infra-space/job-doctor.nix
+- modules/nixos/infra-space/agent-job-lost.sh — <job>-lost: was a start of this job (./agent-job-lost.nix) asked for, by its timer or by another unit, without its run… <- m/infra-space/agent-job-lost.nix
 - modules/nixos/infra-space/agent-job-resume-test.nix — ./agent-job-interrupted.sh (an agent job's run cut off by a container restart or reboot is resumed at the container's s… <- flake.nix
 - modules/nixos/infra-space/agent-job-wait.sh — <job>-wait <deadline-epoch> <units> <locks>: <- m/infra-space/agent-job-resume-test.nix, m/infra-space/agent-job.nix
-- modules/nixos/infra-space/agent-job.nix — One unattended agent job of the infra-space agent: <- m/infra-space/agent-job-lost-test.nix, m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/inputs-bump.nix, m/infra-space/job-doctor.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/patch-watch.nix, +2
+- modules/nixos/infra-space/agent-job.nix — One unattended agent job of the infra-space agent: <- m/infra-space/agent-job-lost-test.nix, m/infra-space/agent-job-lost.nix, m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/inputs-bump.nix, m/infra-space/job-doctor.nix, m/infra-space/nixpkgs-bump.nix, +3
 - modules/nixos/infra-space/agent-tools-guest.nix — The infra agent's side of ./agent-tools.nix (the host serves; <- m/infra-space/agent-tools.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/agent-tools-test.nix — ./agent-tools.nix and ./agent-tools-guest.nix on one host (som): <- flake.nix
 - modules/nixos/infra-space/agent-tools-toolsets.py — - <- m/infra-space/agent-tools-test.nix
@@ -333,7 +334,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/clan-secrets-sync.nix — clan-secrets-sync: keep a checkout of the clan vars' encrypted store (DavHau/hyperconfig-secrets) level with GitHub's m… <- m/infra-space/guest.nix, m/spaces/agave-fleet-deploy.nix
 - modules/nixos/infra-space/dashboard-account.nix — Who signs in to the infra-space dashboard (./dashboard.nix, on som), as plain data for the two evaluations that need it: <- machines/som/infra-space.nix, modules/flake-parts/nixosConfigurations.nix, m/dave-desktop/mesh-dashboards.nix, m/infra-space/dashboard.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/dashboard.nix — The infra-space agent's hermes dashboard, published by this host's nginx (som only: <- m/agent-upload/default.nix, m/infra-space/default.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix
-- modules/nixos/infra-space/decisions.nix — The fleet's decision registry: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/telegram-send/default.nix
+- modules/nixos/infra-space/decisions-lost-test.nix — ./decisions.nix on a real systemd: <- flake.nix
+- modules/nixos/infra-space/decisions.nix — The fleet's decision registry: <- m/infra-space/agent-job-lost.nix, m/infra-space/agent-job.nix, m/infra-space/decisions-lost-test.nix, m/infra-space/hermes.nix, m/telegram-send/default.nix
 - modules/nixos/infra-space/default.nix — infra-space: a NixOS container on every member machine (./members.nix), identical on each, from which the fleet is mana… <- amy, som, m/infra-space/agent-tools-test.nix, m/infra-space/dashboard.nix, m/infra-space/fleet-access.nix, m/infra-space/gcroots.nix, m/infra-space/guest.nix, m/infra-space/hermes.nix, +11
 - modules/nixos/infra-space/flake-inputs.nix — Every flake input main locks, in som's store, so that no source host has to be up for an evaluation. <- m/infra-space/hermes.nix
 - modules/nixos/infra-space/fleet-access.nix — infra-space's root access on every clan machine (wired via the `sshd` instance's server extraModules in modules/flake-p… <- modules/flake-parts/nixosConfigurations.nix, m/agave-root-access.nix, m/agave-tunnel-test.nix, m/fleet-deploy-guard/access-test.nix, m/infra-space/default.nix, m/infra-space/test.nix, m/telegram-send/default.nix
@@ -376,7 +378,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/inputs-bump/test.nix — ./pins.py's unit tests (./test_pins.py, no network) and its `audit` of the real tree: <- flake.nix
 - modules/nixos/infra-space/inputs-bump/test_pins.py — - <- m/infra-space/inputs-bump.nix, m/infra-space/inputs-bump/test.nix
 - modules/nixos/infra-space/job-doctor/SKILL.md — Repairs the fleet's failed scheduled jobs unattended - infra-space agent jobs, recurring tasks, Dave's own hermes cron j <- m/infra-space/hermes.nix, m/infra-space/job-doctor.nix
-- modules/nixos/infra-space/job-doctor/jobdoctor.py — - <- m/infra-space/job-doctor.nix
+- modules/nixos/infra-space/job-doctor/jobdoctor.py — - <- m/infra-space/agent-job-lost.nix, m/infra-space/job-doctor.nix
 - modules/nixos/infra-space/job-doctor/test_jobdoctor.py — - <- m/infra-space/job-doctor.nix
 - modules/nixos/infra-space/nixpkgs-bump/SKILL.md — The nightly nixpkgs-unstable bump of hyperconfig - move nixpkgs and searxng, make every machine build and every check ev <- m/infra-space/hermes.nix, m/infra-space/nixpkgs-bump.nix
 - modules/nixos/infra-space/nixpkgs-bump/busy-test.nix — ./busy.sh against a scratch state.db with hermes' two tables (only the columns it reads): <- flake.nix
@@ -389,7 +391,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/nixpkgs-bump/kernel.nix — nixpkgs-bump-kernel (./kernel.sh); <- m/infra-space/nixpkgs-bump.nix, m/infra-space/nixpkgs-bump/kernel-test.nix
 - modules/nixos/infra-space/nixpkgs-bump/kernel.sh — nixpkgs-bump-kernel: move flake.lock's `nixpkgs-kernel` (the kernels' own nixpkgs, ../../security-fixes/kernel.nix) whe… <- m/infra-space/nixpkgs-bump/kernel.nix
 - modules/nixos/infra-space/patch-watch/package.nix — patch-watch (./patch_watch.py), its replay tests run at build. <- flake.nix, m/infra-space/default.nix, m/infra-space/patch-watch.nix
-- modules/nixos/infra-space/patch-watch/patch_watch.py — - <- m/infra-space/patch-watch.nix, m/infra-space/patch-watch/package.nix
+- modules/nixos/infra-space/patch-watch/patch_watch.py — - <- m/infra-space/agent-job-lost.nix, m/infra-space/patch-watch.nix, m/infra-space/patch-watch/package.nix
 - modules/nixos/infra-space/patch-watch/promql-test.nix — ./promql.nix through promtool: <- flake.nix
 - modules/nixos/infra-space/patch-watch/promql.nix — The PromQL of patch-watch's alerts, shared by ../../monitoring-alerts.nix and ./promql-test.nix (promtool runs it on te… <- m/infra-space/patch-watch.nix, m/infra-space/patch-watch/promql-test.nix, m/monitoring-alerts.nix
 - modules/nixos/infra-space/patch-watch/test_patch_watch.py — - <- m/infra-space/patch-watch/package.nix
@@ -696,6 +698,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/telegram-send/default.nix — edi's side of infra-space's morning brief (../infra-space/decisions.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/decisions.nix, m/infra-space/default.nix
 - modules/nixos/telegram-send/dispatch.sh — !/usr/bin/env bash fleet-brief-dispatch: <- m/infra-space/test.nix, m/telegram-send/default.nix
 - modules/nixos/telegram-send/send.py — - <- m/telegram-send/default.nix
+- modules/nixos/telegram-send/status.sh — status.sh <exit status of the send's systemd-run>: <- m/telegram-send/default.nix
 - modules/nixos/telegram-send/test_send.py — - <- m/telegram-send/default.nix
 - modules/nixos/toolchain-cache-dirs/default.nix — Tool defaults that keep rebuildable downloads (module caches, package stores, model files) in ~/.cache, for hosts where… <- som
 - modules/nixos/toolchain-cache-dirs/storage-skill/SKILL.md — Where to put files on this machine. Your home is small and backed up, ~/scratch and ~/.cache are large and not. Read bef <- machines/som/hermes-agents.nix

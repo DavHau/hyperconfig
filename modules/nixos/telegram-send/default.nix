@@ -62,6 +62,7 @@ let
     cp ${./send.py} send.py
     cp ${./test_send.py} test_send.py
     cp ${./dispatch.sh} dispatch.sh
+    cp ${./status.sh} status.sh
     python3 -m unittest -v test_send
     ln -s ${send} $out
   '';
@@ -88,8 +89,8 @@ let
 
   # One send at a time (the brief, a retry, root by hand), as one stable
   # dynamic user: StateDirectory is not re-chowned per run. Exit codes
-  # other than send.py's own (0 1 3 4) mean the unit died or systemd-run
-  # failed mid-way: maybe sent (3), never a retryable 1.
+  # other than send.py's own mean the unit died or systemd-run failed
+  # mid-way: maybe sent (3), never a retryable 1 (./status.sh).
   sendCmd = pkgs.writeShellScript "fleet-telegram-send-run" ''
     exec 9>/run/lock/fleet-telegram-send.lock
     if ! ${pkgs.util-linux}/bin/flock -w 30 9; then
@@ -101,12 +102,7 @@ let
       -p LoadCredential=telegram-bot-token:${telegram.bot-token.path} \
       -p LoadCredential=telegram-chat-id:${telegram.chat-id.path} \
       ${tested}/bin/fleet-telegram-send "$@"
-    rc=$?
-    case $rc in
-      0 | 1 | 3 | 4) exit $rc ;;
-    esac
-    echo "fleet-telegram-send: the send unit ended with $rc; it may have arrived" >&2
-    exit 3
+    exec ${pkgs.bash}/bin/bash ${./status.sh} $?
   '';
   # The recurring tasks' freshness from Mimir (loopback, no auth), as
   # ../recurring-tasks judges it, in the digest's sandbox.

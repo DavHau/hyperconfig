@@ -52,6 +52,8 @@ let
       self = "${./patch-watch/patch_watch.py}";
       systemctl = [ "${config.systemd.package}/bin/systemctl" ];
       job = jobUnit;
+      # touched before the job is started (./agent-job-lost.nix)
+      requested = "${home}/patch-alarm/.requested";
       inherit (cfg)
         machines
         suffix

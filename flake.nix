@@ -721,6 +721,11 @@
           agent-job-lost = import ./modules/nixos/infra-space/agent-job-lost-test.nix {
             pkgs = checkPkgs;
           };
+          # The same for the morning brief and the curation; and no brief
+          # goes out twice.
+          decisions-lost = import ./modules/nixos/infra-space/decisions-lost-test.nix {
+            pkgs = checkPkgs;
+          };
           # Recurring tasks' freshness exporter (host + nspawn guest) and
           # the alert rule's PromQL against a local Prometheus.
           recurring-tasks = import ./modules/nixos/recurring-tasks/test.nix {
