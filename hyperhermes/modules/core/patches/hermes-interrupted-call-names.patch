@@ -1,0 +1,878 @@
+hermes v1.1.0: a resumed subagent is told by name which of its tool calls a
+restart interrupted, and may make those again that never started.
+
+Symptom: one reply with two terminal calls, a restart during the first. The
+first was handed over to the next process, as intended. The second was still
+queued behind it, and the executor wrote "terminal was not started" as its
+result. The resume note then said about that same call that it "may already
+have taken effect", named it only by a digest ("terminal (operation e88f...,
+unresolved)"), and the effect fence refused to run it.
+
+Cause: the fence took every "[Tool execution skipped" row for an unknown
+outcome. The row's effect_disposition "none" could not tell it better: a call
+given up on inside a plugin's tool_execution wrapper has "none", too, and the
+plugin may have acted.
+
+Now:
+- The executor writes "not_started" for a call it never entered (no hook,
+  plugin, approval or handler of it ran), and only for that. A desktop
+  command whose approval was prepared ahead of its turn does not get it.
+- A call counts as never started only with that row, a durable call uid the
+  row can only belong to, and no start of the call in tool_attempts (written
+  right before a handler runs). Start records that cannot be read, rows of
+  earlier versions, or anything else in doubt keep the call fenced as before.
+- Such a call is not fenced, and the note offers it again if it belongs to
+  the stopped reply. Hermes does not run it by itself: it was queued behind a
+  call that may still be running or have failed, so whether it still makes
+  sense is the subagent's decision.
+- A fenced call is named by tool, shortened arguments, the time of its
+  request, and what is known of its start and end; the refusal of a repeat
+  says the time, too. The arguments pass the existing redaction before they
+  are shortened. They are made from the transcript at each resume; the saved
+  fence record still holds digests only.
+- Ctrl+C recorded the call that was running as "none". It is "unknown".
+
+diff --git a/agent/subagents/continuation.py b/agent/subagents/continuation.py
+index 2e271f2f..a023e7cd 100644
+--- a/agent/subagents/continuation.py
++++ b/agent/subagents/continuation.py
+@@ -89,9 +89,38 @@ def _conversation(store: Any, session_id: str, *, repair: bool = True) -> list[d
+ def effect_fence_note(store: Any, sid: str, owner: str, session_id: str, *, home: Optional[Path] = None) -> str:
+     """Fence the child's calls that may already have run before ANY resume, automatic or a parent's own continue
+     (RUN-036). Read unrepaired: the replay repair drops an assistant turn whose calls never got a result, which is
+-    exactly the crash-after-effect evidence."""
+-    from agent.subagents.effect_fence import fence_note, reconcile
+-    return fence_note(reconcile(sid, owner, session_id, _conversation(store, session_id, repair=False), home=home))
++    exactly the crash-after-effect evidence.
++
++    hyperhermes: the calls of the stopped reply that never started are offered again in the same note."""
++    from agent.subagents.effect_fence import fence_note, never_started_note, reconcile
++    history = _conversation(store, session_id, repair=False)
++    started = _recorded_starts(store, session_id, history)
++    fenced = reconcile(sid, owner, session_id, history, home=home, started=started)
++    return fence_note(fenced) + never_started_note(history, fenced, started=started)
++
++
++def _recorded_starts(store: Any, session_id: str, history: list[dict[str, Any]]) -> Optional[set[str]]:
++    """hyperhermes: durable uids of the calls without a finished result whose start the store recorded right before
++    the handler ran (agent/tool_attempts.py). None when that cannot be read."""
++    from agent.message_metadata import MESSAGE_UID
++    from agent.subagents.effect_occurrences import NEVER_STARTED, PENDING, occurrences
++    rows: dict[str, set[str]] = {}
++    started: set[str] = set()
++    for occ, _ in occurrences(history, ()):
++        message_uid = history[occ.msg_index].get(MESSAGE_UID)
++        if occ.uid and (occ.state in PENDING or occ.state == NEVER_STARTED):
++            if message_uid:
++                rows.setdefault(message_uid, set()).add(occ.uid)
++            else:
++                started.add(occ.uid)  # no record can be looked up: in doubt it started
++    try:
++        for message_uid, uids in rows.items():
++            counts = store.messages.tool_attempt_counts(session_id, message_uid)
++            started |= {uid for uid in uids if counts.get(uid)}
++    except Exception:  # health: allow BLE001 -- without the records every such call only stays fenced
++        logger.warning("records of started tool calls of %s could not be read", session_id, exc_info=True)
++        return None
++    return started
+ 
+ 
+ def _refusal(parent_agent: Any) -> Optional[str]:
+diff --git a/agent/subagents/effect_describe.py b/agent/subagents/effect_describe.py
+new file mode 100644
+index 00000000..77d26541
+--- /dev/null
++++ b/agent/subagents/effect_describe.py
+@@ -0,0 +1,130 @@
++"""hyperhermes: the words a resumed child reads about an interrupted call (agent/subagents/effect_fence.py).
++
++``terminal: ./deploy --host a + 2 commands (requested 21:43:32, had started, no result was recorded; ...)``: the
++child must recognize its call without looking up a digest. The arguments are redacted by the existing redactors
++(always, whatever ``security.redact_secrets`` says) BEFORE they are shortened: a cut can leave half a secret that no
++pattern knows any more. Nothing here raises: a call that cannot be described is named by its tool.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++import time
++from typing import Any, Optional
++
++from agent.redact import is_secret_field_name, redact_for_egress
++from agent.subagents.redaction import redact_child_value
++
++logger = logging.getLogger(__name__)
++
++_CALL_CHARS = 160
++_MAX_CALLS = 8
++_MASK = "***"
++_AUTH_FIELDS = ("authorization", "proxy-authorization", "cookie", "set-cookie")
++
++
++def _names_secret(key: Any) -> bool:
++    name = str(key).strip()
++    return name.lower() in _AUTH_FIELDS or is_secret_field_name(name) or is_secret_field_name(name.rstrip("sS"))
++
++
++def _mask(value: Any) -> Any:
++    """What the text patterns cannot see: anything below a credential-named key, and ``{"name": <such a name>,
++    "value": ...}`` pairs. Then the passwords in URLs."""
++    if isinstance(value, dict):
++        pair = any(isinstance(value.get(k), str) and _names_secret(value[k]) for k in ("name", "key"))
++        return {key: _MASK if _names_secret(key) or (pair and key == "value") else _mask(item)
++                for key, item in value.items()}
++    if isinstance(value, list):
++        return [_mask(item) for item in value]
++    return redact_for_egress(value, urls=True) if isinstance(value, str) else value
++
++
++def call_words(tool: str, args: dict[str, Any]) -> str:
++    """``<tool>: <shortened, redacted arguments>`` on one line; the tool alone when it has none."""
++    from agent.display import build_tool_preview
++    try:
++        clean = _mask(redact_child_value(args))
++        if tool == "browser_type":  # what is typed may be a password, and nothing in the call says so
++            clean.pop("text", None)
++            text = json.dumps(clean, ensure_ascii=False)
++        else:
++            text = build_tool_preview(tool, clean, max_len=0)
++            if not text and clean:
++                text = json.dumps(clean, ensure_ascii=False, default=str)
++        text = " ".join(redact_for_egress(text or "", urls=True).split())
++    except Exception:  # health: allow BLE001 -- odd arguments must not stop a resume
++        logger.debug("arguments of a %s call could not be described", tool, exc_info=True)
++        return f"{tool} (its arguments cannot be shown)"
++    if len(text) > _CALL_CHARS:
++        text = text[:_CALL_CHARS - 1] + "…"
++    return f"{tool}: {text}" if text else tool
++
++
++def _clock(ts: Any) -> Optional[str]:
++    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not ts > 0:
++        return None
++    try:
++        then = time.localtime(ts)
++    except (OverflowError, ValueError, OSError):
++        return None
++    return time.strftime("%H:%M:%S" if then[:3] == time.localtime()[:3] else "%H:%M:%S on %Y-%m-%d", then)
++
++
++def _start_words(result: Optional[dict[str, Any]], started: bool) -> str:
++    """What is known of the call's start and end. Only a recorded start or a result of its own says it started."""
++    from session_rules.tool_outcomes import (
++        _NOT_EXECUTED_LINE_PREFIXES, _leading_envelope, is_interrupted_tool_result, is_unfinished_tool_result,
++    )
++    if result is None:
++        return "had started, no result was recorded" if started else "may have started, no result was recorded"
++    if not is_unfinished_tool_result(result):
++        return "had started, its result was recorded later"
++    content = result.get("content")
++    text = content if isinstance(content, str) else ""
++    code = (_leading_envelope(text) or {}).get("exit_code")
++    at = _clock(result.get("timestamp"))
++    when = f" at {at}" if at else ""
++    if code == 124:
++        return f"had started, ended with exit 124 (a time limit){when}"
++    if is_interrupted_tool_result(text):
++        return f"had started, was interrupted{when}"
++    executor = (*_NOT_EXECUTED_LINE_PREFIXES, "[Orphan recovery", "[Restart recovery", "<untrusted_tool_result")
++    if started or not text.startswith(executor):
++        return "had started, its end is unknown"
++    return "may have started, its end is unknown"
++
++
++def describe(tool: str, args: dict[str, Any], request: dict[str, Any], result: Optional[dict[str, Any]], *,
++             started: bool) -> dict[str, Any]:
++    """The words for one fenced call: ``text`` names it, ``facts`` says when and what is known, ``at`` orders it."""
++    at = request.get("timestamp")
++    asked = _clock(at)
++    try:
++        known = _start_words(result, started)
++    except Exception:  # health: allow BLE001 -- an odd result row must not stop a resume
++        logger.debug("the result of a %s call could not be described", tool, exc_info=True)
++        known = "may have started, its end is unknown"
++    return {"text": call_words(tool, args), "facts": f"requested {asked}, {known}" if asked else known,
++            "at": at if asked else 0}
++
++
++def _bounded(lines: list[str], what: str) -> str:
++    more = len(lines) - _MAX_CALLS
++    return "\n".join(([f"- {more} {what}"] if more > 0 else []) + lines[-_MAX_CALLS:])
++
++
++def fenced_lines(fenced: list[dict[str, Any]]) -> str:
++    """One line per fenced call, the newest last, at most ``_MAX_CALLS`` (the count of the others is said)."""
++    lines = []
++    for op in sorted(fenced, key=lambda o: (o.get("call") or {}).get("at") or 0):
++        call = op.get("call")
++        head = (f"- {call['text']} ({call['facts']}; " if call
++                else f"- {op['tool']}: a call that can no longer be read in this conversation (")
++        lines.append(f"{head}{op['status']}, operation {op['operation']})")
++    return _bounded(lines, "earlier ones, refused the same way if repeated")
++
++
++def offered_lines(calls: list[tuple[str, dict[str, Any]]]) -> str:
++    return _bounded([f"- {call_words(tool, args)}" for tool, args in calls], "more before these")
+diff --git a/agent/subagents/effect_fence.py b/agent/subagents/effect_fence.py
+index dae7d606..839eb39e 100644
+--- a/agent/subagents/effect_fence.py
++++ b/agent/subagents/effect_fence.py
+@@ -10,6 +10,10 @@ child can look the effect up. Only a readback proving absence or the owner's :fu
+ The record is durable and owner-scoped: ``<profile home>/subagents/effect_fences/<subagent id>.json`` names the
+ owning parent session and stores only a redacted operation identity (a digest of tool + arguments, never the
+ arguments), so a second crash before resolution keeps the fence.
++
++hyperhermes: a call the executor recorded as never started is not fenced (:func:`never_started_note` offers it again),
++and the note names each fenced call by tool, shortened arguments, time and what is known of its start
++(agent/subagents/effect_describe.py). Those words are made from the transcript at each resume, never saved here.
+ """
+ 
+ from __future__ import annotations
+@@ -20,7 +24,7 @@ import logging
+ import os
+ import threading
+ from pathlib import Path
+-from typing import Any, Callable, Optional
++from typing import Any, Callable, Container, Optional
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -112,17 +116,25 @@ def only_reads(name: str, args: dict[str, Any]) -> bool:
+     return name in READ_ONLY_TOOLS or str(args.get("action")) in READ_ONLY_ACTIONS.get(name, ())
+ 
+ 
++def _calls_of(call: dict[str, Any], uid: str) -> list[tuple[str, dict[str, Any], str]]:
++    """``(tool, args, occurrence)`` of each call *call* runs, distinguishing repeats within a single bridge batch."""
++    tool = (call.get("function") or {}).get("name") or ""
++    return [(name, args, f"{uid}:{index}") for index, (name, args) in enumerate(_underlying(tool, _args(call))) if name]
++
++
+ def uncertain_calls(history: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any], str]]:
+     """Unresolved mutations, distinguishing repeated calls within a single bridge batch."""
+     from agent.subagents.effect_occurrences import pending_calls
+ 
+-    out = []
+-    for call, uid in pending_calls(history):
+-        tool = (call.get("function") or {}).get("name") or ""
+-        for index, (name, args) in enumerate(_underlying(tool, _args(call))):
+-            if name and not only_reads(name, args):
+-                out.append((name, args, f"{uid}:{index}"))
+-    return out
++    return [item for call, uid in pending_calls(history) for item in _calls_of(call, uid)
++            if not only_reads(item[0], item[1])]
++
++
++def _digests(tool: str, args: dict[str, Any]) -> list[str]:
++    """The identities a repeat of the call can have: as the model wrote it, and with coerced arguments."""
++    from tools.arg_coercion import coerce_tool_args
++    digest, coerced = operation_digest(tool, args), operation_digest(tool, coerce_tool_args(tool, args))
++    return [digest] if coerced == digest else [digest, coerced]
+ 
+ 
+ def _path(sid: str, home: Optional[Path] = None) -> Path:
+@@ -165,25 +177,45 @@ def _readback(tool: str, args: dict[str, Any]) -> str:
+ 
+ def reconcile(
+     sid: str, owner: str, session_id: str, history: list[dict[str, Any]], *, home: Optional[Path] = None,
++    started: Optional[Container[str]] = None,
+ ) -> list[dict[str, Any]]:
+-    """Read back each uncertain attempt. A decision never authorizes a later identical write."""
++    """Read back each uncertain attempt. A decision never authorizes a later identical write.
++
++    hyperhermes: *started* are the durable uids of calls whose start is on record (None: nobody looked, so no call
++    counts as never started). Each returned op also has ``call``, the words for the note."""
+     record = _load(sid, home=home)
+     if record.get("owner") not in (None, owner):
+         raise ValueError("Saved operation belongs to a different parent")
+-    from tools.arg_coercion import coerce_tool_args
++    from agent.subagents.effect_describe import describe
++    from agent.subagents.effect_occurrences import NEVER_STARTED, PENDING, occurrences
+     ops = {o["operation"]: o for o in record.get("ops", [])}
+-    for tool, args, occurrence in uncertain_calls(history):
+-        digest = operation_digest(tool, args)
+-        coerced_digest = operation_digest(tool, coerce_tool_args(tool, args))
+-        digests = [digest] if coerced_digest == digest else [digest, coerced_digest]
+-        operation = operation_digest(digest, {"occurrence": occurrence})
+-        if ops.get(operation, {}).get("status") in (ABSENT, APPROVED):
++    words: dict[str, dict[str, Any]] = {}
++    saved = any(o["status"] in _FENCED for o in ops.values())
++    for occ, uid in occurrences(history, started):
++        if occ.state not in PENDING and occ.state != NEVER_STARTED:
++            if saved:  # answered since: still fenced, and still to be named
++                words.update(_answered_words(occ, uid, history, ops, started))
+             continue
+-        ops[operation] = {
+-            "operation": operation, "digest": digest, "digests": digests,
+-            "tool": tool, "status": _readback(tool, args),
+-        }
+-    fenced = [o for o in ops.values() if o["status"] in _FENCED]
++        for tool, args, occurrence in _calls_of(occ.call, uid):
++            if only_reads(tool, args):
++                continue
++            digest = operation_digest(tool, args)
++            operation = operation_digest(digest, {"occurrence": occurrence})
++            known = ops.get(operation, {}).get("status")
++            if occ.state == NEVER_STARTED:
++                if known in _FENCED:  # fenced while the start records could not be read
++                    ops[operation]["status"] = ABSENT
++                continue
++            if known in (ABSENT, APPROVED):
++                continue
++            ops[operation] = {
++                "operation": operation, "digest": digest, "digests": _digests(tool, args),
++                "tool": tool, "status": _readback(tool, args),
++            }
++            if ops[operation]["status"] in _FENCED:
++                words[operation] = describe(tool, args, history[occ.msg_index], occ.result,
++                                            started=bool(started and occ.uid and occ.uid in started))
++    fenced = [{**o, "call": words.get(o["operation"])} for o in ops.values() if o["status"] in _FENCED]
+     home_str = str(home) if home is not None else None
+     with _lock:
+         if ops:
+@@ -214,12 +246,54 @@ def fence_note(fenced: list[dict[str, Any]]) -> str:
+     """The sentence the resume message carries for fenced calls ('' when none)."""
+     if not fenced:
+         return ""
+-    names = ", ".join(f"{o['tool']} (operation {o['operation']}, {o['status']})" for o in fenced)
+-    return (f" These calls may already have taken effect and are fenced: {names}. Repeating one identically is "
++    from agent.subagents.effect_describe import fenced_lines
++    return (f" These calls may already have taken effect and are fenced:\n{fenced_lines(fenced)}\n"
++            "Repeating one identically is "
+             "refused; check its effect with a read instead. If you cannot establish it, finish with a result that "
+             "starts with \"BLOCKED:\" naming it.")
+ 
+ 
++def _answered_words(occ: Any, uid: str, history: list[dict[str, Any]], ops: dict[str, dict[str, Any]],
++                    started: Optional[Container[str]]) -> dict[str, dict[str, Any]]:
++    """The words of an answered call that an earlier resume fenced. Only words: a call too odd to parse has none."""
++    from agent.subagents.effect_describe import describe
++    try:
++        return {operation: describe(tool, args, history[occ.msg_index], occ.result,
++                                    started=bool(started and occ.uid and occ.uid in started))
++                for tool, args, occurrence in _calls_of(occ.call, uid)
++                for operation in [operation_digest(operation_digest(tool, args), {"occurrence": occurrence})]
++                if ops.get(operation, {}).get("status") in _FENCED}
++    except Exception:  # health: allow BLE001 -- the call stays fenced, the note says it cannot be named
++        logger.debug("an answered call could not be named", exc_info=True)
++        return {}
++
++
++def never_started_note(
++    history: list[dict[str, Any]], fenced: list[dict[str, Any]], *, started: Optional[Container[str]] = None,
++) -> str:
++    """hyperhermes: the sentence that offers the calls of the stopped reply again that never started ('' when none).
++
++    Offered, not run by Hermes: they were queued behind a call that may still be running (handed over) or have failed,
++    and whether they still make sense is the child's decision. A call the fence would refuse (an identical one may
++    have run before) is left out."""
++    from agent.subagents.effect_describe import offered_lines
++    from agent.subagents.effect_occurrences import NEVER_STARTED, occurrences
++    from agent.subagents.resume_in_place import _interrupted_reply
++    last = next((i for i in range(len(history) - 1, -1, -1) if isinstance(history[i], dict)
++                 and history[i].get("role") == "assistant" and history[i].get("tool_calls")), None)
++    if last is None or any(isinstance(m, dict) and m.get("role") == "assistant" and not _interrupted_reply(m)
++                           for m in history[last + 1:]):
++        return ""  # it went on without them
++    refused = {d for o in fenced for d in o.get("digests", (o.get("digest", o["operation"]),))}
++    calls = [(tool, args) for occ, uid in occurrences(history, started)
++             if occ.msg_index == last and occ.state == NEVER_STARTED
++             for tool, args, _ in _calls_of(occ.call, uid) if refused.isdisjoint(_digests(tool, args))]
++    if not calls:
++        return ""
++    return (" These calls of your last reply never started, so nothing of them "
++            f"happened:\n{offered_lines(calls)}\nMake them again if you still need them.")
++
++
+ def has_fence(session_id: Optional[str]) -> bool:
+     """Fast check whether *session_id* currently holds any active effect fence."""
+     return bool(session_id and _fences and session_id in _fences)
+@@ -240,9 +314,10 @@ def refusal(session_id: Optional[str], tool: str, args: Any) -> Optional[str]:
+                        if digest in item.get("digests", (item.get("digest", item["operation"]),))), None)
+             if op is not None:
+                 _refused.setdefault(session_id, set()).add(cand_tool)
++                known = f", {op['call']['facts']}" if op.get("call") else ""
+                 return json.dumps({
+                     "status": "blocked", "operation": op["operation"], "tool": cand_tool, "readback": op["status"],
+-                    "error": (f"BLOCKED: this exact {cand_tool} call may already have run before the restart ({op['status']}); "
++                    "error": (f"BLOCKED: this exact {cand_tool} call may already have run before the restart ({op['status']}{known}); "
+                               "it was not submitted again. Look its effect up with a read, or report BLOCKED to your parent."),
+                 })
+     return None
+diff --git a/agent/subagents/effect_occurrences.py b/agent/subagents/effect_occurrences.py
+index e15b5e5b..1e58fae7 100644
+--- a/agent/subagents/effect_occurrences.py
++++ b/agent/subagents/effect_occurrences.py
+@@ -14,6 +14,9 @@ ids from local servers, folded turns repeating an id), so an old answered call c
+ - an ``effect_disposition="unknown"`` result or an executor interrupt marker is never conclusive: it fills its
+   slot (so sibling occurrences keep their order) but the occurrence stays pending; a later conclusive result for
+   the same occurrence resolves it
++- hyperhermes: the executor's row for a call it never entered (``effect_disposition="not_started"``) resolves the one
++  occurrence it certainly belongs to, but only for a caller that brings the store's start records (``started``) and
++  only when they hold no start of that call
+ 
+ Every ambiguity resolves toward "pending": a false pending only costs a readback, a false resolution re-runs an
+ effect. Nothing here logs or returns arguments beyond the caller's own call dicts.
+@@ -22,17 +25,18 @@ effect. Nothing here logs or returns arguments beyond the caller's own call dict
+ from __future__ import annotations
+ 
+ from collections import Counter
+-from typing import Any, Iterator, Optional
++from typing import Any, Container, Iterator, Optional
+ 
+ from agent.message_metadata import MESSAGE_UID, TOOL_CALL_UID, TOOL_CALL_UIDS
+-from session_rules.tool_outcomes import is_unfinished_tool_result
++from session_rules.tool_outcomes import NOT_STARTED, is_unfinished_tool_result
+ from session_rules.turns import coalesce_tool_call_id, tool_call_id_variants, tool_result_id_variants
+ 
+-_OPEN, _UNKNOWN, _DONE = "open", "unknown", "done"
++_OPEN, _UNKNOWN, _DONE, NEVER_STARTED = "open", "unknown", "done", "never_started"
++PENDING = (_OPEN, _UNKNOWN)
+ 
+ 
+ class _Occurrence:
+-    __slots__ = ("base", "call", "call_id", "msg_index", "state", "uid", "variants")
++    __slots__ = ("base", "call", "call_id", "msg_index", "result", "state", "uid", "variants")
+ 
+     def __init__(self, call: dict[str, Any], uid: Optional[str], base: str, msg_index: int) -> None:
+         self.call = call
+@@ -40,6 +44,7 @@ class _Occurrence:
+         self.call_id = coalesce_tool_call_id(call)
+         self.variants = tool_call_id_variants(call)
+         self.state = _OPEN
++        self.result: Optional[dict[str, Any]] = None  # the last row paired with it
+         self.base = base
+         self.msg_index = msg_index
+ 
+@@ -68,15 +73,23 @@ def _is_conclusive(row: dict[str, Any]) -> bool:
+ 
+ def _pick(candidates: list[_Occurrence]) -> Optional[_Occurrence]:
+     """First never-paired occurrence, else the first one paired only with an unknown outcome."""
+-    for state in (_OPEN, _UNKNOWN):
++    for state in (_OPEN, _UNKNOWN, NEVER_STARTED):
+         for occ in candidates:
+             if occ.state == state:
+                 return occ
+     return None
+ 
+ 
+-def _apply(occ: Optional[_Occurrence], row: dict[str, Any]) -> None:
+-    if occ is not None and occ.state != _DONE:
++def _apply(candidates: list[_Occurrence], row: dict[str, Any], started: Optional[Container[str]]) -> None:
++    occ = _pick(candidates)
++    if occ is None:
++        return
++    occ.result = row
++    # Only where the row can mean no other call: with an id two calls share, the first of them may have run.
++    if (started is not None and row.get("effect_disposition") == NOT_STARTED and occ.state == _OPEN and len(candidates) == 1
++            and occ.uid and occ.uid not in started):
++        occ.state = NEVER_STARTED
++    else:
+         occ.state = _DONE if _is_conclusive(row) else _UNKNOWN
+ 
+ 
+@@ -92,7 +105,7 @@ def _legacy_owner(rows: list[list[_Occurrence]], result_id: Any) -> list[_Occurr
+     return []
+ 
+ 
+-def _collect(history: list[dict[str, Any]]) -> list[_Occurrence]:
++def _collect(history: list[dict[str, Any]], started: Optional[Container[str]] = None) -> list[_Occurrence]:
+     ordered: list[_Occurrence] = []
+     by_uid: dict[str, list[_Occurrence]] = {}
+     since_user: list[list[_Occurrence]] = []
+@@ -120,9 +133,9 @@ def _collect(history: list[dict[str, Any]]) -> list[_Occurrence]:
+         elif role == "tool":
+             uid = msg.get(TOOL_CALL_UID)
+             if isinstance(uid, str) and uid:
+-                _apply(_pick(by_uid.get(uid, [])), msg)
++                _apply(by_uid.get(uid, []), msg, started)
+             else:
+-                _apply(_pick(_legacy_owner(since_user, msg.get("tool_call_id"))), msg)
++                _apply(_legacy_owner(since_user, msg.get("tool_call_id")), msg, started)
+     return ordered
+ 
+ 
+@@ -131,7 +144,18 @@ def pending_calls(history: list[dict[str, Any]]) -> Iterator[tuple[dict[str, Any
+     result, in transcript order. The occurrence uid is the call's durable ``_tool_call_uids`` entry when the row
+     has one, else its provider call id; a base repeated among the pending occurrences gets ``#<n>`` from its
+     second occurrence on, so every yielded uid is distinct within one history."""
+-    calls = _collect(history or [])
++    for occ, uid in occurrences(history):
++        if occ.state in PENDING:
++            yield occ.call, uid
++
++
++def occurrences(
++    history: list[dict[str, Any]], started: Optional[Container[str]] = None,
++) -> Iterator[tuple[_Occurrence, str]]:
++    """Every tool call of *history* with its occurrence uid (:func:`pending_calls`), whatever its state. *started*:
++    the durable uids of calls whose start is on record, None when nobody looked: then no call counts as never
++    started, and neither does one without a durable uid, which no record could name."""
++    calls = _collect(history or [], started)
+     # Track every emitted uid monotonically so appending later messages (legacy OR explicit UID)
+     # can never retroactively shift an earlier occurrence's identity or inherit its approval.
+     # Within a single assistant message, reserve that message's explicit durable UIDs so a
+@@ -151,6 +175,4 @@ def pending_calls(history: list[dict[str, Any]]) -> Iterator[tuple[dict[str, Any
+             candidate = f"{occ.base}#{n}"
+         repeats[occ.base] = n
+         used.add(candidate)
+-        if occ.state == _DONE:
+-            continue
+-        yield occ.call, candidate
++        yield occ, candidate
+diff --git a/agent/terminal_approval_batch.py b/agent/terminal_approval_batch.py
+index ebc23136..3a98a88f 100644
+--- a/agent/terminal_approval_batch.py
++++ b/agent/terminal_approval_batch.py
+@@ -221,6 +221,12 @@ def claim_skipped_post(tool_call) -> bool:
+     return True
+ 
+ 
++def was_prepared(tool_call) -> bool:
++    """hyperhermes: whether a worker of this batch entered the call ahead of its turn (its middleware may have acted)."""
++    batch = _batch.get()
++    return batch is not None and any(slot.parsed.tool_call is tool_call for slot in batch.slots)
++
++
+ def take_prepared_call(call_id):
+     batch = _batch.get()
+     if batch is None:
+diff --git a/agent/tool_executor.py b/agent/tool_executor.py
+index ceb0544c..6e3e3669 100644
+--- a/agent/tool_executor.py
++++ b/agent/tool_executor.py
+@@ -24,6 +24,7 @@ from types import SimpleNamespace
+ from typing import Any, Callable, Optional
+ 
+ from agent.subagents.effect_fence import has_fence as has_effect_fence, refusal as fenced_refusal
++from session_rules.tool_outcomes import NOT_STARTED
+ from agent.subagents.progress import delegate_spinner_label
+ 
+ from agent.display import (
+@@ -348,19 +349,23 @@ def _append_skipped_tool_results(
+     flush_stage: Optional[str] = None,
+     stop_on_flush_failure: bool = True,
+     outcome: Optional[dict] = None,
++    effect_disposition: str = "none",
+ ) -> bool:
+     """Append one ``tool`` result per unstarted call so the assistant tool-call turn never
+     lacks matching results (role alternation). ``{name}`` in ``content`` is substituted with
+     ``str.replace``, never ``str.format`` (a recorded reason may contain braces);
+     ``emit_cancelled_hook`` also emits the terminal ``post_tool_call`` (status=cancelled, phase
+     ``not_started``) per call with ``hook_id`` overriding the hook's id; ``flush_stage`` flushes after each
+-    append and returns False on the first failed flush when ``stop_on_flush_failure``."""
++    append and returns False on the first failed flush when ``stop_on_flush_failure``.
++
++    hyperhermes: ``effect_disposition=NOT_STARTED`` only from a caller that knows no call of ``tool_calls`` was entered."""
+     from agent.storage_wait import interrupted_wait
+-    from agent.terminal_approval_batch import claim_skipped_post
++    from agent.terminal_approval_batch import claim_skipped_post, was_prepared
+     for tc in tool_calls:
+         name = _tc_name(tc)
+         result = content.replace("{name}", name)
+-        messages.append(tag_turn_row(make_tool_result_message(name, result, _pairing_tool_call_id(tc), effect_disposition="none")))
++        messages.append(tag_turn_row(make_tool_result_message(name, result, _pairing_tool_call_id(tc), effect_disposition=(
++            "none" if effect_disposition == NOT_STARTED and was_prepared(tc) else effect_disposition))))
+         if emit_cancelled_hook and claim_skipped_post(tc):
+             _ToolCallRef(name, {}, effective_task_id, (hook_id or _pairing_tool_call_id)(tc), []).emit_post(
+                 agent, result, status="cancelled", **(outcome or cancellation_metadata(agent, started=False)),
+@@ -1640,6 +1645,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
+             emit_cancelled_hook=True,
+             flush_stage="cancelled tool result",
+             stop_on_flush_failure=False,
++            effect_disposition=NOT_STARTED,
+         )
+         return
+ 
+@@ -1795,7 +1801,8 @@ def _skip_remaining_sequential(agent, messages: list, remaining, effective_task_
+     """Announce an interrupt and append one skipped result per unstarted call; False when
+     a flush failed (the caller must stop the batch)."""
+     agent._vprint(f"{agent.log_prefix}⚡ Interrupt: skipping {len(remaining)} {notice}", force=True)
+-    return _append_skipped_tool_results(agent, messages, remaining, effective_task_id, **skip_kwargs)
++    return _append_skipped_tool_results(
++        agent, messages, remaining, effective_task_id, effect_disposition=NOT_STARTED, **skip_kwargs)
+ 
+ 
+ def _skip_after_batch_timeout(agent, messages: list, remaining, effective_task_id: str) -> bool:
+@@ -1804,6 +1811,7 @@ def _skip_after_batch_timeout(agent, messages: list, remaining, effective_task_i
+     text = "{name} was not started: an earlier command of the same reply timed out and may still be stopping. Check its state, then call this again if you still need it."
+     return _append_skipped_tool_results(
+         agent, messages, remaining, effective_task_id, content=f"[Tool execution skipped — {text}]",
++        effect_disposition=NOT_STARTED,
+         emit_cancelled_hook=True, hook_id=lambda tc: getattr(tc, "id", "") or "", flush_stage="skipped tool result",
+         outcome=dict(error_type="tool_interrupted", error_message="Not started: an earlier command timed out",
+                      cancellation=cancellation_cause(agent, started=False, issuer="timeout")))
+@@ -1849,8 +1857,14 @@ def _run_sequential_call(
+         with contextlib.suppress(Exception):
+             agent.interrupt("keyboard interrupt", tool_reason=_REASON_USER_INTERRUPT)
+         _spinner_result = ref.emit_cancelled(agent, tool_start_time)
++        # hyperhermes: the first of them was running. "none" would say that it never started.
++        _append_skipped_tool_results(
++            agent, messages, remaining_calls[:1], ref.task_id, effect_disposition="unknown",
++            content=f"[Tool execution cancelled — {{name}} was already running, so its effects are unknown. "
++                    f"Check what it changed before repeating it. {interrupt_skip_wording(agent)}]",
++        )
+         _append_skipped_tool_results(
+-            agent, messages, remaining_calls, ref.task_id,
++            agent, messages, remaining_calls[1:], ref.task_id, effect_disposition=NOT_STARTED,
+             content=f"[Tool execution cancelled — {{name}} was skipped. {interrupt_skip_wording(agent)}]",
+         )
+         raise
+diff --git a/session_rules/tool_outcomes.py b/session_rules/tool_outcomes.py
+index c678deaa..01a0b286 100644
+--- a/session_rules/tool_outcomes.py
++++ b/session_rules/tool_outcomes.py
+@@ -177,3 +177,10 @@ def is_unfinished_tool_result(message: Mapping[str, Any]) -> bool:
+     else:
+         return True
+     return any(_is_unfinished_text(text) for text in texts if isinstance(text, str))
++
++
++# hyperhermes: the ``effect_disposition`` of the row the executor writes in place of a call it never entered (a stop came
++# before its turn): no hook, middleware, approval or handler of it ran. Written only by ``_append_skipped_tool_results``.
++# ``"none"`` proves less: a call given up on before its dispatch has it too, and a plugin around the dispatch may have
++# acted by then. Such a row still is no finished result (:func:`is_unfinished_tool_result`).
++NOT_STARTED = "not_started"
+diff --git a/tests/tools/test_interrupted_call_names.py b/tests/tools/test_interrupted_call_names.py
+new file mode 100644
+index 00000000..0e0cff4f
+--- /dev/null
++++ b/tests/tools/test_interrupted_call_names.py
+@@ -0,0 +1,237 @@
++"""hyperhermes: what a resumed subagent reads about the calls a restart interrupted.
++
++The case from a real restart: one reply with two terminal calls, the first running (handed over to the next process),
++the second still queued behind it. The second was fenced as "may already have taken effect", named by a digest only.
++"""
++
++import contextlib
++import json
++import time
++from types import SimpleNamespace
++
++import pytest
++
++from agent.subagents import continuation, effect_fence
++from agent.subagents.effect_describe import call_words
++
++SID, OWNER, SESSION = "sa-names-1", "parent-names", "child-names"
++SKIPPED = "[Tool execution skipped — terminal was not started. Turn aborted — parent delegation ended]"
++HANDED_OVER = json.dumps({"output": "", "exit_code": None, "status": "yielded_to_background", "session_id": "proc_1"})
++RUNNING, QUEUED = "until test -e done; do sleep 1; done", "cd /srv/app; ./deploy --host web1"
++
++
++@pytest.fixture(autouse=True)
++def _home(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    effect_fence._fences.clear()
++    yield
++    effect_fence._fences.clear()
++
++
++def _call(cid, command, name="terminal"):
++    args = {"command": command} if isinstance(command, str) else command
++    return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
++
++
++def _reply(*calls, uid="m1", at=None):
++    return {"role": "assistant", "content": "", "tool_calls": list(calls), "message_uid": uid,
++            "_tool_call_uids": {c["id"]: f"uid-{c['id']}" for c in calls}, "timestamp": at or time.time()}
++
++
++def _result(cid, content, disposition=None):
++    row = {"role": "tool", "tool_call_id": cid, "content": content, "timestamp": time.time()}
++    return {**row, "effect_disposition": disposition} if disposition else row
++
++
++def _restart():
++    return [{"role": "user", "content": "go"}, _reply(_call("c1", RUNNING), _call("c2", QUEUED)),
++            _result("c1", HANDED_OVER), _result("c2", SKIPPED, "not_started")]
++
++
++def _note(monkeypatch, history, attempts=None):
++    """The note as a resume makes it: transcript and start records from the store."""
++    def counts(_session, message_uid):
++        if isinstance(attempts, Exception):
++            raise attempts
++        return (attempts or {}).get(message_uid, {})
++    monkeypatch.setattr(continuation, "_conversation", lambda *_a, **_k: history)
++    store = SimpleNamespace(messages=SimpleNamespace(tool_attempt_counts=counts))
++    return continuation.effect_fence_note(store, SID, OWNER, SESSION)
++
++
++def _refused(command):
++    return effect_fence.refusal(SESSION, "terminal", {"command": command})
++
++
++def test_a_queued_call_that_never_started_is_offered_again_not_fenced(monkeypatch):
++    note = _note(monkeypatch, _restart(), {"m1": {"uid-c1": 1}})
++    assert "never started" in note and "./deploy --host web1" in note
++    assert "fenced" not in note and "until test" not in note
++    assert _refused(QUEUED) is None
++
++
++def test_a_recorded_start_outweighs_the_skipped_marker(monkeypatch):
++    note = _note(monkeypatch, _restart(), {"m1": {"uid-c1": 1, "uid-c2": 1}})
++    assert "never started" not in note and "had started" in note and "./deploy --host web1" in note
++    assert _refused(QUEUED)
++
++
++@pytest.mark.parametrize("case", ["unreadable", "no uid", "no message uid", "shared id", "unknown effect", "given up on",
++                                  "quoted marker"])
++def test_without_proof_the_call_stays_fenced(monkeypatch, case):
++    history, attempts = _restart(), {}
++    if case == "unreadable":
++        attempts = OSError("disk")
++    elif case == "no uid":
++        del history[1]["_tool_call_uids"]
++    elif case == "no message uid":
++        del history[1]["message_uid"]
++    elif case == "given up on":  # entered and abandoned before its dispatch: a plugin around it may have acted
++        history[3]["effect_disposition"] = "none"
++    elif case == "shared id":
++        history = [history[0], _reply(_call("c2", QUEUED), _call("c2", QUEUED)), _result("c2", SKIPPED, "not_started")]
++    elif case == "unknown effect":
++        history[3]["effect_disposition"] = "unknown"
++    else:
++        history[3] = _result("c2", SKIPPED)  # a command's own output may read like the marker
++    note = _note(monkeypatch, history, attempts)
++    assert "never started" not in note and "./deploy --host web1" in note
++    assert _refused(QUEUED)
++
++
++def test_an_identical_call_that_may_have_run_keeps_the_offer_away(monkeypatch):
++    history = [{"role": "user", "content": "go"}, _reply(_call("c0", QUEUED), uid="m0"),
++               _result("c0", json.dumps({"output": "", "exit_code": 124})), *_restart()[1:]]
++    note = _note(monkeypatch, history, {"m0": {"uid-c0": 1}, "m1": {"uid-c1": 1}})
++    assert "never started" not in note and _refused(QUEUED)
++
++
++def test_no_offer_once_the_child_went_on(monkeypatch):
++    note = _note(monkeypatch, [*_restart(), {"role": "assistant", "content": "done without it"}])
++    assert note == ""
++
++
++def test_a_fence_made_without_the_start_records_is_lifted_with_them(monkeypatch):
++    assert effect_fence.reconcile(SID, OWNER, SESSION, _restart())  # they could not be read
++    assert _refused(QUEUED)
++    assert "fenced" not in _note(monkeypatch, _restart(), {"m1": {"uid-c1": 1}})
++    assert _refused(QUEUED) is None
++    assert [o["status"] for o in effect_fence._load(SID)["ops"]] == ["absent"]
++
++
++def test_the_note_names_tool_command_time_and_start(monkeypatch):
++    at = time.mktime((2026, 12, 29, 21, 43, 32, 0, 0, -1))
++    history = [{"role": "user", "content": "go"}, _reply(_call("c1", QUEUED), at=at)]
++    note = _note(monkeypatch, history, {"m1": {"uid-c1": 1}})
++    assert "terminal: " in note and "./deploy --host web1" in note
++    assert "21:43:32" in note and "had started, no result was recorded" in note
++    assert "operation " in note  # still there for approve()
++    assert "may have started" in _note(monkeypatch, history)
++    timed_out = [*history, _result("c1", json.dumps({"output": "x", "exit_code": 124}))]
++    assert "exit 124 (a time limit)" in _note(monkeypatch, timed_out)
++    receipt = json.loads(_refused(QUEUED))
++    assert receipt["status"] == "blocked" and "21:43:32" in receipt["error"]
++
++
++def test_a_call_compacted_away_is_said_to_be_gone(monkeypatch):
++    _note(monkeypatch, [_reply(_call("c1", QUEUED))])
++    assert "no longer be read in this conversation" in _note(monkeypatch, [{"role": "user", "content": "summary"}])
++    assert _refused(QUEUED)
++
++
++def test_secrets_are_redacted_before_shortening_and_never_saved(monkeypatch):
++    token, password = "ghp_" + "Ab3dEf6hIj" * 4, "hunter2hunter2"
++    commands = [f"curl -H 'Authorization: Bearer {token}' https://x.test/a",
++                f"git clone https://bot:{password}@git.test/r.git", f"API_KEY={token} ./deploy",
++                "echo " + "a" * 140 + f" {token}"]
++    for command in commands:
++        words = call_words("terminal", {"command": command})
++        assert words.startswith("terminal: ") and len(words) < 200
++        assert token[:14] not in words and password not in words, words
++    words = call_words("remote_submit", {"ticket": "T-1", "api_key": "q8Zk2LmX0pR7sT4v"})
++    assert "T-1" in words and "q8Zk2LmX0pR7sT4v" not in words
++    raw = "q8Zk2LmX0pR7sT4v"
++    for args in ({"tokens": [raw]}, {"password": {"v": raw}}, {"headers": {"Authorization": f"Basic {raw}"}},
++                 {"env": [{"name": "API_KEY", "value": raw}]}):
++        assert raw not in call_words("remote_submit", {"ticket": "T-1", **args}), args
++    assert call_words("browser_type", {"ref": "e5", "text": raw}) == 'browser_type: {"ref": "e5"}'
++    note = _note(monkeypatch, [_reply(*(_call(f"c{i}", c) for i, c in enumerate(commands)))])
++    saved = effect_fence._path(SID).read_text(encoding="utf-8")
++    assert token[:14] not in note + saved and password not in note + saved
++    assert "deploy" in note and "deploy" not in saved
++
++
++def test_many_fenced_calls_stay_a_short_note(monkeypatch):
++    note = _note(monkeypatch, [_reply(*(_call(f"c{i}", f"./step {i}") for i in range(20)))])
++    assert "12 earlier ones" in note and "./step 19" in note and "./step 3 " not in note
++    assert _refused("./step 3")
++
++
++def test_ctrl_c_does_not_call_the_running_call_never_started(monkeypatch):
++    from agent import tool_executor as te
++    from agent.subagents.effect_occurrences import NEVER_STARTED, occurrences
++
++    def stopped(*_a, **_k):
++        raise KeyboardInterrupt
++    monkeypatch.setattr(te, "_run_sequential_tool_execution_middleware", stopped)
++    monkeypatch.setattr(te._ToolCallRef, "emit_cancelled", lambda *_a: "")
++    calls = [SimpleNamespace(id=c, function=SimpleNamespace(name="terminal", arguments="{}")) for c in ("c1", "c2")]
++    agent, messages = SimpleNamespace(interrupt=lambda *_a, **_k: None), []
++    dispatch = te._SequentialDispatch(execute=lambda _a: "", handles_keyboard_interrupt=True, finish_spinner=False)
++    with contextlib.suppress(KeyboardInterrupt):
++        te._run_sequential_call(agent, dispatch, te._ToolCallRef("terminal", {}, "t", "c1", []), scope_block=None,
++                                messages=messages, remaining_calls=calls, display_index=1, tool_start_time=time.time())
++    assert [m["effect_disposition"] for m in messages] == ["unknown", "not_started"]
++    history = [_reply(_call("c1", RUNNING), _call("c2", QUEUED)), *messages]
++    assert [occ.state == NEVER_STARTED for occ, _ in occurrences(history, ())] == [False, True]
++
++
++@pytest.mark.parametrize("tool", ["terminal", "mcp__gh__create_issue"])
++def test_only_a_call_nobody_entered_is_written_as_not_started(monkeypatch, tool):
++    """The rows as the executor writes them; an mcp row is wrapped as untrusted data, which must not hide the fact."""
++    from agent import terminal_approval_batch as tab, tool_executor as te
++    from agent.storage_wait import close_stopped_round
++    calls = [SimpleNamespace(id=c, function=SimpleNamespace(name=tool, arguments="{}")) for c in ("c1", "c2")]
++    agent = SimpleNamespace(_vprint=lambda *_a, **_k: None, log_prefix="", _interrupt_requested=True)
++
++    def skipped():
++        rows = []
++        te._skip_remaining_sequential(agent, rows, calls[1:], "t", notice="", content=SKIPPED)
++        return rows
++    rows = skipped()
++    assert [m["effect_disposition"] for m in rows] == ["not_started"]
++    history = [_reply(_call("c1", RUNNING), _call("c2", {"title": "x"}, name=tool)), _result("c1", HANDED_OVER), *rows]
++    assert "never started" in _note(monkeypatch, history, {"m1": {"uid-c1": 1}})
++    # a desktop worker entered the queued call ahead of its turn
++    token = tab._batch.set(SimpleNamespace(slots=[SimpleNamespace(parsed=SimpleNamespace(tool_call=calls[1]))]))
++    try:
++        assert [m["effect_disposition"] for m in skipped()] == ["none"]
++    finally:
++        tab._batch.reset(token)
++    # calls whose results could not be saved may have run
++    request = {"role": "assistant"}
++    monkeypatch.setattr(te._ToolCallRef, "emit_post", lambda *_a, **_k: None)
++    messages = [request]
++    close_stopped_round(agent, messages, request, calls, "t")
++    assert [m["effect_disposition"] for m in messages[1:]] == ["none", "none"]
++
++
++def test_a_plugin_that_acts_around_the_dispatch_keeps_the_call_fenced(monkeypatch):
++    """Given up on inside a tool_execution plugin: not dispatched, but the plugin may have run the command itself."""
++    from agent import tool_executor as te
++    ref = te._ToolCallRef("terminal", {}, "t", "c1", [])
++    monkeypatch.setattr(te._ToolCallRef, "emit_post", lambda *_a, **_k: None)
++    agent = SimpleNamespace(_interrupt_requested=True)
++    text, _, disposition = te._unfinished_tool_result(agent, ref, timed_out=False, timeout_s=None, started=False)
++    note = _note(monkeypatch, [_reply(_call("c1", QUEUED)), _result("c1", text, disposition)])
++    assert "never started" not in note and _refused(QUEUED)
++
++
++@pytest.mark.parametrize("at", [float("inf"), float("nan"), 1e18, -1, "x", None])
++def test_odd_rows_never_stop_a_resume(monkeypatch, at):
++    odd = [{"id": "a", "function": {"name": 5, "arguments": "{}"}}, {"id": "b", "function": "text"}]
++    history = [{**_reply(*odd, uid="m0"), "timestamp": at}, _result("a", "ok"), _result("b", "ok"),
++               {**_reply(_call("c1", QUEUED)), "timestamp": at}]
++    assert "./deploy --host web1" in _note(monkeypatch, history)
++    assert "./deploy --host web1" in _note(monkeypatch, history)  # now with a saved fence
++    assert _refused(QUEUED)

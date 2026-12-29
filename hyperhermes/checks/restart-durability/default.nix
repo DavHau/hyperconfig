@@ -37,6 +37,10 @@
 #      and its result reaches the parent once
 #      (patches/hermes-store-contention.patch with
 #      patches/hermes-continued-subagent-auto-resume.patch).
+#  (k) a reply with two commands, restarted during the first: the first is
+#      handed over, the second, which never started, is named in the
+#      child's note, not refused, and runs once
+#      (patches/hermes-interrupted-call-names.patch).
 # The unit's drain is shortened to 10 s (deployed: 90 s).
 { pkgs, self }:
 let
@@ -513,6 +517,29 @@ pkgs.testers.runNixOSTest {
         except Exception:
             print(machine.succeed("tail -n 200 ${hermesHome}/logs/agent.log | cut -c1-400 || true"))
             print(machine.succeed(db + "\"select subagent_id, state, stop_cause, substr(record_json, 1, 1500) from resumable_subagents\" || true"))
+            raise
+
+    with subtest("(k) a command still queued at the restart is named to the child and may be made again"):
+        machine.succeed(f"rm -f ${llmDir}/release-fg {effects}/side-6 {effects}/second-6")
+        handed0, fenced0 = handed_count(), child_rows("are fenced")
+        inject("DELEGATE-QUEUE")
+        machine.wait_until_succeeds(f"grep -qx side-6 {effects}/side-6", timeout=180)
+        machine.succeed(f"systemctl restart {unit}")
+        machine.wait_for_unit(unit)
+        subscribed()
+        machine.fail(f"test -e {effects}/second-6")  # it was queued, and Hermes does not run it by itself
+        machine.succeed("touch ${llmDir}/release-fg")
+        try:
+            retry(lambda _last: parent_results(6) > 0, timeout=datetime.timedelta(seconds=600))
+            assert handed_count() == handed0 + 1, (handed0, handed_count())
+            assert child_rows("terminal was not started") >= 1, "the second command was not queued"
+            assert side_effects(6) == ["side-6"], side_effects(6)
+            second = machine.succeed(f"cat {effects}/second-6 2>/dev/null || true").split()
+            assert second == ["second-6"], f"the queued command ran {len(second)} times"
+            assert child_rows("are fenced") == fenced0, "a call that never started was fenced"
+        except Exception:
+            print(machine.succeed("tail -n 200 ${hermesHome}/logs/agent.log | cut -c1-400 || true"))
+            print(machine.succeed("grep WORKER-6 ${llmDir}/requests.log | cut -c1-900 || true"))
             raise
   '';
 }

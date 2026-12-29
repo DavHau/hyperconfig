@@ -15,7 +15,7 @@ After a tool result arrives the model answers "ok after tool: <first 300 chars o
 Requests without tools (titles, aux) get "title".
 Every request is logged (one JSON line) to $SMOKE/llm.log.
 """
-import json, os, sys, time, uuid
+import json, os, re, sys, time, uuid
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 SMOKE = os.environ.get("SMOKE", ".")
@@ -27,6 +27,25 @@ def text_of(m):
     if isinstance(c, list):
         return " ".join(p.get("text", "") for p in c if isinstance(p, dict))
     return c or ""
+
+
+def queued_worker(users, results):
+    """WORKER-6: makes the queued command again only when Hermes' note names it as never started."""
+    effects = "/var/lib/hermes-v2-effects"
+    second = ("terminal", {"command": f"echo second-6 >> {effects}/second-6; echo SECOND-6-OK"})
+    if not results:
+        return {"tools": [("terminal", {"command": (
+            f"echo side-6 >> {effects}/side-6; while [ ! -e {SMOKE}/release-fg ]; do sleep 0.5; done; echo FG-6-DONE"),
+            "timeout": 500}), second]}
+    if "SECOND-6-OK" in results:
+        return {"content": "WORKER-6 FINISHED after both"}
+    if "FG-6-DONE" not in results:
+        handed = re.search(r"(proc_[0-9a-f]{12})", results)
+        if handed:
+            return {"tool": ("process_manage", {"action": "wait", "session_id": handed.group(1), "timeout": 600})}
+    if "never started" in users and "terminal: echo second-6" in users:
+        return {"tool": second}
+    return {"content": "WORKER-6 FINISHED without the second command"}
 
 
 def decide(body):
@@ -53,7 +72,10 @@ def decide(body):
     for n, goal in (("4", "WORKER-4: run the long command, then the check, then report"), ("5", "WORKER-5: fail at once")):
         if f"DELEGATE-ERR-{n}" in u and "delegate_task" in names and last.get("role") != "tool":
             return {"tool": ("delegate_task", {"goal": goal, "background": True})}
-    import re
+    # DELEGATE-QUEUE (subtest k): WORKER-6 asks for two commands in one reply, the second waits behind the first.
+    if "DELEGATE-QUEUE" in u and "delegate_task" in names and last.get("role") != "tool":
+        return {"tool": ("delegate_task", {"goal": "WORKER-6: run the long command and the one after it, then report",
+                                           "background": True})}
     # CONTINUE-BY-HAND <subagent id> (subtest i): the parent continues a finished child with a new long command.
     # That child's messages before the new brief belong to its first run and are left out.
     by_hand = re.search(r"CONTINUE-BY-HAND (\S+)", u)
@@ -71,6 +93,8 @@ def decide(body):
         n = w.group(1)
         tool_texts = [text_of(m) for m in msgs if m.get("role") == "tool"]
         joined = "\n".join(tool_texts)
+        if n == "6":
+            return queued_worker(allu, joined)
         if f"CHECK-{n}-OK" in joined:
             return {"content": f"WORKER-{n} FINISHED after FG-{n}-DONE"}
         if f"FG-{n}-DONE" in joined:
@@ -141,7 +165,6 @@ def decide(body):
     names = {t.get("function", {}).get("name") for t in tools}
     if "DELEGATE-SLOW" in u and "delegate_task" in names:
         return {"tool": ("delegate_task", {"goal": "CHILD-SLOW: wait for release, then say child done", "background": True})}
-    import re
     m = re.search(r"PUSH (/\S+)", u)
     if m and "terminal" in names:
         d = m.group(1)
@@ -169,9 +192,11 @@ class H(BaseHTTPRequestHandler):
         with open(os.path.join(SMOKE, "requests.log"), "a") as f:
             f.write(json.dumps([(m.get("role"), text_of(m)[:200]) for m in (body.get("messages") or [])[-4:]]) + "\n")
         cid = "chatcmpl-" + uuid.uuid4().hex[:12]
-        if "tool" in d:
-            name, args = d["tool"]
-            msg = {"role": "assistant", "content": None, "tool_calls": [{"id": "call_" + uuid.uuid4().hex[:8], "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]}
+        calls = d.get("tools") or ([d["tool"]] if "tool" in d else [])
+        if calls:
+            msg = {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "call_" + uuid.uuid4().hex[:8], "type": "function",
+                 "function": {"name": name, "arguments": json.dumps(args)}} for name, args in calls]}
             fr = "tool_calls"
         else:
             msg = {"role": "assistant", "content": d["content"]}
@@ -181,7 +206,7 @@ class H(BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
             delta = dict(msg)
             if "tool_calls" in delta:
-                delta["tool_calls"] = [dict(delta["tool_calls"][0], index=0)]
+                delta["tool_calls"] = [dict(c, index=i) for i, c in enumerate(delta["tool_calls"])]
             for ch in ({"index": 0, "delta": delta, "finish_reason": None}, {"index": 0, "delta": {}, "finish_reason": fr}):
                 ev = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()), "model": "fake-model", "choices": [ch]}
                 self.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")

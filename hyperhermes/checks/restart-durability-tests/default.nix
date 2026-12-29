@@ -82,6 +82,12 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/tools/test_code_kernel.py"
     "tests/tools/test_code_kernel_owned_group.py"
     "tests/tools/test_local_foreground_scope.py"
+    # hermes-interrupted-call-names.patch, and upstream's tests of the effect fence it changes
+    "tests/tools/test_interrupted_call_names.py"
+    "tests/agent/subagents/test_resume_effect_fence.py"
+    "tests/agent/subagents/test_effect_occurrences.py"
+    "tests/agent/subagents/test_resume_fence_owner_after_compression.py"
+    "tests/session_rules/test_safe_continuation.py"
     "tests/contracts/authority/test_subagent_ledger_contract.py"
     "tests/tools/test_delegate_auto_resume_route.py"
     "tests/tools/test_dashboard_subagent_auto_resume.py"

@@ -244,5 +244,9 @@
     # python runs in its own systemd scope, not in the gateway's or the
     # dashboard's cgroup.
     ./patches/hermes-code-kernel-scope.patch
+    # After the resume patches (continuation.py, effect_fence.py): a resumed
+    # subagent reads which of its calls a restart interrupted, by tool and
+    # command, and may make those again that never started.
+    ./patches/hermes-interrupted-call-names.patch
   ];
 }
