@@ -28,6 +28,16 @@
 #   25/tcp) leave through the tunnel (the source rule above) and the gateway
 #   masquerades them as its public address, for those destination ports
 #   only. The backend decides which of its users may use that source.
+# restart of the gateway: the forwarding is the kernel's, so no process there
+#   could close the connections, and after a boot it knows none of them. A
+#   client's packet starts its entry anew (the DNAT above), but a client that
+#   only listens (a sleeping phone) sends none. So the backend's packets of
+#   connections the gateway doesn't know pass as well, with the public address
+#   as source: the connections go on, and one the backend closed meanwhile is
+#   closed for the client too, as long as the backend's kernel repeats its FIN
+#   (for 50 to 100 s; a RST is sent once and not repeated). The backend's SYNs
+#   still pass to `outboundTcpPorts` only. TCP only: UDP the gateway doesn't
+#   know is dropped.
 {
   config,
   lib,
@@ -61,6 +71,21 @@ let
     mullvad-app = 1836018789;
     tailscale = 16711680;
   };
+
+  # No client of the public address has one of these; the meshes behind the
+  # gateway do.
+  notPublic = [
+    "0.0.0.0/8"
+    "10.0.0.0/8"
+    "100.64.0.0/10"
+    "127.0.0.0/8"
+    "169.254.0.0/16"
+    "172.16.0.0/12"
+    "192.168.0.0/16"
+    "224.0.0.0/3"
+  ];
+
+  outboundPorts = lib.concatMapStringsSep ", " toString cfg.outboundTcpPorts;
 
   isGateway = cfg.role == "gateway";
   peerName = if isGateway then backendName else gatewayName;
@@ -172,20 +197,35 @@ in
             oifname "${interface}" tcp flags syn tcp option maxseg size set rt mtu
             iifname "${interface}" tcp flags syn tcp option maxseg size set rt mtu
           }
-        ''
-        + lib.optionalString (cfg.outboundTcpPorts != [ ]) ''
 
-          # The backend's own outbound connections on these ports, as the
-          # public address; everything else it sends into the tunnel from
-          # its address is dropped here.
+          # What the backend sends of its own accord. New connections: only to
+          # outboundTcpPorts. Anything else unknown here belongs to a
+          # connection from before a restart (see the header): conntrack takes
+          # it up again from an ACK, but calls a FIN or RST invalid and never
+          # translates it, so those get their source here.
           chain outbound-filter {
             type filter hook forward priority filter; policy accept;
-            iifname "${interface}" ip saddr ${backendAddress} ct state new tcp dport { ${lib.concatMapStringsSep ", " toString cfg.outboundTcpPorts} } accept
-            iifname "${interface}" ip saddr ${backendAddress} ct state { new, invalid } drop
+            # Whatever conntrack makes of it: a connection taken up from an ACK
+            # counts as established once the other end has answered.
+            iifname "${interface}" ip saddr ${backendAddress} tcp flags & (syn | ack) == syn ${
+              lib.optionalString (cfg.outboundTcpPorts != [ ]) "tcp dport != { ${outboundPorts} } "
+            }drop
+            iifname "${interface}" ip saddr ${backendAddress} ct state { new, invalid } jump outbound
+          }
+          chain outbound {
+            ${lib.optionalString (
+              cfg.outboundTcpPorts != [ ]
+            ) "ct state new tcp dport { ${outboundPorts} } accept"}
+            oifname { "${interface}", "zt*" } drop
+            ip daddr { ${lib.concatStringsSep ", " notPublic} } drop
+            ct state new tcp flags & (fin | syn | rst | ack) == ack accept
+            ct state invalid tcp flags & (fin | syn | rst | ack) == (fin | ack) ip saddr set ${publicIPv4} accept
+            ct state invalid tcp flags & (syn | rst) == rst ip saddr set ${publicIPv4} accept
+            drop
           }
           chain outbound-nat {
             type nat hook postrouting priority srcnat; policy accept;
-            iifname "${interface}" ip saddr ${backendAddress} oifname != "${interface}" tcp dport { ${lib.concatMapStringsSep ", " toString cfg.outboundTcpPorts} } snat to ${publicIPv4}
+            iifname "${interface}" ip saddr ${backendAddress} oifname != "${interface}" meta l4proto tcp snat to ${publicIPv4}
           }
         '';
       };
