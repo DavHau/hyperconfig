@@ -1,9 +1,12 @@
 """Unit tests of ./jobdoctor.py, run by ../job-doctor.nix at build time."""
 
+import contextlib
+import io
 import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import jobdoctor as jd
 
@@ -59,6 +62,40 @@ class Recurring(unittest.TestCase):
         self.assertFalse(go)
         self.assertTrue(jd.stale_tasks(self.STATUS)[0]["trigger"])
         self.assertIn("27.8 h, SLO 26.0 h", jd.stale_tasks(self.STATUS)[0]["why"])
+
+    def test_running_unit_starts_no_run(self):
+        busy = {"hermes-backup.service"}
+        out = jd.stale_tasks(self.STATUS, {"cve-watch.service"}, NOW, running=busy.__contains__)
+        self.assertIn("running now", out[0]["why"])
+        go, _, st = jd.decide({"handled": {}, "runs": []}, out, NOW, False)
+        self.assertFalse(go)
+        # it stopped without a success: the same failure starts a run
+        out = jd.stale_tasks(self.STATUS, {"cve-watch.service"}, NOW)
+        self.assertTrue(jd.decide(st, out, NOW, False)[0])
+        # a blind spot (no "run" problem) is not excused by a running unit
+        st = {"tasks": [{"task": "x", "fresh": False, "problems": [{"kind": "exporter", "why": "host not reporting"}]}]}
+        self.assertTrue(jd.stale_tasks(st, running=lambda u: True)[0]["trigger"])
+
+    def test_unit_going(self):
+        def show(state, result="success", ago=60):
+            text = f"ActiveState={state}\nResult={result}\nExecMainStatus=0\nExecMainExitTimestamp=@{int(NOW - ago)}\n"
+            return lambda cmd, **k: (0, text)
+        self.assertTrue(jd.unit_going("x", NOW, show("activating")))
+        self.assertTrue(jd.unit_going("x", NOW, show("inactive")))
+        self.assertFalse(jd.unit_going("x", NOW, show("inactive", ago=3600)))
+        self.assertFalse(jd.unit_going("x", NOW, show("failed", "exit-code")))
+        # lost in a container restart, and systemctl itself missing
+        self.assertFalse(jd.unit_going("x", NOW, lambda cmd, **k: (0, "ActiveState=inactive\nResult=success\nExecMainStatus=0\nExecMainExitTimestamp=\n")))
+        self.assertFalse(jd.unit_going("x", NOW, lambda cmd, **k: (None, "no systemctl")))
+
+    def test_mark_leaves_a_running_task_unhandled(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = {"state": os.path.join(d, "s.json")}
+            fails = [{"key": "a", "trigger": False}, {"key": "b", "trigger": True}, {"key": "c"}]
+            with mock.patch.object(jd, "scan", lambda *a: {"failures": fails, "errors": []}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                jd.cmd_mark(cfg, NOW)
+            self.assertEqual(set(jd.load_state(cfg["state"])["handled"]), {"b", "c"})
 
     def test_bad_status(self):
         with self.assertRaises(ValueError):
@@ -145,16 +182,16 @@ class Scan(unittest.TestCase):
             self.assertIsNotNone(stdin)
             return 0, cron
         cfg = {"recurring_command": "x", "cron_ssh": ["ssh", "som.d"], "cron_homes": {"dave-hermes": "/h"}, "self": jd.__file__}
-        r = jd.scan(cfg, NOW, list_failed=lambda: "", show=lambda u: {}, runner=runner)
+        r = jd.scan(cfg, NOW, list_failed=lambda: "", show=lambda u: {}, running=lambda u: False, runner=runner)
         self.assertEqual(r["errors"], [])
         self.assertEqual(sorted(f["source"] for f in r["failures"]), ["cron", "recurring", "recurring"])
         self.assertIn("dave-hermes=/h", seen[1])
         # an unreadable source is an error, never a failure
-        r = jd.scan(cfg, NOW, list_failed=lambda: "", show=lambda u: {}, runner=lambda *a, **k: (255, ""))
+        r = jd.scan(cfg, NOW, list_failed=lambda: "", show=lambda u: {}, running=lambda u: False, runner=lambda *a, **k: (255, ""))
         self.assertEqual(r["failures"], [])
         self.assertEqual(len(r["errors"]), 2)
         # a command that could not run says why (not "exit None")
-        r = jd.scan(cfg, NOW, list_failed=lambda: "", show=lambda u: {},
+        r = jd.scan(cfg, NOW, list_failed=lambda: "", show=lambda u: {}, running=lambda u: False,
                     runner=lambda *a, **k: (None, "[Errno 2] No such file or directory: 'bash'"))
         self.assertEqual(len(r["errors"]), 2)
         self.assertTrue(all("No such file" in e for e in r["errors"]), r["errors"])

@@ -40,6 +40,7 @@ MAX_PER_DAY = 4
 HANDLED_FOR = 7 * 86400  # past that only the daily sweep (mark) revisits it
 CRON_OVERDUE = 2 * 3600
 CRON_TIMEOUT = 60
+JUST_DONE = 20 * 60  # a success this fresh may not be in Mimir yet (export 5 min, scrape)
 JOBS_MAX_BYTES = 1 << 20
 ERR_MAX = 300
 SELF = ("job-doctor.service", "job-doctor-trigger.service", "job-doctor-failed-notice.service")
@@ -96,10 +97,12 @@ def systemctl_show(unit):
 
 # ---- (b) the fleet's recurring tasks ---------------------------------------
 
-def stale_tasks(status, guest_units=(), now=None):
+def stale_tasks(status, guest_units=(), now=None, running=lambda unit: False):
     """recurring-json's {tasks: [{task, fresh, host, problems}]} -> failures.
     A task whose unit already shows as a failed guest unit is left out
-    (one failure, one entry)."""
+    (one failure, one entry). A late task whose guest unit runs right now
+    (running(unit)) is listed, but starts no run: its repair is under way,
+    and if that fails, the unit's own failure is new."""
     out = []
     if not isinstance(status, dict) or not isinstance(status.get("tasks"), list):
         raise ValueError("recurring status without tasks")
@@ -115,13 +118,16 @@ def stale_tasks(status, guest_units=(), now=None):
         # never succeeded yet (a new weekly job whose day has not come):
         # the daily sweep looks, the trigger does not start a run for it
         new = bool(probs) and all(p.get("why") == "no success on record" for p in probs)
+        going = bool(probs) and kinds == ["run"] and running(f"{name}.service")
+        if going:
+            whys += "; its unit is running now or has just succeeded"
         # when it last succeeded (now - age: constant while it stays
         # stale), so a task that recovers and goes stale again is new
         since = ",".join(str(round(((now or time.time()) - p["age"]) / 3600)) if isinstance(p.get("age"), (int, float)) else "-"
                          for p in probs)
         out.append({"key": f"recurring:{name}:{','.join(kinds)}:{since}", "source": "recurring", "name": name,
                     "host": str(t.get("host") or "?")[:60], "repair": t.get("repair"),
-                    "why": (whys or "stale")[:ERR_MAX], "trigger": not new})
+                    "why": (whys or "stale")[:ERR_MAX], "trigger": not new and not going})
     return out
 
 
@@ -284,12 +290,13 @@ def cron_failures(data, now):
 
 # ---- scan and trigger ------------------------------------------------------
 
-def scan(cfg, now=None, list_failed=None, show=None, runner=None):
+def scan(cfg, now=None, list_failed=None, show=None, runner=None, running=None):
     fixed_now = now is not None
     now = now or time.time()
     list_failed = list_failed or systemctl_list_failed
     show = show or systemctl_show
     runner = runner or run
+    running = running or unit_going
     failures, errors = [], []
     units = []
     try:
@@ -304,7 +311,7 @@ def scan(cfg, now=None, list_failed=None, show=None, runner=None):
             if rc != 0:
                 # rc None: it could not run at all (out: the OSError)
                 raise ValueError(f"exit {rc}" if rc is not None else f"not run: {out}")
-            failures += stale_tasks(json.loads(out), {u["name"] for u in units}, now)
+            failures += stale_tasks(json.loads(out), {u["name"] for u in units}, now, running)
         except ValueError as e:
             errors.append(f"recurring tasks: {e}"[:ERR_MAX])
     if cfg.get("cron_homes"):
@@ -364,6 +371,17 @@ def unit_busy(unit):
     return (out or "").strip() in ("active", "activating", "deactivating", "reloading")
 
 
+def unit_going(unit, now=None, runner=None):
+    """Running, or ended well within JUST_DONE: a late task needs no repair."""
+    _, out = (runner or run)(["systemctl", "show", "--timestamp=unix", "-p", "ActiveState,Result,ExecMainStatus,ExecMainExitTimestamp", unit])
+    p = dict(line.partition("=")[::2] for line in (out or "").splitlines())
+    if p.get("ActiveState") in ("active", "activating", "deactivating", "reloading"):
+        return True
+    at = p.get("ExecMainExitTimestamp", "").lstrip("@")
+    ok = [p.get(k) for k in ("ActiveState", "Result", "ExecMainStatus")] == ["inactive", "success", "0"]
+    return ok and at.isdigit() and 0 <= (now or time.time()) - int(at) < JUST_DONE
+
+
 def locked(path):
     """An exclusive flock beside the state file (trigger and mark both write it)."""
     fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
@@ -380,7 +398,9 @@ def cmd_mark(cfg, now=None):
     with locked(cfg["state"]):
         st = load_state(cfg["state"])
         for f in result["failures"]:
-            st["handled"][f["key"]] = now
+            # (a running task's: not yet, its run may still get lost)
+            if f.get("trigger", True):
+                st["handled"][f["key"]] = now
         st["runs"] = [t for t in st["runs"] if isinstance(t, (int, float)) and now - t < 86400] + [now]
         st["handled"] = {k: t for k, t in st["handled"].items() if isinstance(t, (int, float)) and now - t < HANDLED_FOR}
         save_state(cfg["state"], st)
