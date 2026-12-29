@@ -220,5 +220,9 @@
     # After resume-busy-credentials (resumable.py, spawn.py): a subagent whose
     # run ends as an error because of the shutdown is resumed, too.
     ./patches/hermes-subagent-shutdown-error.patch
+    # A session that turns into or out of a cron or subagent session takes
+    # its messages out of or into the trigram search index; a row left behind
+    # read as "database disk image is malformed".
+    ./patches/hermes-trigram-follows-session.patch
   ];
 }

@@ -1,19 +1,21 @@
 A sessions.changed notice reads the rows that changed, not all of them.
 
 While anyone uses a profile, the change watcher broadcasts every few seconds,
-and for each broadcast it read every row of `sessions` (below 10,000 rows) to
-find the few that moved. The rows are wide and scattered over the whole
-state.db, so this was most of what an open dashboard asked from the disk. The
-revision triggers already journal which rows each change touched: read those,
-and take the others from the last broadcast. Whenever the journal cannot vouch
-for the whole span, everything is read as before.
+and for each broadcast it read every row of `sessions` (above 10,000 rows: the
+10,000 most recently active) to find the few that moved. The rows are wide and
+scattered over the whole state.db, so this was most of what an open dashboard
+asked from the disk: 175 MB per notice, uncached, in a store of 16,000
+sessions. The revision triggers already journal which rows each change touched:
+read those, and take the others from the last broadcast. Whenever the journal
+cannot vouch for the whole span, everything is read as before; above 10,000
+rows also when a session was deleted.
 
 diff --git a/tests/tui_gateway/test_change_watcher_journal_reads.py b/tests/tui_gateway/test_change_watcher_journal_reads.py
 new file mode 100644
-index 00000000..52eb97a5
+index 00000000..54ae6f9c
 --- /dev/null
 +++ b/tests/tui_gateway/test_change_watcher_journal_reads.py
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,214 @@
 +"""A change notice reads the rows that changed, not every session row, and says what a full read would say."""
 +
 +from __future__ import annotations
@@ -165,24 +167,100 @@ index 00000000..52eb97a5
 +def test_a_bulk_change_still_refreshes_everything(profile):
 +    profile.write(("UPDATE sessions SET title = 'x' || id WHERE CAST(substr(id, 2) AS INTEGER) < 100", ()))
 +    assert profile.notice()["full_refresh"] is True
++
++
++WINDOW = 100
++
++
++@pytest.fixture()
++def large(tmp_path, monkeypatch):
++    """A store of four times the window."""
++    monkeypatch.setattr(notices, "MAX_TRACKED_ROWS", WINDOW)
++    monkeypatch.setattr(notices._read_session_window, "__kwdefaults__", {"busy_timeout_s": 0.05, "max_rows": WINDOW})
++    profile = _Profile(tmp_path)
++    assert profile.state.truncated
++    return profile
++
++
++def test_a_store_over_the_window_reads_the_changed_rows_alone(large, reads):
++    for n, sid in enumerate(["s399", "s3", "s3", "new", "new"]):
++        large.write(("INSERT INTO sessions(id, source, started_at) VALUES (?, 'cli', 1e9) "
++                     "ON CONFLICT(id) DO UPDATE SET message_count = message_count + 1", (sid,)))
++        payload = large.notice()
++        assert (payload["seq"], payload["full_refresh"], payload["session_ids"]) == (n + 1, False, [sid])
++        assert len(large.state.fingerprints) == WINDOW
++        assert large.state.truncated
++    assert reads == [0] * 5
++
++
++def test_an_old_row_is_compared_with_its_last_write(large):
++    large.write(("UPDATE sessions SET title = 'x' WHERE id = 's3'", ()))
++    assert large.notice()["tree_changed"] is True
++    large.write(("UPDATE sessions SET message_count = message_count + 1 WHERE id = 's3'", ()))
++    assert large.notice()["tree_changed"] is False
++
++
++def test_a_row_deleted_from_a_store_over_the_window_reads_it_whole(large, reads):
++    large.write(("DELETE FROM sessions WHERE id = 's3'", ()))
++    assert large.notice()["deleted_ids"] == ["s3"]
++    assert reads == [0, WINDOW]
++    large.write(("DELETE FROM sessions WHERE CAST(substr(id, 2) AS INTEGER) BETWEEN 4 AND 330", ()))
++    assert large.notice()["full_refresh"] is True
++    assert not large.state.truncated
++
++
++def test_random_changes_over_the_window_name_what_a_full_read_names(large, monkeypatch):
++    rng = random.Random(3)
++    reference_state = large.state
++    for step in range(80):
++        sid = f"s{rng.randrange(ROWS)}"
++        large.write(*rng.sample([
++            ("UPDATE sessions SET title = ? WHERE id = ?", (f"t{step}", sid)),
++            ("UPDATE sessions SET last_activity_at = ? WHERE id = ?", (1e6 + step, f"s{rng.randrange(ROWS)}")),
++            ("UPDATE sessions SET message_count = message_count + 1 WHERE id = ?", (f"s{rng.randrange(ROWS)}",)),
++            ("DELETE FROM sessions WHERE id = ?", (f"s{rng.randrange(ROWS)}",)),
++            ("INSERT OR IGNORE INTO sessions(id, source, started_at) VALUES (?, 'cli', ?)", (f"n{step}", 1e6 + step)),
++        ], rng.randint(1, 3)))
++        reference = large.sig()
++        with monkeypatch.context() as m:
++            m.setattr(notices, "_read_journaled_window", lambda *_: None)
++            expected = diff_profile_sessions("default", reference_state, reference, large.reference_log)
++        reference_state = reference
++        got = large.notice()
++        assert (got is None) == (expected is None), step
++        for key in ("full_refresh", "session_ids", "deleted_ids"):
++            assert got is None or got.get(key) == expected.get(key), (step, key)
 diff --git a/tui_gateway/change_notice_log.py b/tui_gateway/change_notice_log.py
-index 10ce37ed..a249bd0e 100644
+index 10ce37ed..a75ee27e 100644
 --- a/tui_gateway/change_notice_log.py
 +++ b/tui_gateway/change_notice_log.py
-@@ -6,9 +6,9 @@ profile- and chat-scoped; the only DB writes it relies on are the revision trigg
+@@ -6,11 +6,12 @@ profile- and chat-scoped; the only DB writes it relies on are the revision trigg
  - Idle watch ticks stay O(profiles) stat-only (handled by ``change_watcher._db_content_sig``).
  - Heartbeat-only writes hit ``session_projection_revision()`` and never reach this module.
  - Only when a profile's session projection actually moves (and outside the broadcast floor) do we
 -  read its compact projection fingerprints through a read-only store handle
 -  (``SessionMaintenance.session_change_window``), diff against the last-broadcast snapshot for that
 -  profile, and assign a monotonic per-profile ``seq``.
+-- A store over 10,000 rows diffs its most recently active rows, and names writes to older rows from the
+-  trigger-written change journal (the rows each revision bump touched since the last broadcast).
 +  read the rows the change journal names since the last broadcast (all of them when it cannot say)
 +  through a read-only store handle (``SessionMaintenance.session_change_window``), diff against the
 +  last-broadcast snapshot for that profile, and assign a monotonic per-profile ``seq``.
- - A store over 10,000 rows diffs its most recently active rows, and names writes to older rows from the
-   trigger-written change journal (the rows each revision bump touched since the last broadcast).
++- A store over 10,000 rows keeps the fingerprints of 10,000 rows, its most recently active ones when they were
++  last read whole and since then those written last, and names writes to other rows from the trigger-written
++  change journal (the rows each revision bump touched since the last broadcast).
  - Unreadable/foreign DBs, file swaps/restores, bulk changes (> 64 rows), a journal that does not cover the
-@@ -113,6 +113,30 @@ def _read_session_window(
+   revision span (pruned, or a revision trigger missing on either side), crossing the 10,000-row window, and compression-lineage rotations fall back to ``full_refresh=True``.
+ """
+@@ -20,6 +21,7 @@ from __future__ import annotations
+ import threading
+ from collections.abc import Collection, Mapping
+ from dataclasses import dataclass, field
++from itertools import islice
+ from pathlib import Path
+ from typing import Any
+ 
+@@ -113,6 +115,37 @@ def _read_session_window(
          return None
  
  
@@ -190,12 +268,16 @@ index 10ce37ed..a249bd0e 100644
 +    """The whole-store window of ``after``, read as ``before``'s fingerprints plus only the rows the change journal
 +    names since: a store in use broadcasts every few seconds, and reading every session row for one changed row
 +    is most of what an open dashboard reads from disk. None when that cannot be exact (no baseline or journal
-+    span, another file or generation, a windowed store, more than ``MAX_DELTA_SESSION_IDS`` rows): read them all.
++    span, another file or generation, more than ``MAX_DELTA_SESSION_IDS`` rows, a store growing past the window,
++    or a windowed one that lost a row and may fit the window again): read them all.
++
++    A windowed store's rows written since go to the front of its baseline and push the last ones out, so the
++    next write to the same row is compared with what it was, also when the row is old.
 +
 +    One field can lag: ``is_branch`` comes from ``model_config``, which no revision trigger watches, so a marker
 +    changed alone shows with the row's next journaled change. /branch sets it when it inserts the row."""
 +    if (
-+        before is None or before.fingerprints is None or before.revision is None or before.truncated
++        before is None or before.fingerprints is None or before.revision is None
 +        or _revision_cookie(before.sig) is None or _requires_full_refresh(before, after)
 +    ):
 +        return None
@@ -203,17 +285,20 @@ index 10ce37ed..a249bd0e 100644
 +    delta = _read_session_window(after.db_path, (), before.revision, max_rows=0)
 +    if delta is None or delta.touched is None or delta.outside is None:
 +        return None
-+    rows = {sid: fp for sid, fp in before.fingerprints.items() if sid not in delta.touched}
-+    rows.update(delta.outside)
-+    if len(rows) > MAX_TRACKED_ROWS:
++    if before.truncated and len(delta.outside) < len(delta.touched):
 +        return None
-+    return SessionChangeWindow(rows, {}, False, delta.revision)
++    rows = {**delta.outside, **{sid: fp for sid, fp in before.fingerprints.items() if sid not in delta.touched}}
++    if not before.truncated:
++        return None if len(rows) > MAX_TRACKED_ROWS else SessionChangeWindow(rows, {}, False, delta.revision)
++    dropped = dict(islice(rows.items(), MAX_TRACKED_ROWS, None))
++    kept = dict(islice(rows.items(), MAX_TRACKED_ROWS))
++    return SessionChangeWindow(kept, dropped, True, delta.revision, delta.touched)
 +
 +
  def _is_mtime_fallback(sig: Any) -> bool:
      return isinstance(sig, tuple) and len(sig) >= 1 and sig[0] == _MTIME_FALLBACK_TAG
  
-@@ -213,10 +237,10 @@ def diff_profile_sessions(
+@@ -213,10 +246,10 @@ def diff_profile_sessions(
      crosses the window size, or too many rows left the window, this falls back to a full refresh.
      """
      before_fps = before.fingerprints if before is not None else None
@@ -228,3 +313,16 @@ index 10ce37ed..a249bd0e 100644
      if after is not None:
          after.fingerprints = None if window is None else window.rows
          after.revision = None if window is None else window.revision
+@@ -240,7 +273,11 @@ def diff_profile_sessions(
+ 
+     assert before_fps is not None
+     current = {**window.outside, **window.rows}
+-    changed_ids = sorted(sid for sid, fp in current.items() if before_fps.get(sid) != fp)
++    # A row that is new to a window over the store's size and not in the journal only slid into it.
++    changed_ids = sorted(
++        sid for sid, fp in current.items()
++        if before_fps.get(sid) != fp and (sid in before_fps or window.touched is None or sid in window.touched)
++    )
+     deleted_ids = sorted({sid for sid in (*before_fps, *(window.touched or ())) if sid not in current})
+ 
+     if not changed_ids and not deleted_ids:

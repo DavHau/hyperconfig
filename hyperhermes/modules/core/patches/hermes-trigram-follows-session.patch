@@ -1,0 +1,670 @@
+A session's messages enter and leave the trigram index with the session.
+
+The trigram search index leaves out cron sessions and delegate children. Its
+triggers sit on `messages` and asked the session's row, at the time of each
+write, whether the message was in the index. That row can change after messages
+were stored (accounting inserts it as `unknown` before its creator does, a
+subagent's session is handed a chat's route) or go first (a tool without
+foreign keys). Then the index kept a row or was told to delete one it never
+held. Both read as "database disk image is malformed": the search or the write
+fails and hermes detaches all full-text search until a rebuild. No message is
+lost.
+
+The delete and update triggers now ask the index itself, and the writers of
+`source` and `model_config` move the session's messages along in the same
+transaction. An existing store gets the new triggers at its next open, without
+a rebuild. No new trigger or table: an older build opens the store and detaches
+a damaged index as before.
+
+diff --git a/persistence/sqlite/_schema.py b/persistence/sqlite/_schema.py
+index be5ce7c9..a309cb60 100644
+--- a/persistence/sqlite/_schema.py
++++ b/persistence/sqlite/_schema.py
+@@ -36,7 +36,7 @@ from storage_errors import is_fts_scoped_corruption_error, is_sqlite_lock_error
+ from ._schema_ddl import (
+     DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY,
+     FTS_SQL, FTS_STALE_KEY, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL,
+-    SCHEMA_SQL, SCHEMA_VERSION, _FTS5_SHADOW_SUFFIXES, _non_continuation_child_sql, _FTS_TRIGGERS, _drop_orphan_fts_shadow_tables,
++    SCHEMA_SQL, SCHEMA_VERSION, _FTS5_SHADOW_SUFFIXES, _non_continuation_child_sql, _FTS_TRIGGERS, _drop_orphan_fts_shadow_tables, trigram_layout_current,
+     SESSIONS_LIST_REVISION_SQL, create_state_meta_value_indexes,
+     _ephemeral_child_sql, _first_segments_not_marked_with_their_parent, _sql_json_extract, base_index_recognised,
+     base_source_view_is_stale, fts_layout_current, fts_layout_drift, fts_trigram_session_sql,
+@@ -339,6 +339,36 @@ def _migrate_broad_fts_update_triggers(holder: StoreHolder, cursor: sqlite3.Curs
+     return len(to_drop)
+ 
+ 
++def _refresh_trigram_triggers(cursor: sqlite3.Cursor) -> None:
++    """Give a store of an earlier build the trigram triggers of this one (``IF NOT EXISTS`` keeps the old bodies).
++    No rebuild: rows an earlier build left behind go with the first search that meets them (it detaches the index and
++    the next open rebuilds it), rows it left out stay out until a rebuild. One transaction, or a sibling's write falls between drop and
++    create. Reads only, on a store that has them."""
++    marks = ", ".join("?" for _ in _FTS_TRIGRAM_TRIGGERS)
++    cursor.execute("SAVEPOINT trigram_triggers")
++    try:
++        # Read inside it: a sibling that detaches a damaged index meanwhile must not get its triggers back.
++        for name, stored in cursor.execute(
++            f"SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN ({marks})", _FTS_TRIGRAM_TRIGGERS,
++        ).fetchall():
++            if stored != (desired := _trigger_ddl(FTS_TRIGRAM_SQL, name)):
++                cursor.execute(f"DROP TRIGGER {name}")  # names from the literal list above
++                cursor.execute(desired)
++    except BaseException:
++        cursor.execute("ROLLBACK TO trigram_triggers")
++        raise
++    finally:
++        cursor.execute("RELEASE trigram_triggers")
++
++
++def _trigger_ddl(ddl: str, name: str) -> str:
++    """*name*'s statement in *ddl* as ``sqlite_master`` stores it."""
++    head = f"CREATE TRIGGER IF NOT EXISTS {name}"
++    start = ddl.index(head)
++    end = ddl.index("\nEND;", start) + len("\nEND")
++    return ddl[start:end].replace("IF NOT EXISTS ", "", 1)
++
++
+ def _fts_index_is_misaligned_source(cursor: sqlite3.Cursor) -> bool:
+     """True when ``messages_fts`` is still external-content over the raw
+     ``messages`` table (FTS_STORAGE_VERSION < 3): its index holds a TRUNCATED
+@@ -1519,6 +1549,8 @@ def _init_fts(holder: StoreHolder, cursor: sqlite3.Cursor) -> None:
+     # IF NOT EXISTS cannot rewrite pre-existing broad AFTER UPDATE triggers.
+     if holder._fts_enabled:
+         _migrate_broad_fts_update_triggers(holder, cursor)
++        if holder._trigram_available and trigram_layout_current(cursor):
++            _refresh_trigram_triggers(cursor)
+ 
+ 
+ def _run_admitted_startup_rebuild(holder: StoreHolder, cursor, rebuild_fn) -> None:
+diff --git a/persistence/sqlite/_schema_ddl.py b/persistence/sqlite/_schema_ddl.py
+index f5bc707e..46b8035a 100644
+--- a/persistence/sqlite/_schema_ddl.py
++++ b/persistence/sqlite/_schema_ddl.py
+@@ -925,6 +925,11 @@ def fts_trigram_session_sql(alias: str = "") -> str:
+ 
+ FTS_TRIGRAM_SESSION_SQL = fts_trigram_session_sql()
+ 
++# Whether a row is IN the trigram index is asked of the index itself, never of its session: the session's row may be
++# gone or changed since the message was stored. An FTS5 'delete' for a row the index does not hold damages it, and a
++# row that stays behind makes the searches that hit it fail; both read as "database disk image is malformed".
++_TRIGRAM_HOLDS_OLD_SQL = "EXISTS (SELECT 1 FROM messages_fts_trigram_docsize WHERE id = old.id)"
++
+ 
+ FTS_TRIGRAM_SQL = f"""
+ CREATE VIEW IF NOT EXISTS messages_fts_trigram_src AS
+@@ -955,13 +960,7 @@ BEGIN
+ END;
+ 
+ CREATE TRIGGER IF NOT EXISTS messages_fts_trigram_delete AFTER DELETE ON messages
+-WHEN old.role <> 'tool'
+-   AND EXISTS (SELECT 1 FROM sessions
+-               WHERE id = old.session_id AND {FTS_TRIGRAM_SESSION_SQL})
+-   AND (old.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
+-                           WHERE key = 'fts_rebuild_high_water'), -1)
+-     OR old.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
+-                            WHERE key = 'fts_rebuild_progress'), -1))
++WHEN {_TRIGRAM_HOLDS_OLD_SQL}
+ BEGIN
+     INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name)
+     VALUES ('delete', old.id, old.content, old.tool_name);
+@@ -979,9 +978,7 @@ WHEN (old.content IS NOT new.content
+ BEGIN
+     INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name)
+     SELECT 'delete', old.id, old.content, old.tool_name
+-    WHERE old.role <> 'tool'
+-      AND EXISTS (SELECT 1 FROM sessions
+-                  WHERE id = old.session_id AND {FTS_TRIGRAM_SESSION_SQL});
++    WHERE {_TRIGRAM_HOLDS_OLD_SQL};
+     INSERT INTO messages_fts_trigram(rowid, content, tool_name)
+     SELECT new.id, new.content, new.tool_name
+     WHERE new.role <> 'tool'
+@@ -1157,6 +1154,12 @@ def fts_layout_drift(cursor: sqlite3.Cursor) -> list[str]:
+             and not (table == "messages_fts" and base_index_realigned_on_open(stored))]
+ 
+ 
++def trigram_layout_current(conn: sqlite3.Connection | sqlite3.Cursor) -> bool:
++    """True when the trigram index is there and exactly what this code creates. Triggers and statements written for
++    its columns damage any other: an older one waits for ``optimize-storage``, a newer one is not ours."""
++    return _stored_vtables(conn).get("messages_fts_trigram") == FTS_VTABLE_LAYOUTS["messages_fts_trigram"][-1]
++
++
+ def fts_layout_current(cursor: sqlite3.Cursor) -> bool:
+     """True when every present FTS table, and the base index's source view, is exactly what this code creates:
+     the only state the ``fts_storage_version`` stamp may be written over."""
+diff --git a/persistence/sqlite/conversation/_store/sessions.py b/persistence/sqlite/conversation/_store/sessions.py
+index ba8f3b33..ae72e3e8 100644
+--- a/persistence/sqlite/conversation/_store/sessions.py
++++ b/persistence/sqlite/conversation/_store/sessions.py
+@@ -29,6 +29,7 @@ from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE
+ from persistence.sqlite.conversation._store.messages import _bump_conversation_generation, _display_messages_from_conn, _is_explicit_fork_child_row
+ from persistence.sqlite.conversation._store.portability import _compact_session_cols
+ from persistence.sqlite.conversation._store.write_guards import _guarded_ids
++from persistence.sqlite.conversation._store.trigram_sessions import trigram_follows
+ 
+ 
+ logger = logging.getLogger("hermes_state")
+@@ -690,10 +691,11 @@ def update_session_meta(
+ ) -> None:
+     """Update model_config and (COALESCE) optionally model."""
+     holder.flush_token_counts()  # barrier against queued token deltas — see update_session_model
+-    holder._write_sql(
+-        "UPDATE sessions SET model_config = ?, model = COALESCE(?, model) WHERE id = ?",
+-        (model_config_json, model, session_id),
+-    )
++    def _do(conn):
++        with trigram_follows(conn, [session_id]):
++            conn.execute("UPDATE sessions SET model_config = ?, model = COALESCE(?, model) WHERE id = ?",
++                         (model_config_json, model, session_id))
++    holder._execute_write(_do)
+ 
+ 
+ def update_system_prompt(holder: StoreHolder, session_id: str, system_prompt: Optional[str]) -> None:
+@@ -768,7 +770,8 @@ def _write_model_config_patch(
+         merged = _merge_model_config_json(holder, conn, session_id, patch)
+         if merged is _MODEL_CONFIG_ROW_MISSING:
+             return
+-        conn.execute(sql, params(merged) if params else (merged, session_id))
++        with trigram_follows(conn, [session_id]):
++            conn.execute(sql, params(merged) if params else (merged, session_id))
+     holder._execute_write(_do)
+ 
+ 
+diff --git a/persistence/sqlite/conversation/_store/trigram_sessions.py b/persistence/sqlite/conversation/_store/trigram_sessions.py
+new file mode 100644
+index 00000000..217fa8a6
+--- /dev/null
++++ b/persistence/sqlite/conversation/_store/trigram_sessions.py
+@@ -0,0 +1,58 @@
++"""A session's messages enter or leave the trigram index together with the session.
++
++The index holds only sessions that are neither cron nor delegate children (``fts_trigram_session_sql``), and that is
++read from the ``sessions`` row, which can change after messages were stored: a row that accounting inserted as
++``unknown`` gets its creator, a subagent's session is handed a chat's route. No trigger on ``messages`` sees that.
++A row left behind makes every search that hits it fail as "malformed", because its text is read back through a view
++that no longer shows it; a row left out is not found.
++
++Not a trigger on ``sessions``: a build from before it, which detaches a damaged index by dropping the triggers it
++knows, would leave that one writing into the index and fail every write to ``sessions``.
++"""
++
++from __future__ import annotations
++
++import contextlib
++import sqlite3
++from collections.abc import Iterable, Iterator
++
++from persistence.sqlite._schema_ddl import FTS_TRIGRAM_SESSION_SQL, trigram_layout_current
++
++_IDS_PER_QUERY = 500
++
++# The index is kept in step by its triggers: without them it is detached and will be rebuilt as a whole.
++_LIVE_SQL = "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_fts_trigram_insert'"
++
++_LEAVE_SQL = ("INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name) "
++              "SELECT 'delete', m.id, m.content, m.tool_name FROM messages m WHERE m.session_id = ? "
++              "AND EXISTS (SELECT 1 FROM messages_fts_trigram_docsize d WHERE d.id = m.id)")
++
++# Rows a pending rebuild has yet to reach are left to it, as the triggers do.
++_ENTER_SQL = ("INSERT INTO messages_fts_trigram(rowid, content, tool_name) "
++              "SELECT m.id, m.content, m.tool_name FROM messages m WHERE m.session_id = ? AND m.role <> 'tool' "
++              "AND (m.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta WHERE key = 'fts_rebuild_high_water'), -1) "
++              "OR m.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta WHERE key = 'fts_rebuild_progress'), -1)) "
++              "AND NOT EXISTS (SELECT 1 FROM messages_fts_trigram_docsize d WHERE d.id = m.id)")
++
++
++def _belongs(conn: sqlite3.Connection, ids: list[str]) -> dict[str, bool]:
++    found: dict[str, bool] = {}
++    for start in range(0, len(ids), _IDS_PER_QUERY):
++        chunk = ids[start:start + _IDS_PER_QUERY]
++        found.update((row[0], bool(row[1])) for row in conn.execute(
++            f"SELECT id, {FTS_TRIGRAM_SESSION_SQL} FROM sessions WHERE id IN ({', '.join('?' * len(chunk))})", chunk))
++    return found
++
++
++@contextlib.contextmanager
++def trigram_follows(conn: sqlite3.Connection, session_ids: Iterable[str]) -> Iterator[None]:
++    """Around a write to ``source`` or ``model_config`` of *session_ids*, inside its transaction. Reads only those
++    ``sessions`` rows unless one of them moved in or out of the index."""
++    before = _belongs(conn, list(dict.fromkeys(session_ids)))
++    yield
++    if not before:
++        return  # new rows have no messages yet
++    moved = {sid: now for sid, now in _belongs(conn, list(before)).items() if now is not before[sid]}
++    if moved and conn.execute(_LIVE_SQL).fetchone() and trigram_layout_current(conn):
++        for sid, now in moved.items():
++            conn.execute(_ENTER_SQL if now else _LEAVE_SQL, (sid,))
+diff --git a/persistence/sqlite/conversation/_store/worker_lifecycle.py b/persistence/sqlite/conversation/_store/worker_lifecycle.py
+index 49febebf..381c8faf 100644
+--- a/persistence/sqlite/conversation/_store/worker_lifecycle.py
++++ b/persistence/sqlite/conversation/_store/worker_lifecycle.py
+@@ -6,6 +6,7 @@ import time
+ from persistence.core.errors import AuthorityRefusal
+ from persistence.sqlite.conversation._store.core import _delete_unreferenced_system_prompts
+ from persistence.sqlite.conversation._store.sessions import _inherit_parent_session_metadata, _own_profile_name
++from persistence.sqlite.conversation._store.trigram_sessions import trigram_follows
+ 
+ 
+ def insert_session_row_in_transaction(
+@@ -36,7 +37,8 @@ def insert_session_row_in_transaction(
+             and model_config.get("_delegate_from") is not None):
+         model_config = {key: value for key, value in model_config.items() if key != "_delegate_from"}
+     system_prompt_hash = holder._store_system_prompt(conn, system_prompt)
+-    conn.execute(
++    with trigram_follows(conn, [session_id]):
++        conn.execute(
+         """INSERT INTO sessions (
+            id, source, created_source, user_id, session_key, chat_id, chat_type, thread_id,
+            model, model_config, system_prompt, system_prompt_hash,
+diff --git a/persistence/sqlite/gateway/_local_lineage.py b/persistence/sqlite/gateway/_local_lineage.py
+index 2fb161c1..1ebf655c 100644
+--- a/persistence/sqlite/gateway/_local_lineage.py
++++ b/persistence/sqlite/gateway/_local_lineage.py
+@@ -9,6 +9,7 @@ import json
+ from .._schema import _title_rank
+ from ..conversation._store.local import POLICY_PREFIX
+ from ..conversation._store.local_migration import LEGACY_PREFIX
++from ..conversation._store.trigram_sessions import trigram_follows
+ 
+ 
+ def moved_receipts(conn, target_ids=None):
+@@ -65,8 +66,9 @@ def hand_off_conversations(conn, moved):
+         if not isinstance(lineage, list) or not all(isinstance(sid, str) for sid in lineage):
+             continue
+         segments = list(dict.fromkeys([owner, *lineage]))
+-        conn.execute(f'UPDATE sessions SET ({_LANE_IDENTITY}) = (SELECT {_LANE_IDENTITY} FROM sessions WHERE id=?) '
+-                     'WHERE id IN (SELECT value FROM json_each(?)) AND id != ?', (target, json.dumps(segments), target))
++        with trigram_follows(conn, segments):
++            conn.execute(f'UPDATE sessions SET ({_LANE_IDENTITY}) = (SELECT {_LANE_IDENTITY} FROM sessions WHERE id=?) '
++                         'WHERE id IN (SELECT value FROM json_each(?)) AND id != ?', (target, json.dumps(segments), target))
+         _title_follows_head(conn, owner, _segment_root(conn, segments, target))
+         handed[owner] = (target, source)
+     release_receipts(conn, handed)
+diff --git a/persistence/sqlite/gateway/routing.py b/persistence/sqlite/gateway/routing.py
+index be265e8d..b2d8a3c8 100644
+--- a/persistence/sqlite/gateway/routing.py
++++ b/persistence/sqlite/gateway/routing.py
+@@ -24,6 +24,7 @@ from .._backend import SQLiteStore, register_repository, translated
+ from ..conversation._store.core import _session_row_dict
+ from ..conversation._store.local import owned_lineage_ids
+ from ..conversation._store.sessions import _own_profile_name
++from ..conversation._store.trigram_sessions import trigram_follows
+ from ..conversation.sessions import session_record
+ from ._local_lineage import hand_off_conversations, moved_receipts
+ from ._routes import (
+@@ -181,17 +182,20 @@ class SQLiteRoutingRepository:
+         query_params = [session_id, *identity] if ancestors else [*identity, session_id]
+ 
+         def _do(conn):
+-            conn.execute(
+-                f"""{_COMPRESSION_LINEAGE_CTE if ancestors else ""}
+-                   UPDATE sessions
+-                   SET session_key = ?, source = ?, user_id = ?, chat_id = ?,
+-                       chat_type = ?, thread_id = ?,
+-                       display_name = COALESCE(?, display_name),
+-                       origin_json = COALESCE(?, origin_json),
+-                       transport_profile = COALESCE(?, transport_profile)
+-                   {"WHERE id IN (SELECT id FROM compression_lineage)" if ancestors else "WHERE id = ?"}""",
+-                query_params,
+-            )
++            ids = [session_id] if not ancestors else [row[0] for row in conn.execute(
++                f"{_COMPRESSION_LINEAGE_CTE} SELECT id FROM compression_lineage", (session_id,))]
++            with trigram_follows(conn, ids):
++                conn.execute(
++                    f"""{_COMPRESSION_LINEAGE_CTE if ancestors else ""}
++                       UPDATE sessions
++                       SET session_key = ?, source = ?, user_id = ?, chat_id = ?,
++                           chat_type = ?, thread_id = ?,
++                           display_name = COALESCE(?, display_name),
++                           origin_json = COALESCE(?, origin_json),
++                           transport_profile = COALESCE(?, transport_profile)
++                       {"WHERE id IN (SELECT id FROM compression_lineage)" if ancestors else "WHERE id = ?"}""",
++                    query_params,
++                )
+             if ancestors:
+                 # An explicit repoint to a messaging lane moved these rows: the local conversation whose receipt
+                 # names one of them goes with it in the same write, or it would match neither lane.
+diff --git a/tests/persistence_sqlite/core/test_fts_layout_drift.py b/tests/persistence_sqlite/core/test_fts_layout_drift.py
+index 23f048ff..631263bf 100644
+--- a/tests/persistence_sqlite/core/test_fts_layout_drift.py
++++ b/tests/persistence_sqlite/core/test_fts_layout_drift.py
+@@ -287,8 +287,15 @@ def test_a_quoted_table_name_in_the_stored_definition_is_still_current(tmp_path,
+     db = StoreHolder(db_path=db_path)
+     _require_trigram(db)
+     _seed(db)
++    # The triggers read a shadow table of the index, which a rename of the index moves away under them.
++    triggers = db._conn.execute(
++        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'messages_fts_trigram%'").fetchall()
++    for name, _sql in triggers:
++        db._conn.execute(f"DROP TRIGGER {name}")
+     db._conn.execute("ALTER TABLE messages_fts_trigram RENAME TO renamed_trigram")
+     db._conn.execute("ALTER TABLE renamed_trigram RENAME TO messages_fts_trigram")
++    for _name, sql in triggers:
++        db._conn.execute(sql)
+     stored = db._conn.execute("SELECT sql FROM sqlite_master WHERE name = 'messages_fts_trigram'").fetchone()[0]
+     assert '"messages_fts_trigram"' in stored
+     db._conn.execute("DELETE FROM state_meta WHERE key = 'fts_storage_version'")
+diff --git a/tests/persistence_sqlite/core/test_fts_trigram_session_moves.py b/tests/persistence_sqlite/core/test_fts_trigram_session_moves.py
+new file mode 100644
+index 00000000..7cb5ab4f
+--- /dev/null
++++ b/tests/persistence_sqlite/core/test_fts_trigram_session_moves.py
+@@ -0,0 +1,320 @@
++"""The trigram index holds exactly the rows its view shows, also when a session changes after its messages were stored.
++
++A row left behind, or a delete for a row the index never held, reads as "database disk image is malformed": the
++search fails, or the write does and takes the index down with it.
++"""
++
++from __future__ import annotations
++
++import random
++import sqlite3
++from contextlib import closing
++
++import pytest
++
++from persistence.sqlite._holder import StoreHolder
++from persistence.sqlite._schema_ddl import FTS_TRIGRAM_SESSION_SQL, LEGACY_FTS_TRIGRAM_SQL
++from persistence.sqlite.conversation._store.messages import append_message, clear_messages, set_user_message_content
++from persistence.sqlite.conversation._store.search import search_messages
++from persistence.sqlite.conversation._store.sessions import create_session, patch_session_model_config, update_session_meta
++from persistence_assembly import open_persistence, profile_scope
++
++TEXT = "交付状态正常"
++TRIGGERS = ("messages_fts_trigram_insert", "messages_fts_trigram_delete", "messages_fts_trigram_update")
++
++
++@pytest.fixture
++def db(tmp_path):
++    holder = StoreHolder(db_path=tmp_path / "state.db")
++    if not holder._trigram_available:
++        holder.close()
++        pytest.skip("trigram tokenizer unavailable in this SQLite build")
++    yield holder
++    holder.close()
++
++
++def _assert_in_step(conn) -> None:
++    held = {row[0] for row in conn.execute("SELECT id FROM messages_fts_trigram_docsize")}
++    assert held == {row[0] for row in conn.execute("SELECT id FROM messages_fts_trigram_src")}
++    conn.execute("INSERT INTO messages_fts_trigram(messages_fts_trigram, rank) VALUES ('integrity-check', 1)")
++
++
++def _found(db) -> list[str]:
++    return sorted({row["session_id"] for row in search_messages(db, TEXT)})
++
++
++def _chat(db, sid="s", **session) -> None:
++    create_session(db, sid, **session)
++    for role in ("user", "assistant", "tool", "user"):
++        append_message(db, sid, role=role, content=f"{TEXT} {role}")
++
++
++def _peer(db, sid="s", **kwargs) -> None:
++    with open_persistence(profile_scope(home=db.db_path.parent)) as store:
++        store.routing.record_session_peer(sid, source="telegram", session_key="k", chat_id="c", chat_type="dm", **kwargs)
++
++
++LEAVES = {
++    "its creator is cron": lambda db: create_session(db, "s", source="cron"),
++    "its creator is a subagent": lambda db: create_session(db, "s", source="subagent"),
++    "its creator adds the marker": lambda db: create_session(db, "s", source="telegram", model_config={"_delegate_from": "p"}),
++    "a patch adds the marker": lambda db: patch_session_model_config(db, "s", {"_delegate_from": "p"}),
++    "new settings carry the marker": lambda db: update_session_meta(db, "s", '{"_delegate_from": "p"}'),
++}
++
++
++@pytest.mark.parametrize("change", LEAVES.values(), ids=LEAVES)
++def test_a_session_that_leaves_takes_its_rows_along(db, change):
++    _chat(db, source="unknown")
++    _chat(db, "other", source="cli")
++    change(db)
++    _assert_in_step(db._conn)
++    assert _found(db) == ["other"]
++    clear_messages(db, "s")
++    _assert_in_step(db._conn)
++    assert not db._fts_stale
++
++
++ENTERS = {
++    "subagent": ({"source": "subagent"}, _peer),
++    "cron": ({"source": "cron"}, _peer),
++    "the marker is removed": ({"source": "cli", "model_config": {"_delegate_from": "p"}},
++                              lambda db: patch_session_model_config(db, "s", {"_delegate_from": None})),
++}
++
++
++@pytest.mark.parametrize("session, change", ENTERS.values(), ids=ENTERS)
++def test_a_session_that_enters_is_found_and_can_be_cleared(db, session, change):
++    _chat(db, **session)
++    assert db._read_one("SELECT COUNT(*) FROM messages_fts_trigram_docsize")[0] == 0
++    change(db)
++    _assert_in_step(db._conn)
++    assert _found(db) == ["s"]
++    clear_messages(db, "s")
++    _assert_in_step(db._conn)
++    assert not db._fts_stale
++
++
++def test_a_chat_route_brings_the_compressed_ancestors_in(db):
++    _chat(db, "root", source="cron")
++    _chat(db, "tip", source="cron", parent_session_id="root")
++    db._conn.execute("UPDATE sessions SET end_reason = 'compression' WHERE id = 'root'")
++    _peer(db, "tip", include_compression_ancestors=True)
++    _assert_in_step(db._conn)
++    assert db._read_one("SELECT COUNT(*) FROM messages_fts_trigram_docsize")[0] == 6
++
++
++def test_a_conversation_handed_to_a_lane_brings_its_earlier_segments_in(db):
++    from persistence.sqlite.gateway._local_lineage import hand_off_conversations
++    _chat(db, "first", source="subagent")
++    _chat(db, "head", source="telegram")
++    db._execute_write(lambda conn: hand_off_conversations(conn, {"first": ("head", "telegram")}))
++    _assert_in_step(db._conn)
++    assert _found(db) == ["first", "head"]
++
++
++def test_rows_an_earlier_build_left_behind_are_not_added_twice(db):
++    _chat(db, source="cli")
++    db._conn.execute("UPDATE sessions SET source = 'cron' WHERE id = 's'")  # as before: the rows stay in the index
++    _peer(db)
++    clear_messages(db, "s")
++    _assert_in_step(db._conn)
++    assert not db._fts_stale
++
++
++def test_messages_whose_session_row_went_first(db):
++    _chat(db, source="cli")
++    with closing(sqlite3.connect(db.db_path, isolation_level=None)) as raw:  # a tool without foreign keys
++        raw.execute("DELETE FROM sessions WHERE id = 's'")
++        raw.execute("UPDATE messages SET content = 'edited' WHERE id = 1")
++        raw.execute("DELETE FROM messages WHERE session_id = 's'")
++        _assert_in_step(raw)
++        assert raw.execute("SELECT COUNT(*) FROM messages_fts_trigram_docsize").fetchone()[0] == 0
++
++
++def test_a_move_while_a_rebuild_is_pending_leaves_the_rest_to_it(db):
++    _chat(db, source="subagent")
++    db._conn.execute("INSERT INTO state_meta(key, value) VALUES ('fts_rebuild_high_water', '3'), ('fts_rebuild_progress', '1')")
++    _peer(db)
++    assert [row[0] for row in db._read_all("SELECT id FROM messages_fts_trigram_docsize ORDER BY id")] == [1, 4]
++
++
++def test_a_move_while_the_index_is_detached_leaves_it_alone(db):
++    _chat(db, source="unknown")
++    for name in TRIGGERS:
++        db._conn.execute(f"DROP TRIGGER {name}")
++    held = db._read_one("SELECT COUNT(*) FROM messages_fts_trigram_docsize")[0]
++    create_session(db, "s", source="cron")
++    assert db._read_one("SELECT COUNT(*) FROM messages_fts_trigram_docsize")[0] == held == 3
++
++
++def test_a_write_that_moves_nothing_reads_no_messages(db):
++    _chat(db, source="cli")
++    seen: list[str] = []
++    db._conn.set_trace_callback(seen.append)
++    patch_session_model_config(db, "s", {"provider": "x"})
++    db._conn.set_trace_callback(None)
++    assert any("UPDATE sessions" in sql for sql in seen)
++    assert not [sql for sql in seen if "messages" in sql]
++
++
++def test_random_moves_and_writes_stay_in_step(db):
++    rng = random.Random(5)
++    sids = ["a", "b", "c"]
++    for step in range(150):
++        sid = rng.choice(sids)
++        kind = rng.randrange(6)
++        if kind == 0:
++            create_session(db, sid, source=rng.choice(["unknown", "cli", "cron", "subagent"]))
++        elif kind == 1 and db._read_one("SELECT 1 FROM sessions WHERE id = ?", (sid,)):
++            patch_session_model_config(db, sid, {"_delegate_from": rng.choice([None, "p"])})
++        elif kind == 2 and db._read_one("SELECT 1 FROM sessions WHERE id = ?", (sid,)):
++            _peer(db, sid)
++        elif kind == 3:
++            clear_messages(db, sid)
++        elif kind == 4 and (row := db._read_one("SELECT id FROM messages WHERE session_id = ? AND role = 'user' AND active = 1", (sid,))):
++            set_user_message_content(db, sid, row[0], f"{TEXT} {step}")
++        elif db._read_one("SELECT 1 FROM sessions WHERE id = ?", (sid,)):
++            append_message(db, sid, role=rng.choice(["user", "assistant", "tool"]), content=f"{TEXT} {step}")
++        _assert_in_step(db._conn)
++    assert not db._fts_stale
++
++
++def _earlier_triggers(conn) -> None:
++    """The delete and update triggers as builds before this one created them."""
++    ours = f"EXISTS (SELECT 1 FROM sessions WHERE id = old.session_id AND {FTS_TRIGRAM_SESSION_SQL})"
++    conn.executescript(f"""
++        DROP TRIGGER messages_fts_trigram_delete;
++        DROP TRIGGER messages_fts_trigram_update;
++        CREATE TRIGGER messages_fts_trigram_delete AFTER DELETE ON messages WHEN old.role <> 'tool' AND {ours} BEGIN
++            INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name)
++            VALUES ('delete', old.id, old.content, old.tool_name); END;
++        CREATE TRIGGER messages_fts_trigram_update AFTER UPDATE OF content, tool_name, role ON messages BEGIN
++            INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name)
++            SELECT 'delete', old.id, old.content, old.tool_name WHERE old.role <> 'tool' AND {ours};
++            INSERT INTO messages_fts_trigram(rowid, content, tool_name)
++            SELECT new.id, new.content, new.tool_name WHERE new.role <> 'tool' AND EXISTS (
++                SELECT 1 FROM sessions WHERE id = new.session_id AND {FTS_TRIGRAM_SESSION_SQL}); END;
++    """)
++
++
++def _triggers(conn) -> dict[str, str]:
++    return dict(tuple(row) for row in conn.execute(
++        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'messages_fts_trigram%'"))
++
++
++def test_an_existing_store_gets_the_triggers_without_a_rebuild(tmp_path):
++    path = tmp_path / "state.db"
++    first = StoreHolder(db_path=path)
++    if not first._trigram_available:
++        first.close()
++        pytest.skip("trigram tokenizer unavailable in this SQLite build")
++    _chat(first, source="cli")
++    shipped = _triggers(first._conn)
++    first.close()
++    with closing(sqlite3.connect(path)) as raw:
++        _earlier_triggers(raw)
++        # A rebuild would bring this row back.
++        raw.execute("INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name) "
++                    "SELECT 'delete', id, content, tool_name FROM messages WHERE id = 1")
++        raw.commit()
++        assert _triggers(raw) != shipped
++    again = StoreHolder(db_path=path)
++    try:
++        assert _triggers(again._conn) == shipped
++        assert [row[0] for row in again._read_all("SELECT id FROM messages_fts_trigram_docsize ORDER BY id")] == [2, 4]
++    finally:
++        again.close()
++
++
++def test_opening_a_settled_store_needs_no_write_lock(db):
++    with closing(sqlite3.connect(db.db_path, isolation_level=None)) as raw:
++        raw.execute("BEGIN IMMEDIATE")
++        try:
++            from persistence.sqlite._schema import _refresh_trigram_triggers
++            _refresh_trigram_triggers(db._conn.cursor())
++        finally:
++            raw.execute("ROLLBACK")
++
++
++def test_the_layout_with_tool_calls_keeps_its_own_triggers(db):
++    """External content like today's, one column more; only optimize-storage replaces it."""
++    db._conn.executescript("DROP TABLE messages_fts_trigram; DROP VIEW messages_fts_trigram_src;" + "".join(
++        f"DROP TRIGGER {name};" for name in TRIGGERS) + """
++        CREATE VIEW messages_fts_trigram_src AS
++            SELECT id, role, content, tool_name, tool_calls FROM messages WHERE role <> 'tool';
++        CREATE VIRTUAL TABLE messages_fts_trigram USING fts5(content, tool_name, tool_calls,
++            content='messages_fts_trigram_src', content_rowid='id', tokenize='trigram');
++        CREATE TRIGGER messages_fts_trigram_insert AFTER INSERT ON messages WHEN new.role <> 'tool' BEGIN
++            INSERT INTO messages_fts_trigram(rowid, content, tool_name, tool_calls)
++            VALUES (new.id, new.content, new.tool_name, new.tool_calls); END;
++        CREATE TRIGGER messages_fts_trigram_delete AFTER DELETE ON messages WHEN old.role <> 'tool' BEGIN
++            INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name, tool_calls)
++            VALUES ('delete', old.id, old.content, old.tool_name, old.tool_calls); END;
++        CREATE TRIGGER messages_fts_trigram_update AFTER UPDATE OF content, tool_name, tool_calls, role ON messages
++        WHEN old.role <> 'tool' BEGIN
++            INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name, tool_calls)
++            VALUES ('delete', old.id, old.content, old.tool_name, old.tool_calls);
++            INSERT INTO messages_fts_trigram(rowid, content, tool_name, tool_calls)
++            VALUES (new.id, new.content, new.tool_name, new.tool_calls); END;
++    """)
++    theirs = _triggers(db._conn)
++    db.close()
++    again = StoreHolder(db_path=db.db_path)
++    try:
++        assert _triggers(again._conn) == theirs
++        create_session(again, "s", source="unknown")
++        append_message(again, "s", role="assistant", content=TEXT, tool_calls=[
++            {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}])
++        create_session(again, "s", source="cron")
++        _assert_in_step(again._conn)
++        clear_messages(again, "s")
++        _assert_in_step(again._conn)
++        assert not again._fts_stale
++    finally:
++        again.close()
++
++
++def test_a_failed_replacement_leaves_the_earlier_triggers(db, monkeypatch):
++    from persistence.sqlite import _schema
++    _earlier_triggers(db._conn)
++    before = _triggers(db._conn)
++    real = _schema._trigger_ddl
++    monkeypatch.setattr(_schema, "_trigger_ddl", lambda ddl, name: real(ddl, name) + (" broken" if "update" in name else ""))
++    with pytest.raises(sqlite3.OperationalError):
++        _schema._refresh_trigram_triggers(db._conn.cursor())
++    assert _triggers(db._conn) == before
++    assert not db._conn.in_transaction
++
++
++def test_an_inline_trigram_index_beside_a_current_word_index_is_left_alone(db):
++    db._conn.executescript("DROP TABLE messages_fts_trigram; DROP VIEW messages_fts_trigram_src;" + "".join(
++        f"DROP TRIGGER {name};" for name in TRIGGERS) + LEGACY_FTS_TRIGRAM_SQL)
++    theirs = _triggers(db._conn)
++    db.close()
++    again = StoreHolder(db_path=db.db_path)
++    try:
++        assert _triggers(again._conn) == theirs
++        _chat(again, source="unknown")
++        create_session(again, "s", source="cron")
++        clear_messages(again, "s")
++        assert not again._fts_stale
++    finally:
++        again.close()
++
++
++def test_a_layout_of_a_newer_build_is_left_alone(db):
++    db._conn.executescript("DROP TABLE messages_fts_trigram;" + "".join(f"DROP TRIGGER {name};" for name in TRIGGERS) + """
++        CREATE VIRTUAL TABLE messages_fts_trigram USING fts5(content, tool_name, content='messages_fts_trigram_src',
++            content_rowid='id', tokenize='trigram', detail='full');
++        CREATE TRIGGER messages_fts_trigram_insert AFTER INSERT ON messages BEGIN SELECT 1; END;
++        CREATE TRIGGER messages_fts_trigram_delete AFTER DELETE ON messages BEGIN SELECT 1; END;
++        CREATE TRIGGER messages_fts_trigram_update AFTER UPDATE OF content ON messages BEGIN SELECT 1; END;
++    """)
++    theirs = _triggers(db._conn)
++    db.close()
++    again = StoreHolder(db_path=db.db_path)
++    try:
++        assert _triggers(again._conn) == theirs
++    finally:
++        again.close()

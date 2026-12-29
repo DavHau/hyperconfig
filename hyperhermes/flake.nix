@@ -302,6 +302,7 @@
         change-watcher-reads = import ./checks/change-watcher-reads { inherit pkgs hermesPackage hermes-agent; };
         prompt-cache-generation = import ./checks/prompt-cache-generation { inherit pkgs hermesPackage hermes-agent; };
         roster-count = import ./checks/roster-count { inherit pkgs hermesPackage hermes-agent; };
+        trigram-sessions = import ./checks/trigram-sessions { inherit pkgs hermesPackage hermes-agent; };
         # Offline: a subagent continued after its 5 minute cache expired asks
         # for 1 hour; every other session keeps its tier.
         continued-subagent-cache = import ./checks/continued-subagent-cache { inherit pkgs hermesPackage hermes-agent; };
