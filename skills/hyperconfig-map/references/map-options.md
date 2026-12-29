@@ -178,6 +178,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - networking.publicIPv6: modules/nixos/public-ipv6-token.nix
 - niri.outputExtras: modules/nixos/niri-output-extras.nix
 - openrouter: machines/som/hermes-inference.nix
+- packages: modules/nixos/security-fixes/slot.nix
 - path: modules/clan/oidc/test.nix, modules/nixos/atproto-pds/test-parts.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/nuvio-addon/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/slot-backup/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
 - paused: hyperhermes/modules/core/paused.nix
 - pebbleWorkshop: modules/nixos/spaces/pebble-workshop.nix

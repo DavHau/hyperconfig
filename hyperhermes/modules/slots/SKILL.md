@@ -49,7 +49,9 @@ provides it at /var/lib/container-slot/authorized_keys) and the host key
 this host provides, plus tool cache defaults. Keep sshd and that key, or
 you lock yourself out (then `slot reset`): your ssh checks the host key
 and refuses a slot that presents another. Addresses, routes and DNS come
-from the host: do not configure networking. Minimal flake:
+from the host: do not configure networking. Security updates are yours:
+run `nix flake update` and rebuild at least weekly; it also brings
+hyperconfig's fixes for holes nixpkgs has not closed yet. Minimal flake:
 
 ```nix
 {

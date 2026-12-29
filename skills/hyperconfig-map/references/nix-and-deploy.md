@@ -60,7 +60,8 @@ Helpers on PATH: `sec-collect inventory|exposure|snapshot DIR`
 (NVD + GHSA + the repos in `watchlist.json`). Notes across nights:
 `~/security-night/notes.md`. Package CVE fixes:
 `modules/nixos/security-fixes/overlays.nix` (+ `.patch` files),
-applied fleet-wide by `security-fixes.nix`, in spaces' guests by
+applied fleet-wide by `security-fixes.nix`, in container slots by
+`security-fixes/slot.nix` (its owner's rebuild), in spaces' guests by
 `spaces/host.nix`. Kernel fixes nixpkgs
 lacks: input `nixpkgs-kernel` (`security-fixes/kernel.nix`), moved nightly by
 `nixpkgs-bump-kernel` (the bump's; `nixpkgs-bump-kernel master` for a fix no

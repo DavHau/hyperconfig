@@ -1,5 +1,7 @@
 # Package overlays for security fixes (../security-fixes.nix
-# applies them on every machine, ../spaces/host.nix in every space's guest):
+# applies them on every machine, ../spaces/host.nix in every space's guest;
+# container slots: add the package to a list in ./slot.nix, whose
+# `programs` compares versions, so a patch alone doesn't reach them):
 # version overrides and upstream patches (./<name>.patch) for a CVE, nothing
 # else. A list of overlays:
 #

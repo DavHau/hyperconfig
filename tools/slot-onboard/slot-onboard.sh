@@ -139,6 +139,10 @@ tool defaults (see Storage, if your slot has it). Keep sshd and a key:
 without them your access is gone after your first deploy, and $machine
 does not repair a slot that locked its deployer out.
 
+Security updates are yours, except the kernel's: run nix flake update and
+redeploy at least weekly. The slot module also brings our fixes for holes
+nixpkgs has not closed yet (off: containerSlot.securityFixes = false).
+
 What it need not (and should not) do:
 
 - addresses: $addresses

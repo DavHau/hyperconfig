@@ -394,6 +394,7 @@
     }
   ],
   "ignore": {
-    "pkgs/t3code/default.nix": "takes llm-agents' fetchPnpmDeps; pins nothing itself"
+    "pkgs/t3code/default.nix": "takes llm-agents' fetchPnpmDeps; pins nothing itself",
+    "modules/nixos/security-fixes/slot.nix": "fetches the nixpkgs of flake.lock; pins nothing itself"
   }
 }

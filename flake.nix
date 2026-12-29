@@ -861,6 +861,13 @@
           postgres-collation = import ./modules/nixos/postgres-collation/test.nix {
             pkgs = checkPkgs;
           };
+          # nixosModules.slot replaces programs with known holes, and only
+          # those, in a slot with an older nixpkgs of its own.
+          slot-security-fixes = import ./modules/nixos/security-fixes/slot-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            inherit (self.nixosModules) slot;
+            fleet = self.nixosConfigurations.nas.pkgs;
+          };
           # Every PostgreSQL database reaches the borg archive (VM), and the
           # alert rule (modules/nixos/postgres-dumps).
           postgres-dumps = import ./modules/nixos/postgres-dumps/test.nix {

@@ -596,7 +596,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/searxng-canary/package.nix — The canary script (./canary.py) as a command, for ./default.nix (som's 10-min timer) and ./candidate.nix (the nightly b… <- m/searxng-canary/candidate.nix, m/searxng-canary/default.nix, m/searxng-canary/test.nix
 - modules/nixos/searxng-canary/test.nix — The canary's verdict on recorded SearXNG answers (no network), the flake check `searxng-canary`: <- flake.nix
 - modules/nixos/security-fixes/kernel.nix — Overlay: the kernels of a pinned newer nixpkgs (flake input `nixpkgs-kernel`), only while they are newer than the fleet… <- m/infra-space/nixpkgs-bump.nix, m/security-fixes.nix
-- modules/nixos/security-fixes/overlays.nix — Package overlays for security fixes (../security-fixes.nix applies them on every machine, ../spaces/host.nix in every s… <- m/security-fixes.nix, m/spaces/host.nix
+- modules/nixos/security-fixes/overlays.nix — Package overlays for security fixes (../security-fixes.nix applies them on every machine, ../spaces/host.nix in every s… <- m/security-fixes.nix, m/security-fixes/slot-test.nix, m/security-fixes/slot.nix, m/spaces/host.nix
+- modules/nixos/security-fixes/slot-test.nix — checks.x86_64-linux.slot-security-fixes: <- flake.nix
+- modules/nixos/security-fixes/slot.nix — The package security fixes (./overlays.nix) for a system with a nixpkgs of its own: <- modules/flake-parts/slot-module.nix, m/security-fixes/slot-test.nix
 - modules/nixos/self-heal/boot-counting-test.nix — VM test of ./boot-counting.nix (check self-heal-boot-counting), modelled on nixpkgs' nixos/tests/systemd-boot.nix bootC… <- flake.nix
 - modules/nixos/self-heal/boot-counting.nix — Self-heal part 3: boot counting on the systemd-boot machines (amy joy nas som vit; docs/self-heal.md has the full walk-… <- m/self-heal/default.nix
 - modules/nixos/self-heal/boot-report-test.nix — VM test of ./boot-report.nix (check self-heal-boot-report): <- flake.nix
