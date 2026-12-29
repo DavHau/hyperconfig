@@ -209,8 +209,9 @@ answer audio; the HA action itself happens at ~1.5 s.
   reliable through Sophon's ears.
 - Language: German and Thai turns answered in the turn's language once the
   bridge tags the result with it (before the tag, Thai results came back
-  in English). The lead-in "Let me check." is always English (Sophon's
-  TOOL_FILL has en/zh only).
+  in English). The lead-in "Let me check." was always English
+  (Sophon's TOOL_FILL has en/zh only); device.py also knows the German and
+  Thai ones of gi-infra's gateway patch (LEADIN_RE, word for word).
 - Code-switching sessions EN -> TH -> DE, DE -> EN -> TH, TH -> DE -> EN:
   Sophon followed every switch for its own speech, without a pinned
   language. In cs2 Sophon passed the Thai HA question to ask_hermes in

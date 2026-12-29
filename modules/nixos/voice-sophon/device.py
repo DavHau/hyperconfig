@@ -207,8 +207,9 @@ GATE_P = 0.3  # Silero's speech probability that opens the gate (calibrated: too
 GATE_TARGET = 0.003  # what is not speech goes up at this rms at most (Sophon's engine floor is 0.01)
 GATE_HANG_MS = 300.0  # the gate stays open this long after the last speech window (word tails)
 TUNING_FILE = "/var/lib/voice-sophon/tuning.json"
-LEADIN_RE = re.compile(r"^\W*(let me (check|see|look)|one moment|hold on|just a (moment|sec)|我查一下|让我)\W*\w{0,12}\W*$",
-                       re.I)
+LEADIN_RE = re.compile(r"^\W*((let me (check|see|look)|one moment|hold on|just a (moment|sec)|我查一下|让我)\W*\w{0,12}"
+                       # the gateway's own fillers (gi-infra: sophon-talk.patch), word for word
+                       r"|ich\s+schaue\s+nach|ขอเช็กสักครู่ครับ)\W*$", re.I)
 # Goodbyes. The user's (if Sophon sends user transcripts): the phrases
 # CONVERSATION_NOTE lists, in a short utterance. Sophon's reply: only the
 # words it is told to answer with, in a short reply (a reply that merely
@@ -1541,7 +1542,8 @@ class Device:
             log.info("%s %s: %r", self.peer, t, str(ev.get("transcript") or "")[:200])
         elif t == "response.done":
             self.open_resp = max(0, self.open_resp - 1)
-            if self.held is not None and not self.dropping and self.wrong_script(self.resp_text):
+            if self.held is not None and not self.dropping and self.wrong_script(self.resp_text) \
+                    and not is_leadin(self.resp_text):  # a lead-in is judged by its task (below)
                 # a short reply in another language ("ยังหาไม่เจอครับ"), held: not played
                 await self.reject_reply("Sophon answers in another language than the conversation: %r"
                                         % self.resp_text[:80])

@@ -12,6 +12,7 @@ import logging
 from collections import deque
 
 import numpy as np
+import pytest
 from aiohttp import WSMsgType, web
 
 import bridge as b
@@ -155,7 +156,17 @@ class FakeSophon:
             elif k == "direct":
                 await say(item.get("say", "Hello there!"), audio_first=item.get("audio_first", False))
             elif k == "tool":
-                await say("Let me check.", 1200)
+                if item.get("one_response"):  # Sophon's gateway: filler and call in one response
+                    await ws.send_json({"type": "response.created"})
+                    await ws.send_json({"type": "response.output_audio_transcript.delta", "delta": item["say"]})
+                    await ws.send_json({"type": "response.output_audio.delta",
+                                        "delta": base64.b64encode(noise(1200, 3000)).decode()})
+                    await ws.send_json({"type": "response.function_call_arguments.done", "call_id": "c1",
+                                        "name": "ask_hermes", "arguments": json.dumps({"task": item["task"]})})
+                    await ws.send_json({"type": "response.output_audio_transcript.done", "transcript": item["say"]})
+                    await ws.send_json({"type": "response.done"})
+                    return
+                await say(item.get("say", "Let me check."), 1200)
                 await asyncio.sleep(0.1)
                 await ws.send_json({"type": "response.created"})
                 await ws.send_json({"type": "response.function_call_arguments.done", "call_id": "c1",
@@ -213,6 +224,8 @@ class FakeSophon:
                 seen["cancels"] += 1
             elif t == "conversation.item.create":
                 out = ev["item"]["output"]
+                if seen["utterances"][-1].get("no_answer"):
+                    continue
 
                 async def ans(out=out):
                     await asyncio.sleep(0.05)
@@ -364,6 +377,10 @@ async def teardown(client, rest, dev=None):
     await rest[1].cleanup()
 
 
+# what Sophon's gateway says before a tool call (gi-infra: sophon-talk.patch)
+FILLERS = ("Let me check.", "Ich schaue nach.", "ขอเช็กสักครู่ครับ")
+
+
 # --- pure functions --------------------------------------------------------------
 def test_everything_sent_is_compact_json():
     assert d.phase("replying") == '{"type":"phase","value":"replying"}'
@@ -374,6 +391,11 @@ def test_everything_sent_is_compact_json():
 def test_leadin_goodbye_echo_detection():
     assert d.is_leadin("Let me check.") and d.is_leadin(" Let me check that.") and d.is_leadin("我查一下。")
     assert not d.is_leadin("It's 26 degrees and clear right now.")
+    # Sophon's fillers in the user's language, and nothing longer
+    assert all(d.is_leadin(x) for x in FILLERS)
+    for x in ("Ich schaue nach. Der Fernseher ist aus.", "Ich schaue nach, aus.", "ขอเช็กสักครู่ครับ ปิดทีวีแล้วครับ",
+              "Ich schaue gern fern.", "ปิดทีวีแล้วครับ"):
+        assert not d.is_leadin(x), x
     # the user's goodbyes (if Sophon sends user transcripts)
     for bye in ("Okay, bye!", "Goodbye.", "That's all, thanks.", "Tschüss!", "Das war's.", "ลาก่อนนะ", "พอแล้วครับ",
                 "บายนะ", "โอเค บาย"):
@@ -700,6 +722,22 @@ def test_no_answer_keeps_the_conversation_then_ends_it(tmp_path):
     run(t())
 
 
+@pytest.mark.parametrize("filler", FILLERS)
+def test_no_answer_after_a_filler_is_audible(tmp_path, filler):
+    """The filler is not the answer, in any language: when none follows the
+    tool's result, the device plays its error sound."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [{"kind": "tool", "one_response": True, "say": filler,
+                                                "task": "weather today", "no_answer": True}])
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say()
+        await dev.until(over, 6)
+        assert fake.seen["ask"] == ["weather today"] and any(audible_error(e) for e in dev.events)
+        await teardown(c, rest, dev)
+    run(t())
+
+
 def test_stop_during_the_reply_cancels_and_ends(tmp_path):
     async def t():
         c, fake, rest = await setup(tmp_path, [{"kind": "long", "say": "A long story.", "heard": "Story!"}])
@@ -718,9 +756,6 @@ def test_stop_during_the_reply_cancels_and_ends(tmp_path):
         assert [e[1] for e in dev.events[n:]] == []
         await teardown(c, rest, dev)
     run(t())
-
-
-import pytest
 
 
 @pytest.mark.parametrize("reason", ["residual", "wake"])
@@ -1253,6 +1288,29 @@ def test_soft_turn_lead_in_waits_for_its_task(tmp_path):
         await dev.say(0.3, db_under(SPEECH, 12))
         await dev.until(lambda e: e[1] == "idle", 6, start)
         assert fake.seen["ask"] == ["and tomorrow?"] and dev.pcm > pcm
+        await teardown(c, rest, dev)
+    run(t())
+
+
+@pytest.mark.parametrize("first, filler, task", [
+    ("It is sunny today.", "ขอเช็กสักครู่ครับ", "and tomorrow?"),
+    ("วันนี้อากาศดีมากครับ", "Ich schaue nach.", "พรุ่งนี้อากาศเป็นยังไง"),
+])
+def test_soft_turn_filler_in_another_script_is_no_answer(tmp_path, first, filler, task):
+    """The filler's response ends before the call comes: only the task shows
+    the turn's language, so the request is still run."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [{"kind": "direct", "say": first}, {"kind": "tool", "say": filler, "task": task}],
+                                    cfg_extra={"conversationIdle": 3.0})
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(0.3)
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        pcm, start = dev.pcm, len(dev.events)
+        await dev.say(0.3, db_under(SPEECH, 12))
+        await dev.until(lambda e: e[1] == "idle", 6, start)
+        assert fake.seen["ask"] == [task] and dev.pcm > pcm
         await teardown(c, rest, dev)
     run(t())
 
