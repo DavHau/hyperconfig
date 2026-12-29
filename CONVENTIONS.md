@@ -89,3 +89,7 @@ reason to `tools/hygiene/allowlist.txt`. Accepting new debt
 (`python3 tools/hygiene/hygiene.py --update-baseline`) needs a reason in
 the commit body. After fixing old debt, run `--update-baseline` to drop
 the fixed entries. `nix run .#hygiene -- --report` lists everything.
+
+A line `inputs-bump-pins audit:` is about the pin registry instead: register
+the file or repair the pattern in
+`modules/nixos/infra-space/inputs-bump/pins.json`.

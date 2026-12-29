@@ -376,7 +376,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/flake-inputs/test.nix — flake-inputs.py with a store, repository and sources of its own: <- flake.nix
 - modules/nixos/infra-space/hermes-skill/SKILL.md — Manage Dave's NixOS fleet from infra-space - change hyperconfig, push it, deploy machines with clan, reach the other inf <- m/infra-space/agent-tools.nix, m/infra-space/guest.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/inputs-bump/SKILL.md — The weekly bump of hyperconfig's other flake inputs (all but nixpkgs and searxng) and its followable pins outside flake. <- m/infra-space/hermes.nix, m/infra-space/inputs-bump.nix
-- modules/nixos/infra-space/inputs-bump/pins.py — - <- m/infra-space/inputs-bump.nix, m/infra-space/inputs-bump/test.nix
+- modules/nixos/infra-space/inputs-bump/pins.py — - <- modules/flake-parts/hygiene.nix, m/infra-space/inputs-bump.nix, m/infra-space/inputs-bump/test.nix
 - modules/nixos/infra-space/inputs-bump/test.nix — ./pins.py's unit tests (./test_pins.py, no network) and its `audit` of the real tree: <- flake.nix
 - modules/nixos/infra-space/inputs-bump/test_pins.py — - <- m/infra-space/inputs-bump.nix, m/infra-space/inputs-bump/test.nix
 - modules/nixos/infra-space/job-doctor/SKILL.md — Repairs the fleet's failed scheduled jobs unattended - infra-space agent jobs, recurring tasks, Dave's own hermes cron j <- m/infra-space/hermes.nix, m/infra-space/job-doctor.nix

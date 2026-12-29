@@ -229,9 +229,9 @@
       "follow": true,
       "group": "android",
       "version": [
-        "pname = \"hermes-mobile\";\\n\\s*version = \"(?P<v>[^\"]+)\";",
+        "pname = \"hermes-mobile\";\\n(?:\\s*#.*\\n)*\\s*version = \"(?P<v>\\d+\\.\\d+\\.\\d+)(?:\\.\\d+)?\";",
         "repo = \"hermes-mobile\";\\n\\s*tag = \"v(?P<v>[^\"]+)\";",
-        "\"-PversionName=(?P<v>[^\"]+)\""
+        "\"-PversionName=(?P<v>\\d+\\.\\d+\\.\\d+)(?:\\.\\d+)?\""
       ],
       "upstream": { "type": "github-tag", "repo": "Hy4ri/hermes-mobile", "tag": "^v(?P<v>\\d+\\.\\d+\\.\\d+)$" },
       "fetch": { "type": "github", "repo": "Hy4ri/hermes-mobile", "ref": "v{v}" },
@@ -244,7 +244,7 @@
       "follow": true,
       "group": "android",
       "version": [
-        "pname = \"hermes-relay\";\\n\\s*version = \"(?P<v>[^\"]+)\";",
+        "pname = \"hermes-relay\";\\n(?:\\s*#.*\\n)*\\s*version = \"(?P<v>\\d+\\.\\d+\\.\\d+)(?:\\.\\d+)?\";",
         "repo = \"hermes-relay\";\\n\\s*tag = \"android-v(?P<v>[^\"]+)\";"
       ],
       "upstream": { "type": "github-tag", "repo": "Codename-11/hermes-relay", "tag": "^android-v(?P<v>\\d+\\.\\d+\\.\\d+)$" },
@@ -315,8 +315,14 @@
       "reason": "2.19.3 on purpose: 3.x migrates edi's database one way and breaks the reconciler (header); deleted with that migration" },
     { "id": "ggml-shaderc-sources", "file": "pkgs/ggml-shaderc-sources/default.nix", "follow": false,
       "reason": "the archives llama.cpp's own sources.json pins, for nixpkgs' broken Vulkan builds (header); dropped once nixpkgs has the fix" },
-    { "id": "pebble-sdk-core", "file": "modules/nixos/voice-gateway/pebble/package.nix", "follow": false,
-      "reason": "the Voice Unlock watchapp's Pebble SDK (sdk-core by version from sdk.repebble.com, no release feed this tool follows): moved by hand together with a run of its ./test-emulator.sh" },
+    { "id": "pebble-sdk-core", "file": "modules/nixos/pebble-link/apps/buildPebbleApp.nix", "follow": false,
+      "reason": "the Pebble SDK every watch app here is built with, Voice Unlock's too (sdk-core by version from sdk.repebble.com, no release feed this tool follows): moved by hand together with a run of modules/nixos/voice-gateway/pebble/test-emulator.sh" },
+    { "id": "pebble-apps", "file": "modules/nixos/pebble-link/apps/default.nix", "follow": false,
+      "reason": "other people's watch apps at the commit our patches were made for: moved by hand with the patch, then tried in the emulator" },
+    { "id": "pebble-link-apk", "file": "modules/nixos/pebble-link/android/package.nix", "follow": false,
+      "reason": "Gravel, the phone app's base, with our patches: moved by hand as modules/nixos/pebble-link/README.md (Updating Gravel) says: patches, versionCode, gradle lock and the end-to-end test" },
+    { "id": "pebble-link-app-units", "file": "modules/nixos/pebble-link/android/jvm-test.nix", "follow": false,
+      "reason": "JUnit 4 and hamcrest of a unit test, in no shipped app; its serialization jars take their hashes from the app's lock, so their version there is raised with the app's" },
     { "id": "pebble-emulator", "file": "modules/nixos/pebble-link/emulator/default.nix", "follow": false,
       "reason": "the watch tests' emulator, official firmware images and libpebble2: they belong to the PebbleOS release our patches were proven on, moved by hand with that" },
     { "id": "pebble-workshop", "file": "modules/nixos/pebble-workshop/default.nix", "follow": false,
@@ -394,6 +400,7 @@
     }
   ],
   "ignore": {
+    "modules/nixos/infra-space/nix-slots-test.nix": "the fetcher is a string in a test of nix-slot; it fetches nothing",
     "pkgs/t3code/default.nix": "takes llm-agents' fetchPnpmDeps; pins nothing itself",
     "modules/nixos/security-fixes/slot.nix": "fetches the nixpkgs of flake.lock; pins nothing itself"
   }

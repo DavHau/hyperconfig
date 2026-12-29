@@ -189,6 +189,7 @@ reviewer of that kind, until both approve.
                                # if the diff changed
     jj new                     # if @ is not empty yet
     inputs-bump-pins guard     # at the workspace root; last line PASS
+    nixpkgs-bump-nix build --no-link .#checks.x86_64-linux.hygiene  # also: every fetcher is in pins.json; red: fix, then gates and guard again
     jj bookmark set main -r @- # what the guard checked
     jj git push --bookmark main
 

@@ -302,7 +302,7 @@ def audit(root, reg):
             # URL's fragment stays)
             code = "\n".join(re.sub(r"(^|\s)#.*$", "", line) for line in f.read().splitlines())
         if FETCHER.search(code) and rel not in known:
-            problems.append(f"unregistered: {rel} fetches something; add it to pins.json (followed or frozen with a reason)")
+            problems.append(f"unregistered: {rel} fetches something; add it to pins.json (followed, frozen with a reason, or under `ignore` when it only names a fetcher)")
     for pin in reg["pins"]:
         if not os.path.exists(os.path.join(root, pin["file"])):
             problems.append(f"{pin['id']}: {pin['file']} does not exist")
