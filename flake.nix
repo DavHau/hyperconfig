@@ -335,6 +335,11 @@
             inherit inputs;
             agentApk = self.packages.x86_64-linux.headwind-mdm-agent-apk;
           };
+          # Roman's own MDM server in his Agave's space, and the phone's way there.
+          headwind-mdm-own-server = import ./modules/nixos/headwind-mdm/own-server-test.nix {
+            pkgs = checkPkgs;
+            inherit inputs;
+          };
           # som's public design editor: guest accounts without a login, save,
           # export, limits, quotas; desktop and phone browser.
           hycanvas = import ./modules/nixos/hycanvas/test.nix {

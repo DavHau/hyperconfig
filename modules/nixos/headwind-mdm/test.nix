@@ -113,6 +113,7 @@ pkgs.testers.runNixOSTest {
     {
       imports = [
         ./server.nix
+        ./secrets.nix
         ./agent-sign.nix
         ../nginx-log-no-query.nix
         clanStub

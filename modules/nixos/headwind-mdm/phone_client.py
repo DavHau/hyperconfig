@@ -38,7 +38,7 @@ def main():
     try:
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(330)
-            s.connect(os.environ.get("MDMCTL_SOCKET", "/run/headwind-mdm/phone.sock"))
+            s.connect(os.environ.get("MDMCTL_SOCKET", "/run/headwind-mdm-phone.sock"))
             answers = s.makefile("rb")
             read = lambda: json.loads(answers.readline() or b'{"error": "the server ended the connection"}')
             s.sendall(json.dumps(request).encode() + b"\n")

@@ -1,4 +1,4 @@
-"""One phone of this Headwind MDM for one agent (./phone-access.nix): one request per connection on stdin's socket.
+"""One phone of this Headwind MDM for one agent (./phone-service.nix): one request per connection on stdin's socket.
 
     {"command": "start", "package": "org.example.app"}\\n   ->   {"ok": ...}\\n or {"error": "..."}\\n
     {"command": "install", "size": N}\\n   ->   {"send": true}\\n, then N bytes of an APK, then as above
@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 import re
 import signal
 import socket
@@ -363,7 +364,7 @@ def main():
     settings = json.loads(Path(sys.argv[1]).read_text())
     conn = socket.socket(fileno=os.dup(0))
     _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-    if uid not in (0, os.getuid()):
+    if uid not in (0, os.getuid(), pwd.getpwnam(settings["client"]).pw_uid):
         log("?", f"refused: uid {uid}")
         return
     conn.settimeout(60)

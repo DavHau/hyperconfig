@@ -41,6 +41,7 @@ in
   imports = [
     ../lan-front
     ./server.nix
+    ./secrets.nix
     ./agent-sign.nix
   ];
 

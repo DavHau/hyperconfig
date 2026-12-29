@@ -299,19 +299,24 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/ha-climate/default.nix — An aircon control in the desktop's noctalia bar: <- amy
 - modules/nixos/ha-climate/ha_climate.py — - <- m/ha-climate/default.nix
 - modules/nixos/headwind-mdm/agent-sign.nix — Signs our Headwind agent (./agent, unsigned in the store) on the host, so neither the signing key nor the shared secret… <- m/headwind-mdm/default.nix, m/headwind-mdm/test.nix
-- modules/nixos/headwind-mdm/apk_check.py — - <- m/headwind-mdm/phone-access.nix
-- modules/nixos/headwind-mdm/apps.nix — Pinned third-party apps for hyper.headwindMdm.apps (./server.nix): <- machines/som/headwind-mdm.nix, m/headwind-mdm/phone-access-test.nix, m/headwind-mdm/test.nix
+- modules/nixos/headwind-mdm/apk_check.py — - <- m/headwind-mdm/phone-service.nix
+- modules/nixos/headwind-mdm/apps.nix — Pinned third-party apps for hyper.headwindMdm.apps (./server.nix): <- machines/som/headwind-mdm.nix, m/headwind-mdm/own-server-test.nix, m/headwind-mdm/own-server.nix, m/headwind-mdm/phone-access-test.nix, m/headwind-mdm/test.nix
 - modules/nixos/headwind-mdm/default.nix — Headwind MDM on som at `publicHost` (mdm.davhau.com): <- machines/som/headwind-mdm.nix, m/postgres-dumps/default.nix
-- modules/nixos/headwind-mdm/mdmctl.py — - <- m/headwind-mdm/phone-access.nix, m/headwind-mdm/server.nix
+- modules/nixos/headwind-mdm/mdmctl.py — - <- m/headwind-mdm/phone-service.nix, m/headwind-mdm/server.nix
+- modules/nixos/headwind-mdm/own-server-test.nix — checks.headwind-mdm-own-server: <- flake.nix
+- modules/nixos/headwind-mdm/own-server.nix — `hyper.headwindMdm.ownServers.<number>`: <- machines/som/headwind-mdm-roman.nix, m/headwind-mdm/own-server-test.nix
 - modules/nixos/headwind-mdm/phone-access-test.nix — checks.headwind-mdm-phone-access: <- flake.nix
-- modules/nixos/headwind-mdm/phone-access.nix — `hyper.headwindMdm.devices.<number>.space`: <- machines/som/headwind-mdm-access-roman.nix, m/headwind-mdm/phone-access-test.nix
-- modules/nixos/headwind-mdm/phone_access.py — - <- m/headwind-mdm/phone-access.nix
-- modules/nixos/headwind-mdm/phone_client.py — - <- m/headwind-mdm/phone-access.nix
-- modules/nixos/headwind-mdm/server.nix — Headwind MDM Community Edition (h-mdm/hmdm-server-v7: <- m/headwind-mdm/default.nix, m/headwind-mdm/phone-access-test.nix, m/headwind-mdm/test.nix
+- modules/nixos/headwind-mdm/phone-access.nix — `hyper.headwindMdm.devices.<number>.space`: <- machines/som/headwind-mdm-access-roman.nix, m/headwind-mdm/own-server-test.nix, m/headwind-mdm/phone-access-test.nix
+- modules/nixos/headwind-mdm/phone-service.nix — The service behind `hyper.headwindMdm.devices.<number>.space`: <- m/headwind-mdm/own-server.nix, m/headwind-mdm/phone-access.nix
+- modules/nixos/headwind-mdm/phone_access.py — - <- m/headwind-mdm/phone-service.nix
+- modules/nixos/headwind-mdm/phone_client.py — - <- m/headwind-mdm/own-server.nix, m/headwind-mdm/phone-access.nix
+- modules/nixos/headwind-mdm/secrets.nix — The secrets of ./server.nix on a machine of the clan. <- m/headwind-mdm/default.nix, m/headwind-mdm/own-server-test.nix, m/headwind-mdm/phone-access-test.nix, m/headwind-mdm/test.nix
+- modules/nixos/headwind-mdm/server.nix — Headwind MDM Community Edition (h-mdm/hmdm-server-v7: <- m/headwind-mdm/default.nix, m/headwind-mdm/own-server-test.nix, m/headwind-mdm/own-server.nix, m/headwind-mdm/phone-access-test.nix, m/headwind-mdm/test.nix
 - modules/nixos/headwind-mdm/signed_apps.py — - <- m/headwind-mdm/server.nix
 - modules/nixos/headwind-mdm/test.nix — ./server.nix and ./agent-sign.nix with som's settings in a NixOS container, fronted by ./web.nix in ../lan-front's vhos… <- flake.nix
-- modules/nixos/headwind-mdm/web.nix — The nginx rules of Headwind MDM's public vhost (mdm.davhau.com), shared by ./default.nix (through ../lan-front) and ./t… <- m/headwind-mdm/default.nix, m/headwind-mdm/test.nix
+- modules/nixos/headwind-mdm/web.nix — The nginx rules of Headwind MDM's public vhost (mdm.davhau.com), shared by ./default.nix (through ../lan-front) and ./t… <- m/headwind-mdm/default.nix, m/headwind-mdm/own-server-test.nix, m/headwind-mdm/own-server.nix, m/headwind-mdm/test.nix
 - modules/nixos/headwind-mdm/agent/package.nix — Headwind MDM's Android agent (h-mdm/hmdm-android), built from its release tag for our server (../default.nix), unsigned… <- modules/flake-parts/headwind-mdm.nix
+- modules/nixos/headwind-mdm/e2e/move.py — -
 - modules/nixos/headwind-mdm/e2e/server.py — -
 - modules/nixos/headwind-mdm/e2e/watch.py — -
 - modules/nixos/headwind-mdm/phone-skill/SKILL.md — Read before doing anything on the person's Android phone from here - install or update an app, open an app or a settings
@@ -366,7 +371,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/review-jobs.nix — The infra agent's weekly reviews: <- m/infra-space/hermes.nix
 - modules/nixos/infra-space/root-only-ports.nix — Owner gate for the guest's pages behind the host's nginx (`infraSpace.rootOnlyPorts`): <- m/infra-space/guest.nix, m/infra-space/prompt-page/default.nix, m/infra-space/secret-prompt/default.nix
 - modules/nixos/infra-space/security-jobs.nix — The security nights of the infra agent: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/infra-space/review-jobs.nix
-- modules/nixos/infra-space/test-clan-stub.nix — What clan provides to ./default.nix in the VM tests (./test.nix, ./agent-tools-test.nix, ../pebble-link/test.nix): <- m/headwind-mdm/phone-access-test.nix, m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/pebble-link/test.nix, m/pebble-workshop/test.nix, m/tv-remote/pointer/chain-test.nix
+- modules/nixos/infra-space/test-clan-stub.nix — What clan provides to ./default.nix in the VM tests (./test.nix, ./agent-tools-test.nix, ../pebble-link/test.nix): <- m/headwind-mdm/own-server-test.nix, m/headwind-mdm/phone-access-test.nix, m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/pebble-link/test.nix, m/pebble-workshop/test.nix, m/tv-remote/pointer/chain-test.nix
 - modules/nixos/infra-space/test-oidc.py — - <- m/infra-space/test.nix
 - modules/nixos/infra-space/test-toolsets.py — - <- m/infra-space/test.nix
 - modules/nixos/infra-space/test.nix — ./default.nix on two members and ./fleet-access.nix on a third machine: <- flake.nix, m/infra-space/guest.nix, m/infra-space/job-doctor.nix
@@ -666,7 +671,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/spaces/agave-fleet-sync-test.nix — Agave's force-push handling (./agave-fleet-gate.sh, ./agave-fleet-follow-main.sh) and its deploy's "only main" step (./… <- flake.nix
 - modules/nixos/spaces/blocked-destinations.nix — What a confined space's guest may not reach (./host.nix `confine`): <- m/dave-desktop/isolated-apps.nix, m/dubbing/worker.nix, m/spaces/default.nix
 - modules/nixos/spaces/client.nix — Dave's way into every space-like container, on his desktops (../dave-desktop): <- m/dave-desktop/default.nix, m/herdr-omp-resume/default.nix, m/spaces/default.nix, m/spaces/instance.nix, m/spaces/slot-forwards.nix, m/spaces/test.nix
-- modules/nixos/spaces/default.nix — Named agent spaces: NixOS containers like infra-space (../infra-space), each for one job, none of them a fleet admin bu… <- amy, som, m/headwind-mdm/phone-access-test.nix, m/pebble-workshop/test.nix, m/spaces/agave/default.nix, m/spaces/client.nix, m/spaces/forges.nix, m/spaces/geninf-space.nix, +6
+- modules/nixos/spaces/default.nix — Named agent spaces: NixOS containers like infra-space (../infra-space), each for one job, none of them a fleet admin bu… <- amy, som, m/headwind-mdm/own-server-test.nix, m/headwind-mdm/phone-access-test.nix, m/pebble-workshop/test.nix, m/spaces/agave/default.nix, m/spaces/client.nix, m/spaces/forges.nix, +7
 - modules/nixos/spaces/forge-check.sh — Post-deploy check of tea's forge logins (./forge-cli.nix), run as their user: <- m/hermes-agent-forges.nix, m/spaces/forge-cli.nix, m/spaces/forges.nix
 - modules/nixos/spaces/forge-cli-config.sh — Writes tea's config for a user: <- m/spaces/forge-cli.nix
 - modules/nixos/spaces/forge-cli.nix — tea (Gitea's CLI) logins for a bot account on Gitea/Forgejo forges, as functions shared by the spaces' forge logins (./… <- m/hermes-agent-forges.nix, m/spaces/forges.nix
@@ -682,15 +687,15 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/spaces/host.nix — The host side of one space container: <- m/dave-desktop/isolated-apps.nix, m/dave-desktop/mesh-dashboards.nix, m/infra-space/default.nix, m/space-gui/default.nix, m/space-gui/test.nix, m/spaces/agave/default.nix, m/spaces/agave/guest.nix, m/spaces/default.nix, +6
 - modules/nixos/spaces/immutable-helper.py — One request of a space guest's root (./host.nix, immutableHelper): <- m/spaces/host.nix
 - modules/nixos/spaces/instance.nix — One space-like container on this host, everything infra-space (../infra-space) and the named spaces (./default.nix) sha… <- m/infra-space/default.nix, m/spaces/afk.nix, m/spaces/agave/default.nix, m/spaces/default.nix, m/spaces/guest.nix
-- modules/nixos/spaces/linked-skill.nix — A guest module: the skill `name` of this repository for the agents of the space. In an Agave (./agave) it is linked int… <- m/headwind-mdm/phone-access.nix, m/spaces/pebble-workshop.nix
+- modules/nixos/spaces/linked-skill.nix — A guest module: the skill `name` of this repository for the agents of the space. In an Agave (./agave) it is linked int… <- m/headwind-mdm/own-server.nix, m/headwind-mdm/phone-access.nix, m/spaces/pebble-workshop.nix
 - modules/nixos/spaces/pebble-workshop.nix — hyper.spaces.<name>.pebbleWorkshop: <- m/spaces/default.nix
 - modules/nixos/spaces/public.nix — Every space-like container Dave reaches from his desktops, one entry per copy: <- m/agave-tunnel.nix, m/spaces/client.nix, m/spaces/default.nix
 - modules/nixos/spaces/publish-guest.nix — A space's published web apps, the guest's side (./publish.nix has the host's, ./default.nix wires both from hyper.space… <- m/spaces/default.nix, m/spaces/guest.nix, m/spaces/publish.nix
 - modules/nixos/spaces/publish.nix — The spaces' published web apps, the host's front (som: <- som, m/spaces/default.nix, m/spaces/publish-guest.nix
-- modules/nixos/spaces/registry.nix — The named agent spaces (./default.nix): <- modules/flake-parts/nixosConfigurations.nix, m/headwind-mdm/phone-access.nix, m/infra-space/default.nix, m/pebble-link/default.nix, m/spaces/agave/default.nix, m/spaces/client.nix, m/spaces/default.nix, m/spaces/geninf-space.nix, +4
+- modules/nixos/spaces/registry.nix — The named agent spaces (./default.nix): <- modules/flake-parts/nixosConfigurations.nix, m/headwind-mdm/own-server.nix, m/headwind-mdm/phone-service.nix, m/infra-space/default.nix, m/pebble-link/default.nix, m/spaces/agave/default.nix, m/spaces/client.nix, m/spaces/default.nix, +5
 - modules/nixos/spaces/slot-forwards.nix — The mesh way into the container slots of ./slots.nix on this machine: <- m/spaces/default.nix
 - modules/nixos/spaces/slots.nix — Container slots (hyperhermes' container-slots, deployed from other repos) that Dave reaches from his desktops like a sp… <- machines/som/dave-hermes-nmm.nix, m/spaces/client.nix, m/spaces/public.nix, m/spaces/slot-forwards.nix
-- modules/nixos/spaces/test-daemon.nix — Shared by the `spaces`, `infra-space` and `infra-space-agent-tools` VM tests (./test.nix, ../infra-space/test.nix, ../i… <- m/guest-gcroots/test.nix, m/headwind-mdm/phone-access-test.nix, m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/pebble-workshop/test.nix, m/space-gui/test.nix, m/spaces/test.nix
+- modules/nixos/spaces/test-daemon.nix — Shared by the `spaces`, `infra-space` and `infra-space-agent-tools` VM tests (./test.nix, ../infra-space/test.nix, ../i… <- m/guest-gcroots/test.nix, m/headwind-mdm/own-server-test.nix, m/headwind-mdm/phone-access-test.nix, m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/pebble-workshop/test.nix, m/space-gui/test.nix, m/spaces/test.nix
 - modules/nixos/spaces/test.nix — The named spaces (./default.nix) on one host beside infra-space, and Dave's side of them (./client.nix) on the same hos… <- flake.nix, m/herdr-omp-resume/default.nix
 - modules/nixos/spaces/usb-ports.nix — USB ports of this host handed to a space container (hyper.spaces.<name>.usbPorts): <- m/spaces/default.nix
 - modules/nixos/spaces/usb-ports.py — - <- m/spaces/usb-ports.nix

@@ -61,8 +61,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.guestGcroots: modules/nixos/guest-gcroots/default.nix, modules/nixos/guest-gcroots/sweep.nix
 - hyper.headwindMdm: modules/nixos/headwind-mdm/default.nix, modules/nixos/headwind-mdm/server.nix
 - hyper.headwindMdm.agent.package: modules/nixos/headwind-mdm/agent-sign.nix
-- hyper.headwindMdm.apkReserveMiB: modules/nixos/headwind-mdm/phone-access.nix
-- hyper.headwindMdm.devices: modules/nixos/headwind-mdm/phone-access.nix, modules/nixos/spaces/agave/handed-test.nix
+- hyper.headwindMdm.apkReserveMiB: modules/nixos/headwind-mdm/phone-service.nix
+- hyper.headwindMdm.devices: modules/nixos/headwind-mdm/phone-service.nix, modules/nixos/spaces/agave/handed-test.nix
+- hyper.headwindMdm.ownServers: modules/nixos/headwind-mdm/own-server.nix
+- hyper.headwindMdm.phoneSocketUser: modules/nixos/headwind-mdm/phone-service.nix
 - hyper.hermesForges: modules/nixos/hermes-agent-forges.nix
 - hyper.homePrinterHost: modules/nixos/home-printer-host.nix
 - hyper.hycanvas: modules/nixos/hycanvas/default.nix
@@ -179,7 +181,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - instances: modules/nixos/spaces/agave/default.nix
 - mail: hyperhermes/modules/mail/default.nix
 - mountpoint: machines/amy/disko.nix, machines/bam/disko-zfs-defaults.nix, machines/bam/disko-zfs-enc-lz4.nix, machines/bam/disko-zfs-enc-zstd.nix, machines/bam/disko-zfs-enc.nix, machines/edi/disko.nix, machines/som/disko.nix
-- name: modules/nixos/headwind-mdm/phone-access.nix
+- name: modules/nixos/headwind-mdm/phone-service.nix
 - networking.publicIPv6: modules/nixos/public-ipv6-token.nix
 - niri.outputExtras: modules/nixos/niri-output-extras.nix
 - openrouter: machines/som/hermes-inference.nix
@@ -227,7 +229,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - services.sshTpmAgent.confirmTtl: modules/nixos/ssh-tpm-agent.nix
 - slot: hyperhermes/modules/slots/default.nix
 - sortBy: modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix
-- space: modules/nixos/headwind-mdm/phone-access.nix, modules/nixos/spaces/guest-base.nix, modules/nixos/spaces/guest.nix
+- space: modules/nixos/headwind-mdm/phone-service.nix, modules/nixos/spaces/guest-base.nix, modules/nixos/spaces/guest.nix
 - space.agave: modules/nixos/spaces/agave/guest.nix, modules/nixos/spaces/agave/state.nix
 - space.decisions: modules/nixos/infra-space/decisions.nix
 - space.defaultForge: modules/nixos/spaces/forges.nix
@@ -243,7 +245,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - testSecret: modules/nixos/clan-vars-restart-units-test.nix
 - toolSandbox: hyperhermes/modules/core/tool-sandbox.nix
 - usbPorts: modules/nixos/spaces/usb-ports.nix
-- user: modules/nixos/headwind-mdm/phone-access.nix
+- user: modules/nixos/headwind-mdm/phone-service.nix
 - vaultBroker: hyperhermes/modules/core/vault-broker.nix
 - vaultRequest.enable: hyperhermes/modules/vault-request/default.nix
 - wallet.enable: hyperhermes/modules/wallet/default.nix
@@ -269,7 +271,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - ha-climate-token: modules/nixos/ha-climate/default.nix
 - ha-playa-agave-token: machines/nas/container-slots.nix
 - ha-rack-plug-token: machines/som/dave-hermes-ha.nix
-- headwind-mdm: modules/nixos/headwind-mdm/server.nix
+- headwind-mdm: modules/nixos/headwind-mdm/secrets.nix
 - headwind-mdm-agent: modules/nixos/headwind-mdm/agent-sign.nix
 - hycanvas-secrets: modules/nixos/hycanvas/default.nix, modules/nixos/hycanvas/test.nix
 - inference-api-key: modules/nixos/provider-keys.nix

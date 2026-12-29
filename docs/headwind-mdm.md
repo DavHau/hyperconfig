@@ -133,6 +133,58 @@ installed is his; Dave's side doesn't change it. Before you declare a new
 package for his phone, look for it in `installedFromHere` of his `mdmctl
 status`: the declared permissions go by name, not by signer.
 
+### His own server
+
+`own-server.nix`: a Headwind server in his Agave's space with its own
+database, at its own name. som keeps the TLS front (no admin UI there, nobody
+has its admin password) and the signing of the agent. His `mdmctl` and skill
+stay the same. What root on som can still do: enter the space, read the
+phone's traffic at the TLS front, read the nightly copy of his database, and
+sign an agent. Both servers share the hash secret, because it is built into the
+installed agent: the space's root can sign requests for every phone with this
+agent. Enroll no other person's phone here before it has an agent with a
+secret of its own.
+
+The move, one deploy each, no factory reset. Go on only when the check is good:
+
+1. `ownServers.<number>`: his server runs. Check in the space:
+   `systemctl is-active headwind-mdm-setup` within a few minutes (it starts after
+   the deploy has returned); and from outside:
+   `https://<his host>/rest/public/sync/configuration/<number>` answers 200 or
+   403, not 502 (then nginx doesn't reach it).
+2. `devices.<number>.moveTo = "https://<his host>"`, then `mdmctl sync
+   <number>`. The phone goes only if his server answers with a configuration
+   for it, else it stays here. Then its owner restarts the phone: until then it
+   still asks this server for messages. Check, as root on som: `systemd-run -M
+   <space> --pipe --wait --uid=<user> -E
+   MDMCTL_SOCKET=/run/headwind-mdm-phone/<number>.sock
+   /run/current-system/sw/bin/mdmctl status` shows a report newer than the
+   restart. Without one don't go on: his `mdmctl` would talk to a server that
+   doesn't have the phone.
+3. `ownServers.<number>.active = true`, and for `devices.<number>`
+   `space = null` with `ownConfiguration = true` (`moveTo` needs it):
+   his `mdmctl` uses his server. Check there: `mdmctl sync`, then `mdmctl
+   status` with `waiting` 0 and a new report.
+4. Take `devices.<number>` away and put the number into `removedDevices`: this
+   server refuses the phone.
+
+Way back before step 4: `devices.<number>.moveTo = null` and
+`ownServers.<number>.moveTo = "https://mdm.davhau.com"`, sync in the space,
+restart the phone. After step 3 also, once the phone reports here: `active =
+false` and `space` as before, or his `mdmctl` talks to the server without the
+phone. After step 4 first declare the device here again and take
+its number out of `removedDevices`.
+
+The watch app stays installed with its permissions and updates itself; his
+server doesn't know it. Apps that he installed through `mdmctl` before the move
+stay on the phone, too, but `remove` there doesn't know them; `uninstall` does.
+
+Nightly backup: `headwind-mdm-backup-<number>` on som writes
+`/var/backup/headwind-mdm/<number>/state.tar` (`dump/all.sql` from pg_dumpall,
+`work/files`). A restore has not been tried. Without one the server starts
+empty and registers the phone again by itself: same number and hash secret, so
+the phone stays managed; lost are his apps' entries there.
+
 ## Pebble watch app
 
 Configuration `agent-mode-watch` installs `pebble-link-roman`; a phone gets it by

@@ -79,6 +79,7 @@ pkgs.testers.runNixOSTest {
         ../spaces
         daemonTest.hostModule
         ./server.nix
+        ./secrets.nix
         ./phone-access.nix
       ];
       options.clan.core.settings = {
@@ -300,7 +301,7 @@ pkgs.testers.runNixOSTest {
     def ask(data):
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(30)
-            s.connect("/run/headwind-mdm/phone.sock")
+            s.connect("/run/headwind-mdm-phone.sock")
             s.sendall(data)
             try: s.shutdown(socket.SHUT_WR)
             except OSError: pass
@@ -346,9 +347,9 @@ pkgs.testers.runNixOSTest {
 
     with subtest("nobody else: other accounts of the space, of this host; the space can't replace the socket"):
         status = """${pkgs.python3}/bin/python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"{\\"command\\": \\"status\\"}\\n"); print(s.makefile().read())' """
-        assert '"ok"' in agent(status + "/run/headwind-mdm/phone.sock")
-        host.fail(root + "runuser -u nobody -- " + status + "/run/headwind-mdm/phone.sock")
-        host.fail(root + "runuser -u agave-roman -- " + status + "/run/headwind-mdm/phone.sock")
+        assert '"ok"' in agent(status + "/run/headwind-mdm-phone.sock")
+        host.fail(root + "runuser -u nobody -- " + status + "/run/headwind-mdm-phone.sock")
+        host.fail(root + "runuser -u agave-roman -- " + status + "/run/headwind-mdm-phone.sock")
         for path in ("/run/space-sockets/agave-roman/headwind-mdm-phone", "/run/headwind-mdm-phone/his-phone.sock", "/run/headwind-mdm-phone/apk-check.sock"):
             host.fail("runuser -u stranger -- " + status + path)
         host.fail(root + "rm /run/space-sockets/headwind-mdm-phone")

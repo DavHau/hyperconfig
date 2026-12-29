@@ -60,7 +60,6 @@ let
   cfg = config.hyper.headwindMdm;
   user = "headwind-mdm";
   uid = 1228; # ../vault-ids.nix ladder
-  vars = config.clan.core.vars.generators;
   serverVersion = "7.06.1";
   war = pkgs.fetchurl {
     url = "https://h-mdm.com/files/hmdm-${serverVersion}-os.war";
@@ -108,7 +107,7 @@ let
     <Server port="-1" shutdown="SHUTDOWN">
       <Listener className="org.apache.catalina.startup.VersionLoggerListener" />
       <Service name="Catalina">
-        <Connector address="127.0.0.1" port="${toString cfg.port}" protocol="HTTP/1.1"
+        <Connector address="${cfg.listenAddress}" port="${toString cfg.port}" protocol="HTTP/1.1"
                    connectionTimeout="20000" maxThreads="100" server="headwind"
                    maxPostSize="209715200" />
         <Engine name="Catalina" defaultHost="localhost">
@@ -152,7 +151,7 @@ let
       <Parameter name="mqtt.auth" value="1"/>
       <Parameter name="polling.timeout" value="60"/>
       <Parameter name="device.fast.search.chars" value="5"/>
-      <Parameter name="proxy.addresses" value="127.0.0.1"/>
+      <Parameter name="proxy.addresses" value="${cfg.frontAddress}"/>
       <Parameter name="proxy.ip.header" value="X-Real-IP"/>
       <Parameter name="jwt.secretkey" value="@JWT_SECRET@"/>
       <Parameter name="apk.trusted.url" value="${baseUrl}/files/"/>
@@ -284,6 +283,17 @@ let
       description = lib.mkOption {
         type = lib.types.str;
         default = "";
+      };
+      moveTo = lib.mkOption {
+        type = lib.types.nullOr (lib.types.strMatching "https?://[A-Za-z0-9.:-]+");
+        default = null;
+        example = "https://mdm.example.org";
+        description = ''
+          Send the phone to another Headwind server. It goes only if that one
+          answers with a configuration for its number, so it needs the same
+          hash secret and the number registered there; else it stays here.
+          Until its next restart the phone still asks this server for messages.
+        '';
       };
       ownConfiguration = lib.mkOption {
         type = lib.types.bool;
@@ -540,6 +550,20 @@ let
         INSERT INTO hw_moved SELECT id FROM moved;
       '') cfg.devices
     )}
+    ${lib.concatMapStrings (n: ''
+      DELETE FROM devices WHERE number = ${sqlStr n} AND customerId = 1;
+    '') cfg.removedDevices}
+    -- `moveTo`, on the phone's own configuration only
+    ${lib.concatStrings (
+      lib.mapAttrsToList (number: d: ''
+        WITH sent AS (
+          UPDATE configurations SET newServerUrl = ${if d.moveTo == null then "NULL" else sqlStr d.moveTo}
+            WHERE name = ${sqlStr (configurationOf number d)} AND customerId = 1
+              AND newServerUrl IS DISTINCT FROM ${if d.moveTo == null then "NULL" else sqlStr d.moveTo}
+            RETURNING id)
+        INSERT INTO hw_changed SELECT id FROM sent;
+      '') own
+    )}
     ${tellPhones}
     COMMIT;
   '';
@@ -651,7 +675,31 @@ in
     port = lib.mkOption {
       type = lib.types.port;
       default = 3342;
-      description = "Tomcat's loopback HTTP port.";
+      description = "Tomcat's HTTP port.";
+    };
+    listenAddress = lib.mkOption {
+      type = lib.types.str;
+      default = "127.0.0.1";
+      description = "Tomcat's address. In a container the one its host's nginx reaches.";
+    };
+    frontAddress = lib.mkOption {
+      type = lib.types.str;
+      default = "127.0.0.1";
+      description = "Address the front's nginx comes from: its X-Real-IP is believed.";
+    };
+    rootCommand = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Install root's `mdmctl` (./mdmctl.py).";
+    };
+    loopbackGate = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Only nginx and the service itself may dial the two loopback ports (nftables). Off in a container that is one person's.";
+    };
+    secrets = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      description = "Secret (the files of the clan vars generator `headwind-mdm`) -> its path here. By default that generator's.";
     };
     dbPort = lib.mkOption {
       type = lib.types.port;
@@ -688,6 +736,11 @@ in
       default = { };
       description = "Device numbers pre-registered (only these can enroll).";
     };
+    removedDevices = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Numbers this server forgets and refuses: phones that moved to another server. Dropping one from `devices` alone keeps it.";
+    };
     apps = lib.mkOption {
       type = lib.types.attrsOf appType;
       default = { };
@@ -714,6 +767,14 @@ in
         assertion = cfg.configurations ? ${d.configuration};
         message = "hyper.headwindMdm.devices.${n}.configuration: no configuration ${d.configuration}.";
       }) cfg.devices
+      ++ lib.mapAttrsToList (n: d: {
+        assertion = d.moveTo == null || d.ownConfiguration;
+        message = "hyper.headwindMdm.devices.${n}.moveTo needs `ownConfiguration`: every phone on a shared one would move.";
+      }) cfg.devices
+      ++ map (n: {
+        assertion = !(cfg.devices ? ${n});
+        message = "hyper.headwindMdm.removedDevices: ${n} is in `devices`, too.";
+      }) cfg.removedDevices
       ++ map (n: {
         assertion = !lib.hasPrefix "phone-" n;
         message = "hyper.headwindMdm.configurations.${n}: names with phone- are the phones' own.";
@@ -761,43 +822,6 @@ in
     };
     users.groups.${user}.gid = uid;
 
-    # Server secrets. NEVER regenerate hash-secret once a phone is
-    # enrolled: it is built into the signed agent and every request of an
-    # installed agent is signed with it (a new one locks the phones out
-    # until they get an agent signed with it, which they then cannot
-    # download: the download is signed with the old one).
-    clan.core.vars.generators.headwind-mdm = {
-      files = {
-        # Dave's web panel login (after pocket-id): `clan vars get som
-        # headwind-mdm/admin-password`
-        admin-password.deploy = false;
-        admin-password-hash.owner = user;
-        hash-secret.owner = user;
-        db-password.owner = user;
-        jwt-secret.owner = user;
-        library-api-key = { }; # root only: the signing unit
-        # the agent's on-phone admin panel (Headwind: configuration password)
-        device-password.owner = user;
-      };
-      runtimeInputs = [
-        pkgs.openssl
-        pkgs.coreutils
-      ];
-      script = ''
-        set -eu
-        rand() { openssl rand -hex "$1" | tr -d '\n'; }
-        rand 16 > "$out"/admin-password
-        # Headwind's hash: SHA-1(upper(md5(password)) + its fixed salt), hex
-        md5=$(printf %s "$(cat "$out"/admin-password)" | md5sum | cut -d' ' -f1 | tr a-f A-F)
-        printf %s "$md5""5YdSYHyg2U" | sha1sum | cut -d' ' -f1 | tr a-f A-F | tr -d '\n' > "$out"/admin-password-hash
-        rand 20 > "$out"/hash-secret
-        rand 24 > "$out"/db-password
-        rand 32 > "$out"/jwt-secret
-        rand 16 > "$out"/library-api-key
-        rand 6 > "$out"/device-password
-      '';
-    };
-
     systemd.tmpfiles.settings.headwind-mdm = {
       # 0711: nginx reads agent.json (non-secret) below; the rest is 0700.
       ${cfg.stateDir}.d = {
@@ -820,7 +844,7 @@ in
         RuntimeDirectory = "headwind-mdm-pg";
         RuntimeDirectoryMode = "0750";
         ReadWritePaths = [ cfg.stateDir ];
-        LoadCredential = [ "db-password:${vars.headwind-mdm.files.db-password.path}" ];
+        LoadCredential = [ "db-password:${cfg.secrets.db-password}" ];
         TimeoutStartSec = "5min";
         TimeoutStopSec = "2min";
         KillSignal = "SIGINT";
@@ -883,9 +907,9 @@ in
         RuntimeDirectoryMode = "0700";
         ReadWritePaths = [ cfg.stateDir ];
         LoadCredential = [
-          "db-password:${vars.headwind-mdm.files.db-password.path}"
-          "hash-secret:${vars.headwind-mdm.files.hash-secret.path}"
-          "jwt-secret:${vars.headwind-mdm.files.jwt-secret.path}"
+          "db-password:${cfg.secrets.db-password}"
+          "hash-secret:${cfg.secrets.hash-secret}"
+          "jwt-secret:${cfg.secrets.jwt-secret}"
         ];
         ExecStart = "${tomcat}/bin/catalina.sh run";
         SuccessExitStatus = 143;
@@ -956,8 +980,8 @@ in
         Group = user;
         ReadWritePaths = [ "${work}/files" ];
         LoadCredential = [
-          "admin-password-hash:${vars.headwind-mdm.files.admin-password-hash.path}"
-          "device-password:${vars.headwind-mdm.files.device-password.path}"
+          "admin-password-hash:${cfg.secrets.admin-password-hash}"
+          "device-password:${cfg.secrets.device-password}"
         ];
         TimeoutStartSec = "10min";
         RestrictAddressFamilies = [ "AF_UNIX" ];
@@ -1010,7 +1034,7 @@ in
     systemd.services.headwind-mdm-signed-apps-again = lib.mkIf signed signedWatch.services.headwind-mdm-signed-apps-again;
     systemd.paths = lib.mkIf signed signedWatch.paths;
     systemd.timers = lib.mkIf signed signedWatch.timers;
-    environment.systemPackages = [ mdmctl ];
+    environment.systemPackages = lib.optional cfg.rootCommand mdmctl;
 
     # pg_dumpall before each backup (./default.nix's clan state)
     systemd.services.headwind-mdm-pgdump = {
@@ -1029,8 +1053,8 @@ in
       '';
     };
 
-    networking.nftables.enable = true;
-    networking.nftables.tables.headwind-mdm = {
+    networking.nftables.enable = lib.mkIf cfg.loopbackGate true;
+    networking.nftables.tables.headwind-mdm = lib.mkIf cfg.loopbackGate {
       family = "inet";
       content = ''
         chain output {
