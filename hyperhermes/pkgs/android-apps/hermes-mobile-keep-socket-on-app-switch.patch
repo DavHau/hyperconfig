@@ -17,6 +17,8 @@ the composer disabled (enabled = isConnected) until it finished.
 - ChatComposer: the text field stays editable while reconnecting; only
   Send waits for the connection.
 
+v5.5.2 port: applies unchanged; upstream touched none of WsTransport,
+HermesWsClient and ChatComposer since v5.3.5, so the fix is still needed.
 v5.2.1 port: applies unchanged (git am -3 on v5.2.1, no conflict;
 upstream only added voice-call parameters to WsTransport's prompt submit,
 test-hook lines above in HermesWsClient and live-call/voice-note props
@@ -33,10 +35,10 @@ needed). v5.1.0 port: 3-way cherry-pick from v4.7.0, no conflict.
  6 files changed, 153 insertions(+), 3 deletions(-)
 
 diff --git a/app/src/main/java/com/m57/hermescontrol/data/ws/HermesWsClient.kt b/app/src/main/java/com/m57/hermescontrol/data/ws/HermesWsClient.kt
-index c8dd35d1..5d736069 100644
+index 33115f9a..64ff2f6f 100644
 --- a/app/src/main/java/com/m57/hermescontrol/data/ws/HermesWsClient.kt
 +++ b/app/src/main/java/com/m57/hermescontrol/data/ws/HermesWsClient.kt
-@@ -691,6 +691,9 @@ object HermesWsClient {
+@@ -714,6 +714,9 @@ object HermesWsClient {
      @VisibleForTesting
      internal fun setReconnectBackoffForTest(initialMillis: Long) = transport.setReconnectBackoffForTest(initialMillis)
  
@@ -47,10 +49,10 @@ index c8dd35d1..5d736069 100644
      internal fun setConnectionStatusForTest(status: ConnectionStatus) = transport.setConnectionStatusForTest(status)
  
 diff --git a/app/src/main/java/com/m57/hermescontrol/data/ws/WsTransport.kt b/app/src/main/java/com/m57/hermescontrol/data/ws/WsTransport.kt
-index 0567457a..6c9ed77f 100644
+index c07b8ce2..f50b795d 100644
 --- a/app/src/main/java/com/m57/hermescontrol/data/ws/WsTransport.kt
 +++ b/app/src/main/java/com/m57/hermescontrol/data/ws/WsTransport.kt
-@@ -66,8 +66,14 @@ internal class WsTransport(
+@@ -68,8 +68,14 @@ internal class WsTransport(
          private const val OPEN_SOCKET_IDLE_TIMEOUT_MS = 10_000L
          private const val MAX_OUTBOUND_MESSAGE_BYTES = 16 * 1024 * 1024
          private const val OUTBOUND_DRAIN_TIMEOUT_MS = 60_000L
@@ -65,7 +67,7 @@ index 0567457a..6c9ed77f 100644
      private val connectionGeneration = AtomicInteger(0)
  
      internal val currentGeneration: Int get() = connectionGeneration.get()
-@@ -118,15 +124,65 @@ internal class WsTransport(
+@@ -120,15 +126,65 @@ internal class WsTransport(
  
      val isConnected: Boolean get() = connected.get()
  
@@ -132,7 +134,7 @@ index 0567457a..6c9ed77f 100644
      fun acquireExternalActivityConnectionLease() {
          externalActivityConnectionLease.set(true)
      }
-@@ -147,8 +203,15 @@ internal class WsTransport(
+@@ -149,8 +205,15 @@ internal class WsTransport(
  
      internal fun hasBackgroundConnectionLease(): Boolean = backgroundConnectionLease.get()
  
@@ -149,7 +151,7 @@ index 0567457a..6c9ed77f 100644
              if (!appInForeground.get() &&
                  !externalActivityConnectionLease.get() &&
                  !backgroundConnectionLease.get() &&
-@@ -994,6 +1057,11 @@ internal class WsTransport(
+@@ -1002,6 +1065,11 @@ internal class WsTransport(
          owner: DataScope? = null,
      ): WebSocketListener = WsListenerImpl(generation, owner)
  
@@ -162,10 +164,10 @@ index 0567457a..6c9ed77f 100644
      internal fun setConnectionStatusForTest(status: ConnectionStatus) {
          _connectionStatus.value = status
 diff --git a/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt b/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt
-index 8b592db4..6ba1cd95 100644
+index 74459b4f..6289c669 100644
 --- a/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt
 +++ b/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt
-@@ -481,7 +481,10 @@ fun ChatInputBar(
+@@ -535,7 +535,10 @@ fun ChatInputBar(
                                                  Modifier
                                              },
                                          ),

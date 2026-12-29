@@ -1626,49 +1626,49 @@
   "io/getstream/stream-webrtc-android/1.3.10/stream-webrtc-android-1.3.10": {
    "aar": "sha256-r6Ow/qopAvbs4Q5nzjt+bZ3vGKhrc/DGpSQgnLk4qpY="
   },
-  "io/github/huarangmeng#latex-base-android/1.8.1": {
-   "module": "sha256-D9Eddm6NijyT7cu9aJa9d90OjE0JviEtGDuW0cglLYA=",
-   "pom": "sha256-AiT4DSw917jONCkj00O5b1UedB6tJcn+4/AAZMsfqMw="
+  "io/github/huarangmeng#latex-base-android/1.9.1": {
+   "module": "sha256-hEJryasNv+KOreNETttvz50bv9ELX05W98mVx5Gsv/8=",
+   "pom": "sha256-uG3rWNRgyyoxBDJFBsNdc2KPKiuRRSRMRYhbuqsqaXc="
   },
-  "io/github/huarangmeng#latex-base/1.8.1": {
-   "module": "sha256-j7vFBIEIHW6g2jdER4Bw/YO90IlmH6Ego1xMwT6lAtg=",
-   "pom": "sha256-NTdDKr+ahmohqkrgxN7kw6pqcclK/9kVx9lA35PGWlY="
+  "io/github/huarangmeng#latex-base/1.9.1": {
+   "module": "sha256-8/jeMTlQHOHurChlTqstuiIVT/2BLyVSnZ86piyvAOk=",
+   "pom": "sha256-t7IGI5KchT91A1wYkJfiG/bj05ApkExN7jjGFc257l4="
   },
-  "io/github/huarangmeng#latex-fonts-katex-android/1.8.1": {
-   "module": "sha256-YjdhnYmYrZ/oOz/NzOCaOIKDW7s2XHlU6DJ7Me5KuPc=",
-   "pom": "sha256-FBx0ZpV7UgAZHvg7bkH7HiTL5coGED7R354SYmYYtaI="
+  "io/github/huarangmeng#latex-fonts-katex-android/1.9.1": {
+   "module": "sha256-sJo0AYlFRfAomMQlaqz74lKni8rEou/aDaHjclDBH7s=",
+   "pom": "sha256-paDLnDVk5KOY4sBtmRKnPlXzvlcvK0YQdzQwL6Oquoo="
   },
-  "io/github/huarangmeng#latex-fonts-katex/1.8.1": {
-   "module": "sha256-YwJUwpmRivMws8x3CKJPLcRnPrbrpPlC2M1MydO5FFo=",
-   "pom": "sha256-Ia5A/xeu1Tp9Ws8z3g4GefStsV5oWQNB5OCCHkZnCM0="
+  "io/github/huarangmeng#latex-fonts-katex/1.9.1": {
+   "module": "sha256-JghbzUsiNhR+T6sIxt5M53enBiGgzhjAf4f+sCflijw=",
+   "pom": "sha256-/RXmTysqQ879B9k1RXSVyaSVGGtQ1Dpye8FXxfuq8Fs="
   },
-  "io/github/huarangmeng#latex-parser-android/1.8.1": {
-   "module": "sha256-N4nXIjfwetzeFqoKo2UFW/BLhFpCKwkEDhLRyFk20RE=",
-   "pom": "sha256-Da7bcDORrtOr0BkifZJVaJ6Al3L+CPDzVXdbtGINJ/w="
+  "io/github/huarangmeng#latex-parser-android/1.9.1": {
+   "module": "sha256-NtZMtSYnoXHOeTaYMvoobBHLWUVAM0vbVcQnmVu5pEY=",
+   "pom": "sha256-LV3zlfriJW1mPt1g6y5cUX8cwpH35q+Qq+kFiPP/2zE="
   },
-  "io/github/huarangmeng#latex-parser/1.8.1": {
-   "module": "sha256-7GnGqwdJRzzf6timOksjdO2+aPtWET4bLSUZZ9UgYYs=",
-   "pom": "sha256-6DCBXkANMSBy5VjX3PC/sk5VBezTQ8wfS5tqaxr7yUs="
+  "io/github/huarangmeng#latex-parser/1.9.1": {
+   "module": "sha256-sxnyEHoeoZijomwDwhkS/XK7q/JtSoP9zlXyVfhBvjw=",
+   "pom": "sha256-kVp+4udwbmXs0iJc6n6w0I27BnRCSka/MbgmB8Lb85A="
   },
-  "io/github/huarangmeng#latex-renderer-android/1.8.1": {
-   "module": "sha256-3T6Uzv42Ml+IRZwufzL+ruV8M8iz4qNgHEV210+1qCM=",
-   "pom": "sha256-ChQmimKxLQNuqX2L1BeBrZ8rWNGEd1BEnYYFGLOOpCg="
+  "io/github/huarangmeng#latex-renderer-android/1.9.1": {
+   "module": "sha256-O7iyZi/9oA6GiWVq9GlipQ2R9X6joxeNj1tZmOJf5tw=",
+   "pom": "sha256-ZancMlThiBn59TxNnYHQjuFtFPiZYt2ldcMFS4k5Y8I="
   },
-  "io/github/huarangmeng#latex-renderer/1.8.1": {
-   "module": "sha256-Azejrk1EbVKmuY1RgBWcREiUCiPCOs7CIjv/5mADK4s=",
-   "pom": "sha256-gwe6+roVSL++21n0B/vreNtNufdtWqcNBMPGRVEqVkk="
+  "io/github/huarangmeng#latex-renderer/1.9.1": {
+   "module": "sha256-RupTdWYLlJD1SRm+dXNUDGyFosmsFKLyqbErHjE4wAA=",
+   "pom": "sha256-tMaOHRCAhgqbnBuBQrWVu3zfVk/L5YckZa8IE+A1xdI="
   },
-  "io/github/huarangmeng/latex-base-android/1.8.1/latex-base-android-1.8.1": {
+  "io/github/huarangmeng/latex-base-android/1.9.1/latex-base-android-1.9.1": {
    "aar": "sha256-DVkSWiaUJeseE2ApXSHyQMjc7oGaxgaI2/O6ATq6GdY="
   },
-  "io/github/huarangmeng/latex-fonts-katex-android/1.8.1/latex-fonts-katex-android-1.8.1": {
+  "io/github/huarangmeng/latex-fonts-katex-android/1.9.1/latex-fonts-katex-android-1.9.1": {
    "aar": "sha256-+Z7E1kqLXruaCyJP2PK7Qe3F97yncV3y2taG7qfvqiQ="
   },
-  "io/github/huarangmeng/latex-parser-android/1.8.1/latex-parser-android-1.8.1": {
-   "aar": "sha256-5QQho+yZFd/jml+RIJTqemCnGTLFtVG/1ctV0noEAyE="
+  "io/github/huarangmeng/latex-parser-android/1.9.1/latex-parser-android-1.9.1": {
+   "aar": "sha256-Wp1VYgJuYcqtk3ssZw5gDM3SPJszO41ZerYPGvR3HUw="
   },
-  "io/github/huarangmeng/latex-renderer-android/1.8.1/latex-renderer-android-1.8.1": {
-   "aar": "sha256-C661dzPISz8MbmbErZh84UJSPCtkHp4rVPMIMe6FvcM="
+  "io/github/huarangmeng/latex-renderer-android/1.9.1/latex-renderer-android-1.9.1": {
+   "aar": "sha256-802UIVJaTR0J/7eNpvEd7d8jzXQeh0RhQYr+s467CR8="
   },
   "jakarta/activation#jakarta.activation-api/1.2.1": {
    "jar": "sha256-iwoPUvqLBcVDGSGgY+2GbvqkHa3y46fuPhlh8rDZZFs=",

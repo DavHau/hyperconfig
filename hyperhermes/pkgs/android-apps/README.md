@@ -8,7 +8,7 @@ over ours, nor ours over theirs, without an uninstall.
 | app | package | source | base |
 |---|---|---|---|
 | Hermes Relay | `com.axiomlabs.hermesrelay.sideload` | github.com/Codename-11/hermes-relay | tag `android-v1.19.0`, flavor `sideload` |
-| Hermes Mobile | `com.m57.hermescontrol` | github.com/Hy4ri/hermes-mobile | tag `v5.3.5` |
+| Hermes Mobile | `com.m57.hermescontrol` | github.com/Hy4ri/hermes-mobile | tag `v5.5.2` |
 | Kyllene | `dev.herald.android` | github.com/Giton22/kyllene | tag `v0.24.0`, flavor `foss` |
 
 ## Where they come from
@@ -66,6 +66,12 @@ history reload (1-3 MB of JSON, two or three times per return).
   paused while the user went on writing in the chat. Their next message now
   releases them, oldest first (as in the desktop app,
   `../hermes-desktop/patches/desktop-queue-unpark-on-send.patch`).
+- `hermes-mobile-assist-no-listen-for-apps.patch`: since v5.5.0 the assist
+  entry starts the microphone without a tap, and other apps could open it.
+  A request that Android marks as coming from an app now only opens Hermes.
+  Lost: the gesture on systems that send it as a plain `ACTION_ASSIST` intent.
+  Untested: whether an app can call the system's hidden `launchAssist()`,
+  which looks like the user's gesture.
 - `hermes-relay-queue-server-turn.patch`: a message queued behind a turn the
   server started was stuck, with no Resume, once the chat was left before that
   turn ended. It is now paused and saved, and shows Resume on return.

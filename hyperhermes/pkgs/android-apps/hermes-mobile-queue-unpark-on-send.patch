@@ -13,10 +13,10 @@ nothing; a Stop pressed while the new message's attachment is still being
 copied does not hold that message.
 
 diff --git a/app/src/main/java/com/m57/hermescontrol/ui/chat/ChatViewModel.kt b/app/src/main/java/com/m57/hermescontrol/ui/chat/ChatViewModel.kt
-index 90bd238..bb6a10c 100644
+index 9d2a49f6..5681f977 100644
 --- a/app/src/main/java/com/m57/hermescontrol/ui/chat/ChatViewModel.kt
 +++ b/app/src/main/java/com/m57/hermescontrol/ui/chat/ChatViewModel.kt
-@@ -4515,12 +4515,21 @@ class ChatViewModel(
+@@ -4556,12 +4556,21 @@ class ChatViewModel(
          recordPromptHistory(trimmed)
          val wasStreaming = mainTurnBusy
          val clickedMainTurnEpoch = mainTurnEpoch
@@ -43,7 +43,7 @@ index 90bd238..bb6a10c 100644
                  hasPendingSendReservation(sendScope(), _uiState.value.currentSessionId)
          val busy = wasStreaming || hasOutstandingDelivery || replyPaused
          val selectedMode = modeOverride ?: _uiState.value.busySendMode
-@@ -7265,6 +7274,21 @@ class ChatViewModel(
+@@ -7306,6 +7315,21 @@ class ChatViewModel(
          }
      }
  
@@ -66,7 +66,7 @@ index 90bd238..bb6a10c 100644
      fun resumeQueue() {
          val sessionId = runtimeSessionId ?: return
 diff --git a/app/src/test/java/com/m57/hermescontrol/ui/chat/ChatViewModelTest.kt b/app/src/test/java/com/m57/hermescontrol/ui/chat/ChatViewModelTest.kt
-index 7ff8b90..3d328eb 100644
+index 5fae6a53..42d3067b 100644
 --- a/app/src/test/java/com/m57/hermescontrol/ui/chat/ChatViewModelTest.kt
 +++ b/app/src/test/java/com/m57/hermescontrol/ui/chat/ChatViewModelTest.kt
 @@ -4838,6 +4838,40 @@ class ChatViewModelTest {

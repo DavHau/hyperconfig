@@ -1,0 +1,166 @@
+From 133f9778f83b8896a37bec078b7490f193583a25 Mon Sep 17 00:00:00 2001
+From: infra <infra@davhau.com>
+Date: Tue, 29 Dec 2026 17:15:45 +0700
+Subject: [PATCH] fix(assist): a request from another app starts no microphone
+
+v5.5.0 made the assist entry start Live Voice or a recording without a tap,
+in an app that is signed in, connected and unlocked. Three ways led other
+apps there:
+
+- AssistActivity, exported without a permission. It is now private to the
+  app; the assistant gesture arrives through AssistantService, which only
+  the system can bind.
+- Activity.showAssist() and Activity.startLocalVoiceInteraction() while
+  Hermes is the phone's assistant. Android marks both as coming from an app;
+  they now only open Hermes.
+
+Not covered: systems that send the gesture as a plain ACTION_ASSIST intent.
+---
+ app/src/main/AndroidManifest.xml              |  6 ++-
+ .../hermescontrol/assistant/AssistActivity.kt |  2 +-
+ .../assistant/AssistantLaunch.kt              | 17 +++++++-
+ .../assistant/AssistantSession.kt             |  7 ++--
+ .../assistant/AssistActivityExportTest.kt     | 39 +++++++++++++++++++
+ 5 files changed, 63 insertions(+), 8 deletions(-)
+ create mode 100644 app/src/test/java/com/m57/hermescontrol/assistant/AssistActivityExportTest.kt
+
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 562c728c..cd69af32 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -156,10 +156,12 @@
+ 
+         <!-- Fallback assist entry point: some OEMs/versions route the assist
+              gesture as a plain ACTION_ASSIST intent instead of binding the
+-             VoiceInteractionService above. Trampolines into MainActivity. -->
++             VoiceInteractionService above. Trampolines into MainActivity.
++             Not exported: it starts the microphone without a tap, so no other
++             app may open it. The assistant role uses the service above. -->
+         <activity
+             android:name=".assistant.AssistActivity"
+-            android:exported="true"
++            android:exported="false"
+             android:excludeFromRecents="true"
+             android:noHistory="true"
+             android:taskAffinity=""
+diff --git a/app/src/main/java/com/m57/hermescontrol/assistant/AssistActivity.kt b/app/src/main/java/com/m57/hermescontrol/assistant/AssistActivity.kt
+index 8f36c478..3e203556 100644
+--- a/app/src/main/java/com/m57/hermescontrol/assistant/AssistActivity.kt
++++ b/app/src/main/java/com/m57/hermescontrol/assistant/AssistActivity.kt
+@@ -19,7 +19,7 @@ class AssistActivity : Activity() {
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+         if (savedInstanceState == null && intent?.action == Intent.ACTION_ASSIST) {
+-            AssistantLauncher.launch(this)
++            AssistantLauncher.launch(this, listen = true)
+         }
+         finish()
+     }
+diff --git a/app/src/main/java/com/m57/hermescontrol/assistant/AssistantLaunch.kt b/app/src/main/java/com/m57/hermescontrol/assistant/AssistantLaunch.kt
+index 72ccc702..aa053add 100644
+--- a/app/src/main/java/com/m57/hermescontrol/assistant/AssistantLaunch.kt
++++ b/app/src/main/java/com/m57/hermescontrol/assistant/AssistantLaunch.kt
+@@ -3,6 +3,7 @@ package com.m57.hermescontrol.assistant
+ import android.content.Context
+ import android.content.Intent
+ import android.os.SystemClock
++import android.service.voice.VoiceInteractionSession
+ import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.setValue
+@@ -70,8 +71,20 @@ object AssistantLaunch {
+  * the chat instead, once [AuthManager] is ready.
+  */
+ object AssistantLauncher {
+-    fun launch(context: Context) {
+-        AssistantLaunch.offer()
++    /**
++     * False when Android says another app asked for the assistant (Activity.showAssist,
++     * Activity.startLocalVoiceInteraction): that opens Hermes, but starts no microphone.
++     */
++    fun mayListen(showFlags: Int): Boolean = showFlags and SHOWN_BY_AN_APP == 0
++
++    private const val SHOWN_BY_AN_APP =
++        VoiceInteractionSession.SHOW_SOURCE_APPLICATION or VoiceInteractionSession.SHOW_SOURCE_ACTIVITY
++
++    fun launch(
++        context: Context,
++        listen: Boolean,
++    ) {
++        if (listen) AssistantLaunch.offer()
+         context.startActivity(
+             Intent(context, MainActivity::class.java).apply {
+                 addFlags(
+diff --git a/app/src/main/java/com/m57/hermescontrol/assistant/AssistantSession.kt b/app/src/main/java/com/m57/hermescontrol/assistant/AssistantSession.kt
+index 59e7f0fd..4ff0074c 100644
+--- a/app/src/main/java/com/m57/hermescontrol/assistant/AssistantSession.kt
++++ b/app/src/main/java/com/m57/hermescontrol/assistant/AssistantSession.kt
+@@ -31,7 +31,7 @@ class AssistantSession(
+         showFlags: Int,
+     ) {
+         super.onShow(args, showFlags)
+-        launchHermesAndFinish()
++        launchHermesAndFinish(AssistantLauncher.mayListen(showFlags))
+     }
+ 
+     @Suppress("OVERRIDE_DEPRECATION")
+@@ -48,11 +48,12 @@ class AssistantSession(
+         launchHermesAndFinish()
+     }
+ 
+-    private fun launchHermesAndFinish() {
++    /** [onShow] comes first and decides; the assist data alone never starts listening. */
++    private fun launchHermesAndFinish(listen: Boolean = false) {
+         if (launchHandled) return
+         launchHandled = true
+ 
+-        AssistantLauncher.launch(context)
++        AssistantLauncher.launch(context, listen)
+ 
+         finish()
+     }
+diff --git a/app/src/test/java/com/m57/hermescontrol/assistant/AssistActivityExportTest.kt b/app/src/test/java/com/m57/hermescontrol/assistant/AssistActivityExportTest.kt
+new file mode 100644
+index 00000000..d712c14d
+--- /dev/null
++++ b/app/src/test/java/com/m57/hermescontrol/assistant/AssistActivityExportTest.kt
+@@ -0,0 +1,39 @@
++package com.m57.hermescontrol.assistant
++
++import android.service.voice.VoiceInteractionSession
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import java.io.File
++import javax.xml.parsers.DocumentBuilderFactory
++
++class AssistActivityExportTest {
++    /** The assist entry starts the microphone without a tap: other apps must not reach it. */
++    @Test
++    fun `other apps cannot open the assist entry`() {
++        val manifest =
++            listOf(File("src/main/AndroidManifest.xml"), File("app/src/main/AndroidManifest.xml")).first { it.exists() }
++        val activities =
++            DocumentBuilderFactory
++                .newInstance()
++                .newDocumentBuilder()
++                .parse(manifest)
++                .getElementsByTagName("activity")
++        val exported =
++            (0 until activities.length)
++                .map { activities.item(it).attributes }
++                .filter { it.getNamedItem("android:name").nodeValue == ".assistant.AssistActivity" }
++                .map { it.getNamedItem("android:exported").nodeValue }
++        assertEquals(listOf("false"), exported)
++    }
++
++    @Test
++    fun `an app asking for the assistant does not start listening, a gesture does`() {
++        val assist = VoiceInteractionSession.SHOW_WITH_ASSIST
++        assertFalse(AssistantLauncher.mayListen(assist or VoiceInteractionSession.SHOW_SOURCE_APPLICATION))
++        assertFalse(AssistantLauncher.mayListen(VoiceInteractionSession.SHOW_SOURCE_ACTIVITY))
++        assertTrue(AssistantLauncher.mayListen(assist or VoiceInteractionSession.SHOW_SOURCE_ASSIST_GESTURE))
++        assertTrue(AssistantLauncher.mayListen(assist))
++    }
++}
