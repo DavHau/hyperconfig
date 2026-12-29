@@ -1603,11 +1603,11 @@
     "searxng": {
       "flake": false,
       "locked": {
-        "lastModified": 1798288650,
-        "narHash": "sha256-xS9WTSqelWo4ZbtqWUFoCPqO5tYQm7Rd6RaFY13OCm4=",
+        "lastModified": 1798535199,
+        "narHash": "sha256-7agJfvXKVSPZ4u5uUdkX6wNDf/oX8WBapnYjGBvz1vw=",
         "owner": "searxng",
         "repo": "searxng",
-        "rev": "34c191342322802232b0769e07c3bf5c48e22a93",
+        "rev": "520f91eae68a3344ee7ae88809c52df5eaa80c11",
         "type": "github"
       },
       "original": {
