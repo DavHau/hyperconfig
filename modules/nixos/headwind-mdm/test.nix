@@ -13,13 +13,34 @@
 # or for an unknown number it is refused (no device created); the signed
 # agent is served only with its signature and matches /agent.json (whose
 # signing cert matches the key's); raw-path tricks are 403; another uid
-# cannot dial Tomcat's or PostgreSQL's port.
+# cannot dial Tomcat's or PostgreSQL's port. Signed apps (./signed_apps.py):
+# another signer, another person's build and a missing file change nothing;
+# a new APK reaches the configuration without a deploy, the other
+# configuration stays without it, an unchanged one sends no message.
+# mdmctl: status without private fields, the token of one phone only, and
+# the messages as the agent gets them.
 { pkgs, agentApk }:
 let
   inherit (pkgs) lib;
   publicPort = 8443;
   host = "mdm.example";
   stubs = import ../lan-front/test-stubs.nix { inherit pkgs; };
+  sdk = agentApk.ANDROID_HOME;
+  signedPkg = "org.example.signed";
+  signedManifest = pkgs.writeText "AndroidManifest.xml" ''
+    <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="${signedPkg}"><application/></manifest>
+  '';
+  signedApk =
+    code: owner:
+    pkgs.runCommand "signed-${toString code}.apk" { nativeBuildInputs = [ pkgs.zip ]; } ''
+      ${sdk}/build-tools/36.0.0/aapt2 link --manifest ${signedManifest} \
+        -I ${sdk}/platforms/android-36/android.jar --version-code ${toString code} \
+        --version-name 1-${toString code} --min-sdk-version 26 -o app.apk
+      mkdir assets
+      echo '{"host": "${owner}", "port": 443}' > assets/app.json
+      zip -q -X app.apk assets/app.json
+      cp app.apk $out
+    '';
   clanStub = {
     options.clan.core.vars.generators = lib.mkOption {
       type = lib.types.attrsOf (
@@ -100,11 +121,33 @@ pkgs.testers.runNixOSTest {
         enable = true;
         publicHost = host;
         agent.package = agentApk;
+        # `permissions` below need the next agent; no phone is in this test
+        agent.versionCode = lib.mkForce 16421;
         configurations.agent-mode.apps = [
           "org.fdroid.fdroid"
           "com.aurora.store"
         ];
         apps = import ./apps.nix;
+        configurations.agent-mode-signed = {
+          apps = [ signedPkg ];
+          reportApps."org.example.other" = "Other";
+          permissions.${signedPkg} = [
+            "android.permission.CAMERA"
+            "android.permission.BLUETOOTH_SCAN"
+          ];
+        };
+        signedApps.${signedPkg} = {
+          name = "Signed";
+          directory = "/var/lib/signed";
+          prefix = "app-one";
+          # The test's key exists only at runtime: the test puts its own in.
+          certSha256 = lib.concatStrings (lib.genList (_: "0") 64);
+          assets."assets/app.json".host = "one.example";
+        };
+        devices.phone-signed = {
+          configuration = "agent-mode-signed";
+          description = "test phone 2";
+        };
         devices.papa-pixel10a = {
           configuration = "agent-mode";
           description = "test phone";
@@ -150,7 +193,9 @@ pkgs.testers.runNixOSTest {
         pkgs.jq
         pkgs.apksigner
         pkgs.unzip
+        pkgs.jdk21_headless
       ];
+      systemd.tmpfiles.rules = [ "d /var/lib/signed 0755 root root -" ];
     };
 
   testScript = ''
@@ -261,8 +306,141 @@ pkgs.testers.runNixOSTest {
         som.succeed(q + "\"DELETE FROM configurationApplications WHERE applicationId = (SELECT id FROM applications WHERE pkg = 'com.aurora.store')\"")
         som.succeed("systemctl restart headwind-mdm-setup.service")
         assert som.succeed(q + state) != before
-        assert som.succeed(q + "\"SELECT count(*) FROM pushMessages\"").strip() == "2"
+        assert som.succeed(q + "\"SELECT count(*) FROM pushMessages m JOIN devices d ON d.id = m.deviceId WHERE d.number = 'papa-pixel10a'\"").strip() == "2"
         assert som.succeed(q + "\"SELECT count(*) FROM configurationApplications ca JOIN applications a ON a.id = ca.applicationId WHERE a.pkg = 'com.aurora.store' AND ca.action = 1\"").strip() == "1"
+
+    with subtest("signed apps: checked, then handed over without a deploy"):
+        # what the phone on the other configuration is told: it must not notice any of this
+        def untouched():
+            n = "papa-pixel10a"
+            d = json.loads(curl(f"-H 'X-Request-Signature: {sig(n)}' {U}/rest/public/sync/configuration/{n}"))["data"]
+            rows = som.succeed(q + "\"SELECT ca.* FROM configurationApplications ca JOIN configurations c ON c.id = ca.configurationId WHERE c.name = 'agent-mode' ORDER BY ca.id\"")
+            sent = som.succeed(q + "\"SELECT count(*) FROM pushMessages m JOIN devices d ON d.id = m.deviceId WHERE d.number = 'papa-pixel10a'\"")
+            return d, rows, sent
+        other_phone = untouched()
+        assert {a["pkg"] for a in other_phone[0]["applications"]} == {"com.hmdm.launcher", "org.fdroid.fdroid", "com.aurora.store"}
+        UNIT = "headwind-mdm-signed-apps.service"
+        PKG = "${signedPkg}"
+        def config(n):
+            return json.loads(curl(f"-H 'X-Request-Signature: {sig(n)}' {U}/rest/public/sync/configuration/{n}"))["data"]
+        def offered(n):
+            return {a["pkg"]: a for a in config(n)["applications"]}
+        def pushes():
+            return int(som.succeed(q + "\"SELECT count(*) FROM pushMessages m JOIN devices d ON d.id = m.deviceId WHERE d.number = 'phone-signed'\""))
+        def sign(src, name):
+            som.succeed(f"apksigner sign --ks /root/ks --ks-pass pass:testtest --out /root/{name} {src}", f"mv /root/{name} /var/lib/signed/{name}")
+        def run(ok=True):
+            som.execute(f"systemctl reset-failed {UNIT}")
+            (som.succeed if ok else som.fail)(f"systemctl start {UNIT}")
+        som.succeed("systemctl stop headwind-mdm-signed-apps.path")
+        som.succeed("keytool -genkeypair -keystore /root/ks -storetype PKCS12 -storepass testtest -alias a -keyalg EC -groupname secp256r1 -validity 100 -dname CN=t")
+        run(ok=False)
+        assert PKG not in offered("phone-signed")
+        sign("${signedApk 2 "one.example"}", "app-one-2.apk")
+        run(ok=False)
+        som.succeed(f"journalctl -u {UNIT} | grep -q 'another signer'")
+        assert PKG not in offered("phone-signed")
+        cert = som.succeed("apksigner verify --print-certs /var/lib/signed/app-one-2.apk | sed -n 's/.*SHA-256 digest: //p' | sort -u").strip()
+        assert len(cert) == 64, cert
+        # the same command with the test's signer in its settings
+        argv = som.succeed(f"systemctl show -p ExecStart --value {UNIT}").split("argv[]=")[1].split(" ;")[0].split()
+        som.succeed(f"sed 's/{'0' * 64}/{cert}/' {argv[-1]} > /etc/signed.json", "chmod 644 /etc/signed.json")
+        som.succeed(f"mkdir -p /run/systemd/system/{UNIT}.d")
+        som.succeed(f"printf '[Service]\\nExecStart=\\nExecStart=%s\\n' '{' '.join(argv[:-1])} /etc/signed.json' > /run/systemd/system/{UNIT}.d/key.conf", "systemctl daemon-reload")
+        before = pushes()
+        run()
+        a = offered("phone-signed")[PKG]
+        f = f"{PKG}_2.apk"
+        assert a["url"] == f"https://${host}/files/{f}" and a["code"] == 2, a
+        assert PKG not in offered("papa-pixel10a")
+        assert code(f"{U}/files/{f}") == "403"
+        curl(f"-H 'X-Request-Signature: {sig(f)}' -f -o /tmp/s.apk {U}/files/{f}")
+        som.succeed("cmp /tmp/s.apk /var/lib/signed/app-one-2.apk")
+        assert pushes() == before + 1, (before, pushes())
+        run()
+        som.succeed("systemctl restart headwind-mdm-setup.service")
+        assert pushes() == before + 1, "a message without a change"
+        assert offered("phone-signed")[PKG]["code"] == 2
+        # somebody else's build with a higher version changes nothing
+        sign("${signedApk 4 "two.example"}", "app-one-4.apk")
+        run(ok=False)
+        assert offered("phone-signed")[PKG]["code"] == 2
+        som.succeed("rm /var/lib/signed/app-one-4.apk")
+        run()
+        # the next release, by itself
+        som.succeed("systemctl start headwind-mdm-signed-apps.path")
+        sign("${signedApk 3 "one.example"}", "app-one-3.apk")
+        som.wait_until_succeeds(f"test -e /var/lib/headwind-mdm/work/files/{PKG}_3.apk -a ! -e /var/lib/headwind-mdm/work/files/{PKG}_2.apk", timeout=120)
+        assert offered("phone-signed")[PKG]["code"] == 3
+        assert config("phone-signed")["appPermissions"] == "askall", "an older agent would grant everything"
+        assert not config("papa-pixel10a").get("appPermissions")
+        granted = [s for s in config("phone-signed")["applicationSettings"] if s["name"] == "grant_permissions"]
+        assert [(s["packageId"], s["value"]) for s in granted] == [(PKG, "android.permission.CAMERA,android.permission.BLUETOOTH_SCAN")], granted
+        assert untouched() == other_phone, (untouched(), other_phone)
+
+    with subtest("mdmctl: status, a token for one phone, messages"):
+        def ctl(args):
+            return json.loads(som.succeed(f"mdmctl {args}"))
+        other = offered("phone-signed")["org.example.other"]
+        assert not other.get("url") and not other.get("remove"), other
+        info = {"model": "M", "imei": "marker-imei", "phone": "marker-phone", "location": {"lat": 1},
+                "applications": [{"pkg": "org.example.other", "version": "9"}]}
+        sql = f"UPDATE devices SET infojson = '{json.dumps(info)}' WHERE number = 'phone-signed'"
+        som.succeed(q + "\"" + sql.replace('"', '\\"') + "\"")
+        raw = som.succeed("mdmctl status")
+        assert "marker" not in raw and "location" not in raw, raw
+        [p] = ctl("status phone-signed")
+        assert p["present"] == {"org.example.other": True} and p["reported"]["model"] == "M", p
+        assert p["managed"][PKG] == {"wanted": "1-3", "installed": None}, p
+        for forged in ({"model": "a\u2028b", "applications": [None, 1, {"pkg": []}]}, {"applications": 5}, []):
+            sql = f"UPDATE devices SET infojson = '{json.dumps(forged)}' WHERE number = 'phone-signed'"
+            som.succeed(q + "\"" + sql.replace('"', '\\"') + "\"")
+            assert ctl("status phone-signed")[0]["present"] == {"org.example.other": False}
+        def token(n):
+            return [x["value"] for x in config(n).get("applicationSettings") or [] if x["name"] == "enrollToken"]
+        digest = ctl(f"expect phone-signed {PKG}")["sha256"]
+        [t] = token("phone-signed")
+        assert hashlib.sha256(t.encode()).hexdigest() == digest and token("papa-pixel10a") == []
+        som.fail(f"journalctl -b | grep -q {t}")
+        ctl(f"expect phone-signed {PKG}")
+        assert len(token("phone-signed")) == 1 and token("phone-signed") != [t]
+        ctl(f"forget phone-signed {PKG}")
+        assert token("phone-signed") == ['""'], "the agent clears nothing it gets no value for"
+        path = "/rest/notifications/device/phone-signed"
+        def fetch():
+            return json.loads(curl(f"-H 'X-Request-Signature: {sig(path)}' {U}{path}"))["data"]
+        som.fail(f"mdmctl start phone-signed {PKG}")  # an update is waiting
+        som.fail(f"mdmctl screen phone-signed {PKG} battery")
+        assert {m["messageType"] for m in fetch()} == {"configUpdated"}
+        ctl(f"start phone-signed {PKG}")
+        ctl(f"screen phone-signed {PKG} battery")
+        som.fail("mdmctl uninstall phone-signed org.example.other")
+        ctl("uninstall phone-signed org.example.other --person-agreed")
+        som.fail("mdmctl uninstall phone-signed com.hmdm.launcher --person-agreed")
+        som.fail("mdmctl sync no-such-phone")
+        got = fetch()
+        assert [m["messageType"] for m in got] == ["runApp", "intent", "uninstallApp"], got
+        def payload(m):
+            return json.loads(m["payload"]) if isinstance(m["payload"], str) else m["payload"]
+        assert payload(got[-3]) == {"pkg": PKG} and payload(got[-2])["data"] == f"package:{PKG}", got
+
+    with subtest("the setup alone restores a signed app's permissions"):
+        value = "SELECT value FROM configurationApplicationSettings WHERE name = 'grant_permissions'"
+        before = som.succeed(q + f"\"{value}\"")
+        som.succeed(q + "\"UPDATE configurationApplicationSettings SET value = 'android.permission.RECORD_AUDIO' WHERE name = 'grant_permissions'\"")
+        som.succeed("systemctl stop headwind-mdm-signed-apps.path headwind-mdm-signed-apps.timer headwind-mdm-signed-apps.service")
+        som.succeed("systemctl restart headwind-mdm-setup.service")
+        assert som.succeed(q + f"\"{value}\"") == before
+        som.succeed("systemctl start headwind-mdm-signed-apps.path headwind-mdm-signed-apps.timer")
+
+    with subtest("a phone that is put on another configuration is told, once"):
+        som.succeed(q + "\"UPDATE devices SET configurationId = (SELECT id FROM configurations WHERE name = 'agent-mode') WHERE number = 'phone-signed'\"")
+        before = pushes()
+        som.succeed("systemctl restart headwind-mdm-setup.service")
+        assert pushes() == before + 1 and PKG in offered("phone-signed")
+        som.succeed("systemctl restart headwind-mdm-setup.service")
+        assert pushes() == before + 1
+        assert untouched() == other_phone
 
     with subtest("enrollment window: APK at the token path only while open"):
         som.succeed("systemctl start headwind-mdm-enroll-window.service")

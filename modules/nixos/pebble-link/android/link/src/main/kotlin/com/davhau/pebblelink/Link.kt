@@ -4,6 +4,7 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.RestrictionsManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -195,7 +196,8 @@ object Link {
         state = "connecting"
         // A new attempt gets its own time before the watchdog calls it dead.
         lastInbound = SystemClock.elapsedRealtime()
-        val request = Request.Builder().url("${server.base}/v1/link").build()
+        val request = Request.Builder().url("${server.base}/v1/link")
+            .apply { enrollToken()?.let { header("X-Enroll-Token", it) } }.build()
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 // Awake until the hello is out. Before it is sent: its failure may start the next attempt, with a new lock.
@@ -249,6 +251,13 @@ object Link {
         LinkService.refresh(app)
         return End(openedAt, replaced)
     }
+
+    /**
+     * Tells the server whose phone this key belongs to, before it is approved; sent as long as it is set. Only the
+     * phone's device manager can set it (README.md, "Installing on a phone"), so a copy of this public app elsewhere has none.
+     */
+    private fun enrollToken(): String? = app.getSystemService(RestrictionsManager::class.java)
+        ?.applicationRestrictions?.getString("enrollToken")?.takeIf { it.matches(Regex("[0-9a-f]{64}")) }
 
     private fun hello() = JSONObject()
         .put("type", "hello")

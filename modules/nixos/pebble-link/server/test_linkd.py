@@ -417,6 +417,55 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.ctl("approve", linkd.fingerprint(mine)))[0], 0)
         await self.phone()
 
+    async def test_the_expected_phone_is_proven(self):
+        token = "ab" * 32
+
+        async def knock(cert, token=None):
+            headers = self.headers(cert) | ({"X-Enroll-Token": token} if token else {})
+            async with self.http.get("http://x/v1/link", headers=headers) as r:
+                self.assertEqual(r.status, 403, "a token opens nothing by itself")
+
+        async def proven():
+            return {k for k, p in (await self.ctl("devices"))[1]["pending"].items() if p["proven"]}
+
+        await knock(self.cert, token)
+        self.assertEqual(await proven(), set(), "nobody is expected yet")
+        self.assertEqual((await self.ctl("expect", "short"))[0], 1)
+        self.assertEqual((await self.ctl("expect", hashlib.sha256(token.encode()).hexdigest()))[0], 0)
+        self.assertEqual(await proven(), {linkd.fingerprint(self.cert)}, "it may knock before `expect` is through")
+        for wrong in (None, "", "cd" * 32, "\u00fc"):
+            await knock(certificate(), wrong)
+        self.assertEqual(await proven(), {linkd.fingerprint(self.cert)})
+        await knock(self.cert, token)
+        mine = linkd.fingerprint(self.cert)
+        self.assertEqual(await proven(), {mine})
+        for _ in range(linkd.MAX_PENDING + 5):
+            await knock(certificate(), "cd" * 32)
+        await knock(self.cert)
+        self.assertEqual(await proven(), {mine}, "strangers do not push it off the list")
+        second = certificate()
+        await knock(second, token)
+        self.assertEqual(await proven(), set(), "two have the token: nobody can say which is the phone")
+        self.assertEqual((await self.ctl("approve", mine))[0], 0)
+        await self.phone()
+        self.assertIn(linkd.fingerprint(second), (await self.ctl("devices"))[1]["pending"])
+        self.assertEqual(await proven(), set(), "the other one is not proven by that")
+        await knock(certificate(), token)
+        self.assertEqual(await proven(), set(), "good for one phone")
+
+    async def test_an_expectation_ends(self):
+        token = "ab" * 32
+        await self.ctl("expect", hashlib.sha256(token.encode()).hexdigest())
+        async with self.http.get("http://x/v1/link", headers=self.headers() | {"X-Enroll-Token": token}):
+            pass
+
+        async def proven():
+            return [p["proven"] for p in (await self.ctl("devices"))[1]["pending"].values()]
+
+        self.assertEqual(await proven(), [True])
+        with unittest.mock.patch.object(linkd.time, "time", return_value=linkd.time.time() + linkd.EXPECT_SECONDS + 1):
+            self.assertEqual(await proven(), [False], "came in time, but that is over")
+
     async def test_call_and_files(self):
         await self.approve()
         ws = await self.phone()

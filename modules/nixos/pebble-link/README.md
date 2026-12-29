@@ -70,6 +70,11 @@ Android only: an iPhone has no app of ours. Once, over adb (`P=com.davhau.pebble
 3. `adb shell dumpsys activity service $P/com.davhau.pebblelink.LinkService` prints the key; compare it with
    `pebblectl devices`, then `pebblectl approve <key>`, `pebblectl connect`.
 
+On a phone managed by our Headwind MDM most of this needs no cable: `docs/headwind-mdm.md`. There the key is proven by a token
+that only that phone is given as managed app configuration (`enrollToken`): the app sends it as long as it is set,
+`pebblectl expect <sha256>` tells the daemon its hash (for 7 days, or until such a key is approved), and `devices` shows `proven`
+while exactly one pending key came with it. It approves nothing by itself. Other apps on that phone can read it.
+
 Updates afterwards: `pebblectl update-app <signed apk>`, no tap. Android allows that because the app updates itself, holds
 `UPDATE_PACKAGES_WITHOUT_USER_ACTION` and targets a current SDK. The very first self-update can still ask once if
 another installer (Obtainium) is the installer of record.

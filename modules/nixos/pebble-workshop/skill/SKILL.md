@@ -21,7 +21,9 @@ This skill is replaced by updates. What you learn about this watch and its owner
 
 ## The first connection of the phone
 
-`pebblectl devices` shows no approved phone? Then the phone app is not set up yet. Once, with the phone on a USB cable at
+`pebblectl devices` shows no approved phone? Then the phone app is not set up yet. A phone managed by the fleet's MDM gets
+the app without a cable: whoever manages it does that, and `devices` then shows its key with `"proven": true`, which may be
+approved. Otherwise once, with the phone on a USB cable at
 a computer of the fleet (the person says it is plugged in, and has unlocked it):
 
 1. Ask which phone the watch is paired with. Android only: there is no app for an iPhone, so stop there and say so.
@@ -56,7 +58,7 @@ a computer of the fleet (the person says it is plugged in, and has unlocked it):
    person confirms it there.
 7. `adb shell dumpsys activity service $P/com.davhau.pebblelink.LinkService | grep key:` must show the same key that
    `pebblectl devices` lists as pending. Only then `pebblectl approve KEY --name phone`. Never approve a key you did not
-   read from the phone itself.
+   read from the phone itself, unless `devices` calls it proven.
 8. `pebblectl connect`, then `pebblectl status`: watch and phone connected. Take a first picture with `pebble-workshop shot`,
    and note phone model and firmware in `NOTES.md`.
 9. `adb kill-server`, and tell the person that the cable can go.

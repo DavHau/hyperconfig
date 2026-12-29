@@ -1,7 +1,7 @@
 # Headwind MDM on som (mdm.davhau.com)
 
 Self-hosted Headwind MDM Community Edition for the family's phones, first
-dad's Pixel 10a on GrapheneOS, with our own source-built agent signed with
+a Pixel 10a on GrapheneOS, with our own source-built agent signed with
 our own key, so the device owner can later move to another app of ours
 (`transferOwnership`) without a factory reset.
 
@@ -23,7 +23,7 @@ package `modules/flake-parts/headwind-mdm.nix`
 | agent | hmdm-android v6.42 from source (gradle via mitm-cache lock), BASE_URL `https://mdm.davhau.com`, project path empty, no server prompt; secrets (hash secret, library key) added at signing on som, never in the store; signed on som with the `headwind-mdm-agent` keystore |
 | APK download | `/files/<apk>` (Headwind's main-app URL, for later updates) only with the agent's request signature; first install: `/enroll/<random>.apk` while `headwind-mdm-enroll-window.service` runs (max 2 h, fresh name per window in `/run/headwind-mdm-enroll.url`, each request logged, `journalctl -t headwind_enroll`) |
 | hashes | `https://mdm.davhau.com/agent.json` and `/var/lib/headwind-mdm/agent/agent.json`: package, device-admin component, version, APK SHA-256, signing-cert SHA-256 (hex + base64url) |
-| config | configuration `agent-mode`: our agent as main app, not the launcher (GrapheneOS's launcher stays home), no kiosk, permissive, polling push; device `papa-pixel10a` on it |
+| config | configuration `agent-mode`: our agent as main app, not the launcher (GrapheneOS's launcher stays home), no kiosk, permissive, polling push; device `papa-pixel10a` on it. `agent-mode-watch`: the same plus one app, no phone yet |
 
 Device owner component: `com.hmdm.launcher/.AdminReceiver`
 (`adb shell dpm set-device-owner com.hmdm.launcher/.AdminReceiver`).
@@ -50,7 +50,7 @@ App label on the phone: "MDM Agent".
 | independent security review | three rounds; findings fixed (see commit body) |
 | deploy som; `mdm.davhau.com` resolves publicly, cert issued | parent |
 | end-to-end enrollment against the live server (Android 17 emulator, test number, our signed APK from the enroll window) | done: owner set, label "MDM Agent", config fetched, AOSP launcher stays home, push `configUpdated` via `POST /rest/private/push` reached the agent in ~1 s (long polling) |
-| enroll `papa-pixel10a` (GrapheneOS, adb on dad's laptop) | `docs/grapheneos-phone-setup/` |
+| enroll `papa-pixel10a` (GrapheneOS, adb on a laptop) | `docs/grapheneos-phone-setup/` |
 
 ## Enrolling a phone
 
@@ -82,13 +82,74 @@ the app's latest version, links it to the configuration as "install" and
 queues a `configUpdated` push for its phones when a link changed. Bump =
 new versionCode/url/sha256 from F-Droid's signed index, deploy. On som:
 F-Droid (`org.fdroid.fdroid`) and Aurora Store (`com.aurora.store`, F-Droid's
-build) on `agent-mode`, installed silently on `papa-pixel10a`.
+build) on `agent-mode` and `agent-mode-watch`, installed silently on `papa-pixel10a`.
 
 Who updates them afterwards (Android 14+ update ownership): the agent
 installs as device owner without claiming update ownership, so F-Droid and
 Aurora can update apps they install themselves; their own self-updates
 (and updates of the MDM-installed apps by another store) may show a
 confirmation prompt on the phone. Bumping the pin updates silently.
+
+## An app this host signs, and what `mdmctl` can do
+
+`hyper.headwindMdm.signedApps.<package>` takes the newest APK out of
+`/var/lib/android-apps` at runtime (signer, package name and JSON assets
+checked) and hands it to the configurations that list it. No deploy per
+release: a path unit runs when the directory changes. The agent never
+installs an older versionCode, so an app that updates itself is no conflict.
+
+`configurations.<name>.reportApps` names packages the phone should report as
+present. The agent never sends the list of all apps, only packages named in
+its configuration.
+
+As root on som, `mdmctl` (`mdmctl --help`): `status`, `sync`, `start`,
+`expect`/`forget` (a token for one phone), `screen` (opens a settings page for
+the person to decide on) and `uninstall --person-agreed`. Nothing in it locks
+or wipes a phone. What `status` shows is the phone's own report, which is
+unsigned (known gap above): somebody who knows the number can forge it.
+
+What a device owner cannot do on Android 17, so the person has to: the battery
+exemption, notification access, permission for an app to install apps, and
+Bluetooth pairing. Runtime permissions are granted by the agent after each
+install: all that the app asks for, and the person cannot take them away in
+the settings. `configurations.<name>.permissions.<package>` limits that to a
+list and leaves the rest to the person. It needs an agent that knows it
+(versionCode 16421), so the evaluation refuses a phone with an older one.
+Update the agent first, and move a phone to such a configuration only when
+`mdmctl status` shows the new agent on it: the old one installs apps before it
+updates itself, and can grant them everything. The configuration's app
+permissions become "ask all" with it, also for the agent's own location, and
+stay that when the option goes.
+
+## Pebble watch app
+
+Configuration `agent-mode-watch` installs `pebble-link-roman`; a phone gets it by
+`devices.<number>.configuration` and a deploy. As root on som,
+with `P=com.davhau.pebblelink` and `N=<device number>`:
+
+1. `mdmctl sync $N`, then `mdmctl status $N` until its last report is newer
+   than that: only then `present` says whether another Pebble app is there. Ask
+   its owner before `mdmctl uninstall $N <package> --person-agreed`.
+2. Wait until `managed.$P.installed` is the version in `wanted`.
+3. `mdmctl expect $N $P` prints a hash; `pebblectl-roman expect <hash>`.
+4. `mdmctl start $N $P` opens the app. `pebblectl-roman devices` then lists its
+   key with `"proven": true`: only this phone was given the token. Approve that
+   key, never one with `false`: the APK is a public download.
+5. `mdmctl forget $N $P`, then `mdmctl screen $N $P battery` and
+   `mdmctl screen $N $P notifications --listener
+   io.rebble.libpebblecommon.notification.LibPebbleNotificationListener`,
+   each while the person looks at the phone. Both wait for `waiting: 0` in
+   `mdmctl status`: the agent can go to the home screen at the end of a
+   configuration update, installs included, which would cover them.
+6. `pebblectl-roman connect`, `pebblectl-roman status`.
+
+What the token does not prove: other apps on that phone can read it while it
+is set, and whoever has the agent's request signature and the device number
+can fetch the configuration. Two pending keys with it: none is `proven`; then
+compare the digits in the app's notification. An app that reads the token and
+knocks before the watch app does would be the only one, so after `approve`
+check that `connected` in `pebblectl-roman devices` fills; if it stays empty
+while the app is open, it was the wrong key: `pebblectl-roman revoke <key>`.
 
 Ad hoc, in the admin UI (pocket-id, then `mdm-admin`): upload an APK under
 Applications, add it to configuration `agent-mode` (or a new one), the

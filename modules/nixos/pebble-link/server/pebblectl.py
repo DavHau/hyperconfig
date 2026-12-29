@@ -426,8 +426,10 @@ def main():
 
     cmd("status", "phone, watch, firmware, battery, active face", status)
     cmd("devices", "phone keys, approved and pending", lambda a: api("GET", "/devices"))
+    cmd("expect", "the phone that has the token with this SHA-256 shows up in `devices` as proven",
+        lambda a: api("POST", "/expect", {"sha256": a.sha256}), arg("sha256", help="from `mdmctl expect`"))
     cmd("approve", "let a phone key in", lambda a: api("POST", "/approve", {"key": a.key, "name": a.name}),
-        arg("key", help="16 or more digits; compare with the phone's notification or its service dump"),
+        arg("key", help="16 or more digits; one that `devices` calls proven, or compared with the phone's notification or its service dump"),
         arg("--name", default="phone"))
     cmd("revoke", "shut a phone key out", lambda a: api("POST", "/revoke", {"key": a.key}), arg("key"))
     cmd("connect", "connect the paired watch and keep it connected", lambda a: call("connect", watch=a.watch),

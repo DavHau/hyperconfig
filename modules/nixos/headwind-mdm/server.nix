@@ -31,6 +31,17 @@
 #     configuration's `apps` are linked to it as "install", and its phones
 #     get a configUpdated push whenever those links change. Apps added in
 #     the UI stay; removing one from `apps` only stops managing it.
+#   - Apps this host signs itself (`signedApps`, ./signed_apps.py): their
+#     APK exists only at runtime, so headwind-mdm-signed-apps takes the
+#     newest one from its directory, whenever that changes and without a
+#     deploy: checked like the pinned ones, then the phones are told. The
+#     agent never goes back to an older versionCode, so an app that
+#     updated itself meanwhile is left alone.
+#   - `reportApps` of a configuration: packages whose presence the phone
+#     reports, by name only; nothing is installed or removed. The agent
+#     never sends the list of all apps.
+#   - `mdmctl` (./mdmctl.py, root here): status of a phone and the few
+#     messages a set-up needs. Nothing in it locks or wipes a phone.
 #   - Device auth: secure.enrollment=1 with hash.secret from clan vars:
 #     every device call must carry SHA-1(secret + number/path), which only
 #     our agent build knows (./agent-sign.nix adds it at signing).
@@ -155,9 +166,36 @@ let
       type = lib.types.listOf lib.types.str;
       default = [ ];
       example = [ "org.fdroid.fdroid" ];
-      description = "Package names of `apps` the phones on this configuration install (silently).";
+      description = "Package names of `apps` or `signedApps` the phones on this configuration install (silently).";
+    };
+    options.reportApps = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      example = {
+        "org.example.app" = "Example";
+      };
+      description = ''
+        Package -> name of apps to look for on these phones: `mdmctl status`
+        then shows whether they are installed. Never installed or removed.
+      '';
+    };
+    options.permissions = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.nonEmptyListOf (lib.types.strMatching "[A-Za-z0-9_.]+"));
+      default = { };
+      example = {
+        "org.example.app" = [ "android.permission.BLUETOOTH_CONNECT" ];
+      };
+      description = ''
+        Package of this configuration's `apps` -> the runtime permissions the
+        agent grants it; the person decides about all others. Needs our agent
+        from versionCode ${toString selectiveAgent}. A package without an entry gets
+        nothing if another one of this configuration has one, else everything
+        it asks for, and the person cannot take that away.
+      '';
     };
   };
+  # The first agent that knows the setting `grant_permissions` (./agent/package.nix).
+  selectiveAgent = 16421;
   hex64 = lib.types.strMatching "[0-9a-f]{64}";
   appType = lib.types.submodule {
     options = {
@@ -178,6 +216,30 @@ let
       certSha256 = lib.mkOption {
         type = hex64;
         description = "SHA-256 of the APK's (single) signing certificate, checked with apksigner.";
+      };
+    };
+  };
+  signedAppType = lib.types.submodule {
+    options = {
+      name = lib.mkOption { type = lib.types.str; };
+      directory = lib.mkOption {
+        type = lib.types.str;
+        default = "/var/lib/android-apps";
+        description = "Directory with the signed APKs, readable for everybody.";
+      };
+      prefix = lib.mkOption {
+        type = lib.types.strMatching "[a-z0-9-]+";
+        example = "pebble-link-roman";
+        description = "The files are `<prefix>-<digit>*.apk`; the highest versionCode counts.";
+      };
+      certSha256 = lib.mkOption {
+        type = hex64;
+        description = "SHA-256 of the APK's (single) signing certificate.";
+      };
+      assets = lib.mkOption {
+        type = lib.types.attrsOf lib.types.anything;
+        default = { };
+        description = "JSON files in the APK and what they must hold: tells apart two apps with one package name.";
       };
     };
   };
@@ -223,6 +285,111 @@ let
     };
   };
   sqlStr = s: "'" + lib.replaceStrings [ "'" ] [ "''" ] s + "'";
+  # An app at one version (SQL expressions) as its latest: adopts a
+  # same-package app made in the UI.
+  upsertApp = pkg: a: ''
+    INSERT INTO applications (pkg, name, showIcon, customerId, system, type, runAfterInstall, runAtBoot, useKiosk)
+      SELECT ${sqlStr pkg}, ${sqlStr a.name}, false, 1, false, 'app', false, false, false
+      WHERE NOT EXISTS (SELECT 1 FROM applications WHERE pkg = ${sqlStr pkg} AND customerId = 1);
+    UPDATE applications SET name = ${sqlStr a.name}
+      WHERE pkg = ${sqlStr pkg} AND customerId = 1 AND name IS DISTINCT FROM ${sqlStr a.name};
+    INSERT INTO applicationVersions (applicationId, version, versionCode, url, split)
+      SELECT id, ${a.version}, ${a.versionCode}, ${a.url}, false
+      FROM applications WHERE pkg = ${sqlStr pkg} AND customerId = 1
+      ON CONFLICT (applicationId, version) DO UPDATE SET versionCode = EXCLUDED.versionCode, url = EXCLUDED.url, split = false
+      WHERE applicationVersions.versionCode IS DISTINCT FROM EXCLUDED.versionCode
+        OR applicationVersions.url IS DISTINCT FROM EXCLUDED.url OR applicationVersions.split;
+    UPDATE applications a SET latestVersion = v.id FROM applicationVersions v
+      WHERE v.applicationId = a.id AND v.version = ${a.version}
+        AND a.pkg = ${sqlStr pkg} AND a.customerId = 1 AND a.latestVersion IS DISTINCT FROM v.id;
+  '';
+  # Links it to a configuration (install, no icon), noting it when that
+  # changed something.
+  linkTo = name: pkg: ''
+    WITH want AS (
+      SELECT c.id AS cid, a.id AS aid, a.latestVersion AS vid FROM configurations c, applications a
+      WHERE c.name = ${sqlStr name} AND c.customerId = 1 AND a.pkg = ${sqlStr pkg} AND a.customerId = 1),
+    upd AS (
+      UPDATE configurationApplications ca SET applicationVersionId = w.vid, action = 1, remove = false
+      FROM want w WHERE ca.configurationId = w.cid AND ca.applicationId = w.aid
+        AND (ca.applicationVersionId IS DISTINCT FROM w.vid OR ca.action <> 1 OR ca.remove)
+      RETURNING ca.configurationId),
+    ins AS (
+      INSERT INTO configurationApplications (configurationId, applicationId, remove, showIcon, applicationVersionId, action)
+      SELECT w.cid, w.aid, false, false, w.vid, 1 FROM want w
+      WHERE NOT EXISTS (SELECT 1 FROM configurationApplications ca
+        WHERE ca.configurationId = w.cid AND ca.applicationId = w.aid)
+      RETURNING configurationId)
+    INSERT INTO hw_changed SELECT configurationId FROM upd UNION SELECT configurationId FROM ins;
+  '';
+  # ... to every configuration that lists it.
+  linkApp =
+    pkg:
+    lib.concatStrings (
+      lib.mapAttrsToList (
+        name: c: lib.optionalString (lib.elem pkg c.apps) (linkTo name pkg + grantSql name pkg c)
+      ) cfg.configurations
+    );
+  # `permissions` as the agent's setting `grant_permissions` of that app.
+  grantSql =
+    name: pkg: c:
+    let
+      value =
+        if c.permissions ? ${pkg} then sqlStr (lib.concatStringsSep "," c.permissions.${pkg}) else "NULL";
+      own = ''
+        s.name = 'grant_permissions'
+          AND s.extRefId = (SELECT id FROM configurations WHERE name = ${sqlStr name} AND customerId = 1)
+          AND s.applicationId = (SELECT id FROM applications WHERE pkg = ${sqlStr pkg} AND customerId = 1)'';
+    in
+    ''
+      WITH gone AS (
+        DELETE FROM configurationApplicationSettings s WHERE ${own} AND s.value IS DISTINCT FROM ${value}
+          RETURNING s.extRefId)
+      INSERT INTO hw_changed SELECT extRefId FROM gone;
+      WITH new AS (
+        INSERT INTO configurationApplicationSettings (applicationId, name, type, value, readonly, extRefId, lastUpdate)
+          SELECT a.id, 'grant_permissions', 'STRING', ${value}, true, c.id, 0 FROM configurations c, applications a
+          WHERE c.name = ${sqlStr name} AND c.customerId = 1 AND a.pkg = ${sqlStr pkg} AND a.customerId = 1
+            AND ${value} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM configurationApplicationSettings s WHERE ${own})
+          RETURNING extRefId)
+      INSERT INTO hw_changed SELECT extRefId FROM new;
+    '';
+  changedTable = "CREATE TEMP TABLE hw_changed (cid integer) ON COMMIT DROP; CREATE TEMP TABLE hw_moved (did integer) ON COMMIT DROP;";
+  # A configUpdated push for the phones on those configurations, and for
+  # those that were put on another one.
+  tellPhones = ''
+    WITH m AS (
+      INSERT INTO pushMessages (messageType, deviceId)
+      SELECT 'configUpdated', d.id FROM devices d WHERE d.configurationId IN (SELECT cid FROM hw_changed)
+        OR d.id IN (SELECT did FROM hw_moved)
+      RETURNING id)
+    INSERT INTO pendingPushes (messageId, status, createTime)
+      SELECT id, 0, (extract(epoch FROM clock_timestamp()) * 1000)::bigint FROM m;
+  '';
+  # An app without a URL: the agent installs nothing and reports whether the
+  # package is there. No `showIcon`, version 0.
+  reportSql = lib.concatStrings (
+    lib.concatLists (
+      lib.mapAttrsToList (
+        name: c:
+        lib.mapAttrsToList (
+          pkg: title:
+          ''
+            INSERT INTO applications (pkg, name, showIcon, customerId, system, type, runAfterInstall, runAtBoot, useKiosk)
+              SELECT ${sqlStr pkg}, ${sqlStr title}, false, 1, true, 'app', false, false, false
+              WHERE NOT EXISTS (SELECT 1 FROM applications WHERE pkg = ${sqlStr pkg} AND customerId = 1);
+            INSERT INTO applicationVersions (applicationId, version, versionCode, url, split)
+              SELECT id, '0', 0, NULL, false FROM applications WHERE pkg = ${sqlStr pkg} AND customerId = 1
+              ON CONFLICT (applicationId, version) DO UPDATE SET url = NULL WHERE applicationVersions.url IS NOT NULL;
+            UPDATE applications a SET latestVersion = v.id FROM applicationVersions v
+              WHERE v.applicationId = a.id AND v.version = '0' AND a.pkg = ${sqlStr pkg} AND a.customerId = 1
+                AND a.latestVersion IS DISTINCT FROM v.id;
+          ''
+          + linkTo name pkg
+        ) c.reportApps
+      ) cfg.configurations
+    )
+  );
   setupSql = pkgs.writeText "headwind-mdm-setup.sql" ''
     SET log_min_error_statement = panic;
     BEGIN;
@@ -258,6 +425,10 @@ let
             eventreceivingcomponent = 'com.hmdm.launcher.AdminReceiver', kioskmode = false,
             pushoptions = 'polling', rundefaultlauncher = true, permissive = true
           WHERE name = ${sqlStr name} AND customerId = 1;
+        ${lib.optionalString (c.permissions != { }) ''
+          -- The fallback for apps and agents without the setting: ask, not grant.
+          UPDATE configurations SET apppermissions = 'ASKALL' WHERE name = ${sqlStr name} AND customerId = 1;
+        ''}
         INSERT INTO configurationApplications (configurationId, applicationId, remove, showIcon, applicationVersionId)
           SELECT c.id, a.id, false, false, a.latestVersion
           FROM configurations c, applications a
@@ -270,66 +441,116 @@ let
     -- that list it (install, no icon); phones on a configuration whose
     -- links changed get a configUpdated push (delivered at their next
     -- long poll, at most polling.timeout later)
-    CREATE TEMP TABLE hw_changed (cid integer) ON COMMIT DROP;
+    ${changedTable}
     ${lib.concatStrings (
-      lib.mapAttrsToList (pkg: a: ''
-        INSERT INTO applications (pkg, name, showIcon, customerId, system, type, runAfterInstall, runAtBoot, useKiosk)
-          SELECT ${sqlStr pkg}, ${sqlStr a.name}, false, 1, false, 'app', false, false, false
-          WHERE NOT EXISTS (SELECT 1 FROM applications WHERE pkg = ${sqlStr pkg} AND customerId = 1);
-        UPDATE applications SET name = ${sqlStr a.name}
-          WHERE pkg = ${sqlStr pkg} AND customerId = 1 AND name IS DISTINCT FROM ${sqlStr a.name};
-        INSERT INTO applicationVersions (applicationId, version, versionCode, url, split)
-          SELECT id, ${sqlStr a.version}, ${toString a.versionCode}, ${sqlStr "${baseUrl}/files/${appFile pkg a}"}, false
-          FROM applications WHERE pkg = ${sqlStr pkg} AND customerId = 1
-          ON CONFLICT (applicationId, version) DO UPDATE SET versionCode = EXCLUDED.versionCode, url = EXCLUDED.url, split = false
-          WHERE applicationVersions.versionCode IS DISTINCT FROM EXCLUDED.versionCode
-            OR applicationVersions.url IS DISTINCT FROM EXCLUDED.url OR applicationVersions.split;
-        UPDATE applications a SET latestVersion = v.id FROM applicationVersions v
-          WHERE v.applicationId = a.id AND v.version = ${sqlStr a.version}
-            AND a.pkg = ${sqlStr pkg} AND a.customerId = 1 AND a.latestVersion IS DISTINCT FROM v.id;
-      '') cfg.apps
+      lib.mapAttrsToList (
+        pkg: a:
+        upsertApp pkg {
+          inherit (a) name;
+          version = sqlStr a.version;
+          versionCode = toString a.versionCode;
+          url = sqlStr "${baseUrl}/files/${appFile pkg a}";
+        }
+        + linkApp pkg
+      ) cfg.apps
     )}
+    -- `permissions` of signed apps (nothing while the app is unknown): a
+    -- shorter list must not wait for a good APK
     ${lib.concatStrings (
       lib.concatLists (
         lib.mapAttrsToList (
-          name: c:
-          map (pkg: ''
-            WITH want AS (
-              SELECT c.id AS cid, a.id AS aid, a.latestVersion AS vid FROM configurations c, applications a
-              WHERE c.name = ${sqlStr name} AND c.customerId = 1 AND a.pkg = ${sqlStr pkg} AND a.customerId = 1),
-            upd AS (
-              UPDATE configurationApplications ca SET applicationVersionId = w.vid, action = 1, remove = false
-              FROM want w WHERE ca.configurationId = w.cid AND ca.applicationId = w.aid
-                AND (ca.applicationVersionId IS DISTINCT FROM w.vid OR ca.action <> 1 OR ca.remove)
-              RETURNING ca.configurationId),
-            ins AS (
-              INSERT INTO configurationApplications (configurationId, applicationId, remove, showIcon, applicationVersionId, action)
-              SELECT w.cid, w.aid, false, false, w.vid, 1 FROM want w
-              WHERE NOT EXISTS (SELECT 1 FROM configurationApplications ca
-                WHERE ca.configurationId = w.cid AND ca.applicationId = w.aid)
-              RETURNING configurationId)
-            INSERT INTO hw_changed SELECT configurationId FROM upd UNION SELECT configurationId FROM ins;
-          '') c.apps
+          name: c: map (pkg: grantSql name pkg c) (lib.filter (pkg: cfg.signedApps ? ${pkg}) c.apps)
         ) cfg.configurations
       )
     )}
+    ${reportSql}
     ${lib.concatStrings (
       lib.mapAttrsToList (number: d: ''
         INSERT INTO devices (number, description, lastUpdate, configurationId, customerId)
           SELECT ${sqlStr number}, ${sqlStr d.description}, 0, c.id, 1 FROM configurations c
           WHERE c.name = ${sqlStr d.configuration} AND c.customerId = 1
             AND NOT EXISTS (SELECT 1 FROM devices WHERE number = ${sqlStr number});
-        UPDATE devices SET configurationId = (SELECT id FROM configurations WHERE name = ${sqlStr d.configuration} AND customerId = 1)
-          WHERE number = ${sqlStr number};
+        WITH moved AS (
+          UPDATE devices d SET configurationId = c.id FROM configurations c
+            WHERE c.name = ${sqlStr d.configuration} AND c.customerId = 1
+              AND d.number = ${sqlStr number} AND d.configurationId IS DISTINCT FROM c.id
+            RETURNING d.id)
+        INSERT INTO hw_moved SELECT id FROM moved;
       '') cfg.devices
     )}
-    WITH m AS (
-      INSERT INTO pushMessages (messageType, deviceId)
-      SELECT 'configUpdated', d.id FROM devices d WHERE d.configurationId IN (SELECT cid FROM hw_changed)
-      RETURNING id)
-    INSERT INTO pendingPushes (messageId, status, createTime)
-      SELECT id, 0, (extract(epoch FROM clock_timestamp()) * 1000)::bigint FROM m;
+    ${tellPhones}
     COMMIT;
+  '';
+  # One signed app (./signed_apps.py), :'version', :code and :'url' from its APK.
+  signedSql =
+    pkg: a:
+    pkgs.writeText "headwind-mdm-${pkg}.sql" ''
+      SET log_min_error_statement = panic;
+      BEGIN;
+      ${changedTable}
+      ${upsertApp pkg {
+        inherit (a) name;
+        version = ":'version'";
+        versionCode = ":code";
+        url = ":'url'";
+      }}
+      ${linkApp pkg}
+      ${tellPhones}
+      COMMIT;
+    '';
+  signedSettings = pkgs.writeText "headwind-mdm-signed-apps.json" (
+    builtins.toJSON {
+      files = "${work}/files";
+      url = "${baseUrl}/files";
+      psql = lib.splitString " " psql ++ [
+        "-d"
+        "hmdm"
+      ];
+      apps = lib.mapAttrs (pkg: a: {
+        inherit (a)
+          directory
+          prefix
+          certSha256
+          assets
+          ;
+        sql = signedSql pkg a;
+      }) cfg.signedApps;
+    }
+  );
+  signed = cfg.signedApps != { };
+  reported = lib.mergeAttrsList (lib.mapAttrsToList (_: c: c.reportApps) cfg.configurations);
+  # Runs whenever a signed APK changes, and on every switch and boot.
+  signedWatch = import ../../../hyperhermes/lib/watched-path.nix { inherit lib; } {
+    name = "headwind-mdm-signed-apps";
+    description = "New signed APKs for Headwind MDM's phones";
+    paths = lib.unique (lib.mapAttrsToList (_: a: a.directory) cfg.signedApps);
+    service = {
+      description = "Headwind MDM: hand the newest signed APKs to the phones";
+      # Down on purpose: this run is skipped.
+      requisite = [ "headwind-mdm-setup.service" ];
+      after = [
+        "headwind-mdm-setup.service"
+        "android-apps-sign.service"
+      ];
+      path = [
+        pkgs.aapt
+        pkgs.apksigner
+        pkgs.coreutils
+      ];
+      serviceConfig = hardening // {
+        Type = "oneshot";
+        User = user;
+        Group = user;
+        ReadWritePaths = [ "${work}/files" ];
+        PrivateNetwork = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        ExecStart = "${pkgs.python3}/bin/python3 -P ${./signed_apps.py} ${signedSettings}";
+      };
+    };
+  };
+  mdmctl = pkgs.writeShellScriptBin "mdmctl" ''
+    export MDMCTL_PSQL=${lib.escapeShellArg "${pkgs.util-linux}/bin/runuser -u ${user} -- ${psql} -d hmdm"}
+    exec ${pkgs.python3}/bin/python3 -P ${./mdmctl.py} "$@"
   '';
   hardening = {
     NoNewPrivileges = true;
@@ -407,6 +628,14 @@ in
         version. A configuration installs those in its `apps`.
       '';
     };
+    signedApps = lib.mkOption {
+      type = lib.types.attrsOf signedAppType;
+      default = { };
+      description = ''
+        Apps signed on this host, by package name. The newest APK in
+        `directory` is taken at runtime, so a release needs no deploy.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -415,21 +644,40 @@ in
         assertion = cfg.configurations ? ${d.configuration};
         message = "hyper.headwindMdm.devices.${n}.configuration: no configuration ${d.configuration}.";
       }) cfg.devices
+      ++ lib.mapAttrsToList (n: d: {
+        assertion =
+          (cfg.configurations.${d.configuration} or { permissions = { }; }).permissions == { }
+          || cfg.agent.versionCode >= selectiveAgent;
+        message = "hyper.headwindMdm.devices.${n}: `permissions` of ${d.configuration} need an agent from versionCode ${toString selectiveAgent}; an older one grants everything.";
+      }) cfg.devices
       ++ lib.concatLists (
         lib.mapAttrsToList (
           n: c:
           map (pkg: {
-            assertion = cfg.apps ? ${pkg};
-            message = "hyper.headwindMdm.configurations.${n}.apps: no hyper.headwindMdm.apps.\"${pkg}\".";
+            assertion = lib.elem pkg c.apps;
+            message = "hyper.headwindMdm.configurations.${n}.permissions: \"${pkg}\" is not in its `apps`.";
+          }) (lib.attrNames c.permissions)
+        ) cfg.configurations
+      )
+      ++ lib.concatLists (
+        lib.mapAttrsToList (
+          n: c:
+          map (pkg: {
+            assertion = cfg.apps ? ${pkg} != cfg.signedApps ? ${pkg};
+            message = "hyper.headwindMdm.configurations.${n}.apps: \"${pkg}\" is not in exactly one of hyper.headwindMdm.{apps,signedApps}.";
           }) c.apps
         ) cfg.configurations
       )
+      ++ map (pkg: {
+        assertion = !(cfg.apps ? ${pkg} || cfg.signedApps ? ${pkg});
+        message = "hyper.headwindMdm: \"${pkg}\" is in `reportApps` and in `apps` or `signedApps`; an app is installed or only looked for.";
+      }) (lib.attrNames reported)
       ++ map (pkg: {
         assertion =
           builtins.match "[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+" pkg != null
           && pkg != "com.hmdm.launcher";
         message = "hyper.headwindMdm.apps.\"${pkg}\": not an Android package name (or the agent's).";
-      }) (lib.attrNames cfg.apps);
+      }) (lib.attrNames (cfg.apps // cfg.signedApps // reported));
 
     users.users.${user} = {
       inherit uid;
@@ -518,7 +766,7 @@ in
       script = ''
         exec postgres -D ${pgdata} -c listen_addresses=127.0.0.1 -c port=${toString cfg.dbPort} \
           -c unix_socket_directories=${pgSocket} -c password_encryption=scram-sha-256 \
-          -c log_min_error_statement=panic -c shared_buffers=128MB
+          -c log_min_error_statement=panic -c log_error_verbosity=terse -c shared_buffers=128MB
       '';
       postStart = ''
         set -eu
@@ -681,6 +929,13 @@ in
         )}
       '';
     };
+
+    # `signedApps`; empty without any
+    systemd.services.headwind-mdm-signed-apps = lib.mkIf signed signedWatch.services.headwind-mdm-signed-apps;
+    systemd.services.headwind-mdm-signed-apps-again = lib.mkIf signed signedWatch.services.headwind-mdm-signed-apps-again;
+    systemd.paths = lib.mkIf signed signedWatch.paths;
+    systemd.timers = lib.mkIf signed signedWatch.timers;
+    environment.systemPackages = [ mdmctl ];
 
     # pg_dumpall before each backup (./default.nix's clan state)
     systemd.services.headwind-mdm-pgdump = {

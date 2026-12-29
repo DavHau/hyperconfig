@@ -182,11 +182,13 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - path: modules/clan/oidc/test.nix, modules/nixos/atproto-pds/test-parts.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/nuvio-addon/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/slot-backup/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
 - paused: hyperhermes/modules/core/paused.nix
 - pebbleWorkshop: modules/nixos/spaces/pebble-workshop.nix
+- permissions: modules/nixos/headwind-mdm/server.nix
 - port: modules/clan/wireguard/default.nix
 - publish.enable: hyperhermes/modules/publish/default.nix
 - rea.enable: hyperhermes/modules/rea/default.nix
 - release: modules/nixos/pebble-link/release.nix
 - remotes: hyperhermes/modules/core/remotes.nix
+- reportApps: modules/nixos/headwind-mdm/server.nix
 - restartUnits: modules/nixos/webtor/test-stub-options.nix
 - secretFile: hyperhermes/modules/sso.nix
 - services.borgbackup.jobs: modules/nixos/borgbackup-resume/default.nix

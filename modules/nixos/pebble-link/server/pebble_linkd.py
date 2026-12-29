@@ -49,6 +49,8 @@ MAX_READS = 4
 MAX_DEVICES = 20
 MAX_NAME = 80
 MAX_PENDING = 20
+# How long `pebblectl expect` waits for the phone that has the token
+EXPECT_SECONDS = 7 * 86400
 BLOB_TTL = 3600
 # Whose app an APK is (../stamp-apk.sh)
 APP_STAMP = "assets/pebble-link.json"
@@ -249,6 +251,9 @@ class Server:
         self.devices_file = state / "devices.json"
         self.devices = json.loads(self.devices_file.read_text()) if self.devices_file.exists() else {}
         self.pending = {}
+        # The hash of a token that one phone was given on a way of its own (its device manager): {"sha256", "until"}
+        self.expected_file = state / "expected.json"
+        self.expected = json.loads(self.expected_file.read_text()) if self.expected_file.exists() else None
         self.blobs = Blobs(state / "blobs")
         self.state = state
         self.running = None
@@ -285,12 +290,30 @@ class Server:
         if fpr not in self.devices:
             if fpr not in self.pending:
                 self.log_stranger("unknown key %s", fpr)
-            self.pending.pop(fpr, None)
-            self.pending[fpr] = {"address": request.headers.get("X-Real-IP", ""), "seen": int(time.time())}
+            before = self.pending.pop(fpr, {})
+            self.pending[fpr] = {"address": request.headers.get("X-Real-IP", ""), "seen": int(time.time()), "proof": self.proof(request) or before.get("proof")}
             if len(self.pending) > MAX_PENDING:
-                del self.pending[next(iter(self.pending))]
+                # Strangers can fill the list; the phone that is waited for stays on it.
+                del self.pending[next((f for f in self.pending if not self.holds(f)), next(iter(self.pending)))]
             raise web.HTTPForbidden(text="key not approved")
         return fpr
+
+    def proof(self, request):
+        """The hash of the token an unknown key came with. TLS has proven the key in the same connection."""
+        token = request.headers.get("X-Enroll-Token")
+        return hashlib.sha256(token.encode("utf-8", "replace")).hexdigest() if token else None
+
+    def holds(self, fpr):
+        """Whether this pending key came with the token that is expected now."""
+        proof = self.pending[fpr]["proof"]
+        if proof is None or self.expected is None or time.time() > self.expected["until"]:
+            return False
+        return secrets.compare_digest(proof, self.expected["sha256"])
+
+    def listed(self):
+        """The pending keys. The token is for one phone: with two that have it, none is proven."""
+        holders = [f for f in self.pending if self.holds(f)]
+        return {f: {"address": p["address"], "seen": p["seen"], "proven": holders == [f]} for f, p in self.pending.items()}
 
     async def phone_link(self, request):
         fpr = self.authenticate(request)
@@ -620,7 +643,7 @@ class Server:
                 "key": self.fpr,
                 "phone": self.hello and self.hello.get("phone"),
                 "approved": self.devices,
-                "pending": self.pending,
+                "pending": self.listed(),
                 "lastStatus": self.last_status(),
             }
         )
@@ -635,6 +658,14 @@ class Server:
             raise web.HTTPBadRequest(text="no key")
         return body
 
+    async def control_expect(self, request):
+        body = await read_object(request, MAX_CALL)
+        if not isinstance(body.get("sha256"), str) or not re.fullmatch("[0-9a-f]{64}", body["sha256"]):
+            raise web.HTTPBadRequest(text="no SHA-256")
+        self.expected = {"sha256": body["sha256"], "until": int(time.time()) + EXPECT_SECONDS}
+        self.store(self.expected_file, self.expected)
+        return web.json_response({"until": self.expected["until"]})
+
     async def control_approve(self, request):
         body = await self.read_key(request)
         name = body.get("name", "phone")
@@ -648,7 +679,12 @@ class Server:
             raise web.HTTPBadRequest(text="give at least 16 digits of a pending key, or all 64 of any")
         if matches[0] not in self.devices and len(self.devices) >= MAX_DEVICES:
             raise web.HTTPBadRequest(text=f"{MAX_DEVICES} keys are approved already; revoke one first")
+        held = matches[0] in self.pending and self.holds(matches[0])
         self.pending.pop(matches[0], None)
+        if held:
+            # Good for one phone
+            self.expected = None
+            self.expected_file.unlink(missing_ok=True)
         self.devices[matches[0]] = {"name": name, "approved": int(time.time())}
         self.save()
         return web.json_response({"approved": matches[0]})
@@ -810,6 +846,7 @@ async def serve(args):
             web.get("/devices", server.control_devices),
             web.get("/adb", server.control_adb),
             web.post("/approve", server.control_approve),
+            web.post("/expect", server.control_expect),
             web.post("/revoke", server.control_revoke),
             web.get("/{name:declared|private}", server.control_get_document),
             web.put("/{name:declared|private}", server.control_put_document),
