@@ -716,6 +716,11 @@
           agent-job-resume = import ./modules/nixos/infra-space/agent-job-resume-test.nix {
             pkgs = checkPkgs;
           };
+          # An agent job whose timer fired but whose start a shutdown dropped
+          # runs once after the boot, on a real systemd.
+          agent-job-lost = import ./modules/nixos/infra-space/agent-job-lost-test.nix {
+            pkgs = checkPkgs;
+          };
           # Recurring tasks' freshness exporter (host + nspawn guest) and
           # the alert rule's PromQL against a local Prometheus.
           recurring-tasks = import ./modules/nixos/recurring-tasks/test.nix {

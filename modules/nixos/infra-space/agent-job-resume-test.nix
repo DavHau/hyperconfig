@@ -187,6 +187,7 @@ pkgs.runCommand "agent-job-resume-test"
     #!${pkgs.runtimeShell}
     for u; do :; done
     case "$*" in
+      is-system-running) cat $W/system ;;
       *ActiveState*) cat $W/units/$u 2>/dev/null || echo inactive ;;
       *NextElapse*) cat $W/units/$u 2>/dev/null || true ;;
       *Job*) cat $W/units/$u.job 2>/dev/null || true ;;
@@ -206,6 +207,14 @@ pkgs.runCommand "agent-job-resume-test"
     echo 77 > $W/units/q.service.job
     waits 2 "q.service" ""
     [ "$said" = q.service ] || fail "a unit whose start is still queued: want BUSY"
+    # its catch-up is being decided; during the boot that waits for us
+    echo active > $W/units/c-resume.service
+    echo degraded > $W/system
+    waits 2 "c.service" ""
+    [ "$said" = c.service ] || fail "a job about to be caught up: want BUSY"
+    echo starting > $W/system
+    waits 30 "c.service" ""
+    [ -z "$said" ] && [ "$took" -le 3 ] || fail "a resume unit that waits for the boot: want no wait"
     waits -100 "a.service" ""
     [ "$said" = a.service ] && [ "$took" -le 2 ] || fail "deadline already past: want no wait"
     (sleep 2; echo inactive > $W/units/a.service) &

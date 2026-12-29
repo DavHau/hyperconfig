@@ -403,6 +403,7 @@ in
           logDir = lib.mkOption { type = lib.types.str; };
           verdictTag = lib.mkOption { type = lib.types.str; };
           okVerdicts = lib.mkOption { type = lib.types.listOf lib.types.str; };
+          lost = lib.mkOption { type = lib.types.str; }; # ./agent-job-lost.sh
         };
       }
     );

@@ -10,6 +10,9 @@
       or a not-ok verdict, which fails the unit; their OnFailure= starts
       the trigger at once), decisions-curate and -brief and anything else
       failed in the guest (seen by the trigger's 15-min timer);
+    - the agent jobs whose timer fired but whose run never started
+      (./agent-job-lost.sh) and that no boot or switch caught up within
+      30 min: no unit failed, so nothing else shows it;
     - the fleet's stale recurring tasks (../recurring-tasks: edi's
       `recurring-json`, Mimir's view, over the brief's ssh);
     - the hermes cron jobs of Dave's own agents on som (`cronHomes`:
@@ -99,6 +102,7 @@ let
         cfg.cronHost
       ];
       cron_homes = cfg.cronHomes;
+      lost = lib.mapAttrs (_: j: j.lost) config.infraSpace.agentJobs;
       max_per_day = cfg.maxStartsPerDay;
     }
   );

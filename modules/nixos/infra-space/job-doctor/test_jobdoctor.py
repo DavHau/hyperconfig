@@ -256,6 +256,32 @@ class Decide(unittest.TestCase):
             self.assertEqual(jd.load_state(p)["runs"], [NOW])
 
 
+class Lost(unittest.TestCase):
+    def scan(self, answers, now=NOW):
+        cfg = {"lost": {job: f"/x/{job}-lost" for job in answers}}
+        return jd.scan(cfg, now, list_failed=lambda: "", show=lambda u: {},
+                       runner=lambda cmd, timeout=0, stdin=None: answers[cmd[0][3:-5]])
+
+    def test_only_a_run_that_stayed_lost_is_a_failure(self):
+        old = int(NOW) - 7200
+        r = self.scan({"process-review": (0, f"{old}\n"),
+                       "cve-watch": (1, ""),               # ran
+                       "auto-deploy": (0, f"{int(NOW) - 60}\n"),  # fresh: the switch catches it up
+                       "broken": (0, "nonsense"), "gone": (None, "no such file"),
+                       "job-doctor": (0, f"{old}\n")})     # never itself
+        self.assertEqual([f["name"] for f in r["failures"]], ["process-review.service"])
+        self.assertEqual(r["failures"][0]["source"], "lost")
+        self.assertEqual(r["errors"], ["lost runs of gone: not run: no such file"])
+
+    def test_one_repair_per_lost_run(self):
+        first = self.scan({"a": (0, "1000\n")})["failures"]
+        go, _, st = jd.decide({"handled": {}, "runs": []}, first, NOW, False)
+        self.assertTrue(go)
+        self.assertFalse(jd.decide(st, first, NOW + 2 * jd.MIN_GAP, False)[0])
+        again = self.scan({"a": (0, "2000\n")})["failures"]
+        self.assertTrue(jd.decide(st, again, NOW + 2 * jd.MIN_GAP, False)[0])
+
+
 class Trigger(unittest.TestCase):
     def test_trigger_no_loop_and_debounce(self):
         with tempfile.TemporaryDirectory() as d:

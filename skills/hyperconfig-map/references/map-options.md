@@ -160,7 +160,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.ztMemberApi: modules/nixos/zt-member-api/default.nix
 - hyper.ztMemberApiTokens.clients: modules/nixos/zt-member-api/tokens.nix
 - infraSpace: modules/nixos/infra-space/guest.nix
-- infraSpace.agentJobs: modules/nixos/infra-space/hermes.nix
+- infraSpace.agentJobs: modules/nixos/infra-space/agent-job-lost-test.nix, modules/nixos/infra-space/hermes.nix
 - infraSpace.agentTools: modules/nixos/infra-space/agent-tools-guest.nix
 - infraSpace.hermes.dashboard: modules/nixos/infra-space/hermes.nix
 - infraSpace.hermes.extraSkills: modules/nixos/infra-space/hermes.nix

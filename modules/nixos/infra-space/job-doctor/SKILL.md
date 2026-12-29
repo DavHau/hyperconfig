@@ -38,6 +38,11 @@ handle into it: date, job, cause, fix (commit), verified how.
   `ssh som.d 'nixos-container run infra-space -- ...'` when infra may not
   start it), then judge its next log. Agent jobs run for hours: start it,
   record it in your notes, and verify at the next run instead of waiting.
+- **lost** (an agent job's timer fired, but its run never started and no
+  boot or switch caught it up; there is no log of it): run `<job>-lost`
+  first (exit 1: it started meanwhile, start nothing), else start it as
+  above, once, and find out what dropped the start (`journalctl _PID=1` around
+  the time in `why`: a stop, a cancelled job, an unmet condition).
 - **recurring** (a task of ../../recurring-tasks/registry.nix stale on
   its `host`): `ssh <host>.d systemctl status <unit>` and its journal;
   `repair` in the entry names the job whose run fixes it. Re-run the

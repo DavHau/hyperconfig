@@ -923,7 +923,7 @@ pkgs.testers.runNixOSTest {
           guest_root(memberA, "test ! -d /home/infra/nixpkgs-bump")
           guest(memberA, "mkdir /home/infra/hyperconfig")
           # a second client while one holds the lock starts nothing
-          guest(memberA, "mkdir -m 700 /home/infra/nixpkgs-bump && touch /home/infra/nixpkgs-bump/.lock")
+          guest(memberA, "mkdir -p -m 700 /home/infra/nixpkgs-bump && touch /home/infra/nixpkgs-bump/.lock")
           before = int(guest_root(memberA, "cat ${llmRecord} | wc -l").strip())
           code, _ = memberA.execute(
               "nixos-container run infra-space -- "
@@ -944,6 +944,7 @@ pkgs.testers.runNixOSTest {
           assert prompt.rstrip().endswith("DRY_RUN=1\nCM_PI_BUILD=1"), prompt
           # every agent job is told to claim a fault before it repairs it
           assert "promise.py\n" in prompt and "python3 $P claim --what" in prompt, prompt
+          assert "--on <file you will change>" in prompt and "never a directory" in prompt, prompt
           guest(memberA, "test ! -e /home/infra/nixpkgs-bump/build-cm-pi && test ! -e /home/infra/nixpkgs-bump/dry-run")
           report = guest(memberA, "cat /home/infra/nixpkgs-bump/*.log")
           assert "locked-pong" in report, report

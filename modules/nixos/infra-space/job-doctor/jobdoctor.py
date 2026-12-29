@@ -3,7 +3,8 @@
 
   scan      print {"failures": [...], "errors": [...]} as JSON: the guest's
             failed units (every agent job's, the decision units', any
-            other), the stale recurring tasks (`recurring-json`, Mimir's
+            other), the agent jobs whose timer fired but whose run never
+            started (../agent-job-lost.sh), the stale recurring tasks (`recurring-json`, Mimir's
             view of ../../recurring-tasks) and the failing or overdue
             hermes cron jobs of Dave's own agents on som (read-only, by
             running this file there as `cron-read`). A source that cannot
@@ -39,6 +40,7 @@ MIN_GAP = 30 * 60
 MAX_PER_DAY = 4
 HANDLED_FOR = 7 * 86400  # past that only the daily sweep (mark) revisits it
 CRON_OVERDUE = 2 * 3600
+LOST_AFTER = 30 * 60  # a boot or switch catches a lost run up before that
 CRON_TIMEOUT = 60
 JUST_DONE = 20 * 60  # a success this fresh may not be in Mimir yet (export 5 min, scrape)
 JOBS_MAX_BYTES = 1 << 20
@@ -93,6 +95,25 @@ def systemctl_show(unit):
         k, _, v = line.partition("=")
         props[k] = v
     return props
+
+
+def lost_runs(commands, runner, now, errors):
+    """{job: its <job>-lost command} -> failures: the timer fired, the run
+    never started, no unit failed."""
+    out = []
+    for job, cmd in sorted((commands or {}).items()):
+        if f"{job}.service" in SELF:
+            continue
+        rc, text = runner([cmd], timeout=60)
+        if rc is None:
+            errors.append(f"lost runs of {job}: not run: {text}"[:ERR_MAX])
+            continue
+        if rc != 0 or not text.strip().isdigit() or now - int(text) < LOST_AFTER:
+            continue
+        due = datetime.fromtimestamp(int(text), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        out.append({"key": f"lost:{job}:{text.strip()}", "source": "lost", "name": f"{job}.service",
+                    "why": f"its timer fired {due}, the run never started"})
+    return out
 
 
 # ---- (b) the fleet's recurring tasks ---------------------------------------
@@ -304,6 +325,7 @@ def scan(cfg, now=None, list_failed=None, show=None, runner=None, running=None):
     except OSError as e:
         errors.append(f"failed units: {e}"[:ERR_MAX])
     failures += units
+    failures += lost_runs(cfg.get("lost"), runner, now, errors)
     if cfg.get("recurring_command"):
         rc, out = runner(["bash", "-c", cfg["recurring_command"]], timeout=180)
         now = now if fixed_now else time.time()
