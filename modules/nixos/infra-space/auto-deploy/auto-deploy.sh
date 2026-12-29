@@ -404,13 +404,55 @@ upload_vars() { # MACHINE: clan's own vars output, swapped in on the target
   return $rc
 }
 
+# after_switch MACHINE: waits until it answers and its switch is over (one that
+# lost our ssh goes on without us), for DEPLOY_AFTER_WAIT s (300, well below
+# its deploy guard's 15 min): a switch that restarts the mesh cuts it off for
+# up to a minute (nas, 2026-12-29). A look is cut off after 20 s: a connection
+# begun meanwhile can hang although a new one gets through. 1: neither.
+after_switch() {
+  local end=$((SECONDS + ${DEPLOY_AFTER_WAIT:-300}))
+  until T=20 r "$1" <<<'# after-switch
+! systemctl is-active --quiet auto-deploy-switch.service' >/dev/null 2>&1; do
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 1
+  done
+}
+
+# confirm_it MACHINE OUT: its deploy guard's confirm (~5 s), tried for
+# DEPLOY_CONFIRM_TIME s (150), one ssh per try, so that one that hangs costs
+# 40 s. ok only while it runs OUT and is not being rolled back (the guard sets
+# the profile first, its flag last): then there is nothing to confirm, and
+# selfheal says ok to that. Prints confirm=..., nothing without selfheal.
+confirm_it() {
+  local got rc end=$((SECONDS + ${DEPLOY_CONFIRM_TIME:-150}))
+  while :; do
+    got=$(T=40 r "$1" "$2" <<<'# confirm-it
+command -v selfheal >/dev/null || exit 0
+timeout 25 selfheal confirm >/dev/null 2>&1 || exit 1
+for x in /run/current-system /nix/var/nix/profiles/system; do
+  [ "$(readlink -f "$x")" = "$1" ] || exit 5
+done
+timeout 10 selfheal status --blocked >/dev/null 2>&1
+case $? in 0) echo confirm=ok ;; 3) exit 5 ;; *) exit 1 ;; esac')
+    rc=$?
+    case $rc in 0 | 5) break ;; esac
+    [ "$SECONDS" -lt "$end" ] || break
+    sleep 1
+  done
+  case $rc in
+    0) echo "$got" ;;
+    255 | 124) echo "confirm=UNKNOWN(no answer)" ;;
+    *) echo confirm=FAILED ;;
+  esac
+}
+
 # The verdict after a switch or reboot of MACHINE to OUT (BEFORE: the facts
 # from before it): the checks apply ends with, shared with collect. Exit
 # codes as apply's (0 ok, 4 unreachable, 5 another system, 6 new failed
 # units, 8 stale hermes processes).
 verify_after() {
   local m=$1 out=$2 action=$3 before=$4 after cur new_failed stale
-  after=$(T=120 r "$m" 60 <<<"$facts") || { echo "auto-deploy: $m unreachable after the $action (its deploy guard rolls back within ~15 min)" >&2; return 4; }
+  { after_switch "$m" && after=$(T=90 ask "$m" 60 <<<"$facts"); } || { echo "auto-deploy: $m unreachable (or still being switched) after the $action (its deploy guard rolls back within ~15 min)" >&2; return 4; }
   echo "$after" | grep -E '^(current|booted|kernel|state|failed)='
   cur=$(echo "$after" | sed -n 's/^current=//p')
   [ "$cur" = "$out" ] || { echo "auto-deploy: $m runs $cur, not $out" >&2; return 5; }
@@ -419,10 +461,10 @@ verify_after() {
   fi
   new_failed=$(comm -13 <(echo "$before" | sed -n 's/^failed=//p' | tr ' ' '\n' | sort -u) <(echo "$after" | sed -n 's/^failed=//p' | tr ' ' '\n' | sort -u) | grep . | tr '\n' ' ')
   echo "new-failed=${new_failed:-none}"
-  T=200 r "$m" <<<'command -v selfheal >/dev/null || exit 0; for i in $(seq 90); do selfheal confirm >/dev/null 2>&1 && { echo confirm=ok; exit 0; }; sleep 1; done; echo confirm=FAILED; exit 1' || [ $? = 1 ] || echo "confirm=UNKNOWN(no answer)"
+  confirm_it "$m" "$out"
   # Every hermes agent process on the new package (hyperhermes'
   # runtime-check.nix); a unit mid-restart is skipped, so a miss is real.
-  stale=$(T=60 r "$m" <<<'command -v hermes-runtime-check >/dev/null || { echo hermes-runtime=n/a; exit 0; }; hermes-runtime-check 2>&1 && echo hermes-runtime=ok; exit 0') || stale="hermes-runtime=unknown (hermes-runtime-check on $m did not answer)"
+  stale=$(T=60 ask "$m" <<<'command -v hermes-runtime-check >/dev/null || { echo hermes-runtime=n/a; exit 0; }; hermes-runtime-check 2>&1 && echo hermes-runtime=ok; exit 0') || stale="hermes-runtime=unknown (hermes-runtime-check on $m did not answer)"
   echo "$stale" | sed 's/^hermes-runtime-check: ok.*//; /^$/d'
   [ -z "$new_failed" ] || return 6
   case $stale in *hermes-runtime=*) ;; *) echo "auto-deploy: $m runs hermes processes of another package (above): systemctl restart them" >&2; return 8 ;; esac
@@ -628,11 +670,11 @@ collect_one() {
     [ "$(date +%s)" -lt "$until" ] || break
     sleep 1
   done
-  [ "$action" != reboot ] || T=600 r "$m" <<<'timeout 540 systemctl is-system-running --wait >/dev/null 2>&1; true' >/dev/null 2>&1 || true
+  [ "$action" != reboot ] || T=600 ask "$m" <<<'timeout 540 systemctl is-system-running --wait >/dev/null 2>&1; true' >/dev/null 2>&1 || true
   vout=$(verify_after "$m" "$out" "$action" "$before" 2>&1)
   rc=$?
   echo "$vout"
-  cur=$(T=30 r "$m" <<<'readlink -f /run/current-system' 2>/dev/null)
+  cur=$(echo "$vout" | sed -n 's/^current=//p' | head -n 1)
   # the checks' own values, as deploy-parallel's clan path reports them
   confirm=$(echo "$vout" | sed -n 's/^confirm=//p' | tail -n 1)
   runtime=$(echo "$vout" | sed -n 's/^hermes-runtime=//p' | tail -n 1)
@@ -865,9 +907,9 @@ case "$cmd" in
     # the guard's check first, so a refused system never becomes the
     # profile's (the next bootloader install anywhere would make it the
     # default entry)
-    T=60 r "$m" "$out" "$action" <<<'a=$2; [ "$a" = reboot ] && a=boot; g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || exit 0; "$g" check "$1" "$a"' ||
+    T=60 ask "$m" "$out" "$action" <<<'a=$2; [ "$a" = reboot ] && a=boot; g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || exit 0; "$g" check "$1" "$a"' ||
       die "the deploy guard on $m refuses $out now (claimed by a newer deploy meanwhile?); nothing changed on $m"
-    T=60 r "$m" "$out" <<<'nix-env -p /nix/var/nix/profiles/system --set "$1"' || die "setting $m's profile failed"
+    T=60 ask "$m" "$out" <<<'nix-env -p /nix/var/nix/profiles/system --set "$1"' || die "setting $m's profile failed"
     if [ "$action" = reboot ]; then
       # boot entry first, then a clean reboot a few seconds after ssh returns
       # 2400: the pre-switch store check may hash a big closure again
@@ -905,7 +947,7 @@ case "$cmd" in
       done
       keep_held=''
       echo "$m: back ($(date -u +%T)), waiting for boot to settle"
-      T=600 r "$m" <<<'timeout 540 systemctl is-system-running --wait >/dev/null 2>&1; true' || true
+      T=600 ask "$m" <<<'timeout 540 systemctl is-system-running --wait >/dev/null 2>&1; true' || true
     else
       if [ "$detach" = --detach ]; then
         start_detached_switch "$m" "$out" "$before" || exit 2
@@ -917,7 +959,10 @@ case "$cmd" in
       echo "switch exit=${PIPESTATUS[0]} (4 = some unit failed during the switch; judge below)"
     fi
     verify_after "$m" "$out" "$action" "$before"
-    exit $?
+    rc=$?
+    # its switch may still go on: the lease stays until it runs out
+    [ "$rc" != 4 ] || claimed=''
+    exit "$rc"
     ;;
   collect)
     [ $# = 1 ] || die "usage: auto-deploy collect RECORD|--pending"

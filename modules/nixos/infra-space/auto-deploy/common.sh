@@ -190,15 +190,17 @@ activation_over() {
 }
 
 # ask MACHINE [ARG...]: r, asked again for DEPLOY_LOOK_WAIT seconds (60) while
-# there is no answer (255 ssh, 124 timeout), which is never an answer of its own
+# there is no answer (255 ssh, 124 timeout), which is never an answer of its own;
+# at least twice, as one try that hangs can take longer than that
 ask() {
-  local in got rc end=$((SECONDS + ${DEPLOY_LOOK_WAIT:-60}))
+  local in got rc again='' end=$((SECONDS + ${DEPLOY_LOOK_WAIT:-60}))
   in=$(cat)
   while :; do
     got=$(r "$@" <<<"$in")
     rc=$?
     case $rc in 255 | 124) ;; *) break ;; esac
-    [ "$SECONDS" -lt "$end" ] || break
+    [ -z "$again" ] || [ "$SECONDS" -lt "$end" ] || break
+    again=1
     sleep 1
   done
   printf '%s\n' "$got"

@@ -25,15 +25,19 @@ pkgs.runCommand "auto-deploy-collect-test"
       pkgs.util-linux
     ];
     script = ./auto-deploy.sh;
+    common = ./common.sh;
   }
   ''
     set -uo pipefail
-    export script
+    export script common
     work=$PWD
     cat > h.sh <<'EOF'
     steps=$WORK/steps; machines=" som vit "; rev=abc; facts=FACTS
     die() { echo "auto-deploy: $*" >&2; exit 2; }
     sleep() { echo x >> "$WORK/ticks"; }
+    eval "$(sed -n '/^ask() {/,/^}/p' "$common")"
+    eval "$(sed -n '/^after_switch() {/,/^}/p' "$script")"
+    eval "$(sed -n '/^confirm_it() {/,/^}/p' "$script")"
     eval "$(sed -n '/^verify_after() {/,/^}/p' "$script")"
     eval "$(sed -n '/^pending_record() {/,/^}/p' "$script")"
     eval "$(sed -n '/^collect_one() {/,/^}/p' "$script")"
@@ -48,7 +52,22 @@ pkgs.runCommand "auto-deploy-collect-test"
     # then current=/new (a new boot id after a reboot); FAILED_AFTER adds a
     # failed unit, CONFIRM the selfheal verdict
     r() {
-      local in; in=$(cat)
+      local in n; in=$(cat)
+      # MISS n: no answer to the first n looks after the switch; MISS_FACTS
+      # and MISS_CONFIRM: to the first one of those
+      case $in in
+        *"# after-switch"*)
+          n=$(cat "$WORK/missed" 2>/dev/null || echo 0); echo $((n + 1)) > "$WORK/missed"
+          [ "$n" -ge "''${MISS:-0}" ] || return 255
+          # (the real question)
+          ( systemctl() { [ "$n" -lt "''${STILL:-0}" ]; }; eval "$in" )
+          return ;;
+        FACTS) if [ -n "''${MISS_FACTS:-}" ] && [ ! -e "$WORK/facts-missed" ]; then touch "$WORK/facts-missed"; return 255; fi ;;
+        *"selfheal confirm"*)
+          if [ -n "''${MISS_CONFIRM:-}" ] && [ ! -e "$WORK/confirm-missed" ]; then touch "$WORK/confirm-missed"; return 255; fi
+          PATH=$WORK/there:$PATH bash -c "$in" - "$2"
+          return ;;
+      esac
       case $in in
         *"systemd-run --on-active="* | *"systemctl stop auto-deploy-reboot.timer"*)
           # scheduling: what exists at this moment, and how it is asked for
@@ -92,7 +111,7 @@ pkgs.runCommand "auto-deploy-collect-test"
       esac
       case $in in
         FACTS)
-          echo current=/nix/store/new; echo booted=/nix/store/new; echo boot_id=b2
+          echo "current=''${RUNS:-/nix/store/new}"; echo booted=/nix/store/new; echo boot_id=b2
           echo "failed=''${FAILED_AFTER:-}"; return 0 ;;
         *readlink*) echo /nix/store/new; return 0 ;;
       esac
@@ -106,6 +125,11 @@ pkgs.runCommand "auto-deploy-collect-test"
     esac
     EOF
     export WORK=$work
+    # what the machine itself has, for its confirm
+    mkdir there
+    printf '%s\n' '#!${pkgs.runtimeShell}' 'case $2 in */profiles/system) echo "''${PROFILE:-/nix/store/new}" ;; *) echo "''${RUNS:-/nix/store/new}" ;; esac' > there/readlink
+    printf '%s\n' '#!${pkgs.runtimeShell}' 'case "$*" in confirm) [ -z "''${CONFIRM:-}" ] ;; "status --blocked") [ -z "''${BLOCKED:-}" ] || exit 3 ;; esac' > there/selfheal
+    chmod +x there/*
     fail() { echo "FAIL: $*"; exit 1; }
     : > status
     bash h.sh record | tee rec.out
@@ -131,8 +155,39 @@ pkgs.runCommand "auto-deploy-collect-test"
     # selfheal's confirm failed: the verdict says so (never a hardcoded ok)
     rm -f ticks; : > status
     bash h.sh record >/dev/null
-    CONFIRM=FAILED bash h.sh collect > c5.out 2>&1
+    DEPLOY_CONFIRM_TIME=1 CONFIRM=FAILED bash h.sh collect > c5.out 2>&1
     grep -q '^som exit=0 .*confirm=FAILED' status || { cat status; fail "confirm=FAILED not reported"; }
+    # it does not answer at first (its mesh restarts, nas 2026-12-29), nor to
+    # one of the checks after that; or its switch still goes on: waited for
+    for a in switch reboot; do
+      # (0: a try that hangs uses up the time to ask again)
+      for x in "MISS=4" "STILL=4" "MISS_FACTS=1" "MISS_FACTS=1 DEPLOY_LOOK_WAIT=0" "MISS_CONFIRM=1"; do
+        rm -f ticks missed *-missed; : > status
+        bash h.sh record $a >/dev/null
+        env $x bash h.sh collect > c9.out 2>&1
+        grep -q '^som exit=0 .*confirm=ok' status || { cat c9.out status; fail "$a, $x: a missed look counts"; }
+      done
+      # it never does: said so, after the limit
+      rm -f ticks missed; : > status
+      bash h.sh record $a >/dev/null
+      t=$SECONDS
+      DEPLOY_AFTER_WAIT=2 MISS=999999 bash h.sh collect > c10.out 2>&1
+      grep -q '^rc=4' c10.out && grep -q '^som UNREACHABLE-AFTER-SWITCH exit=4' status || { cat c10.out status; fail "$a: a machine that is gone"; }
+      [ $((SECONDS - t)) -lt 20 ] || fail "$a: no limit"
+      # it comes back on the old system: no success
+      rm -f ticks missed; : > status
+      bash h.sh record $a >/dev/null
+      MISS=4 RUNS=/nix/store/old bash h.sh collect > c11.out 2>&1
+      grep -q '^som exit=5 .*current=.*confirm=n/a' status || { cat c11.out status; fail "$a: rolled back meanwhile"; }
+    done
+    # rolled back while it is confirmed (first the profile, then the flag)
+    for x in PROFILE=/nix/store/old BLOCKED=1; do
+      rm -f ticks missed; : > status
+      bash h.sh record >/dev/null
+      env $x bash h.sh collect > c12.out 2>&1
+      grep -q '^som exit=0 .*confirm=FAILED' status || { cat c12.out status; fail "$x: confirmed"; }
+    done
+    rm -f missed *-missed
     # a detached reboot: waits for the new boot, verdict line, no "done"
     # (deploy-parallel wrote its own after REBOOT-SCHEDULED)
     rm -f ticks; : > status
