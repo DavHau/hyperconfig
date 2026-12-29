@@ -20,8 +20,8 @@
        containers stay at 0.
     T2 expendable: what the agents spawn (terminal commands, foreground
        and background, and everything under them at +300 via hyperhermes'
-       tool bash; not execute_code's python or MCP servers, which keep the
-       gateway's -100; browsers in
+       tool bash; execute_code's python in its own scope at +1000; not MCP
+       servers, which keep the gateway's -100; browsers in
        hermes-camofox.slice; agents' user managers in user.slice), the
        asof-agents slot (swarm sessions, evals, builds: +500),
        geninf-space (+300), agent slots (agent-slots.slice).

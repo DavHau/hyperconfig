@@ -106,6 +106,12 @@ def decide(body):
         return {"content": "ok after tool: " + text_of(last)[:300]}
     if "BGOUT-42" in u:
         return {"content": "saw BGOUT-42"}
+    if "KERNEL-CELL" in u and "execute_code" in {t.get("function", {}).get("name") for t in tools}:
+        return {"tool": ("execute_code", {"code": (
+            "import os, subprocess\n"
+            "subprocess.Popen(['sleep', '777'], start_new_session=True)\n"
+            "print('KERNEL-IN', open('/proc/self/cgroup').read().strip().rsplit('/', 1)[-1],\n"
+            "      'bus', 'DBUS_SESSION_BUS_ADDRESS' in os.environ)")})}
     if "BG-JOB" in u and "terminal" in {t.get("function", {}).get("name") for t in tools}:
         return {"tool": ("terminal", {"command": "sleep 150; echo BGOUT-42", "background": True,
                                       "notify_on_complete": True})}

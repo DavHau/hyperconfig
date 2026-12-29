@@ -1,0 +1,371 @@
+execute_code's python runs in a systemd scope of its own.
+
+A terminal command runs in its own scope; the session kernel of execute_code
+was a plain child, so everything a cell read and held counted as the host's.
+One dashboard's unit "read" 7 GB an hour from disk: about four fifths of it
+were two subagents' kernels going through their data files, not the
+dashboard. Out of memory in a cell hit the host's cgroup as well.
+
+- A gateway's and a dashboard's kernels start through the same transient
+  scope as a gateway's foreground commands (hermes-fg-<pid>-*), without a
+  memory cap and as the kernel's first choice when the machine runs out of
+  memory. Cells do not get the user bus systemd-run needs. Without a user
+  manager the kernel starts as before.
+- systemd-run execs in place, so pid, pipes, process group and the
+  supervision that ends a kernel with its host stay as they are. What a cell
+  started in a session of its own used to die with the unit: the host's exit
+  now stops its scopes (also a dashboard's SIGTERM, which skips atexit), and
+  a host's start stops those of dead ones, in a thread.
+- One process of a cell killed for memory leaves the kernel running
+  (OOMPolicy=continue, as in the units).
+
+diff --git a/gateway/run_startup.py b/gateway/run_startup.py
+index 717aa2be..d92143a4 100644
+--- a/gateway/run_startup.py
++++ b/gateway/run_startup.py
+@@ -1205,7 +1205,8 @@ class GatewayStartupMixin:
+         # hyperhermes: foreground commands a crashed predecessor neither collected nor handed over
+         # (terminal_backends/process_registry_restart.py).
+         try:
+-            from terminal_backends.process_registry_restart import adopt_foreground_sidecars
++            from terminal_backends.process_registry_restart import adopt_foreground_sidecars, sweep_left_scopes
++            sweep_left_scopes()
+             recovered += adopt_foreground_sidecars(process_registry)
+         except Exception:
+             logger.warning("foreground command adoption failed", exc_info=True)
+diff --git a/terminal_backends/local.py b/terminal_backends/local.py
+index c52c344e..1a916636 100644
+--- a/terminal_backends/local.py
++++ b/terminal_backends/local.py
+@@ -1398,7 +1398,8 @@ def _warn_foreground_scope_degraded(detail: str) -> None:
+     logger.warning("%s; %s", detail, _FOREGROUND_DEGRADED_CONSEQUENCE)
+ 
+ 
+-def _foreground_scope_argv(args: list[str], run_env: dict) -> "tuple[list[str], str | None, dict]":
++def _foreground_scope_argv(args: list[str], run_env: dict, *,
++                           dashboard_host: bool = False) -> "tuple[list[str], str | None, dict]":
+     """Wrap *args* in a transient ``systemd-run --user --scope`` when this process is the
+     supervised gateway on Linux.
+ 
+@@ -1408,6 +1409,9 @@ def _foreground_scope_argv(args: list[str], run_env: dict) -> "tuple[list[str],
+     reach the manager, and a later spawn that skipped them would fail where the probe
+     succeeded. Every helper used here fails closed, so a fallback leaves the command
+     unwrapped (``unit_name is None``).
++
++    ``dashboard_host`` (hyperhermes): also in a dashboard that runs its own chats under systemd
++    (``process_registry_restart.enable_dashboard_host``).
+     """
+     if _IS_WINDOWS:
+         return args, None, run_env
+@@ -1416,7 +1420,8 @@ def _foreground_scope_argv(args: list[str], run_env: dict) -> "tuple[list[str],
+     # must not warn), and the free env check runs before the gateway-identity probe.
+     if not (systemd_scope._IS_LINUX and os.environ.get("INVOCATION_ID")):
+         return args, None, run_env
+-    if not systemd_scope._is_supervised_gateway_process():
++    from terminal_backends.process_registry_restart import is_dashboard_host
++    if not (dashboard_host and is_dashboard_host()) and not systemd_scope._is_supervised_gateway_process():
+         return args, None, run_env
+     # Past this point the command is *meant* to be isolated, so every fallback is a
+     # degraded failure domain and must be reported (once), not silently degraded.
+@@ -1453,6 +1458,30 @@ def _foreground_scope_argv(args: list[str], run_env: dict) -> "tuple[list[str],
+     return scoped, f"{_FOREGROUND_SCOPE_PREFIX}-{suffix}.scope", bus_env
+ 
+ 
++def kernel_scope_argv(args: list[str], child_env: dict) -> "tuple[list[str], dict]":
++    """hyperhermes: *args* of an execute_code kernel in a scope of its own, as a terminal command, and the environment
++    to start it with. In the host's cgroup everything a cell read and every byte it held counted as the gateway's or
++    the dashboard's (2026-12: four fifths of a dashboard's disk reads), and running out of memory there hit both.
++
++    ``systemd-run`` execs in place: same pid, session and pipes, so the kernel's owner-death supervision and teardown
++    are unchanged. It needs the user bus; the kernel's scrubbed environment must not gain it, so ``env`` puts back
++    what *child_env* says. What left the kernel's process group, or ignores SIGTERM there, stays in the scope until
++    this host exits (``code_kernel._shutdown_at_exit``; SIGKILL after the scope's stop timeout) or, after a crash,
++    until the next one starts (``process_registry_restart.sweep_left_scopes``)."""
++    if _IS_WINDOWS or (env_bin := shutil.which("env")) is None:
++        return args, child_env
++    names = ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "INVOCATION_ID")
++    restore = [env_bin, *(x for n in names if n not in child_env for x in ("-u", n)),
++               *(f"{n}={child_env[n]}" for n in names if n in child_env)]
++    scoped, unit, env = _foreground_scope_argv([*restore, *args], child_env, dashboard_host=True)
++    if not unit:
++        return args, child_env
++    # As in the units (hyperhermes agents.nix): one process of a cell killed for memory must not stop the scope, and
++    # with it the kernel and its state. Scopes take the property from systemd 253 on.
++    at = scoped.index("--")
++    return [*scoped[:at], "--property", "OOMPolicy=continue", *scoped[at:]], env
++
++
+ def foreground_scope_pid(unit_name: str) -> int | None:
+     """The gateway PID encoded in a foreground scope's name, or ``None`` if it is not one."""
+     prefix = f"{_FOREGROUND_SCOPE_PREFIX}-"
+diff --git a/terminal_backends/process_registry_restart.py b/terminal_backends/process_registry_restart.py
+index 9b86ed68..c3872c2a 100644
+--- a/terminal_backends/process_registry_restart.py
++++ b/terminal_backends/process_registry_restart.py
+@@ -56,9 +56,27 @@ def enable_dashboard_host() -> bool:
+             and _systemd_run_user_scope_available()):
+         return False
+     _dashboard_host = True
++    sweep_left_scopes()
+     return True
+ 
+ 
++def sweep_left_scopes() -> Any:
++    """A host's start: stop the ``hermes-fg-<pid>-*`` scopes (foreground commands, execute_code kernels) of hosts that
++    died without stopping them; before kernels had scopes, the unit's own stop killed what they left. In a thread
++    (returned): a slow user manager must not hold up the start, and only dead pids' scopes are stopped, at any time."""
++    import threading
++
++    def _sweep() -> None:
++        try:
++            from terminal_backends.local import sweep_dead_foreground_scopes
++            sweep_dead_foreground_scopes()
++        except Exception:
++            logger.debug("sweep of dead hosts' scopes failed", exc_info=True)
++    thread = threading.Thread(target=_sweep, daemon=True, name="dead-scope-sweep")
++    thread.start()
++    return thread
++
++
+ def is_dashboard_host() -> bool:
+     return _dashboard_host
+ 
+diff --git a/tests/tools/test_code_kernel_scope.py b/tests/tools/test_code_kernel_scope.py
+new file mode 100644
+index 00000000..2a683628
+--- /dev/null
++++ b/tests/tools/test_code_kernel_scope.py
+@@ -0,0 +1,181 @@
++"""hyperhermes: an execute_code kernel runs in a systemd scope of its own, outside its host's cgroup.
++
++What a cell reads and holds otherwise counts as the gateway's or the dashboard's: 2026-12, a dashboard "read" 7 GB
++an hour, four fifths of it a subagent's python going through its data files.
++"""
++
++import json
++import os
++import shutil
++import signal
++import subprocess
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++from gateway import systemd_scope
++from terminal_backends import local as local_env
++from terminal_backends import process_registry_restart as rs
++from tools import code_kernel
++
++pytestmark = pytest.mark.platforms("linux")
++
++BUS = {"XDG_RUNTIME_DIR": "/run/user/7", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/7/bus"}
++
++
++@pytest.fixture
++def host(monkeypatch):
++    """A systemd host with a user manager; the argument says which kind of process this is."""
++    def make(kind="dashboard", *, scope=True, bus=True):
++        monkeypatch.setenv("INVOCATION_ID", "host")
++        if kind == "plain":
++            monkeypatch.delenv("INVOCATION_ID")
++        monkeypatch.setattr(rs, "_dashboard_host", kind == "dashboard")
++        monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: kind == "gateway")
++        monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available", lambda: scope)
++        monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", lambda env=None: {**(env or {}), **(BUS if bus else {})})
++        monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/bin/{name}")
++        monkeypatch.setattr(local_env, "_foreground_scope_issued", False)
++    return make
++
++
++def _spawned(monkeypatch, tmp_path):
++    """(argv, env) _spawn hands to spawn_owned, with the kernel's own threads and files left out."""
++    seen = {}
++
++    def spawn_owned(argv, **kw):
++        seen.update(argv=argv, env=kw["env"], purpose=kw["purpose"])
++        raise OSError("stop here")
++    monkeypatch.setattr("hermes_cli.process_identity.spawn_owned", spawn_owned)
++    kernel = code_kernel.SessionKernel(("t",))
++    with pytest.raises(OSError, match="stop here"):
++        code_kernel._spawn(kernel, child_python=sys.executable, child_cwd=str(tmp_path), sandbox_tools=frozenset(),
++                           max_tool_calls=1)
++    kernel.teardown()
++    return seen
++
++
++@pytest.mark.parametrize("kind", ["dashboard", "gateway"])
++def test_a_hosts_kernel_starts_in_its_own_scope(host, monkeypatch, tmp_path, kind):
++    host(kind)
++    seen = _spawned(monkeypatch, tmp_path)
++    argv = seen["argv"]
++    assert argv[:3] == ["/bin/systemd-run", "--user", "--scope"]
++    unit = argv[argv.index("--unit") + 1]
++    assert unit.startswith(f"hermes-fg-{os.getpid()}-")  # stop_foreground_scopes and the sweep find it by this name
++    assert not any("MemoryMax" in a for a in argv)
++    assert "OOMPolicy=continue" in argv[:argv.index("--")]
++    assert argv[-1].endswith("hermes_kernel_runner.py") and argv[-2] == sys.executable
++    assert seen["env"]["DBUS_SESSION_BUS_ADDRESS"] == BUS["DBUS_SESSION_BUS_ADDRESS"]
++    assert seen["purpose"] == "code-kernel"
++    assert local_env._foreground_scope_issued
++
++
++def test_the_cells_do_not_gain_the_user_bus(host):
++    real_env = shutil.which("env")
++    host()
++    argv, env = local_env.kernel_scope_argv(
++        [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
++        {"PATH": os.environ["PATH"], "XDG_RUNTIME_DIR": "/its/own"})
++    inner = argv[argv.index("/bin/env") + 1:]
++    inner = [real_env, *inner]
++    out = json.loads(subprocess.run(inner, env={**env, "INVOCATION_ID": "the scope's"}, capture_output=True, check=True).stdout)
++    assert out["XDG_RUNTIME_DIR"] == "/its/own"
++    assert "DBUS_SESSION_BUS_ADDRESS" not in out and "INVOCATION_ID" not in out
++
++
++@pytest.mark.parametrize("case", ["plain", "other", "no_scope", "no_bus", "no_env"])
++def test_without_a_scope_the_kernel_starts_as_before(host, monkeypatch, case):
++    host({"plain": "plain", "other": "other"}.get(case, "dashboard"), scope=case != "no_scope", bus=case != "no_bus")
++    if case == "no_env":
++        monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None if name == "env" else f"/bin/{name}")
++    argv, env = ["python", "runner.py"], {"PATH": "/bin"}
++    assert local_env.kernel_scope_argv(argv, env) == (argv, env)
++    assert not local_env._foreground_scope_issued
++
++
++def test_a_dashboards_terminal_commands_keep_their_own_path(host):
++    # They get their scope from the restart hand-over (prepare_foreground); upstream's gate stays the gateway's.
++    host()
++    assert local_env._foreground_scope_argv(["bash"], {"PATH": "/bin"}) == (["bash"], None, {"PATH": "/bin"})
++
++
++def test_the_exit_stops_the_kernels_scopes_without_any_terminal(host, monkeypatch, tmp_path):
++    host()
++    stopped = []
++    monkeypatch.setattr(systemd_scope, "_stop_systemd_unit", lambda unit, **k: stopped.append((unit, k)) or True)
++    code_kernel._shutdown_at_exit()
++    assert stopped == []  # no kernel, no systemctl at every exit
++    _spawned(monkeypatch, tmp_path)
++    code_kernel._shutdown_at_exit()
++    assert stopped == [(f"hermes-fg-{os.getpid()}-*.scope", {"no_block": True})]
++
++
++def test_a_dashboards_stop_signal_stops_the_scopes_before_it_dies(monkeypatch):
++    # uvicorn hands SIGTERM back to this handler, which dies by the signal: no atexit
++    from tui_gateway import server as srv  # session_reaper's functions run on its globals
++    done = []
++    monkeypatch.setattr(srv, "_exit_flush_prev_handlers", {signal.SIGTERM: signal.SIG_DFL})
++    monkeypatch.setattr(srv, "_flush_sessions_before_exit", lambda: done.append("flush"))
++    monkeypatch.setattr(srv, "_stop_turns_before_exit", lambda: done.append("turns"))
++    monkeypatch.setattr(code_kernel, "_shutdown_at_exit", lambda: done.append("scopes"))
++    monkeypatch.setattr(signal, "signal", lambda *a: None)
++    monkeypatch.setattr(os, "kill", lambda pid, sig: done.append(("die", pid, sig)))
++    srv._handle_exit_flush_signal(signal.SIGTERM, None)
++    assert done == ["flush", "turns", "scopes", ("die", os.getpid(), signal.SIGTERM)]
++
++
++def test_the_exit_hook_is_registered():
++    code = ("from terminal_backends import local; from gateway import systemd_scope; import tools.code_kernel\n"
++            "local._foreground_scope_issued = True\n"
++            "systemd_scope._stop_systemd_unit = lambda unit, **k: print('STOP', unit)\n")
++    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
++    assert out.count("STOP hermes-fg-") == 1, out
++
++
++@pytest.mark.parametrize("kind", ["dashboard", "gateway"])
++def test_a_starting_host_stops_only_dead_hosts_scopes(monkeypatch, kind):
++    dead, live = "hermes-fg-999999999-aa.scope", f"hermes-fg-{os.getpid()}-bb.scope"
++    stopped, threads, sweep = [], [], rs.sweep_left_scopes
++    monkeypatch.setattr(systemd_scope, "list_systemd_user_scope_units", lambda pattern: [dead, live])
++    monkeypatch.setattr(systemd_scope, "_stop_systemd_unit", lambda unit, **k: stopped.append(unit) or True)
++    monkeypatch.setattr(rs, "sweep_left_scopes", lambda: threads.append(sweep()))
++    if kind == "dashboard":
++        monkeypatch.setenv("INVOCATION_ID", "host")
++        monkeypatch.setattr(rs, "_dashboard_host", False)
++        monkeypatch.setattr(rs, "enabled_in_config", lambda: True)
++        monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available", lambda: True)
++        assert rs.enable_dashboard_host()
++    else:
++        from gateway.run_startup import GatewayStartupMixin
++        monkeypatch.setattr(rs, "adopt_foreground_sidecars", lambda registry: 0)
++        runner = SimpleNamespace(_recover_secondary_process_checkpoints=lambda registry: 0)
++        GatewayStartupMixin._recover_process_checkpoints(runner, SimpleNamespace(recover_from_checkpoint=lambda: 0))
++    for t in threads:
++        t.join(10)
++    assert stopped == [dead]
++
++
++@pytest.mark.live_system_guard_bypass
++def test_a_real_kernel_answers_from_another_cgroup_and_dies_with_its_teardown(monkeypatch, tmp_path):
++    """Only where this user has a systemd manager (never in a build sandbox; the container test covers it there)."""
++    monkeypatch.setenv("INVOCATION_ID", "host")
++    monkeypatch.setattr(rs, "_dashboard_host", True)
++    if not os.environ.get("HERMES_TEST_REAL_SCOPE"):
++        pytest.skip("no user manager asked for")
++    kernel = code_kernel.SessionKernel(("real",))
++    code_kernel._spawn(kernel, child_python=sys.executable, child_cwd=str(tmp_path), sandbox_tools=frozenset(),
++                       max_tool_calls=1)
++    try:
++        code = "import os; print(open('/proc/self/cgroup').read(), os.getpid(), 'DBUS_SESSION_BUS_ADDRESS' in os.environ)"
++        kernel.proc.stdin.write((json.dumps({"id": "x", "code": code}) + "\n").encode())
++        kernel.proc.stdin.flush()
++        status, payload = code_kernel._await_cell(kernel, 30, lambda: False)
++        out = json.dumps(payload)
++        assert f"hermes-fg-{os.getpid()}-" in out and str(kernel.proc.pid) in out and "False" in out, (status, out)
++        assert Path("/proc/self/cgroup").read_text().strip() not in out
++    finally:
++        kernel.teardown()
++    assert not Path(f"/proc/{kernel.proc.pid}").exists()
+diff --git a/tools/code_kernel.py b/tools/code_kernel.py
+index a122346e..908afdff 100644
+--- a/tools/code_kernel.py
++++ b/tools/code_kernel.py
+@@ -682,7 +682,16 @@ def shutdown_kernels_for_delegated_child(child_session_id: str) -> None:
+     shutdown_remote_kernels_where(matcher)
+ 
+ 
+-atexit.register(shutdown_all_kernels)
++
++def _shutdown_at_exit() -> None:
++    """hyperhermes: and stop the kernels' scopes, for what a cell started outside the kernel's process group: in the
++    host's own cgroup its unit's stop killed that. The terminal's exit hook does it only once a terminal was opened."""
++    shutdown_all_kernels()
++    from terminal_backends.local import stop_foreground_scopes
++    stop_foreground_scopes()
++
++
++atexit.register(_shutdown_at_exit)
+ 
+ 
+ def _rpc_forever(kernel: SessionKernel, max_tool_calls: int,
+@@ -848,9 +857,12 @@ def _spawn(kernel: SessionKernel, *, child_python: str, child_cwd: str,
+     # and hands that group to the owner-death supervisor: the whole group dies the moment this
+     # process dies, by any cause. A kernel-only death pipe let a cell's subprocesses outlive the host.
+     from hermes_cli.process_identity import spawn_owned
++    from terminal_backends.local import kernel_scope_argv
++    argv, child_env = kernel_scope_argv(
++        [*agent_job_prefix(program=child_python), child_python, os.path.join(kernel.tmpdir, "hermes_kernel_runner.py")], child_env)
+     try:
+         kernel.proc = spawn_owned(
+-            [*agent_job_prefix(program=child_python), child_python, os.path.join(kernel.tmpdir, "hermes_kernel_runner.py")], purpose="code-kernel",
++            argv, purpose="code-kernel",
+             # Strict mode passes an empty cwd: the kernel's staging dir plays the per-call tmpdir's role.
+             cwd=child_cwd or kernel.tmpdir, env=child_env,
+             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.PIPE,
+diff --git a/tui_gateway/session_reaper.py b/tui_gateway/session_reaper.py
+index 2314d79d..6cf000e2 100644
+--- a/tui_gateway/session_reaper.py
++++ b/tui_gateway/session_reaper.py
+@@ -199,6 +199,11 @@ def _handle_exit_flush_signal(signum, frame) -> None:
+     else:
+         # Default disposition: restore it and re-raise so the process dies with the correct signal (exit status
+         # visible to supervisors).
++        # hyperhermes: that death skips atexit, a dashboard's normal stop included, and the kernels' scopes lie
++        # outside the unit whose stop used to end what a cell left running.
++        with contextlib.suppress(Exception):
++            from tools.code_kernel import _shutdown_at_exit
++            _shutdown_at_exit()
+         try:
+             _signal.signal(signum, _signal.SIG_DFL)
+             os.kill(os.getpid(), signum)

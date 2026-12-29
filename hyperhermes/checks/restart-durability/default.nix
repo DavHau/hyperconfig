@@ -176,6 +176,20 @@ pkgs.testers.runNixOSTest {
         assert "TimeoutStopUSec=3min" in props, props
         print(machine.succeed("grep -A3 '^agent:' ${hermesHome}/config.yaml || true"))
 
+    with subtest("execute_code's python runs outside the unit's cgroup, without the user bus"):
+        # patches/hermes-code-kernel-scope.patch
+        inject("KERNEL-CELL please")
+        wait_reply("KERNEL-IN hermes-fg-[0-9]*-[0-9a-f]*.scope bus False")
+        machine.succeed("pgrep -u ${user} -xf 'sleep 777'")
+
+    with subtest("what execute_code started in a session of its own ends with the gateway"):
+        # before the next start, whose sweep would stop it too
+        machine.succeed(f"systemctl stop {unit}")
+        machine.wait_until_fails("pgrep -u ${user} -xf 'sleep 777'", timeout=30)
+        machine.succeed(f"systemctl start {unit}")
+        machine.wait_for_unit(unit)
+        subscribed()
+
     # Set up the three kinds of work, then restart once.
     inject("BG-JOB please")
     machine.wait_until_succeeds("pgrep -u ${user} -f 'sleep 150'", timeout=90)
@@ -185,7 +199,7 @@ pkgs.testers.runNixOSTest {
 
     inject("DELEGATE-SLOW please")
     machine.wait_until_succeeds(f"grep -q CHILD-SLOW {llm_log}", timeout=120)
-    machine.wait_until_succeeds(f"test $(grep -c . {out_log}) -ge 3", timeout=90)
+    machine.wait_until_succeeds(f"test $(grep -c . {out_log}) -ge 4", timeout=90)
     child_sessions = machine.succeed(db + "\"select id from sessions where source='subagent'\"").split()
     assert len(child_sessions) == 1, child_sessions
     stopped0 = llm_count("Your run was stopped")

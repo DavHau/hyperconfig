@@ -235,9 +235,10 @@ in
             gateway's cgroup and would inherit its low value, so `bash` on
             the units' PATH and $SHELL is a wrapper that raises it before
             running the real bash. Raising needs no privilege; a tool can't
-            go below the gateway's value. Not covered, keeping the
-            gateway's value: execute_code's python and MCP servers, which
-            hermes starts directly.
+            go below the gateway's value. execute_code's python runs in
+            its own systemd scope at +1000
+            (patches/hermes-code-kernel-scope.patch). Not covered, keeping
+            the gateway's value: MCP servers, which hermes starts directly.
           '';
         };
       };

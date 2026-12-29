@@ -240,5 +240,9 @@
     # After subagent-shutdown-error (resumable.py): the auto-resume tick no
     # longer opens every profile's store every 15 s while nothing was written.
     ./patches/hermes-auto-resume-idle.patch
+    # After restart-durability-v1 (process_registry_restart.py): execute_code's
+    # python runs in its own systemd scope, not in the gateway's or the
+    # dashboard's cgroup.
+    ./patches/hermes-code-kernel-scope.patch
   ];
 }
