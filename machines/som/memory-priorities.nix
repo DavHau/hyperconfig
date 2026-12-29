@@ -46,7 +46,8 @@
        systemd-oomd's pressure kill and a CPUWeight, never a CPUQuota
        (hyperhermes container-slots.nix header, Memory limits never stall
        the host). Reservations (MemoryLow) keep the important services'
-       working sets in RAM when the host itself runs short.
+       working sets in RAM when the host itself runs short; the ZFS cache,
+       which no cgroup holds, has a floor for that (zfsArcMin below).
 
   T0 is applied at runtime by one oneshot (no restart of the units:
   restarting the mesh daemons mid-deploy cuts the deploy's own ssh), which
@@ -223,6 +224,20 @@ in
       TimeoutStartSec = 60;
     };
   };
+
+  # The ZFS cache. Max: it had grown to ~19 GiB of the 64 GiB, more than any
+  # slot. Min: agents' jobs (single processes of up to 25 GiB, two at once)
+  # pushed it to 2 GiB. Measured over 97 min on 2026-12-29: below 3 GiB the
+  # whole host read some 875 GB/h from disk, at 5-6 GiB 260 (few samples),
+  # above that 90-200. It was below 6 GiB for 15 % of the time, 4.3 GiB
+  # short at most: up to that much more goes to swap (27 GiB were free then).
+  # The jobs themselves stay without a limit. A MemoryHigh is out for the
+  # reason in the header, and it would leave containers and nix builds free
+  # to do the same. In a VM at 1:16 (two runs each; the times don't carry
+  # over) 24G made such jobs 1.4 times as slow, 16G 7-9 times, and at 31G
+  # the cache still fell in one run.
+  hyper.zfsArcMax = 14 * 1024 * 1024 * 1024;
+  hyper.zfsArcMin = 6 * 1024 * 1024 * 1024;
 
   # alloy 0.5G + nginx/postgresql/webtor 2.25G + the gateways' 256M each
   # (~25 agents: 6.4G), rounded up.

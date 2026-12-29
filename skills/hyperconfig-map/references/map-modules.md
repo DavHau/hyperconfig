@@ -193,7 +193,6 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/wired-link-local.nix — Keep wired interfaces usable on a peer-to-peer cable (laptop <-> laptop). <- m/networking-desktop.nix
 - modules/nixos/zerotier-no-forward-test.nix — ./zerotier-no-forward.nix in VMs: <- flake.nix
 - modules/nixos/zerotier-no-forward.nix — Nobody behind a ZeroTier network opens connections THROUGH a machine. <- modules/flake-parts/nixosConfigurations.nix, m/zerotier-no-forward-test.nix
-- modules/nixos/zfs-arc-max.nix — Cap the ZFS ARC. Unbounded it grows to nearly all of RAM and gives it back only under pressure, which shows up as "used… <- som
 - modules/nixos/zfs-ephemeral-tmp.nix — /tmp on a ZFS dataset instead of tmpfs: <- som, m/per-user-tmp/test.nix
 - modules/nixos/zt-eu-sites.nix — zt-eu's controller side of the bridged home LANs (../../home-networks): <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/adb-auto-connect/default.nix — A phone's adb session over Wi-Fi starts only when somebody asks for one. <- machines/som/hermes-agents.nix, m/adb-auto-connect/test.nix
@@ -862,6 +861,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/yggdrasil/test.nix — ./default.nix (patched yggdrasil, `hyper.yggdrasil.noTransit`) in VMs: <- flake.nix
 - modules/nixos/zerotier-no-ra/default.nix — Takes no routes or name servers from other members of a ZeroTier network. <- modules/flake-parts/nixosConfigurations.nix, m/zerotier-no-ra/test.nix
 - modules/nixos/zerotier-no-ra/test.nix — ./default.nix in VMs with a real ZeroTier network: <- flake.nix
+- modules/nixos/zfs-arc/default.nix — Bounds of the ZFS cache (ARC), which lives outside the page cache and in no cgroup. <- som, m/zfs-arc/test.nix
+- modules/nixos/zfs-arc/test.nix — The ZFS cache keeps its floor (./default.nix) under a job that takes more memory than the machine has, in each of three… <- flake.nix
 - modules/nixos/zfs-growth/default.nix — Who holds what in a ZFS pool, for the alert that names what fills it (./rule.nix). <- modules/flake-parts/nixosConfigurations.nix, m/hermes-agents-gpu-host.nix, m/per-user-tmp/default.nix
 - modules/nixos/zfs-growth/plain-rule.nix — "Disk growing: who", for hosts whose root is not ZFS (`plainDirs`, ./default.nix): a directory that grew by more than 2… <- m/monitoring-alerts.nix, m/zfs-growth/default.nix, m/zfs-growth/test.nix
 - modules/nixos/zfs-growth/plain.sh — plain-growth GLOB...: what each directory holds on its own filesystem, from 1 GB up, what is left of the root filesyste… <- m/zfs-growth/default.nix

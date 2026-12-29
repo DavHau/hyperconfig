@@ -155,7 +155,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.yggdrasil: modules/nixos/yggdrasil/allowed-keys.nix, modules/nixos/yggdrasil/peers.nix
 - hyper.yggdrasil.noTransit: modules/nixos/yggdrasil/default.nix
 - hyper.yggdrasil.peerTimeout: modules/nixos/yggdrasil/default.nix
-- hyper.zfsArcMax: modules/nixos/zfs-arc-max.nix
+- hyper.zfsArcMax: modules/nixos/zfs-arc/default.nix
+- hyper.zfsArcMin: modules/nixos/zfs-arc/default.nix
 - hyper.zfsEphemeralTmp.dataset: modules/nixos/zfs-ephemeral-tmp.nix
 - hyper.zfsGrowth.ownerDatasets: modules/nixos/zfs-growth/default.nix
 - hyper.zfsGrowth.plainDirs: modules/nixos/zfs-growth/default.nix

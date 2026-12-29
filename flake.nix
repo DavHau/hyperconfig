@@ -924,6 +924,10 @@
           nix-build-scratch = import ./modules/nixos/nix-build-scratch/test.nix {
             pkgs = checkPkgs;
           };
+          # The ZFS cache keeps its floor under a job that takes all memory (VM).
+          zfs-arc = import ./modules/nixos/zfs-arc/test.nix {
+            pkgs = checkPkgs;
+          };
           # A hung fsync is recorded with who used the disks (VM), and the
           # alert on som's stalls of 2026-12-28 (modules/nixos/io-stalls).
           io-stalls = import ./modules/nixos/io-stalls/test.nix {
