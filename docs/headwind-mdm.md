@@ -23,7 +23,7 @@ package `modules/flake-parts/headwind-mdm.nix`
 | agent | hmdm-android v6.42 from source with our changes (`agent/package.nix`; gradle via mitm-cache lock), BASE_URL `https://mdm.davhau.com`, project path empty, no server prompt; secrets (hash secret, library key) added at signing on som, never in the store; signed on som with the `headwind-mdm-agent` keystore |
 | APK download | `/files/<apk>` (Headwind's main-app URL, for later updates) only with the agent's request signature; first install: `/enroll/<random>.apk` while `headwind-mdm-enroll-window.service` runs (max 2 h, fresh name per window in `/run/headwind-mdm-enroll.url`, each request logged, `journalctl -t headwind_enroll`) |
 | hashes | `https://mdm.davhau.com/agent.json` and `/var/lib/headwind-mdm/agent/agent.json`: package, device-admin component, version, APK SHA-256, signing-cert SHA-256 (hex + base64url) |
-| config | configuration `agent-mode`: our agent as main app, not the launcher (GrapheneOS's launcher stays home), no kiosk, permissive, polling push; device `papa-pixel10a` on it. `agent-mode-watch`: the same plus one app, no phone yet |
+| config | configuration `agent-mode`: our agent as main app, not the launcher (GrapheneOS's launcher stays home), no kiosk, permissive, polling push; `agent-mode-watch`: the same plus one app; device `papa-pixel10a` on it |
 
 Device owner component: `com.hmdm.launcher/.AdminReceiver`
 (`adb shell dpm set-device-owner com.hmdm.launcher/.AdminReceiver`).
@@ -150,6 +150,9 @@ compare the digits in the app's notification. An app that reads the token and
 knocks before the watch app does would be the only one, so after `approve`
 check that `connected` in `pebblectl-roman devices` fills; if it stays empty
 while the app is open, it was the wrong key: `pebblectl-roman revoke <key>`.
+
+Test: `modules/nixos/headwind-mdm/e2e/watch.py` (emulated Android 17 phone and
+watch, by hand, not in the flake checks).
 
 Ad hoc, in the admin UI (pocket-id, then `mdm-admin`): upload an APK under
 Applications, add it to configuration `agent-mode` (or a new one), the

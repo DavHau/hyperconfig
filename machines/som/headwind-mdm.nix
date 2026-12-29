@@ -25,7 +25,7 @@ in
     configurations.agent-mode.apps = stores;
     # With the phone app of one watch (./pebble-link-roman.nix). Its builds
     # differ only in the server they accept, not in package or signer, hence
-    # `assets`. No phone is on it yet.
+    # `assets`; no other phone gets this one.
     configurations.agent-mode-watch = {
       description = "Agent mode with the Pebble watch app";
       apps = stores ++ [ "com.davhau.pebblelink" ];
@@ -65,7 +65,7 @@ in
     };
     apps = import ../../modules/nixos/headwind-mdm/apps.nix;
     devices.papa-pixel10a = {
-      configuration = "agent-mode";
+      configuration = "agent-mode-watch";
       description = "Pixel 10a (GrapheneOS)";
     };
   };
