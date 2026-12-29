@@ -253,5 +253,9 @@
     # largest chat again (up to 1 GB from disk), and its polls read rows and
     # finished records nobody had touched.
     ./patches/hermes-dashboard-start-reads.patch
+    # Passwords in `sshpass -p <pw>`, `curl -u user:<pw>` and their like are
+    # masked. Order-free: agent/redact.py, gateway/stream_consumer_redact.py
+    # and a file of its own (one of its tests needs interrupted-call-names).
+    ./patches/hermes-redact-login-flags.patch
   ];
 }

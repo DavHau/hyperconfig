@@ -1,0 +1,956 @@
+hermes v1.1.0: passwords in `sshpass -p <pw>`, `curl -u user:<pw>` and
+similar commands are masked.
+
+Symptom: the redactors knew `--password <pw>` and `docker login -p <pw>`, but
+not options that say nothing by themselves (`-p` is a port elsewhere, `-u` a
+user). Such a command kept its password in everything that uses the redactors:
+a resumed subagent's note about its interrupted calls, delegation results,
+logs, approval cards, chat replies.
+
+Now agent/redact_login_flags.py, called by the existing pass for command-line
+credentials, finds the program and walks the words of its command:
+- sshpass -p; curl -u, --user, -U, --proxy-user, -x user:<pw>@host, -E,
+  --cert, --pass, --proxy-pass, --oauth2-bearer and their like; wget's
+  --password forms; httpie and xh -a; the mysql and mariadb clients' -p<pw>;
+  redis-cli -a; the ldap tools' -w; the samba clients' -U user%<pw>.
+  The option tables follow the programs' own --help.
+- Attached and bundled options (-ubob:<pw>, -sSu bob:<pw>), quotes, continued
+  lines, commands inside a quoted or JSON-escaped string, argument lists.
+- Only the password is replaced; program, option, user and quotes stay, and
+  JSON stays JSON.
+- References ($PW, {pw}, <password>) and documentation words stay readable.
+- A streamed reply holds such a password back until it is complete, and looks
+  back to the line the command began on.
+
+Not covered: programs not named above; a program called through a variable, or
+by a quoted path with a variable or a drive ("$BASE/bin/mysql",
+"C:\tools\curl.exe"); a mysql client outside a bin directory
+right after a colon ("INFO:/opt/mysql/mysql"); config text given to `curl -K-`; a YAML list with one
+argument per line; abbreviated long options; a password given as a plain word
+(`redis-cli AUTH <pw>`, `mysqladmin password <pw>`) or put together from pieces
+in source code; `<a.sql` without a space before the options and a `>` after
+them; in a streamed reply, a command with more than 16 KB before the option.
+A streamed `-p $(a b)...` can be shortened to `***` after its start was shown;
+the password itself is not shown.
+
+diff --git a/agent/redact.py b/agent/redact.py
+index 3e09d95f..3795b137 100644
+--- a/agent/redact.py
++++ b/agent/redact.py
+@@ -34,6 +34,7 @@ from agent.redact_headers import (
+ )
+ from agent.redact_partial_keys import _redact_partial_private_keys
+ from agent.redact_hermes_home import _is_under_hermes_home
++from agent.redact_login_flags import redact_login_flags
+ from agent.redact_pattern_shape import _pattern_structure
+ from agent.redact_secret_sources import redact_secret_source_values
+ from agent.redact_spaced_cfg import redact_spaced_cfg_assignments
+@@ -1022,6 +1023,7 @@ def _redact_cli_secrets(text: str, mask=None) -> str:
+     def sub(m: "re.Match[str]") -> str:
+         return _mask_flag_value(m, mask)
+ 
++    text = redact_login_flags(text, mask)  # hyperhermes: ``sshpass -p <pw>``, ``curl -u user:<pw>``
+     if "=" in text or " " in text:
+         if _CLI_SECRET_FLAG_GATE.search(text):
+             text = _CLI_SECRET_FLAG_RE.sub(sub, text)
+diff --git a/agent/redact_login_flags.py b/agent/redact_login_flags.py
+new file mode 100644
+index 00000000..23d2798c
+--- /dev/null
++++ b/agent/redact_login_flags.py
+@@ -0,0 +1,599 @@
++"""hyperhermes: passwords given to a known program as a short option or inside ``user:password``.
++
++``sshpass -p <pw>``, ``curl -u user:<pw>``, ``mysql -p<pw>``: the option says nothing by itself (``-p`` is a port or a
++path elsewhere, ``-u`` a user), only together with its program. So this pass finds the program and walks the words of
++its command, as a shell or an argument list (``["curl", "-u", "user:<pw>"]``) splits them, also inside a quoted or
++JSON-escaped command. What is masked is the password; program, option, user and quotes stay, so the command still
++reads and JSON stays JSON. References (``$PW``, ``{pw}``, ``%s``) and documentation words (``user:password``) stay.
++
++In doubt it masks: an unclosed quote hides the rest of its line. The work is linear in the text: at most ``_NESTED``
++walks of one program cover the same place.
++"""
++
++from __future__ import annotations
++
++import re
++from dataclasses import dataclass, field, replace
++from typing import Callable, Iterator, Optional
++
++from agent.redact_db_url import _is_userinfo_placeholder
++
++_WHOLE, _GLUED, _PAIR, _PERCENT, _CERT, _AUTH, _PROXY = "whole", "glued", ":", "%", "cert", "auth", "proxy"
++
++
++@dataclass(frozen=True)
++class _Program:
++    """``secret``/``long``: options that carry a password -> how. ``takes``: other short options with a value (their
++    value is never read as an option). ``glued``: short options whose value is never the next word. ``leading``: the
++    options end at the first other word (``sshpass -p <pw> ssh -p 22``). ``not_after``: words before the name that make
++    it the name of something else (``docker run --name mysql -p3306:3306``)."""
++
++    secret: dict[str, str]
++    takes: str = ""
++    long: dict[str, str] = field(default_factory=dict)
++    glued: str = ""
++    leading: bool = False
++    not_after: frozenset[str] = frozenset({"--name"})
++
++
++# The tables follow the programs' own --help (curl 8.24, wget 1.25, mariadb 11.4, openldap 2.6, samba 4.25, redis 8,
++# httpie 3.2, sshpass 1.10): an option wrongly listed in ``takes`` would swallow the password option after it.
++_CURL = _Program(
++    {"u": _PAIR, "U": _PAIR, "E": _CERT, "x": _PROXY}, "AbcCdDeFHKmoPQrtTwXyYz",
++    {"--user": _PAIR, "--proxy-user": _PAIR, "--proxy": _PROXY, "--cert": _CERT, "--proxy-cert": _CERT,
++     "--pass": _WHOLE, "--proxy-pass": _WHOLE, "--tlspassword": _WHOLE, "--proxy-tlspassword": _WHOLE,
++     "--oauth2-bearer": _WHOLE,
++     **dict.fromkeys(("--preproxy", "--socks4", "--socks4a", "--socks5", "--socks5-hostname"), _PROXY)})
++_WGET = _Program({}, "eoaiBtOTwQPUlARDIX", {f"--{kind}password": _WHOLE for kind in ("", "http-", "ftp-", "proxy-")}
++                | {"--http-passwd": _WHOLE, "--proxy-passwd": _WHOLE})
++_HTTPIE = _Program({"a": _AUTH}, "Aops", {"--auth": _AUTH})
++_MYSQL = _Program({"p": _GLUED}, "uhPS#", glued="p#", not_after=frozenset(
++    "--name --network --net --link --network-alias --hostname cat -p --packages -u --unit show status start stop restart enable disable".split()))
++_LDAP = _Program({"w": _WHOLE}, "HhpdDeOoRUXyYP")
++_SMB = _Program({"U": _PERCENT}, "dslROmnWA", {"--user": _PERCENT})
++_PROGRAMS: dict[str, _Program] = {
++    "sshpass": _Program({"p": _WHOLE}, "fdPe", glued="e", leading=True),
++    "curl": _CURL, "wget": _WGET, "wget2": _WGET,
++    **dict.fromkeys(("http", "https", "xh", "xhs"), _HTTPIE),
++    "redis-cli": _Program({"a": _WHOLE}, "hpsutridnDXP"),
++    "ldapsearch": replace(_LDAP, takes=_LDAP.takes + "abEfFlsSTz"),
++    **dict.fromkeys(("ldapmodify", "ldapadd"), replace(_LDAP, takes=_LDAP.takes + "EfjS")),
++    **dict.fromkeys(("ldapdelete", "ldapwhoami"), replace(_LDAP, takes=_LDAP.takes + "f")),
++    "ldapcompare": replace(_LDAP, takes=_LDAP.takes + "E"),
++    "ldapmodrdn": replace(_LDAP, takes=_LDAP.takes + "fs"),
++    "ldappasswd": _Program({"w": _WHOLE, "a": _WHOLE, "s": _WHOLE}, _LDAP.takes + "tT"),
++    "smbclient": replace(_SMB, takes=_SMB.takes + "MILTDcbtp"),
++    "rpcclient": replace(_SMB, takes=_SMB.takes + "cIp"),
++    "smbget": replace(_SMB, takes=_SMB.takes + "bo"),
++}
++for _names, _takes, _glued in (("mysql mariadb", "De", ""), ("mysqldump mariadb-dump", "jrTw", ""),
++                               ("mysqladmin mariadb-admin", "ciw", "w"), ("mysqlimport mariadb-import", "cj", ""),
++                               ("mysqlcheck mariadb-check", "", ""), ("mysqlshow mariadb-show", "c", ""),
++                               ("mysqlslap mariadb-slap", "cFeixyq", "")):
++    for _name in _names.split():
++        _PROGRAMS[_name] = replace(_MYSQL, takes=_MYSQL.takes + _takes, glued=_MYSQL.glued + _glued)
++
++# A program name as a word of its own: after a path, a quote or a JSON-escaped newline too.
++_PROGRAM_RE = re.compile(
++    r"(?:(?<![\w.\-])|(?<=\\[nrt]))(" + "|".join(sorted(map(re.escape, _PROGRAMS), key=len, reverse=True))
++    + r")(?:\.exe|:[\w.][\w.-]{0,60}+)?(?=(?P<quote>\\*+[\"'])|\s|\\)")  # curlimages/curl:8.5.0
++_PATH_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./~+-"
++
++_BREAK_RE = re.compile(r"\\\r?\n")  # a line that goes on
++_WRITTEN_BREAK_RE = re.compile(r"(\\++)(?:r\\++)?n")
++_PLAIN_RE = re.compile(r"[^\s\"'\\;|&(){}`$<]+")
++_RUN_RE = re.compile(r"(\\*+)([\"']?)")
++_QUOTE_RE = re.compile(r"(?<!\\)(\\*+)([\"'])")
++_MARK_RE = re.compile(r"(?<!\\)(\\*+)([\"'])|(?<!`)`++")
++_PREFIX_RE = re.compile(r"(?:(?<!\w)[frbuFRBU]{1,2}|(?<![\w-])-\w{1,3})\Z")  # f"...", -d'...'
++_SUBSTITUTION_RE = re.compile(r"[$<>]\((?:[^()\n]|\([^()\n]{0,200}\)){0,400}+\)")
++_ANGLE_RE = re.compile(r"<(?!\s)[^<>\n]{0,80}>")
++_BRACE_RE = re.compile(r"\{[^{}\n]{0,200}\}")
++_LIST_SPACE = r"(?:\s|\\++[nrt])*+"  # also as JSON writes it
++_LIST_KEY = rf"(?:\\*+[\"']arg(?:s|v|uments)\\*+[\"']{_LIST_SPACE}:{_LIST_SPACE})?"  # {"command": "curl", "args": [...]}
++_LIST_SEP_RE = re.compile(rf"{_LIST_SPACE},{_LIST_SPACE}{_LIST_KEY}(?:[\[(]{_LIST_SPACE})?")
++_LIST_PREFIX_RE = re.compile(r"[frbuFRBU]{1,2}(?=\\*+[\"'])")
++_EXPRESSION_PLAIN_RE = re.compile(r"[^\\\"'()\[\]{},;]++")
++_EXPRESSION_MAX = 1024  # an item of an argument list that is no plain string
++_ENDS_AFTER_QUOTE = " \t\r\n,;)]}|&:+`"
++_NESTED = 4
++_OPTION_MAX = 1024  # how much of a word is looked at for an option and the start of its value
++_UNCLOSED_MAX = 2048  # how long a streamed reply waits for the closing quote of a password
++
++_NAMED = r"(?:[a-z]+(?:[ _-][a-z]+)*|[A-Z]+(?:[ _-][A-Z]+)*)"  # <your password>, [PASSWORD]
++_REFERENCE_RE = re.compile(
++    r"(?:\$\$\w+|\$\$\{\w+\}|\$\w+|\$[@*#?!]|\$\{\{[^{}]*\}\}|\$\{[^{}]*\}|\$env:\w+|\{\{[^{}]*\}\}|#?\{[^{}]*\}|%s|%\(\w+\)s|%\w+%"
++    rf"|<{_NAMED}>|\[{_NAMED}\])+|\$\([^()]*|\$\((?:[^()]|\([^()]*\))*+\)|`[^`]*`?|\*+|[xX]{{3,}}|\.{{3,}}|…", re.DOTALL)
++_MARKER_RE = re.compile(r"«redacted(?::[^»]*|-secret)»|\[REDACTED.*", re.DOTALL)
++_METAVAR_RE = re.compile(r"(?:[A-Z]+_)*(?:PASS|PASSWORD|PASSWD|PASSPHRASE|PW|PWD|SECRET|TOKEN)")
++_NOTATION_RE = re.compile(r"<[a-z]+(?:\[?:[a-z]+\]?)+>")
++_GROUP_RE = re.compile(r"\$?\{[^{}]*\}|\$\([^()]*\)|`[^`]*`")
++_URL_HEAD_RE = re.compile(r"(?:https?|ftps?|socks\w*|file|wss?|ssh|smb|ldaps?):\Z", re.IGNORECASE)
++_PROXY_RE = re.compile(r"(?:\w+://)?[^/@:]*:([^/@].*)@", re.DOTALL)
++# After an option named in prose (``use sshpass -p to pass it``).
++_PORTS_RE = re.compile(r"(?:[\d.]+:)?\d+:\d+(?:/\w+)?")
++_FILE_TOOLS = frozenset("tar rsync ls cp mv rm mkdir rmdir chown chmod du find ln install scp".split())
++_COMMAND_END_RE = re.compile(r"[;|&(`]|[\"']\s*:|\s-exec(?:dir)?\s")  # also the key of a JSON field
++_LINE_BREAK_RE = re.compile(r"[\r\n]|\\+[nr]")
++_PROSE = frozenset("flag flags shows exposes works leaks warns should was vs a and as because but by can does for from if in instead is it needs on option or puts reads takes "
++                   "that the to when with".split())
++
++
++@dataclass
++class _Word:
++    """A word without its quotes. ``at[i]``: where ``text[i]`` stands; ``close[i]``: the quote that has to follow a
++    mask starting there; ``raw[i]``: whether a single quote keeps the shell from expanding it."""
++
++    text: str
++    at: list[int]
++    close: list[str]
++    raw: list[bool]
++    start: int
++    end: int
++    unclosed: bool = False
++    break_at: int = -1  # where the first line break written as \\n stands in the source
++
++
++@dataclass(frozen=True)
++class _Mark:
++    """A quote still open at some place: ``run`` backslashes and ``quote``. ``data``: a string of JSON or of a program's
++    source (it stands after ``:``, ``,`` or a bracket), not of a shell."""
++
++    run: int
++    quote: str
++    data: bool
++
++
++class _Quotes:
++    """The quotes and backticks open at a place, counted from the start of its line. Asked for ascending places: each
++    line is read once."""
++
++    def __init__(self, source: str) -> None:
++        self.source, self.pos = source, 0
++        self.stack: list[_Mark] = []
++        self.ticked = False
++
++    def at(self, stop: int) -> tuple[tuple[_Mark, ...], bool]:
++        source = self.source
++        if stop > self.pos:
++            if newline := source.rfind("\n", self.pos, stop) + 1:
++                self.pos, self.stack, self.ticked = newline, [], False
++            for m in _MARK_RE.finditer(source, self.pos, stop):
++                if m[2] is None:
++                    self.ticked ^= len(m[0]) < 3
++                    continue
++                run, quote = len(m[1]), m[2]
++                opened = next((i for i, mark in enumerate(self.stack) if (mark.run, mark.quote) == (run, quote)), None)
++                if opened is not None:
++                    del self.stack[opened:]
++                elif self._opens(m.start(), m.end()):
++                    before = source[max(0, m.start() - 20):m.start()].rstrip()
++                    self.stack.append(_Mark(run, quote, before[-1:] in tuple(":,[({")))
++            self.pos = stop
++        return tuple(self.stack), self.ticked
++
++    def _opens(self, start: int, end: int) -> bool:
++        """``don't`` opens nothing, nor does the end of a string that began on an earlier line."""
++        source = self.source
++        if not start or source[start - 1] == "\n":
++            return source[end:end + 1] not in tuple(" \t|;&)")
++        if source[start - 1] in " \t=:([{,!$`\"'":
++            return True
++        return source[end:end + 1] not in tuple(" \t|;&)") and _PREFIX_RE.search(source, max(0, start - 5), start) is not None
++
++
++class _Command:
++    """The words of one command from ``pos`` on. After the last, ``pos`` stands at its end.
++
++    ``marks`` are the quotes that the whole command stands in, outermost first. Each "..." of them, and each '...' of
++    JSON-like data, is a layer that doubles the backslashes inside it and puts one before its own quote. So with k
++    layers a backslash of the command itself is written as 2**k, and ``own`` tells how many a quote gets."""
++
++    def __init__(self, source: str, pos: int, argv: bool, marks: tuple[_Mark, ...], ticked: bool, unclosable: set) -> None:
++        self.source, self.pos, self.argv, self.ticked = source, pos, argv, ticked
++        self.depth = 0
++        self.ended = False
++        self.unclosable = unclosable  # what a search to the end of the text did not find: not searched again
++        self.expands = False  # whether a shell's "..." is around the command: '$x' is a variable then
++        self.around: list[tuple[int, str, int, bool]] = []  # (run, quote, step, layer): what closes one of them
++        own, layers = {'"': 0, "'": 0}, 0
++        for mark in marks:
++            layer = mark.quote == '"' or mark.data
++            if layer and mark.run > own[mark.quote] and not layers and (mark.run + 1) & mark.run == 0:
++                layers = mark.run.bit_length()  # the text begins inside an escaped string
++                own = {'"': mark.run, "'": 0}
++            if mark.run != own[mark.quote]:
++                continue
++            if layer:
++                layers += 1
++                own = {quote: 2 * n + (quote == mark.quote) for quote, n in own.items()}
++                self.expands |= not mark.data
++            self.around.append((mark.run, mark.quote, 1 << layers, layer))
++        self.own, self.layers = own, layers
++
++    def _level(self, run: int, quote: str) -> Optional[int]:
++        """How many backslashes stand before this quote for the command itself; None: it is no quote of the command."""
++        run -= self.own[quote]
++        return run >> self.layers if run >= 0 and run % (1 << self.layers) == 0 else None
++
++    def _ends_around(self, m: "re.Match[str]", sure: bool = False) -> bool:
++        """Whether this quote closes a string that the whole command stands in. ``sure``: a layer's needs no look at
++        what follows."""
++        hit = [layer for run, quote, step, layer in self.around
++               if quote == m[2] and len(m[1]) >= run and (len(m[1]) - run) % step == 0]
++        if not hit:
++            return False
++        after = self.source[m.end():m.end() + 1]
++        if (sure and any(hit)) or not after or after in _ENDS_AFTER_QUOTE \
++                or _WRITTEN_BREAK_RE.match(self.source, m.end()):
++            return True
++        following = _RUN_RE.match(self.source, m.end())
++        return any((len(following[1]), following[2]) == (run, quote) for run, quote, _step, _layer in self.around)
++
++    def _closing(self, start: int, quote: str, own: int, escapes: bool) -> Optional[tuple[int, int]]:
++        """Ends of the quoted body starting at ``start`` and of its closing quote; None: it is not closed.
++        ``escapes``: a backslash escapes this quote inside the body, as in "..." or $'...'."""
++        key = (quote, own, escapes, self.layers, tuple(self.around))
++        if key in self.unclosable:
++            return None
++        for m in _QUOTE_RE.finditer(self.source, start):
++            run = len(m[1])
++            if m[2] == quote:
++                level = self._level(run, quote) if own == self.own[quote] else 0 if run == own else None
++                if level is not None and not (escapes and level % 2):
++                    return m.end() - 1 - own, m.end()
++                if run < own:
++                    return None
++            if self._ends_around(m, sure=True):
++                return None  # the string around it ends first
++        self.unclosable.add(key)
++        return None
++
++    def _line_end(self, pos: int) -> int:
++        """The end of the line, or of the string around the command, whichever comes first."""
++        eol = self.source.find("\n", pos)
++        eol = len(self.source) if eol < 0 else eol
++        if self.around:
++            for m in _QUOTE_RE.finditer(self.source, pos, eol):
++                if self._ends_around(m):
++                    return m.start()
++        return eol
++
++    def _backtick(self, pos: int) -> int:
++        """Length of a `...` that starts here as (part of) a word; 0: this one closes what the command stands in."""
++        end = -1 if self.ticked else self.source.find("`", pos + 1, pos + 200)
++        return 0 if end < 0 or "\n" in self.source[pos:end] else end + 1 - pos
++
++    def _line_break(self, pos: int) -> tuple[int, bool]:
++        """(end, continued) of a line break that starts here with a backslash, (0, False) when there is none. A string
++        around the command writes it as ``\\n``, behind the doubled backslash of a line that goes on."""
++        if m := _BREAK_RE.match(self.source, pos):
++            return m.end(), True
++        if (m := _WRITTEN_BREAK_RE.match(self.source, pos)) is None:
++            return 0, False
++        run = len(m[1])
++        outside = (run & -run).bit_length() - 1  # layers outside the string that wrote this \n
++        continued = bool(run >> outside >> 1 & 1)
++        return (m.end(), continued) if continued or outside < self.layers else (0, False)
++
++    def _skip_space(self) -> int:
++        source, pos = self.source, self.pos
++        while pos < len(source):
++            if source[pos] == "\\":
++                end, continued = self._line_break(pos)
++                if not continued:
++                    break
++                pos = end
++            elif source[pos] != "\n" and source[pos].isspace():
++                pos += 1
++            else:
++                break
++        return pos
++
++    def _skip_expression(self, pos: int) -> Optional[int]:
++        """The end of what is no plain string in an argument list (``5``, ``json.dumps({"a": 1})``, ``"a" + b``)."""
++        depth, limit = 0, min(len(self.source), pos + _EXPRESSION_MAX)
++        while pos < limit:
++            if m := _EXPRESSION_PLAIN_RE.match(self.source, pos, limit):
++                pos = m.end()
++                continue
++            m = _RUN_RE.match(self.source, pos)
++            if m[2]:
++                closing = self._closing(m.end(), m[2], len(m[1]), True)
++                if closing is None:
++                    return None
++                pos = closing[1]
++                continue
++            ch = self.source[pos]
++            if ch in "([{":
++                depth += 1
++            elif ch in ")]}":
++                if not depth:
++                    return pos
++                depth -= 1
++            elif (ch == "," and not depth) or ch == ";":
++                return pos
++            pos += 1
++        return None
++
++    def _next(self) -> Optional[_Word]:
++        source, argv = self.source, self.argv
++        if argv:
++            if (m := _LIST_SEP_RE.match(source, self.pos)) is None:
++                return None
++            pos = m.end()
++            if (m := _LIST_PREFIX_RE.match(source, pos)) is not None:
++                pos = m.end()
++            elif not _RUN_RE.match(source, pos)[2]:
++                end = self._skip_expression(pos)
++                if end is None or end == pos:
++                    return None
++                self.pos = end
++                return _Word("", [], [], [], pos, end)
++        else:
++            pos = self._skip_space()
++        word, start = _Word("", [], [], [], pos, pos), pos
++        parts: list[str] = []
++
++        def add(begin: int, stop: int, close: str = "", raw: bool = False) -> None:
++            stop = min(stop, begin + _OPTION_MAX - len(word.at))
++            if stop > begin:
++                parts.append(source[begin:stop])
++                word.at.extend(range(begin, stop))
++                word.close.extend([close] * (stop - begin))
++                word.raw.extend([raw] * (stop - begin))
++
++        while pos < len(source):
++            ch = source[pos]
++            if ch in "\\\"'":
++                m = _RUN_RE.match(source, pos)
++                run, quote = len(m[1]), m[2]
++                if not quote:  # backslashes, and what they escape
++                    end, continued = self._line_break(pos)
++                    if continued:
++                        break
++                    if end:  # the line ends here, or it is part of a password: masked, but nothing after it is read
++                        self.ended = True
++                        # In a string of JSON or of a program it is a line break. In a shell's "..." it may be part of
++                        # a password; one that would start with it is none (``mysql -p`` at the end of a line).
++                        if pos == start or not self.expands:
++                            break
++                        word.break_at = pos if word.break_at < 0 else word.break_at
++                        add(pos, end)
++                        pos = end
++                        continue
++                    self.ended = False
++                    after = source[m.end():m.end() + 1]
++                    # one backslash of the command itself is 2**layers here; "\;" is written with a single one, too
++                    escapes = after not in ("", "\n") and (run & -run).bit_length() - 1 <= self.layers
++                    end = m.end() + escapes
++                    add(pos, end)
++                    pos = end
++                    continue
++                if not argv and self._ends_around(m):
++                    self.ended = True
++                    break
++                level, own = self._level(run, quote), self.own[quote]
++                # The text may begin inside an escaped string that nothing shows: \"user:pw\" as a whole word
++                whole = pos == start and run and run != own
++                if level is None or level % 2 or whole:
++                    closing = self._closing(m.end(), quote, run, True) if pos == start else None
++                    if closing is None:  # an escaped quote that opens nothing
++                        add(pos, m.end())
++                        pos = m.end()
++                        continue
++                else:
++                    ansi = quote == "'" and source[pos - 1:pos] == "$" and pos > start
++                    closing = self._closing(m.end(), quote, own, quote == '"' or argv or ansi)
++                if closing is None:  # nothing after it can be told apart
++                    end = self._line_end(m.end())
++                    add(m.end(), end, "", quote == "'")
++                    pos, self.ended, word.unclosed = end, True, True
++                    break
++                body_end, pos = closing
++                add(m.end(), body_end, source[body_end:pos], quote == "'")
++                if argv:
++                    break
++                continue
++            if argv:
++                self.ended = True
++                break
++            if ch.isspace():
++                break
++            size = 1
++            if ch in ";|" or (ch == ")" and not self.depth) or (ch == "`" and not (size := self._backtick(pos))) or (
++                    ch == "&" and (pos == start or source[pos - 1] != ">")
++                    and source[pos + 1:pos + 2] in ("", "&", " ", "\n")):
++                self.ended = True
++                break
++            if ch == ")":
++                self.depth -= 1
++            elif ch in "$<>" and (m := _SUBSTITUTION_RE.match(source, pos)) is not None:
++                size = m.end() - pos
++            elif source[pos:pos + 2] in ("$(", "<(", ">("):
++                self.depth, size = self.depth + 1, 2
++            elif ch in "<{":  # a placeholder; it does not run over the end of the string around the command
++                m = (_ANGLE_RE if ch == "<" else _BRACE_RE).match(source, pos)
++                if m and not any(self._ends_around(q, sure=True) for q in _QUOTE_RE.finditer(source, pos, m.end())):
++                    size = m.end() - pos
++            elif ch != "`" and (m := _PLAIN_RE.match(source, pos)) is not None:
++                size = m.end() - pos
++            add(pos, pos + size)
++            pos += size
++        word.text, word.end, self.pos = "".join(parts), pos, pos
++        if argv and pos > start and _LIST_SEP_RE.match(source, pos) is None:  # "user:" + password
++            self.pos = self._skip_expression(pos) or pos
++        return None if pos == start else word
++
++    def words(self) -> Iterator[_Word]:
++        while not self.ended and (word := self._next()) is not None:
++            yield word
++
++
++def _is_reference(value: str, single: bool, expands: bool) -> bool:
++    if _MARKER_RE.fullmatch(value):
++        return True
++    for candidate in (value, value.rstrip(",.:;)")):
++        if candidate and (_REFERENCE_RE.fullmatch(candidate) or _METAVAR_RE.fullmatch(candidate)
++                          or _is_userinfo_placeholder(candidate)):
++            # '$ecret' is no variable, unless a double quote around the whole command expands it.
++            return not (candidate[0] in "$`" and single and not expands and not candidate.startswith("${"))
++    return False
++
++
++def _password_at(text: str, i: int, kind: str, bearer: Callable[[], bool]) -> Optional[tuple[int, int]]:
++    """Where the password stands in the value ``text[i:]`` (end 0: it goes to the end); None when it holds none."""
++    from agent.redact import _looks_like_opaque_credential
++    value = text[i:]
++    if not value.strip(",.:;)`"):
++        return None
++    if kind == _GLUED and _PORTS_RE.fullmatch(value):  # docker run ... mysql -p3306:3306
++        return None
++    if kind in (_WHOLE, _GLUED):
++        return None if value.lower().rstrip(",.:;") in _PROSE else (i, 0)
++    if _NOTATION_RE.fullmatch(value):  # <user:password>, <certificate[:password]>
++        return None
++    if kind == _PROXY:
++        m = _PROXY_RE.match(value)
++        return (i + m.start(1), i + m.end(1)) if m else None
++    plain = _GROUP_RE.sub(lambda m: "_" * len(m[0]), value)  # the ``:`` of ${U:?} separates nothing
++    head = 0
++    if kind == _CERT:
++        if value.lower().startswith("pkcs11:"):
++            return None
++        head = 2 if re.match(r"[A-Za-z]:[\\/]", value) else 0  # C:\cert.pem
++    cut = plain.find("%" if kind == _PERCENT else ":", head)
++    if cut >= 0 and value.startswith("//", cut + 1) and _URL_HEAD_RE.search(value[:cut + 1]):
++        return None  # a URL is no user:password
++    if 0 <= cut < len(value) - 1:
++        return i + cut + 1, 0
++    # ``-u <api key>:``: the key is the user, the password is empty. httpie's -a takes a bare token, too.
++    name = value[:cut] if cut >= 0 else value
++    if (kind == _PAIR and cut >= 0) or kind == _AUTH:
++        if _looks_like_opaque_credential(name) or (kind == _AUTH and cut < 0 and bearer()):
++            return i, 0
++    return None
++
++
++def _options(program: _Program, command: _Command) -> Iterator[tuple[_Word, int, str]]:
++    """``(word, i, kind)`` for each value of a password option of this command."""
++    pending: Optional[str] = None  # the option before wants this word: how, or "" for a value of no interest
++    for word in command.words():
++        text = word.text
++        if pending is not None:
++            kind, pending = pending, None
++            if kind and not (kind != _WHOLE and text.startswith("-")):
++                yield word, 0, kind
++            continue
++        if text.startswith("--") and len(text) > 2:
++            name, eq, _value = text.partition("=")
++            kind = program.long.get(name)
++            if kind and eq:
++                yield word, len(name) + 1, kind
++            elif kind:
++                pending = kind
++            continue
++        if not text.startswith("-") or len(text) == 1:
++            if program.leading and text:
++                return
++            continue
++        for i, letter in enumerate(text[1:], 2):  # bundled: -sSu user:pw, -uuser:pw
++            kind = program.secret.get(letter)
++            if kind is None and letter not in program.takes:
++                continue
++            if i < len(text):
++                if kind:
++                    yield word, i, kind
++            elif letter not in program.glued:
++                pending = kind or ""
++            break
++
++
++def _commands(text: str) -> Iterator[tuple[int, _Program, _Command]]:
++    """Each command of a known program, as (start of its name, program, command). The caller walks it before it asks
++    for the next one: a name inside a command already walked (``nix-shell -p curl --run 'curl ...'``) counts, too."""
++    quotes = _Quotes(text)
++    active: dict[str, list[_Command]] = {}
++    unclosable: set = set()
++    for m in _PROGRAM_RE.finditer(text):
++        name, start, pos = m[1], m.start(), m.end()
++        walks = active[name] = [c for c in active.get(name, ()) if c.pos > start]
++        if len(walks) >= _NESTED:
++            continue
++        head = _LINE_BREAK_RE.split(text[max(0, start - 200):start])[-1]  # of this line, also as JSON writes it
++        path = len(head) - len(head.rstrip(_PATH_CHARS))
++        begin, argv = start - path, False
++        if quote := m["quote"]:
++            begin -= len(quote)
++            pos += len(quote)
++            if begin < 0 or not text.startswith(quote, begin):
++                continue  # the end of a longer string: "install curl"
++            argv = _LIST_SEP_RE.match(text, pos) is not None
++            if not argv and not text[pos:pos + 1].isspace():
++                continue
++        program = _PROGRAMS[name]
++        ahead = head[:len(head) - path].rstrip("\"'\\")
++        before = ahead.split()
++        if before and before[-1].rstrip("=") in program.not_after:
++            continue
++        directory = text[start - path:start]
++        if "/" in directory and not directory.endswith("bin/") and name.startswith(("mysql", "mariadb")) and (
++                head[:len(head) - path].endswith(":")
++                or not _FILE_TOOLS.isdisjoint(re.split(r"[\s\"']+", _COMMAND_END_RE.split(ahead)[-1]))):
++            continue  # tar -C /var/lib/mysql -pcf x.tar, docker run -v data:/var/lib/mysql -p$PORT:3306
++        marks, ticked = ((), False) if argv else quotes.at(begin)
++        command = _Command(text, pos, argv, marks, ticked, unclosable)
++        walks.append(command)
++        yield start, program, command
++
++
++def redact_login_flags(text: str, mask: Optional[Callable[[str], str]] = None) -> str:
++    """``text`` with those passwords replaced by ``***`` (or ``mask(password)``)."""
++    cuts: list[tuple[int, int, str]] = []
++    for start, program, command in _commands(text):
++        def bearer() -> bool:
++            return "bearer" in text[max(start, command.pos - 500):command.pos + 200].lower()
++
++        for word, i, kind in _options(program, command):
++            if (found := _password_at(word.text, i, kind, bearer)) is None:
++                continue
++            at, stop = found
++            if word.at[at] == word.break_at:
++                continue
++            password = word.text[at:stop or None]
++            if _is_reference(password, word.raw[at], command.expands):
++                continue
++            hidden = mask(password) if mask else "***"
++            cuts.append((word.at[at], word.at[stop], hidden) if stop
++                        else (word.at[at], word.end, hidden + word.close[at]))
++    if not cuts:
++        return text
++    out, pos = [], 0
++    for start, end, instead in sorted(cuts):
++        if start >= pos:
++            out += (text[pos:start], instead)
++        pos = max(pos, end)  # two walks may read the same word
++    return "".join((*out, text[pos:]))
++
++
++def open_command_start(text: str, upto: int, lo: int) -> int:
++    """Start of the first such command past ``lo`` that begins before ``upto`` and still goes on there, else -1."""
++    part, upto = text[lo:], upto - lo
++    for start, program, command in _commands(part):
++        if start >= upto:
++            break
++        for _ in _options(program, command):
++            pass
++        if command.pos >= upto:
++            return lo + start
++    return -1
++
++
++def open_password_start(text: str, lo: int) -> int:
++    """Start of the first word past ``lo`` that holds such a password and may still go on at the end, else -1."""
++    part, best = text[lo:], -1
++    for _start, program, command in _commands(part):
++        for word, _i, _kind in _options(program, command):
++            if word.end >= len(part) or (word.unclosed and len(part) - word.start < _UNCLOSED_MAX):
++                best = word.start if best < 0 else min(best, word.start)
++    return best if best < 0 else lo + best
+diff --git a/gateway/stream_consumer_redact.py b/gateway/stream_consumer_redact.py
+index d2c179e1..82f08d5f 100644
+--- a/gateway/stream_consumer_redact.py
++++ b/gateway/stream_consumer_redact.py
+@@ -21,6 +21,7 @@ import re
+ 
+ from agent.redact import _PREFIX_SUBSTRINGS
+ from agent.redact_control_split import _strip_shadow
++from agent.redact_login_flags import open_command_start, open_password_start
+ from agent.redact_phone_policy import redact_for_chat_egress as redact_for_egress
+ 
+ _TAIL_SCAN = 512        # how far back from the end (or from an open value's start) a label can start
+@@ -219,6 +220,9 @@ def settled_end(text: str) -> int:
+             end = start
+         if (begin := _open_key_block(text, block_lo, end)) >= 0:
+             end = min(end, begin)
++        # hyperhermes: ``curl -u user:<pw>``, ``sshpass -p '<pw>'``: only the command says that the word is a password.
++        if (begin := open_password_start(text[:end], block_lo)) >= 0:
++            end = min(end, begin)
+         if end == prev:
+             return end
+ 
+@@ -226,7 +230,16 @@ def settled_end(text: str) -> int:
+ def _lookback_start(text: str, upto: int) -> int:
+     """Where re-redaction restarts: the start of the line holding ``upto`` (line-anchored
+     patterns such as YAML keys and connection strings need it), at most _LOOKBACK back.
+-    Multi-line candidates never reach back here: settled_end holds them until complete."""
++    Multi-line candidates never reach back here: settled_end holds them until complete.
++
++    hyperhermes: a command such as ``curl`` that goes on at ``upto`` is read from the line it began on: without its
++    program an option's password is no password."""
++    if (command := open_command_start(text, upto, max(0, upto - _BLOCK_SCAN))) >= 0:
++        return min(text.rfind("\n", 0, command) + 1, _plain_lookback_start(text, upto))
++    return _plain_lookback_start(text, upto)
++
++
++def _plain_lookback_start(text: str, upto: int) -> int:
+     lo = max(0, upto - _LOOKBACK)
+     newline = text.rfind("\n", lo, upto)
+     if newline >= 0 or lo == 0:
+diff --git a/tests/agent/test_redact_login_flags.py b/tests/agent/test_redact_login_flags.py
+new file mode 100644
+index 00000000..bf38f08b
+--- /dev/null
++++ b/tests/agent/test_redact_login_flags.py
+@@ -0,0 +1,250 @@
++"""hyperhermes: passwords in ``sshpass -p <pw>``, ``curl -u user:<pw>`` and their like are masked. All values are made up."""
++
++import json
++import shlex
++import time
++
++import pytest
++
++from agent.redact import redact_for_egress, redact_sensitive_text
++
++PW = "Zq8x-R2v"  # short and without a known prefix: only its place says that it is a password
++
++
++def _all(text):
++    return [redact_sensitive_text(text, force=True), redact_sensitive_text(text, force=True, code_file=True),
++            redact_sensitive_text(text, force=True, file_read=True), redact_for_egress(text), redact_for_egress(text, urls=True)]
++
++
++@pytest.mark.parametrize("command", [
++    "sshpass -p {} ssh root@host uptime",
++    "sshpass -p{} scp a host:b",
++    "sshpass -v -p '{}' ssh host",
++    'sudo /usr/bin/sshpass -p "{}" ssh host',
++    "X=1 sshpass -P prompt -p {} ssh host",
++    "nix run nixpkgs#sshpass -- -p {} ssh host",
++    "curl -u bob:{} https://host/x",
++    "curl -ubob:{} https://host/x",
++    "curl -sSu bob:{} https://host/x",
++    "curl -s -X POST -H 'Accept: a' -u 'bob:{}' https://host/x",
++    'curl https://host/x -u "bob:{}"',
++    "curl --user bob:{} https://host",
++    "curl --user=bob:{} https://host",
++    "curl -U bob:{} -x proxy:3128 https://host",
++    "curl --proxy-user bob:{} https://host",
++    "curl -u :{} https://host",
++    "curl \\\n  -s \\\n  -u bob:{} \\\n  https://host",
++    "curl -E cert.pem:{} https://host",
++    "curl --cert cert.pem:{} --pass {} https://host",
++    "curl --proxy-pass {} https://host",
++    "curl --oauth2-bearer {} https://host",
++    "wget --http-password={} https://host",
++    "wget --user bob --ftp-password {} ftp://host",
++    "http -a bob:{} GET host/x",
++    "mysql -u root -p{} db",
++    "mysqldump -uroot -p'{}' db > out.sql",
++    "redis-cli -h host -a {} ping",
++    "ldapsearch -x -D cn=a -w {} -b dc=x",
++    "smbclient //host/share -U 'bob%{}'",
++    "ls; curl -u bob:{} a | sshpass -p {} ssh b && echo done",
++    "ssh host 'curl -u bob:{} https://host'",
++    "ssh host \"curl -u 'bob:{}' https://host\"",
++    "bash -c \"sshpass -p '{}' ssh host\"",
++    "x=$(curl -u bob:{})",
++    "x=`curl -u bob:{}`",
++    "curl -d \"$(cat x)\" -u bob:{} https://host",
++    'subprocess.run(["sshpass", "-p", "{}", "ssh", "host"])',
++    "subprocess.run(['curl', '-u', 'bob:{}', 'https://host'])",
++    '["curl", "--user", f"bob:{}"]',
++    # the program's name twice
++    "nix-shell -p sshpass --run 'sshpass -p {} ssh h'",
++    "nix-shell -p curl --run 'curl -u bob:{} https://h'",
++    "nix shell nixpkgs#sshpass -c sshpass -p {} ssh h",
++    "docker exec mysql sh -c 'mysql -uroot -p{} db'",
++    "ssh mysql \"mysql -uroot -p{} -e 'show tables'\"",
++    'curl -H "T: $(curl -u a:{} h/tok)" h',
++    # options without a value before it, per program
++    "mysql -r -p{} db", "mysql -Nsr -p{}", "mysql -w -p{}", "mysqldump -e -p{} db", "mysqladmin -r -p{} status",
++    "ldapmodify -a -w {}", "ldappasswd -S -w {}", "ldappasswd -E -w {}", "smbget -D -U b%{} smb://h",
++    "wget -b --http-password={} h", "mariadb-check -p{} db", "ldapcompare -w {} dn a:b", "ldapmodrdn -r -w {} dn rdn",
++    # a token of its own, a proxy, a quoted program name, a body longer than any window
++    "http -A bearer -a {} h", "xh --auth-type bearer --auth {} h", "curl -x bob:{}@proxy:3128 h", "curl --socks5 bob:{}@p:1 h",
++    '"sshpass" -p {} ssh h', "'/usr/bin/curl' -u bob:{} h", f"curl -d '{'x' * 9000}' -u bob:{{}} h",
++    # lists with other items, over lines, inside a call
++    '["curl", "-s", url, "-m", 5, "-u", "bob:{}"]', 'execFile("curl", ["-u", "bob:{}"])', '["sshpass",\n "-p",\n "{}"]',
++    '[ "sshpass" "-p" "{}" "ssh" ]',
++    "curl -u 'bob:<{}>' h", "curl -u bob://{} h",
++    # escaped characters before it, an image with a tag, a command inside a word, a quote over lines
++    'curl -X POST h -d "{\\"a\\": 1}" -u bob:{}', 'mysql -e "select \\"a\\"" -p{}', "curl h/a?b=1\\;c=2 -u bob:{} h",
++    "curl -u $(cat u):{} h", "sshpass -p $(echo x){} ssh h", "curl h/$((1 + 2)) -u bob:{}",
++    "service mysql start\nmysql -uroot -p{} db", "mysql -u root -p\nmysql -u root -p{}", "docker ps --name\ncurl -u a:{} h",
++    "sudo -u root /opt/mysql/mysql -uroot -p{}", "0 3 * * * /opt/mysql/mysqldump -p{} db", "A=1 /opt/mysql/mysql -p{}",
++    "/usr/bin/mysql -uroot -p{} db", "bin/mysql -uroot -p{}", "C:/xampp/mysql/bin/mysql.exe -u root -p{}",
++    "find /b -name '*.sql' -exec /usr/bin/mysql -uroot -p{} db -e 'source x' \\;", "To install run /usr/bin/mysql -uroot -p{}",
++    "ERROR:root:/usr/bin/mysql -uroot -p{} failed",
++    '{"description": "Find the users and install them", "command": "/usr/bin/mysql -uroot -p{} db"}',
++    '{"description": "install the dump", "command": "./mysql -uroot -p{}"}', "find /b -exec /opt/mysql/mysql -uroot -p{} db \\;",
++    "mysql db < a.sql -uroot -p{} > log", "curl h/{a -u b:{}",
++    "sudo /opt/mysql/mysql -uroot -p{}", "time /opt/sshpass/sshpass -p {} ssh h", "docker run --rm alpine/mysql -h h -p{}",
++    '{"command": "curl", "args": ["-s", "--user", "bob:{}"]}',
++    "docker run --rm curlimages/curl:8.5.0 -u bob:{} h", "curl -o x-`date +%F`.json -u bob:{} h", "curl -K <(echo a) -u bob:{} h",
++    "git commit -m 'a\nb' && curl -d '' -u bob:{} h",
++    '["curl", "-d", json.dumps({"a": 1}), "-u", "bob:{}"]', '["curl", "-H", "a: " + b, url + "/x", "-u", "bob:{}"]',
++])
++def test_the_password_is_masked(command):
++    raw = command.replace("{}", PW)
++    ran = [f"ran `{raw}` twice"] if "`" not in raw else []
++    compact = json.dumps({"command": raw}, separators=(",", ":"))
++    for text in (raw, json.dumps({"command": raw}), compact, json.dumps(json.dumps({"command": raw})), json.dumps(compact),
++                 repr({"command": raw}), *ran):
++        for out in _all(text):
++            assert PW not in out and "R2v" not in out
++            assert "***" in out or "redacted" in out
++
++
++@pytest.mark.parametrize("password", ["a b", "it's", 'a"b', "a\\b", "p$1x", "a;b|c&d", "ü-Zq8x", "-Zq8x", "a:b@c", "12345678", "hunter", "Zq8x" * 1500])
++def test_odd_passwords_leave_nothing_behind(password):
++    for command in (f"sshpass -p {shlex.quote(password)} ssh host-a", f"curl -u {shlex.quote('bob:' + password)} https://host-a"):
++        for text in (command, json.dumps({"command": command}, ensure_ascii=False)):
++            out = redact_for_egress(text)
++            assert "***" in out and out.replace("***", "").count("Zq8x") == 0
++            assert "host-a" in out  # the command still reads
++            for part in (password, json.dumps(password, ensure_ascii=False)[1:-1]):
++                assert part not in out.replace("sshpass -p", "").replace("https", "")
++            if text.startswith("{"):
++                json.loads(out)
++
++
++@pytest.mark.parametrize("command, kept", [
++    ("sshpass -p 'Qw7k'\\''Zq8x' ssh host-a", "host-a"),
++    ("curl -u 'bob:Qw7k'\\''Zq8x' host-a", "host-a"),
++    ("mysql -p'Qw7k'\\''Zq8x' host-a", "host-a"),
++    ("sshpass -p Qw7k\\'Zq8x ssh host-a", "host-a"),
++    ("curl -u bob:Qw7k\\ Zq8x host-a", "host-a"),
++    ("curl \\\r\n -u bob:Zq8x host-a", "host-a"),
++    ("echo host-a; curl -u bob:Zq8x\\", "host-a"),
++    ("curl -u bob:Qw7k\\\\Zq8x host-a", "host-a"),
++    ("sshpass -p Qw7k\\;Zq8x ssh host-a", "host-a"), ("mysql -pQw7k\\|Zq8x host-a", "host-a"),
++    ("curl -u bob:Qw7k\\)Zq8x host-a", "host-a"),
++    ("mysql -uroot -pQw7k{Zq8x host-a", "host-a"), ("curl -u bob:Qw7k{Zq8x host-a", "host-a"),
++])
++def test_every_part_of_an_escaped_password_goes_and_json_stays_json(command, kept):
++    for text in (command, json.dumps({"command": command}), json.dumps([json.dumps({"command": command})]), repr({"command": command})):
++        out = redact_for_egress(text)
++        assert "Zq8x" not in out and "Qw7k" not in out and kept in out
++        if text.startswith(('{"', "[")):
++            json.loads(out)
++
++
++@pytest.mark.parametrize("command", [
++    'ssh h "mysql -u root -p"\nls -la', "ssh h 'mysql -u root -p'\nls -la", 'X="sshpass -p $PW"\n$X ssh h', "mysql -p\nls",
++    'CURL="curl -u ${U}:${P}"\n$CURL h'])
++def test_an_option_without_a_password_at_a_line_end_stays_in_json(command):
++    for text in (json.dumps({"c": command}), repr({"c": command})):
++        assert redact_for_egress(text) == text
++
++
++@pytest.mark.parametrize("unit", ["${A}", "${}", "$A", "{a}", "#{a}", "{{a}}", "%s", "%a%", "$$A", "<a>", "[a]", "$(a)", "`a`", "<a-", "$("])
++def test_a_long_row_of_references_takes_no_time(unit):
++    start = time.process_time()
++    for command in (f"sshpass -p {unit * 200}x ssh h", f"curl -u a:{unit * 200}-b h"):
++        redact_sensitive_text(command, force=True)
++    assert time.process_time() - start < 2
++
++
++def test_the_next_line_of_a_json_string_stays():
++    text = json.dumps({"output": f"curl h -u bob:{PW}\nls -la /x"})
++    assert redact_for_egress(text) == text.replace(PW, "***")
++
++
++def test_program_option_and_user_stay():
++    assert redact_for_egress(f"curl -s -u bob:{PW} https://host/x") == "curl -s -u bob:*** https://host/x"
++    assert redact_for_egress(f"sshpass -p '{PW}' ssh -p 22 host") == "sshpass -p '***' ssh -p 22 host"
++    assert redact_for_egress(json.dumps({"command": f'curl -u "bob:{PW}" h'})) == json.dumps({"command": 'curl -u "bob:***" h'})
++    once = redact_for_egress(f"mysql -p{PW} db; curl --user bob:{PW} h")
++    assert redact_for_egress(once) == once
++
++
++@pytest.mark.parametrize("text", [
++    "sshpass -e ssh host", "sshpass -f /run/pw ssh -p 2222 host", 'sshpass -p "$PW" ssh host', "sshpass -p $PW ssh host",
++    "sshpass -p ${PW} ssh host", 'sshpass -p "$(cat /run/pw)" ssh host', "sshpass -p <password> ssh host",
++    "sshpass -p PASSWORD ssh host", "Use sshpass -p to pass it.", "install sshpass and curl, then go on",
++    "curl -u bob https://host:8443/x", "curl -u $U:$P https://host", 'curl -u "$U:$P" https://host',
++    "curl -u user:password https://host", "curl -u bob:${TOKEN} https://host", "curl -o a:b -H 'X: y:z' https://h",
++    "curl -x host:3128 https://h", "curl -T a:b ftp://h", "curl --cert cert.pem https://h", "curl https://host:8443/a:b",
++    "curl a; ssh -p 22 host; docker run -u 1000:1000 -p 80:80 x", "curl a\ndocker run -u 1000:1000 x",
++    "docker run -u 1000:1000 curlimages/curl https://h", "mysql -p db", "mysql -u root -h host -P 3306 db",
++    "http GET host/x a:b", "redis-cli -p 6379 ping", "f'curl -u {user}:{pw} https://h'", "'curl -u %s:%s h' % (u, p)",
++    "docker run --name mysql -p3306:3306 -d mysql:8", "docker run --name=mysql -p3306:3306 x", "systemctl show mysql -pMainPID",
++    "journalctl -u mysql -perr", "nix-shell -p mysql -pjq", "docker run -d --name curl -u 1000:1000 img",
++    'curl -u "${U:?}:${P:?}" h', 'f"sshpass -p {shlex.quote(pw)} ssh"', 'sshpass -p "`cat /run/pw`" ssh h',
++    "sshpass -p, curl -u and mysql -p are masked", '{"a": "curl -s h\\ndocker run -u 1000:1000 x"}',
++    "docker run -d -v mysql:/var/lib/mysql -p3306:3306 mysql:8", "docker run --network mysql -p3306:3306 x",
++    'test: ["CMD-SHELL", "mysqladmin ping -uroot -p$$MYSQL_ROOT_PASSWORD"]', "tar -C /var/lib/mysql -pcf x.tar .",
++    '{"output": "mysql -u root -p\\nCREATE DATABASE x;"}', '{"output": "Log in:\\n```\\nmysql -u root -p\\n```\\nThen go on"}',
++    "{'output': 'mysqldump -u root -p\\nls -la'}", '{"a": "say \\"mysql -p\\nls\\""}', '{"output": "mysql -u root -p\\r\\nUSE x;"}',
++    'ssh h "mysql -u root -p"\nls -la', "ssh h 'mysql -u root -p'\nls -la", 'X="sshpass -p $PW"\n$X ssh h',
++    'CURL="curl -u ${U}:${P}"\n$CURL h', "\r/var/lib/mysql 100%", "\u00a0/var/lib/mysql x", "\u00a0\u00a0/opt/mysql/mysql -uroot",
++    "docker run -v data:/var/lib/mysql -p$PORT:3306 x",
++    '{"output": "tar -C /var/lib/mysql -pcf x.tar"}', '{"c":"find /etc/mysql -print"}', '{"output": "rsync -a /var/lib/mysql -pogt h:"}',
++    "execSync(`sshpass -p '${pw}' ssh h`)", "curl -u 'bob:${token}' h", "curl -u <user:password> h",
++    "apt install curl -y", "pycurl -u a:b", "curl_opts -u a:b", "mkdir -p a/b; curl -s h",
++])
++def test_other_commands_references_and_prose_stay_as_written(text):
++    for out in _all(text):
++        assert out == text
++
++
++def test_the_opt_out_still_holds(monkeypatch):
++    import agent.redact as redact
++    monkeypatch.setattr(redact, "_redact_enabled", lambda: False)
++    text = f"curl -u bob:{PW} https://host"
++    assert redact_sensitive_text(text) == text and PW not in redact_sensitive_text(text, force=True)
++
++
++@pytest.mark.parametrize("command", [
++    f"curl -s -u bob:{PW} h", f"sshpass -p {PW} ssh h", f"sshpass -p '{PW}' ssh h", f"curl --user 'bob:{PW}' h",
++    f"mysql -p{PW} db", f"curl -ubob:{PW} h", "curl -u 'bob:Zq8x Zq R2v' h", "sshpass -p 'Zq8x Zq R2v' ssh h",
++    f"curl \\\n  -s \\\n  -u bob:{PW} \\\n  h", f"sshpass \\\n  -p {PW} ssh h", f"mysql \\\n -uroot \\\n -p{PW} \\\n db",
++    f'["sshpass",\n "-p",\n "{PW}",\n "ssh"]', "sshpass -p 'Zq8x\nZq R2v' ssh h", f"curl -H '{'a ' * 700}' -u bob:{PW} h",
++    "curl \\\n" + " -H 'X-Long: some value' \\\n" * 40 + f" -u bob:{PW} \\\n h", f"ssh h 'curl \\\n -u bob:{PW} h'",
++    "sshpass -p 'Zq8x'\\''Zq R2v' ssh h", '{"command": "curl -u \\"bob:Zq8x Zq R2v\\" h"}',
++])
++@pytest.mark.parametrize("size", [1, 3, 7, 40])
++def test_a_streamed_reply_never_shows_the_start_of_it(command, size):
++    from gateway.stream_consumer_redact import redact_settled
++    text = f"I ran:\n```\n{command}\n```\nand it worked.\n"
++    shown, settled, seen = "", 0, ""
++    for n in range(0, len(text), size):  # as the consumer does: the settled part is what it has shown
++        shown, settled = redact_settled(shown + text[n:n + size], shown[:settled], done=False)
++        assert "Zq" not in shown[:settled] and "R2v" not in shown[:settled]
++        assert shown[:settled].startswith(seen)  # nothing shown is taken back
++        seen = shown[:settled]
++    shown, _ = redact_settled(shown, shown[:settled], done=True)
++    assert "Zq" not in shown and "R2v" not in shown and "***" in shown and shown.endswith("and it worked.\n")
++
++
++@pytest.mark.parametrize("unit", [
++    "curl ", "curl -u ", "curl -u 'a:", 'curl "', 'sshpass -p \\"', "'curl' , ", "curl $(", "curl \\\n", "x\\\"curl' ",
++    "x = [\"curl\", get(a,\n", "\\", "curl \\", "curl a ", "http -a x bearer ", "curl `", "/x", "nix-shell -p curl ", "curl {", "curl <", "curl 'a\n",
++])
++def test_twice_the_text_takes_about_twice_the_time(unit):
++    from agent.redact_login_flags import redact_login_flags
++
++    def seconds(size):
++        text, best = "curl -u " + unit * (size // len(unit)), 1e9
++        for _ in range(3):
++            start = time.process_time()
++            redact_login_flags(text)
++            best = min(best, time.process_time() - start)
++        return best
++
++    small, large = seconds(50_000), seconds(200_000)  # four times the text; a quadratic walk takes sixteen times as long
++    assert large < max(small * 8, 0.05), (small, large)
++
++
++def test_a_resume_note_names_the_call_without_the_password():
++    from agent.subagents.effect_describe import call_words
++    for command in (f"sshpass -p {PW} ssh host uptime", f"curl -u bob:{PW} https://host/x"):
++        words = call_words("terminal", {"command": command})
++        assert words.startswith("terminal: ") and PW not in words and "host" in words

@@ -84,6 +84,13 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/tools/test_code_kernel.py"
     "tests/tools/test_code_kernel_owned_group.py"
     "tests/tools/test_local_foreground_scope.py"
+    # hermes-redact-login-flags.patch, and upstream's tests of the pass it extends and of streamed replies
+    "tests/agent/test_redact_login_flags.py"
+    "tests/agent/test_redact.py"
+    "tests/agent/test_redact_cli_flag_context.py"
+    "tests/agent/test_redact_leak_shapes.py"
+    "tests/gateway/test_stream_consumer_secret_holdback.py"
+    "tests/gateway/test_stream_consumer_long_secret_holdback.py"
     # hermes-interrupted-call-names.patch, and upstream's tests of the effect fence it changes
     "tests/tools/test_interrupted_call_names.py"
     "tests/agent/subagents/test_resume_effect_fence.py"
