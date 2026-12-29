@@ -140,8 +140,14 @@ Configuration `agent-mode-watch` installs `pebble-link-roman`; a phone gets it b
 with `P=com.davhau.pebblelink` and `N=<device number>`:
 
 1. `mdmctl sync $N`, then `mdmctl status $N` until its last report is newer
-   than that: only then `present` says whether another Pebble app is there. Ask
-   its owner before `mdmctl uninstall $N <package> --person-agreed`.
+   than that: only then `present` says whether another Pebble app is there.
+   Settle that before the phone gets the configuration: beside an app with the
+   same provider or permissions and another signer (`coredevices.coreapp`)
+   Android refuses ours. Ask its owner before
+   `mdmctl uninstall $N <package> --person-agreed`. If the install was refused
+   already, the agent skips the app at every later sync, also when the other
+   one is gone, until it gets the message `clearDownloadHistory`; then one
+   `mdmctl sync $N`.
 2. Wait until `managed.$P.installed` is the version in `wanted`.
 3. `mdmctl expect $N $P` prints a hash; `pebblectl-roman expect <hash>`.
 4. `mdmctl start $N $P` opens the app. `pebblectl-roman devices` then lists its
