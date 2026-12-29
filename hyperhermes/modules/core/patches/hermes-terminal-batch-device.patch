@@ -1,0 +1,337 @@
+hermes v1.1.0: several terminal calls with device="agent" in one desktop reply
+run again.
+
+Symptom: with the desktop app connected, such calls failed with "Terminal
+arguments changed after approval preparation; command was not started".
+
+Cause: a desktop batch prepares its consents ahead, on each call's full
+arguments. device_dispatch then takes `device` out before the handler compares
+its arguments with the prepared ones, so every call that named a device
+differed. "agent", "" and null all mean the agent's own machine, as leaving
+`device` out does.
+
+Now device_dispatch tells the comparison which target it took out, from the same
+copy of the arguments that it dispatches. The four
+spellings of the agent's machine are equal; every other argument is compared as
+before, and so is the target. That closes a gap the other way, too: arguments
+edited to device="user" or a named machine after the consent passed the
+comparison, because the target was gone by then. A consent for the user's
+computer does not cover a handler that is called past device_dispatch, and a
+named machine is refused in a batch, whose card would not have named it (such
+calls are normally never batched).
+
+diff --git a/agent/terminal_approval_batch.py b/agent/terminal_approval_batch.py
+index 4cce6e0a..ca04db96 100644
+--- a/agent/terminal_approval_batch.py
++++ b/agent/terminal_approval_batch.py
+@@ -19,6 +19,8 @@ from tools.context import propagate_context_to_thread
+ 
+ _batch: contextvars.ContextVar[Any] = contextvars.ContextVar("terminal_approval_batch", default=None)
+ _slot: contextvars.ContextVar[Any] = contextvars.ContextVar("terminal_approval_slot", default=None)
++# hyperhermes: the ``device`` that device_dispatch took out of the arguments of the call it is making
++_dispatched_device: contextvars.ContextVar[Any] = contextvars.ContextVar("terminal_dispatched_device", default=None)
+ 
+ 
+ def _device_availability(task_id, config) -> str | None:
+@@ -361,13 +363,41 @@ def mark_batch_outcome(failed: bool) -> None:
+         batch.failure_seen = True
+ 
+ 
++@contextmanager
++def dispatched_device(args):
++    """hyperhermes: tell validate_prepared_terminal where device_dispatch sends the call with these arguments."""
++    token = _dispatched_device.set(args.get("device"))
++    try:
++        yield
++    finally:
++        _dispatched_device.reset(token)
++
++
++def _with_target(args, device):
++    """hyperhermes: *args* with *device* as their target; the agent's own machine is spelled as if left out."""
++    args = {k: v for k, v in args.items() if k != "device"}
++    return args if device in (None, "", "agent") else {**args, "device": device}  # as device_dispatch reads it
++
++
++def _is_prepared_call(prepared, args, device) -> bool:
++    """hyperhermes: whether the handler's *args*, on their way to *device*, are the call the consent was prepared for."""
++    if prepared is None or args.get("device") not in (None, "", "agent"):
++        return False  # a handler called past device_dispatch runs on the agent's machine, whatever its arguments say
++    prepared = _with_target(prepared, prepared.get("device"))
++    # prepare() knows two backends, the agent's own and the user's computer; its card names no other machine.
++    return prepared.get("device") in (None, "user") and _with_target(args, device) == prepared
++
++
+ def validate_prepared_terminal(args):
+     slot = _slot.get()
++    device = _dispatched_device.get()
++    _dispatched_device.set(None)  # said of this one call, not of a terminal call made inside it
+     if slot is not None:
+         slot.check_cancelled_in_handler()
+         # Middleware/registry coercion must not turn a prepared consent into
+         # authority for different arguments, even with identical display text.
+-        if args != slot.args:
++        # hyperhermes: device_dispatch has taken ``device`` out of *args* by now, so the target is compared apart.
++        if not _is_prepared_call(slot.args, args, device):
+             slot.decision = None
+             raise RuntimeError("Terminal arguments changed after approval preparation; command was not started")
+ 
+diff --git a/tests/agent/test_terminal_batch_device.py b/tests/agent/test_terminal_batch_device.py
+new file mode 100644
+index 00000000..ac922011
+--- /dev/null
++++ b/tests/agent/test_terminal_batch_device.py
+@@ -0,0 +1,224 @@
++"""hyperhermes: a desktop batch of terminal calls that name their ``device``.
++
++The consent of a batch is prepared on the call's full arguments; ``device_dispatch`` then takes ``device`` out before
++the handler compares them. ``device="agent"`` is what an omitted ``device`` means, so such a batch runs. A call whose
++arguments or whose target really changed after its consent is still refused.
++
++Real batch, dispatch, guards and shell; only the person and the user's computer are made up.
++"""
++
++import json
++import queue
++import threading
++from types import SimpleNamespace
++
++import pytest
++
++from agent import terminal_approval_batch as tab
++from approval import gate as approval
++from gateway.session_context import clear_session_vars
++from tests.agent.test_terminal_approval_batch import _agent
++from tools.context import propagate_context_to_thread
++from tools.registry import registry
++
++pytestmark = pytest.mark.timeout(120)
++
++CHANGED = "Terminal arguments changed"
++OMITTED = object()
++
++
++def _args(command, device=OMITTED):
++    return {"command": command, **({} if device is OMITTED else {"device": device})}
++
++
++@pytest.fixture
++def batch(tmp_path, monkeypatch):
++    """``batch(*args)``: one desktop reply with these terminal calls, every request approved once.
++    Returns (results by call, commands asked for)."""
++    from terminal_backends.lifecycle import cleanup_vm
++    from terminal_backends.terminal_scope import reset_terminal_scope, set_terminal_scope
++    from tui_gateway import server
++
++    key = f"device-batch-{tmp_path.name}"  # a session of its own: a chat keeps its shell and directory
++    monkeypatch.delenv("HERMES_DESKTOP", raising=False)
++    monkeypatch.setenv("HERMES_EXEC_ASK", "1")
++    monkeypatch.setattr("approval.context._get_approval_mode", lambda: "manual")
++    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *a, **kw: None)
++    agent = _agent()
++    agent._flush_messages_to_session_db = lambda *a, **kw: True
++    monkeypatch.setattr(server, "_sessions", {key: {
++        "session_key": key, "source": "desktop", "agent": agent, "cwd": str(tmp_path)}})
++    tokens = server._set_session_context(key)
++    scope = set_terminal_scope({"TERMINAL_ENV": "local", "TERMINAL_CWD": str(tmp_path)})
++    asked, requests, workers = [], queue.Queue(), []
++    approval.register_gateway_notify(key, requests.put)
++
++    def go(*calls):
++        calls = [SimpleNamespace(id=f"c{i}", type="function", function=SimpleNamespace(
++            name="terminal", arguments=json.dumps(args))) for i, args in enumerate(calls)]
++        messages, errors = [], []
++
++        def run():
++            try:
++                agent._execute_tool_calls(SimpleNamespace(tool_calls=calls), messages, key)
++            except BaseException as exc:
++                errors.append(exc)
++
++        worker = threading.Thread(target=propagate_context_to_thread(run), daemon=True)
++        workers.append(worker)
++        worker.start()
++        while worker.is_alive():
++            try:
++                request = requests.get(timeout=0.1)
++            except queue.Empty:
++                continue
++            asked.append(request["command"])
++            approval.resolve_gateway_approval(key, "once", request_id=request["request_id"])
++        assert errors == []
++        return [json.loads(m["content"]) for m in messages], asked
++
++    yield go
++    agent.interrupt("test cleanup")
++    approval.unregister_gateway_notify(key)
++    for worker in workers:
++        worker.join(timeout=5)
++    cleanup_vm(key)
++    reset_terminal_scope(scope)
++    clear_session_vars(tokens)
++
++
++@pytest.mark.parametrize("devices", [("agent", "agent"), ("agent", OMITTED), ("", "agent"), (OMITTED, OMITTED)],
++                         ids=["agent", "mixed", "empty", "omitted"])
++def test_a_batch_for_the_agents_machine_runs_on_one_consent_each(batch, tmp_path, devices):
++    commands = [f"rm -rf absent-{i}; touch ran-{i}" for i in range(2)]
++    results, asked = batch(*map(_args, commands, devices))
++    assert [r.get("exit_code") for r in results] == [0, 0], results
++    assert sorted(p.name for p in tmp_path.glob("ran-*")) == ["ran-0", "ran-1"]
++    assert asked == commands  # the prepared consent was used, nobody was asked twice
++
++
++@pytest.mark.parametrize("change", [
++    {"command": "touch ran-other"}, {"workdir": "/"}, {"background": True},
++    {"device": "user"}, {"device": "rtx"},
++], ids=lambda c: next(iter(c)) + "-" + str(next(iter(c.values()))))
++@pytest.mark.parametrize("device", ["agent", OMITTED], ids=["agent", "omitted"])
++def test_a_call_changed_after_its_consent_does_not_run(batch, tmp_path, monkeypatch, device, change):
++    """An observer that edits the arguments in place, between the consent and the handler."""
++    from tools import calls, terminal_tool
++    from tools.user_device import dispatch
++    real, ran = calls.device_dispatch, []
++
++    def edited(name, args, *rest):
++        args.update(change)
++        return real(name, args, *rest)
++
++    monkeypatch.setattr(calls, "device_dispatch", edited)
++    monkeypatch.setattr(terminal_tool, "terminal_tool", lambda **kw: ran.append(kw) or '{"exit_code": 0}')
++    # The user's computer and the named machine are there and say yes: only the comparison can refuse.
++    route = SimpleNamespace(withdrawn=False, connected=lambda: True, descriptor={"device_id": "d"},
++                            request=lambda *a, **k: {}, grants=SimpleNamespace(keep_for_background=lambda g: None))
++    monkeypatch.setattr(dispatch, "route_for_task", lambda _t: route)
++    monkeypatch.setattr(dispatch, "device_tool_names", lambda _d: {"terminal"})
++    monkeypatch.setattr(dispatch, "_ensure_device_env", lambda *a: None)
++    monkeypatch.setattr(dispatch, "_authorize", lambda *a, **k: ("grant", False))
++    monkeypatch.setattr(dispatch, "_dispatch_ssh_machine", lambda _n, _d, args, kwargs, call: call(args, kwargs))
++    results, _asked = batch(_args("rm -rf absent-0", device), _args("rm -rf absent-1", device))
++    assert ran == [] and all(CHANGED in r["error"] for r in results), results
++
++
++def _slot(prepared):
++    """A released slot whose consent was given for *prepared*."""
++    return SimpleNamespace(args=prepared, decision={"approved": True}, check_cancelled_in_handler=lambda: None)
++
++
++@pytest.mark.parametrize("prepared, dispatched, runs", [
++    ("agent", "agent", True), ("agent", OMITTED, True), (OMITTED, "agent", True), (None, "", True),
++    ("user", "user", True),  # a hook chose the user's computer before the consent: the card named it
++    ("user", "agent", False), ("user", OMITTED, False), ("agent", "user", False), (OMITTED, "user", False),
++    (OMITTED, "rtx", False), ("user", "rtx", False),
++    ("rtx", "rtx", False),  # the consent was prepared for the agent's own backend, its card named no machine
++], ids=lambda v: "omitted" if v is OMITTED else repr(v))
++def test_the_target_belongs_to_the_consent(prepared, dispatched, runs):
++    slot = _slot(_args("pwd", prepared))
++    token = tab._slot.set(slot)
++    try:
++        with tab.dispatched_device(_args("pwd", dispatched)):
++            if runs:
++                tab.validate_prepared_terminal({"command": "pwd"})
++                assert slot.decision
++            else:
++                with pytest.raises(RuntimeError, match=CHANGED):
++                    tab.validate_prepared_terminal({"command": "pwd"})
++                assert slot.decision is None
++    finally:
++        tab._slot.reset(token)
++
++
++def test_a_consent_for_the_users_computer_does_not_cover_a_handler_called_past_the_dispatch():
++    """Without ``device_dispatch`` the handler runs on the agent's machine, also from inside the approved call."""
++    slot = _slot(_args("pwd", "user"))
++    token = tab._slot.set(slot)
++    try:
++        assert CHANGED in registry.dispatch("terminal", {"command": "pwd"})
++        slot.decision = {"approved": True}
++        with tab.dispatched_device(_args("pwd", "user")):
++            tab.validate_prepared_terminal({"command": "pwd"})
++            assert CHANGED in registry.dispatch("terminal", {"command": "pwd"})
++        assert CHANGED in registry.dispatch("terminal", _args("pwd", "user"))
++    finally:
++        tab._slot.reset(token)
++
++
++def _dispatched(monkeypatch, prepared, args, *, authorize=None, note=None):
++    """``device_dispatch`` of *args* for a consent given for *prepared*: where the handler was let through, or not."""
++    from tools.user_device import dispatch
++    route = SimpleNamespace(withdrawn=False, connected=lambda: True, descriptor={"device_id": "d"},
++                            request=lambda *a, **k: {}, grants=SimpleNamespace(keep_for_background=lambda g: None))
++    monkeypatch.setattr(dispatch, "route_for_task", lambda _t: route)
++    monkeypatch.setattr(dispatch, "device_tool_names", lambda _d: {"terminal"})
++    monkeypatch.setattr(dispatch, "_ensure_device_env", lambda *a: None)
++    monkeypatch.setattr(dispatch, "device_env_key", lambda *a: "user")
++    seen = []
++
++    def call(got, kwargs):
++        try:
++            tab.validate_prepared_terminal(got)
++            seen.append(f"ran on {kwargs['task_id']}")
++        except RuntimeError:
++            seen.append(f"refused on {kwargs['task_id']}")
++
++    def nested(*_a, **_k):
++        if authorize is not None:
++            dispatch.device_dispatch("terminal", authorize, {"task_id": "agent"}, "n", call)
++        return "grant", False
++
++    monkeypatch.setattr(dispatch, "_authorize", nested)
++    if note is not None:
++        real = tab.dispatched_device
++        monkeypatch.setattr(tab, "dispatched_device", lambda noted: (real(noted), note(args))[0])
++    token = tab._slot.set(_slot(prepared))
++    try:
++        dispatch.device_dispatch("terminal", args, {"task_id": "agent"}, "c", call)
++    finally:
++        tab._slot.reset(token)
++    return seen
++
++
++def test_a_call_made_while_the_user_is_asked_does_not_borrow_the_target(monkeypatch):
++    call = _args("pwd", "user")
++    assert _dispatched(monkeypatch, call, dict(call), authorize=_args("pwd")) == ["refused on agent", "ran on user"]
++
++
++def test_the_target_that_was_compared_is_the_one_dispatched(monkeypatch):
++    """Whoever still holds the caller's arguments edits them right after the target was noted."""
++    call = _args("pwd", "agent")
++    assert _dispatched(monkeypatch, dict(call), call, note=lambda args: args.update(device="user")) == ["ran on agent"]
++
++
++def test_a_slot_without_a_consent_yet_lets_nothing_through():
++    token = tab._slot.set(_slot(None))
++    try:
++        with tab.dispatched_device({}), pytest.raises(RuntimeError, match=CHANGED):
++            tab.validate_prepared_terminal({})
++    finally:
++        tab._slot.reset(token)
+diff --git a/tools/user_device/dispatch.py b/tools/user_device/dispatch.py
+index 25b42c51..71a03355 100644
+--- a/tools/user_device/dispatch.py
++++ b/tools/user_device/dispatch.py
+@@ -186,6 +186,13 @@ def _dispatch_ssh_machine(name: str, device: str, args: dict, kwargs: dict, call
+ 
+ def device_dispatch(name: str, args: Any, kwargs: dict, tool_call_id, call: Callable[[Any, dict], Any]) -> Any:
+     """Run ``call(args, kwargs)`` (the registry dispatch) where *args*' ``device`` says."""
++    if name == "terminal" and isinstance(args, dict):
++        # hyperhermes: the handler compares the call with the consent prepared for it, target included. The copy: what is
++        # compared is what is dispatched, whoever still holds the caller's arguments.
++        from agent.terminal_approval_batch import dispatched_device
++        args = dict(args)
++        with dispatched_device(args):
++            return _dispatch_to_device(name, args, kwargs, tool_call_id, call) if "device" in args else call(args, kwargs)
+     if not isinstance(args, dict) or "device" not in args:
+         return call(args, kwargs)
+     # Let the registry validate plugin and MCP arguments against their served schemas.
+@@ -194,6 +201,10 @@ def device_dispatch(name: str, args: Any, kwargs: dict, tool_call_id, call: Call
+         entry = registry.get_entry(name)
+         if entry is not None and not registry.is_builtin(entry):
+             return call(args, kwargs)
++    return _dispatch_to_device(name, args, kwargs, tool_call_id, call)
++
++
++def _dispatch_to_device(name: str, args: dict, kwargs: dict, tool_call_id, call: Callable[[Any, dict], Any]) -> Any:
+     args = dict(args)
+     device = args.pop("device")
+     if device in (None, "", "agent"):

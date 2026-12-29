@@ -264,5 +264,9 @@
     # Opening the session store in the moment its last other connection closes
     # no longer fails. Order-free: _holder.py and _state/dbfile.py.
     ./patches/hermes-state-db-opener-race.patch
+    # After plugin-timeout-fenced (terminal_approval_batch.py): several terminal
+    # calls with device="agent" in one desktop reply are no longer refused, and
+    # a target changed after the consent is.
+    ./patches/hermes-terminal-batch-device.patch
   ];
 }
