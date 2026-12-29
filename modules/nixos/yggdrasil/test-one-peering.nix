@@ -11,9 +11,14 @@
 #   - every pair ends with exactly one peering per underlay (upstream:
 #     two multicast peerings per pair, each end calls the other);
 #   - it stays one past the 30 s call grace (no late second call);
-#   - lossy multicast link (350 ms, 5 % loss, 3x 6 s dropouts under
-#     traffic): the 15 s peer timeout keeps the peering (no disconnect)
-#     and it stays one;
+#   - weak multicast link (350 ms) under traffic: the 15 s peer timeout
+#     keeps the peering (no disconnect) and it stays one, with 5 % loss
+#     and through 3x 6 s dropouts. Each by itself: right after a dropout
+#     TCP has only one or two retransmissions left within the 15 s, and
+#     random loss takes or delays them now and then (4 of 40 dropouts,
+#     against 0 of 40 without loss and 0 of 40 without dropouts);
+#   - both at once: such a loss is allowed, three at most in all, but
+#     each pair is back to one peering over the weak link;
 #   - a 40 s cut under traffic (of the multicast underlay, then of both)
 #     drops the peerings over it; once the link is back each pair has
 #     exactly one again per underlay;
@@ -167,34 +172,59 @@ pkgs.testers.runNixOSTest {
                 if o != n:
                     m.succeed(f"ping -6 -c1 -W5 {ADDR[o]}")
 
-    WEAK = "delay 350ms 50ms loss 5%"
-    with subtest("lossy multicast link: the 15 s timeout keeps the one peering"):
-        # only eth1 is lossy; traffic rides it (static peers: priority 20)
+    WEAK = "delay 350ms 50ms"
+    LOSSY = f"{WEAK} loss 5%"
+
+    def eth1(netem):
         for m in nodes.values():
-            m.succeed(f"tc qdisc replace dev eth1 root netem {WEAK}")
+            m.succeed(f"tc qdisc replace dev eth1 root netem {netem}")
+
+    def dropouts(link):
+        """Three times 6 s of total loss under traffic; did it resume?"""
+        resumed = []
+        for _ in range(3):
+            a.execute(f"ping -6 -q -i 0.5 -w 8 {ADDR['b']}")
+            eth1("delay 350ms loss 100%")
+            a.execute(f"ping -6 -q -i 0.5 -w 6 {ADDR['b']}")
+            eth1(link)
+            rc, _ = a.execute(f"ping -6 -q -i 0.5 -w 15 -c 1 {ADDR['b']}")
+            resumed.append(rc == 0)
+        return resumed
+
+    with subtest("weak multicast link: the 15 s timeout keeps the one peering"):
+        # only eth1 is weak; traffic rides it (static peers: priority 20)
+        eth1(LOSSY)
         a.wait_until_succeeds(f"ping -6 -c1 -W5 {ADDR['b']}", timeout=60)
         def eth1_tx(m):
             return sum(p.get("bytes_sent", 0) for p in json.loads(m.succeed("yggdrasilctl -json getPeers"))["peers"] if "%25eth1" in p["remote"])
         tx0 = eth1_tx(a)
         d0 = disconnects(a)
-        resumed = []
-        for _ in range(3):
-            a.execute(f"ping -6 -q -i 0.5 -w 8 {ADDR['b']}")
-            for m in nodes.values():
-                m.succeed("tc qdisc change dev eth1 root netem delay 350ms loss 100%")
-            a.execute(f"ping -6 -q -i 0.5 -w 6 {ADDR['b']}")
-            for m in nodes.values():
-                m.succeed(f"tc qdisc change dev eth1 root netem {WEAK}")
-            rc, _ = a.execute(f"ping -6 -q -i 0.5 -w 15 -c 1 {ADDR['b']}")
-            resumed.append(rc == 0)
+        a.execute(f"ping -6 -q -i 0.5 -w 30 {ADDR['b']}")
+        lost_loss = disconnects(a) - d0
+        eth1(WEAK)
+        a.wait_until_succeeds(f"ping -6 -c1 -W5 {ADDR['b']}", timeout=60)
+        resumed = dropouts(WEAK)
         lost = disconnects(a) - d0
         tx = eth1_tx(a) - tx0
-        print(f"lossy: {lost} disconnects, resumed {resumed}, {tx} bytes sent over eth1")
-        assert tx > 3000, f"the pings did not ride the lossy eth1 ({tx} bytes)"
+        print(f"weak: {lost} disconnects, {lost_loss} of them in the 5 % loss, resumed {resumed}, {tx} bytes sent over eth1")
+        # first: a new peering counts its bytes from 0
+        assert lost == 0, (lost_loss, lost)
+        assert tx > 3000, f"the pings did not ride the weak eth1 ({tx} bytes)"
         assert all(resumed), resumed
         got = {k: v for k, v in peerings(a).items() if k[1] == "eth1"}
         assert got == {("b", "eth1"): 1, ("c", "eth1"): 1}, got
-        assert lost == 0, lost
+
+    with subtest("dropouts and loss at once: back to one peering over the weak link"):
+        d0 = disconnects(a)
+        eth1(LOSSY)
+        resumed = dropouts(LOSSY)
+        # `resumed` may be over eth2 once the eth1 peering is lost; this is
+        # what says that eth1 has it again
+        s = wait_one_each(120)
+        lost = disconnects(a) - d0
+        print(f"both: {lost} disconnects, resumed {resumed}, one peering each after {s:.0f}s")
+        assert lost <= 3, lost
+        assert all(resumed), resumed
         for m in nodes.values():
             m.succeed("tc qdisc del dev eth1 root")
         wait_one_each(120)

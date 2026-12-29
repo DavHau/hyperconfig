@@ -1,10 +1,12 @@
 # ./default.nix's `hyper.yggdrasil.peerTimeout` in VMs: two nodes peered
 # over one link that netem turns into a roaming laptop's weak Wi-Fi, as
-# measured on amy: ~700 ms RTT (350 ms each way, jitter), 5 % loss each
-# way, and the radio's short dropouts (beacon loss): three times, 6 s of
-# total loss while traffic is sent, then the weak link again.
-#   - with the fleet default (15 s) the peering outlives every dropout
-#     (no disconnect) and traffic resumes after each;
+# measured on amy: ~700 ms RTT (350 ms each way, jitter), and first 5 %
+# loss each way, then the radio's short dropouts (beacon loss): three
+# times, 6 s of total loss while traffic is sent, then the weak link again.
+# Not both at once: random loss then sometimes takes the one or two TCP
+# retransmissions left after a dropout (see ./test-one-peering.nix).
+#   - with the fleet default (15 s) the peering outlives the loss and every
+#     dropout (no disconnect) and traffic resumes after each;
 #   - control: the same link with upstream's 3 s (PeerTimeout removed on
 #     both ends) tears the peering down at the dropouts.
 { pkgs }:
@@ -73,7 +75,7 @@ pkgs.testers.runNixOSTest {
             m.wait_until_succeeds("journalctl -u yggdrasil | grep -q 'Peer timeout: 15s'", timeout=30)
         a.wait_until_succeeds(f"ping -6 -c1 -W2 {B}", timeout=60)
 
-    WEAK = "delay 350ms 50ms loss 5%"
+    WEAK = "delay 350ms 50ms"
     for m in (a, b):
         m.succeed(f"tc qdisc replace dev eth1 root netem {WEAK}")
 
@@ -102,6 +104,17 @@ pkgs.testers.runNixOSTest {
         print(f"{label}: {len(new)} disconnects, traffic resumed after each dropout: {resumed}")
         print("\n".join(new))
         return len(new), resumed
+
+    with subtest("15 s: the peering outlives 5 % loss"):
+        before = len(disconnects(a))
+        for m in (a, b):
+            m.succeed(f"tc qdisc change dev eth1 root netem {WEAK} loss 5%")
+        a.execute(f"ping -6 -q -i 0.5 -w 30 {B}")
+        lost = disconnects(a)[before:]
+        assert not lost, lost
+        for m in (a, b):
+            m.succeed(f"tc qdisc change dev eth1 root netem {WEAK} loss 0%")
+        a.wait_until_succeeds(f"ping -6 -c1 -W5 {B}", timeout=60)
 
     with subtest("15 s: the peering outlives the dropouts"):
         n15, resumed = weak_window("15s")

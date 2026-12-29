@@ -65,11 +65,13 @@
 # then has no peers, its paths and tree position are rebuilt from
 # scratch, and everything over the mesh stalls although the link
 # still carries packets. 15 s covers three retransmissions in a row
-# (1.5 + 3 + 6 s). The cost: a peering that is really gone is noticed
-# 12 s later than upstream, and ironwood does not move traffic to a
-# parallel peering to the same node before then (`_lookup` ranks them
-# by priority, then by a latency that only updates every few minutes),
-# so traffic over a link that has died is lost for up to 15 s.
+# (1.5 + 3 + 6 s); a 6 s dropout with 5 % loss after it can still exceed
+# it (4 of 40 in VMs, peered again 4-16 s later). The cost: a peering
+# that is really gone is noticed 12 s later than upstream, and ironwood
+# does not move traffic to a parallel peering to the same node before
+# then (`_lookup` ranks them by priority, then by a latency that only
+# updates every few minutes), so traffic over a link that has died is
+# lost for up to 15 s.
 # Fleet-wide, as each end applies its own value (a mixed fleet is safe:
 # nothing about it goes over the wire). Checked in
 # ./test-peer-timeout.nix (netem link).
@@ -141,8 +143,8 @@
 # multicast peerings stay tls:// (yggdrasil hardcodes the scheme: the
 # key is pinned in the URL; ~0.4 B/s more than tcp). The peer-timeout
 # dropout scenario (3x 6 s of total loss on the 350 ms/5 % link, 15 s
-# timeout): tcp and quic 0 disconnects, tls 1 in one run (its record
-# layer adds a round trip of its own); a 40 s cut reconnected in 6 s
+# timeout): tcp and quic 0 disconnects, tls 1 in one run (one run each,
+# so perhaps chance, see "Peer timeout"); a 40 s cut reconnected in 6 s
 # (tcp) vs 18 s (tls, quic).
 #
 # The package is used on every machine (one build); without the options
