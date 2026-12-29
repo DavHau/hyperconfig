@@ -29,6 +29,9 @@ rec {
   # A service run on every change of a path, also one made during its run.
   watchedPath = import ./watched-path.nix { inherit lib; };
 
+  # nginx passing TLS on unopened by name, next to the host's own vhosts.
+  sniRouter = import ./sni-router.nix { inherit lib; };
+
   # The agent's directory in the owner's home, and its working directory.
   hermesDir = user: "/home/${user}/hermes";
   workspace = user: "${hermesDir user}/workspace";

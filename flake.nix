@@ -598,6 +598,13 @@
           nas-enc-guard = import ./machines/nas/automount/test.nix {
             pkgs = checkPkgs;
           };
+          # nas's web front: its own sites, Roman's slot behind it, both
+          # sides' certificates (machines/nas/slot-web.nix).
+          nas-slot-web = import ./machines/nas/slot-web-test.nix {
+            pkgs = checkPkgs;
+            inherit inputs;
+            nas = self.nixosConfigurations.nas.config;
+          };
           # nas' real zfs-tang generator binds offline, without a
           # prompt, against the pinned advertisement of the casa tang.
           nas-zfs-tang-bind =

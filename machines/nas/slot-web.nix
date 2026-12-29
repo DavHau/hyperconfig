@@ -24,11 +24,26 @@
 # wildcard vhost proxies to the slot with the Host header kept, so the
 # slot's web server can serve several names. daten.roman (his file browser
 # on nas) keeps its own record and vhost: an existing name beats the DNS
-# wildcard, and nginx picks an exact server_name before a wildcard one.
-{ config, lib, pkgs, ... }:
+# wildcard, and nginx picks an exact server_name before a wildcard one. An
+# ACME client in the slot can still get a certificate for daten.roman: a
+# challenge nas has no token for goes on to the slot's port 80.
+#
+# Port 443 of nas is an SNI router (hyperhermes/lib/sni-router.nix): the
+# names in `passthrough` would go to the slot unopened, none does yet;
+# every other connection ends at nas's own vhosts, on a unix socket that
+# carries the client's address. Test: ./slot-web-test.nix.
+{ config, inputs, lib, pkgs, ... }:
 let
   d = import ./container-slots-data.nix;
   name = "roman.bruch-bu.de";
+  passthrough = [ ];
+  router = inputs.hyperhermes.lib.sniRouter {
+    prefix = "slot_web";
+    listen = [ "0.0.0.0:443" "[::]:443" ];
+    httpsSock = "/run/nginx/https.sock";
+    hopSock = "/run/nginx/slot-hop.sock";
+    routes = map (host: { inherit host; target = "${d.ipv4}:443"; }) passthrough;
+  };
   # The address nas leaves through, published only if it is a global
   # address of that family.
   publicAddress =
@@ -74,18 +89,42 @@ in
   # _acme-challenge.roman.bruch-bu.de itself.
   systemd.services."acme-order-renew-${name}".environment.LEGO_DISABLE_CNAME_SUPPORT = "true";
 
-  # recommendedProxySettings passes Host on as the client sent it
-  services.nginx.virtualHosts = lib.genAttrs [ name "*.${name}" ] (_: {
-    addSSL = true;
-    useACMEHost = name;
-    locations."/" = {
-      proxyPass = "http://${d.ipv4}:80";
-      proxyWebsockets = true;
-      recommendedProxySettings = true;
-      extraConfig = ''
-        client_max_body_size 1G;
-        proxy_ignore_headers X-Accel-Redirect;
-      '';
-    };
-  });
+  # The router owns 443: a vhost with a listener of its own there would keep
+  # nginx, and with it every site, from starting.
+  assertions = [
+    {
+      assertion = lib.all (v: v.listen == [ ] && v.listenAddresses == [ ]) (
+        lib.attrValues config.services.nginx.virtualHosts
+      );
+      message = "machines/nas/slot-web.nix: nginx vhosts on nas take the default listeners (443 belongs to the SNI router).";
+    }
+  ];
+  services.nginx = {
+    defaultListen =
+      map (addr: { inherit addr; ssl = false; }) config.services.nginx.defaultListenAddresses
+      ++ [ router.httpsListen ];
+    appendHttpConfig = router.realIpConfig;
+    inherit (router) streamConfig;
+    # A routed connection takes four of a worker's connections, an own site's
+    # three or more; the default is 512 for all sites together.
+    eventsConfig = "worker_connections 8192;";
+    appendConfig = "worker_rlimit_nofile 32768;";
+    # recommendedProxySettings passes Host on as the client sent it
+    virtualHosts = {
+      "daten.${name}".acmeFallbackHost = "${d.ipv4}:80";
+    }
+    // lib.genAttrs [ name "*.${name}" ] (_: {
+      addSSL = true;
+      useACMEHost = name;
+      locations."/" = {
+        proxyPass = "http://${d.ipv4}:80";
+        proxyWebsockets = true;
+        recommendedProxySettings = true;
+        extraConfig = ''
+          client_max_body_size 1G;
+          proxy_ignore_headers X-Accel-Redirect;
+        '';
+      };
+    });
+  };
 }

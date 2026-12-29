@@ -193,6 +193,7 @@ let
   slotsCfg = config.services.container-slots;
   nginxCfg = config.services.nginx;
   inherit (lib) mkOption types;
+  hlib = import ../../lib/core.nix { inherit lib; };
 
   # exposure is optional: without it the slots have no hostname.
   exposure = config.services.hyperhermes.exposure;
@@ -233,6 +234,29 @@ let
   hostsOf = name: a: [ (hostOf name) ] ++ a.slot.extraHostnames;
   extraHostnames = lib.concatMap (a: a.slot.extraHostnames) (lib.attrValues agents);
   backendHostnames = lib.concatMap (b: b.hostnames) (lib.attrValues cfg.sniBackends);
+  # The SNI router (../../lib/sni-router.nix) for all of these names.
+  sniRouter = hlib.sniRouter {
+    prefix = "agent_slots";
+    listen = [ (toString sniPort) ];
+    inherit httpsSock hopSock;
+    routes =
+      lib.concatLists (
+        lib.mapAttrsToList (
+          name: a:
+          map (host: {
+            inherit host;
+            target = "${ipv4Of a}:443";
+          }) (hostsOf name a)
+        ) agents
+      )
+      ++ lib.concatMap (
+        b:
+        map (host: {
+          inherit host;
+          target = b.https;
+        }) b.hostnames
+      ) (lib.attrValues cfg.sniBackends);
+  };
   # The deployment's domains (the slots' own names are below the first): no
   # extra name may be one of them or below one.
   deploymentDomains = [
@@ -1255,66 +1279,19 @@ in
           enable = true;
           # Every https vhost of this host also listens on the PROXY-protocol
           # socket the SNI router hands non-slot connections to.
-          defaultListen =
-            map (addr: { inherit addr; }) nginxCfg.defaultListenAddresses
-            ++ [
-              {
-                addr = "unix:${httpsSock}";
-                ssl = true;
-                proxyProtocol = true;
-              }
-            ];
-          # Only that socket is a unix one, so only its PROXY header is trusted.
-          appendHttpConfig = ''
-            set_real_ip_from unix:;
-            real_ip_header proxy_protocol;
-          ''
-          + lib.optionalString (cfg.legacyDomain != null) ''
-            map $host $agent_slots_legacy {
-              default "";
-            ${lib.concatMapStrings (name: ''
-              "${legacyHostOf name}" ${hostOf name};
-            '') names}}
-          '';
-          streamConfig = ''
-            map $ssl_preread_server_name $agent_slots_hop {
-              hostnames;
-              default unix:${httpsSock};
-            ${lib.concatStrings (
-              lib.mapAttrsToList (
-                name: a: lib.concatMapStrings (host: "  ${host} unix:${hopSock};\n") (hostsOf name a)
-              ) agents
-            )}${lib.concatMapStrings (host: "  ${host} unix:${hopSock};\n") backendHostnames}
-            }
-            map $ssl_preread_server_name $agent_slots_backend {
-              hostnames;
-              # unreachable: the first hop sends only slot names here
-              default 127.0.0.1:1;
-            ${lib.concatStrings (
-              lib.mapAttrsToList (
-                name: a: lib.concatMapStrings (host: "  ${host} ${ipv4Of a}:443;\n") (hostsOf name a)
-              ) agents
-            )}${lib.concatStrings (
-              lib.mapAttrsToList (_: b: lib.concatMapStrings (host: "  ${host} ${b.https};\n") b.hostnames) cfg.sniBackends
-            )}
-            }
-            server {
-              listen ${toString sniPort};
-              ssl_preread on;
-              proxy_protocol on;
-              proxy_pass $agent_slots_hop;
-              proxy_timeout 1h;
-            }
-            server {
-              listen unix:${hopSock} proxy_protocol;
-              ssl_preread on;
-              proxy_pass $agent_slots_backend;
-              # a stopped slot or backend fails fast instead of holding the
-              # client for nginx's 60s default
-              proxy_connect_timeout 5s;
-              proxy_timeout 1h;
-            }
-          '';
+          defaultListen = map (addr: { inherit addr; }) nginxCfg.defaultListenAddresses ++ [
+            sniRouter.httpsListen
+          ];
+          appendHttpConfig =
+            sniRouter.realIpConfig
+            + lib.optionalString (cfg.legacyDomain != null) ''
+              map $host $agent_slots_legacy {
+                default "";
+              ${lib.concatMapStrings (name: ''
+                "${legacyHostOf name}" ${hostOf name};
+              '') names}}
+            '';
+          inherit (sniRouter) streamConfig;
           virtualHosts =
             lib.mapAttrs' (
               name: a:
