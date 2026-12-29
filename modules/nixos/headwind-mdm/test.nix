@@ -427,9 +427,25 @@ pkgs.testers.runNixOSTest {
         before = som.succeed(q + f"\"{value}\"")
         som.succeed(q + "\"UPDATE configurationApplicationSettings SET value = 'android.permission.RECORD_AUDIO' WHERE name = 'grant_permissions'\"")
         som.succeed("systemctl stop headwind-mdm-signed-apps.path headwind-mdm-signed-apps.timer headwind-mdm-signed-apps.service")
+        # the setup starts it: keep it from doing the work here
+        off = "/run/systemd/system/headwind-mdm-signed-apps.service.d"
+        som.succeed(f"mkdir -p {off} && printf '[Unit]\\nConditionPathExists=/nonexistent\\n' > {off}/off.conf && systemctl daemon-reload")
         som.succeed("systemctl restart headwind-mdm-setup.service")
         assert som.succeed(q + f"\"{value}\"") == before
+        som.succeed(f"rm {off}/off.conf && systemctl daemon-reload")
         som.succeed("systemctl start headwind-mdm-signed-apps.path headwind-mdm-signed-apps.timer")
+
+    with subtest("signed apps: a start while the setup is stopped is skipped and made up for"):
+        som.wait_until_succeeds("test -z \"$(systemctl list-jobs --no-legend 'headwind-mdm-*')\"", timeout=60)
+        som.succeed("systemctl stop headwind-mdm-setup.service")
+        cursor = som.succeed("journalctl -n 0 --show-cursor").split("cursor: ")[1].strip()
+        def said(text):
+            return text in som.succeed(f"journalctl -u {UNIT} --after-cursor '{cursor}' -o cat")
+        som.succeed(f"systemctl start {UNIT}")
+        assert not said("version ") and not said("Dependency failed")
+        assert "failed" not in som.succeed("systemctl list-units --failed --no-legend 'headwind-mdm-*'")
+        som.succeed("systemctl start headwind-mdm-setup.service")
+        som.wait_until_succeeds(f"journalctl -u {UNIT} --after-cursor '{cursor}' -o cat | grep -q '^{PKG}: version '", timeout=60)
 
     with subtest("a phone that is put on another configuration is told, once"):
         som.succeed(q + "\"UPDATE devices SET configurationId = (SELECT id FROM configurations WHERE name = 'agent-mode') WHERE number = 'phone-signed'\"")

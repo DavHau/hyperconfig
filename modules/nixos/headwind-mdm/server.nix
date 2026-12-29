@@ -526,8 +526,6 @@ let
     paths = lib.unique (lib.mapAttrsToList (_: a: a.directory) cfg.signedApps);
     service = {
       description = "Headwind MDM: hand the newest signed APKs to the phones";
-      # Down on purpose: this run is skipped.
-      requisite = [ "headwind-mdm-setup.service" ];
       after = [
         "headwind-mdm-setup.service"
         "android-apps-sign.service"
@@ -544,6 +542,9 @@ let
         ReadWritePaths = [ "${work}/files" ];
         PrivateNetwork = true;
         RestrictAddressFamilies = [ "AF_UNIX" ];
+        # A switch starts this while the setup is still stopped. That run is
+        # skipped, not failed (as with Requisite=): the setup starts it again.
+        ExecCondition = "${config.systemd.package}/bin/systemctl is-active --quiet headwind-mdm-setup.service";
         ExecStart = "${pkgs.python3}/bin/python3 -P ${./signed_apps.py} ${signedSettings}";
       };
     };
@@ -868,6 +869,7 @@ in
       wantedBy = [ "headwind-mdm.service" ];
       after = [ "headwind-mdm.service" ];
       bindsTo = [ "headwind-mdm.service" ];
+      wants = lib.optional signed "headwind-mdm-signed-apps.service";
       restartTriggers = [ setupSql ];
       path = [
         pkgs.coreutils
