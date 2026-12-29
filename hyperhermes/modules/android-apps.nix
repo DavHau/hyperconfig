@@ -1,4 +1,4 @@
-# Dave's builds of the two Hermes phone apps (../pkgs/android-apps),
+# Dave's builds of the Hermes phone apps (../pkgs/android-apps),
 # signed with our own key and served for Obtainium at
 # https://<host>/apps/ (services.hyperhermes.androidApps).
 #
@@ -145,7 +145,7 @@ in
     minSdk = lib.mkOption {
       type = lib.types.ints.positive;
       default = 26;
-      description = "Lowest Android API level the signatures must cover (both apps' minSdk).";
+      description = "Lowest Android API level the signatures must cover (the apps' lowest minSdk).";
     };
     keystoreFile = lib.mkOption {
       type = lib.types.str;

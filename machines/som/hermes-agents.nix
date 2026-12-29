@@ -532,13 +532,17 @@ in
     );
     inUseWhile = "/var/lib/android-apps/index.html";
   };
-  # Dave's builds of the two phone apps (hyperhermes/pkgs/android-apps),
+  # Dave's builds of the phone apps (hyperhermes/pkgs/android-apps),
   # signed with the clan's key, public at https://<front door>/apps/.
   services.hyperhermes.androidApps = {
     enable = true;
     host = dashboards.frontDoor;
     apps = {
-      inherit (inputs.hyperhermes.packages.${pkgs.stdenv.hostPlatform.system}) hermes-mobile hermes-relay;
+      inherit (inputs.hyperhermes.packages.${pkgs.stdenv.hostPlatform.system})
+        hermes-mobile
+        hermes-relay
+        kyllene
+        ;
     };
   };
   services.hyperhermes.publish = {

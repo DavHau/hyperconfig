@@ -1,0 +1,54 @@
+diff --git a/androidApp/src/foss/AndroidManifest.xml b/androidApp/src/foss/AndroidManifest.xml
+new file mode 100644
+index 00000000..c4173578
+--- /dev/null
++++ b/androidApp/src/foss/AndroidManifest.xml
+@@ -0,0 +1,10 @@
++<?xml version="1.0" encoding="utf-8"?>
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:tools="http://schemas.android.com/tools">
++    <application>
++        <!-- PebbleKit 1.3.2 accepts a caller without a package name while no known Pebble app is installed. -->
++        <service
++            android:name="dev.hermeskotlin.android.pebble.PebbleBridgeService"
++            tools:node="remove" />
++    </application>
++</manifest>
+diff --git a/androidApp/src/main/res/xml/network_security_config.xml b/androidApp/src/main/res/xml/network_security_config.xml
+index 7d47d8a1..b055fe95 100644
+--- a/androidApp/src/main/res/xml/network_security_config.xml
++++ b/androidApp/src/main/res/xml/network_security_config.xml
+@@ -1,18 +1,11 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<!--
+-    Trust user-installed Root CAs alongside the system store so self-hosted gateways behind a private
+-    CA work without weakening TLS checks. Cleartext stays permitted to preserve usesCleartextTraffic="true"
+-    in AndroidManifest.xml (self-hosted gateways on a LAN or Tailnet commonly use plain http:// / ws://).
+--->
++<!-- https only, and only the system's certificate authorities: our gateways need no more. -->
+ <network-security-config xmlns:tools="http://schemas.android.com/tools">
+     <base-config
+-        cleartextTrafficPermitted="true"
++        cleartextTrafficPermitted="false"
+         tools:ignore="InsecureBaseConfiguration">
+         <trust-anchors>
+             <certificates src="system" />
+-            <certificates
+-                src="user"
+-                tools:ignore="AcceptsUserCertificates" />
+         </trust-anchors>
+     </base-config>
+ </network-security-config>
+diff --git a/shared/core/src/commonMain/kotlin/dev/hermeskotlin/core/settings/SettingsStore.kt b/shared/core/src/commonMain/kotlin/dev/hermeskotlin/core/settings/SettingsStore.kt
+index 12777709..b52fc35c 100644
+--- a/shared/core/src/commonMain/kotlin/dev/hermeskotlin/core/settings/SettingsStore.kt
++++ b/shared/core/src/commonMain/kotlin/dev/hermeskotlin/core/settings/SettingsStore.kt
+@@ -134,7 +134,7 @@ data class AppSettings(
+     /** The mic for dictation in the composer and on an empty chat. Off, it goes, and the model name gets the room. */
+     val dictation: Boolean = true,
+     @PhoneOnly
+-    val dictationEngine: DictationEngine = DictationEngine.Device,
++    val dictationEngine: DictationEngine = DictationEngine.Gateway,
+     /** What tapping Send does while a reply is running; a long press on Send picks another for one message. */
+     val runningSend: RunningSend = RunningSend.Steer,
+     /**
