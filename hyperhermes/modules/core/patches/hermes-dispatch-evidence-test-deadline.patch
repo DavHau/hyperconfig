@@ -1,0 +1,179 @@
+hermes v1.1.0, tests only: the tests of a call that is given up on at its
+deadline (test_tool_dispatch_evidence.py) no longer depend on the host's speed.
+
+Their 0.3 s began when the call was submitted. On a loaded host the worker had
+not come to the dispatch record or the policy hook by then, so the late answer
+that the test is about never happened. The 0.3 s now begin when the worker is at
+that point, and a middleware's own patience ends after the deadline instead of
+after 1 s. What is asserted is unchanged.
+
+diff --git a/tests/agent/test_tool_dispatch_evidence.py b/tests/agent/test_tool_dispatch_evidence.py
+index c393ba55..d2fbecfc 100644
+--- a/tests/agent/test_tool_dispatch_evidence.py
++++ b/tests/agent/test_tool_dispatch_evidence.py
+@@ -8,6 +8,7 @@ answers or refuses it. Handler entry is recorded beside the RPC so the order is
+ 
+ import json
+ import threading
++import time
+ from types import SimpleNamespace
+ from unittest.mock import MagicMock, patch
+ 
+@@ -64,6 +65,24 @@ def _handler(events):
+     return handle
+ 
+ 
++def _deadline_after(monkeypatch, te, reached):
++    """hyperhermes: the call's 0.3 s begin when its worker has come to the place the test is about (``reached``), not
++    when it was submitted: a loaded host needs longer than that to get there. Everything else is the real deadline."""
++    real = te._poll_sequential_future
++
++    def poll(agent, future, name, deadline, started, gate):
++        assert deadline is not None and reached.wait(30), 'the worker never came to the point of this test'
++        return real(agent, future, name, time.monotonic() + 0.3, started, gate)
++    monkeypatch.setattr(te, '_poll_sequential_future', poll)
++
++
++def _held(reached, release, answer=None):
++    """Runs in the worker: says it is there, then waits for ``release``."""
++    reached.set()
++    assert release.wait(30)
++    return answer
++
++
+ def _calls(*queries):
+     return [_mock_tool_call(name='web_search', arguments=json.dumps({'q': q}), call_id=f'call-{q}') for q in queries]
+ 
+@@ -166,8 +185,9 @@ def test_an_uncommitted_record_in_a_concurrent_batch_runs_and_announces_nothing(
+ 
+ def test_a_record_acknowledged_after_the_call_deadline_never_runs_the_handler(agent, tmp_path, monkeypatch):
+     import agent.tool_executor as te
+-    events, release, gate = [], threading.Event(), {}
+-    store = _store(tmp_path, _Owner(events, on_dispatch=lambda: release.wait(10)), agent.session_id)
++    events, release, gate, reached = [], threading.Event(), {}, threading.Event()
++    store = _store(tmp_path, _Owner(events, on_dispatch=lambda: _held(reached, release)), agent.session_id)
++    _deadline_after(monkeypatch, te, reached)
+     _managed(agent, store, events)
+     monkeypatch.setattr(te, '_resolve_sequential_tool_timeout', lambda: 0.3)
+     monkeypatch.setattr('agent.tool_executor_deadline.declared_deadline_floor', lambda name, args: None)
+@@ -200,7 +220,7 @@ def test_a_record_acknowledged_after_the_call_deadline_never_runs_the_handler(ag
+         with patch('tools.calls.handle_function_call', side_effect=_handler(events)) as handler:
+             agent._execute_tool_calls_sequential(_mock_assistant_msg(content='', tool_calls=_calls('a')), messages, 'task-1')
+             assert 'timed out after 0.3s' in messages[0]['content']
+-            assert worker_done.wait(10)
++            assert worker_done.wait(30)
+         assert gate['body']['error'] == DISPATCH_INTERRUPTED
+         assert handler.call_count == 0
+         assert events == [('dispatch', 'call-a')]
+@@ -216,6 +236,8 @@ def test_an_in_process_call_blocked_after_its_deadline_reports_one_hook(agent, m
+     silent, so the executor's timeout report is the call's one terminal post_tool_call."""
+     import agent.tool_executor as te
+     events, posts, release, worker_done = [], [], threading.Event(), threading.Event()
++    reached = threading.Event()
++    _deadline_after(monkeypatch, te, reached)
+     monkeypatch.setattr(te, '_resolve_sequential_tool_timeout', lambda: 0.3)
+     monkeypatch.setattr('agent.tool_executor_deadline.declared_deadline_floor', lambda name, args: None)
+     monkeypatch.setattr('agent.tool_dispatch_helpers._extend_tool_timeout', lambda name, default: default)
+@@ -228,8 +250,7 @@ def test_an_in_process_call_blocked_after_its_deadline_reports_one_hook(agent, m
+             release.set()  # the pre-hook decides only once the executor has reported the call it gave up on
+ 
+     def late_block(_agent, ref):
+-        release.wait(10)
+-        return 'blocked by policy', ref.args
++        return _held(reached, release, ('blocked by policy', ref.args))
+ 
+     def observed_worker(*args, **kwargs):
+         try:
+@@ -245,7 +266,7 @@ def test_an_in_process_call_blocked_after_its_deadline_reports_one_hook(agent, m
+         with patch('tools.calls.handle_function_call', side_effect=_handler(events)) as handler:
+             agent._execute_tool_calls_sequential(_mock_assistant_msg(content='', tool_calls=_calls('a')), messages, 'task-1')
+             assert 'timed out after 0.3s' in messages[0]['content']
+-            assert worker_done.wait(10)
++            assert worker_done.wait(30)
+         assert handler.call_count == 0
+         assert posts == [('call-a', 'timeout')]
+     finally:
+@@ -259,6 +280,8 @@ def test_middleware_that_moves_the_call_to_its_own_thread_keeps_the_deadline(age
+     import concurrent.futures
+     import agent.tool_executor as te
+     events, posts, release, worker_done = [], [], threading.Event(), threading.Event()
++    reached = threading.Event()
++    _deadline_after(monkeypatch, te, reached)
+     monkeypatch.setattr(te, '_resolve_sequential_tool_timeout', lambda: 0.3)
+     monkeypatch.setattr('agent.tool_executor_deadline.declared_deadline_floor', lambda name, args: None)
+     monkeypatch.setattr('agent.tool_dispatch_helpers._extend_tool_timeout', lambda name, default: default)
+@@ -285,12 +308,11 @@ def test_middleware_that_moves_the_call_to_its_own_thread_keeps_the_deadline(age
+     monkeypatch.setattr(te, '_emit_terminal_post_tool_call', lambda _agent, **kw: posts.append((kw['tool_call_id'], kw.get('status'))))
+ 
+     def late_block(_agent, ref):
+-        release.wait(10)
+-        return 'blocked by policy', ref.args
++        return _held(reached, release, ('blocked by policy', ref.args))
+ 
+     store = None
+     if late == 'dispatch_ack':
+-        store = _store(tmp_path, _Owner(events, on_dispatch=lambda: release.wait(10)), agent.session_id)
++        store = _store(tmp_path, _Owner(events, on_dispatch=lambda: _held(reached, release)), agent.session_id)
+         _managed(agent, store, events)
+     else:
+         agent._flush_messages_to_session_db = lambda *args, **kwargs: True
+@@ -301,7 +323,7 @@ def test_middleware_that_moves_the_call_to_its_own_thread_keeps_the_deadline(age
+         with patch('tools.calls.handle_function_call', side_effect=_handler(events)) as handler:
+             agent._execute_tool_calls_sequential(_mock_assistant_msg(content='', tool_calls=_calls('a')), messages, 'task-1')
+             assert 'timed out after 0.3s' in messages[0]['content']
+-            assert worker_done.wait(10)
++            assert worker_done.wait(30)
+         assert handler.call_count == 0
+         assert events == ([('dispatch', 'call-a')] if store is not None else [])
+         assert posts == [('call-a', 'timeout')]
+@@ -320,6 +342,16 @@ def test_middleware_that_outlives_the_worker_keeps_the_call_cancelled(agent, tmp
+     import contextlib
+     import agent.tool_executor as te
+     events, posts, cleaned = [], [], threading.Event()
++    reached, abandoned = threading.Event(), threading.Event()
++    _deadline_after(monkeypatch, te, reached)
++    real_abandon = te._abandoned_sequential_result
++
++    def abandon(*args, **kwargs):
++        try:
++            return real_abandon(*args, **kwargs)
++        finally:
++            abandoned.set()
++    monkeypatch.setattr(te, '_abandoned_sequential_result', abandon)
+     monkeypatch.setattr(te, '_resolve_sequential_tool_timeout', lambda: 0.3)
+     monkeypatch.setattr('agent.tool_executor_deadline.declared_deadline_floor', lambda name, args: None)
+     monkeypatch.setattr('agent.tool_dispatch_helpers._extend_tool_timeout', lambda name, default: default)
+@@ -328,8 +360,9 @@ def test_middleware_that_outlives_the_worker_keeps_the_call_cancelled(agent, tmp
+ 
+     def middleware(name, args, execute, **kwargs):
+         pending.append(pool.submit(execute, args))
++        abandoned.wait(30)  # its own patience ends after the call's deadline
+         try:
+-            return pending[-1].result(timeout=1)
++            return pending[-1].result(timeout=0)
+         except concurrent.futures.TimeoutError:
+             return json.dumps({'error': 'middleware timeout'})
+     monkeypatch.setattr('hermes_cli.middleware.run_tool_execution_middleware', middleware)
+@@ -344,18 +377,18 @@ def test_middleware_that_outlives_the_worker_keeps_the_call_cancelled(agent, tmp
+             cleaned.set()  # the worker tid's interrupt bit is cleared by now
+     monkeypatch.setattr(te, '_registered_tool_worker', registered)
+     if late == 'dispatch_ack':
+-        store = _store(tmp_path, _Owner(events, on_dispatch=lambda: cleaned.wait(10)), agent.session_id)
++        store = _store(tmp_path, _Owner(events, on_dispatch=lambda: _held(reached, cleaned)), agent.session_id)
+     else:
+         store = _store(tmp_path, _Owner(events), agent.session_id)
+-        monkeypatch.setattr(te, '_pre_tool_block', lambda _agent, ref: (cleaned.wait(10), (None, ref.args))[1])
++        monkeypatch.setattr(te, '_pre_tool_block', lambda _agent, ref: _held(reached, cleaned, (None, ref.args)))
+     _managed(agent, store, events)
+     messages = []
+     try:
+         with patch('tools.calls.handle_function_call', side_effect=_handler(events)) as handler:
+             agent._execute_tool_calls_sequential(_mock_assistant_msg(content='', tool_calls=_calls('a')), messages, 'task-1')
+             assert 'timed out after 0.3s' in messages[0]['content']
+-            assert cleaned.wait(10)
+-            concurrent.futures.wait(pending, timeout=10)
++            assert cleaned.wait(30)
++            concurrent.futures.wait(pending, timeout=30)
+         assert all(f.done() for f in pending)
+         assert handler.call_count == 0
+         assert events == ([('dispatch', 'call-a')] if late == 'dispatch_ack' else [])

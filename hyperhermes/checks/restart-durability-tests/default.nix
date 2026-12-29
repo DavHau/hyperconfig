@@ -101,6 +101,8 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/agent/test_terminal_batch_device.py"
     # hermes-late-tee.patch
     "tests/tools/test_late_tee.py"
+    # hermes-dispatch-evidence-test-deadline.patch
+    "tests/agent/test_tool_dispatch_evidence.py"
     # hermes-interrupted-call-names.patch, and upstream's tests of the effect fence it changes
     "tests/tools/test_interrupted_call_names.py"
     "tests/agent/subagents/test_resume_effect_fence.py"

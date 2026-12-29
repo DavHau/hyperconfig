@@ -34,7 +34,10 @@ let
       postPatch =
         (old.postPatch or "")
         + lib.concatMapStrings (p: ''
-          filterdiff -p1 -x 'tests/*' ${p} | patch -p1 -F0
+          # (patch refuses the bare header left of a patch that only changes tests)
+          if filterdiff -p1 -x 'tests/*' ${p} | grep -qE '^(diff --git|--- )'; then
+            filterdiff -p1 -x 'tests/*' ${p} | patch -p1 -F0
+          fi
         '') hermesWheelPatches;
     });
   };

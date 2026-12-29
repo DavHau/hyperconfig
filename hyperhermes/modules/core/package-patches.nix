@@ -272,5 +272,8 @@
     # (process_registry_restart.py): a foreground command whose tee starts late
     # keeps its output and is handed over with its exit status.
     ./patches/hermes-late-tee.patch
+    # Tests only: the 0.3 s deadlines of test_tool_dispatch_evidence.py begin
+    # when the worker is there.
+    ./patches/hermes-dispatch-evidence-test-deadline.patch
   ];
 }
