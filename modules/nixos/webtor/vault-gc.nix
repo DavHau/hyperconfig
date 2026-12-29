@@ -44,9 +44,15 @@
 #   - A unit without any line is normal (a quiet one, its lines rotated
 #     away). For a unit with nothing new the record keeps where the journal
 #     ended and which of journald's files must still exist for no later line
-#     to be lost (vault_gc.py, marker()). One of them gone, or the last line
-#     read: later lines may be gone too, a gap, once. So is a file that is
-#     damaged or not readable, which journalctl leaves out with exit 0.
+#     to be lost (vault_gc.py, marker()). One of them gone: later lines may
+#     be gone too, a gap, once; not while journald still has the unit's own
+#     file. A gap too is a file that is damaged or not readable, which
+#     journalctl leaves out with exit 0.
+#   - Before each run webtor-vault-gc-keep (root) hard-links the recorded
+#     users' journal files to /var/log/webtor-vault-gc-journal: when journald
+#     rotates all files at once it may delete a quiet unit's first, unread
+#     lines and all. A link goes when its lines were read; at most 2 GiB are held
+#     beside the journal's own limit.
 #   - In doubt nothing goes: a gap in the journal or a lost state file
 #     starts every clock again; each run first requests 64 KiB of a film
 #     through the public vhost and must find it in the record; at most a
@@ -71,6 +77,8 @@ let
   uid = 1242; # ../vault-ids.nix ladder
   stateDir = "/var/lib/${user}";
   metricsDir = "/run/${user}";
+  # KEPT in vault_gc.py; on the journal's file system, for hard links
+  keptDir = "/var/log/${user}-journal";
 
   # whose journal is the record
   recorded = [
@@ -135,6 +143,7 @@ let
       "/etc/machine-id"
       "-/var/log/journal"
       "-/run/log/journal"
+      "-${keptDir}"
     ];
     IPAddressDeny = "any";
     IPAddressAllow = "localhost";
@@ -158,6 +167,36 @@ let
     TimeoutStartSec = "30min";
   };
   after = [ "webtor-provision.service" ];
+  # links the journal files first; when it fails (an alert, as for any unit)
+  # the tracker still runs, and a rotation can be a gap
+  webtor-vault-gc-keep = {
+    description = "Webtor vault: hold on to the journal files not read yet";
+    inherit environment;
+    # one mount for both directories: no hard links from one to another. So
+    # not in the tracker's namespace either, which "+" does not leave
+    unitConfig.RequiresMountsFor = [ keptDir ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${lib.getExe program} keep";
+      ProtectSystem = "strict";
+      ReadWritePaths = [ "/var/log" ];
+      # root, for the journal's files; the state is another user's
+      CapabilityBoundingSet = [ "CAP_DAC_READ_SEARCH" ];
+      PrivateNetwork = true;
+      PrivateTmp = true;
+      PrivateDevices = true;
+      ProtectHome = true;
+      ProtectKernelTunables = true;
+      ProtectKernelModules = true;
+      ProtectControlGroups = true;
+      NoNewPrivileges = true;
+      RestrictNamespaces = true;
+      LockPersonality = true;
+      SystemCallArchitectures = "native";
+      MemoryMax = "256M";
+      TimeoutStartSec = "2min";
+    };
+  };
   path = [ config.systemd.package ];
 
   webtor-vault-gc = {
@@ -212,6 +251,12 @@ in
     };
     users.groups.${user}.gid = uid;
 
+    systemd.tmpfiles.settings.webtor-vault-gc.${keptDir}.d = {
+      user = "root";
+      group = "systemd-journal";
+      mode = "0750";
+    };
+
     hyper.textfileMetrics.webtor-vault-gc = {
       directory = metricsDir;
       unit = "webtor-vault-gc-track";
@@ -227,7 +272,9 @@ in
       keep = "webtor_vault_gc_.*";
       service = {
         description = "Webtor vault: note which films were played";
-        inherit after environment path;
+        inherit environment path;
+        after = after ++ [ "webtor-vault-gc-keep.service" ];
+        wants = [ "webtor-vault-gc-keep.service" ];
         serviceConfig = serviceConfig // {
           ExecStart = "${lib.getExe program} track";
           # killed, or failed (75, TRY_AGAIN) while a released film may
@@ -263,7 +310,7 @@ in
         serviceConfig.LogRateLimitBurst = 10000000;
       }))
       {
-        inherit webtor-vault-gc webtor-vault-gc-dry-run;
+        inherit webtor-vault-gc webtor-vault-gc-dry-run webtor-vault-gc-keep;
       }
     ];
     systemd.timers.webtor-vault-gc = {

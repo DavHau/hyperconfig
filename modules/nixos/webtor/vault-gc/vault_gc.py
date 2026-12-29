@@ -59,6 +59,8 @@ RESTART_SECONDS = 120      # `track` waits this long for a Webtor that restarts
 TRY_AGAIN = 75             # exit status: systemd starts `track` again at once
 MARK = "vault-gc-canary"
 JOURNALS = ("/var/log/journal", "/run/log/journal")
+KEPT = "/var/log/webtor-vault-gc-journal"    # keep(): links to journal files
+KEPT_BYTES = 2 * GIB       # most of what only the links hold; more is a gap
 MACHINE_ID = "/etc/machine-id"
 HASH = re.compile(r"[0-9a-f]{40}")
 FIELD = re.compile(r'(\w+)=("(?:[^"\\]|\\.)*"|\S*)')
@@ -183,13 +185,13 @@ def opens(paths):
 
 def openable(paths):
     """(the files journalctl can open, file_mark() of the lost ones: those it
-    cannot open, and those journald gave up (`.journal~`, after a crash for
-    example), as what they held may be unreadable)"""
+    cannot open, and the given_up() ones, as what they held may be
+    unreadable)"""
     bad = [] if opens(paths) else [p for p in paths if not opens([p])]
     if bad:
         time.sleep(0.2)    # journald may just be creating or growing it
         bad = [p for p in bad if not opens([p])]
-    return [p for p in paths if p not in bad], {file_mark(p) for p in paths if p in bad or p.endswith("~")}
+    return [p for p in paths if p not in bad], {file_mark(p) for p in paths if p in bad or given_up(p)}
 
 
 def file_mark(path):
@@ -199,15 +201,29 @@ def file_mark(path):
     return f"{st.st_ino}.{st.st_mtime_ns}"
 
 
+def only_kept(path):
+    return os.path.dirname(path) == KEPT
+
+
+def given_up(path):
+    """Whether journald found this file damaged, after a crash for example. It
+    is `.journal~` then; a link of keep() has another name, but journald never
+    closed the file (the header's state is not STATE_ARCHIVED)."""
+    if not only_kept(path):
+        return path.endswith("~")
+    with open(path, "rb") as f:
+        return f.read(17)[16:] != b"\2"
+
+
 def journal_files():
     """({file id: (path, seqnum id, entries, first seqnum)}, all paths) of
     journald's files. The id is in the header and stays when a file is
-    archived (renamed). FileNotFoundError: one went during the look."""
+    archived (renamed). Also those only keep() still has: journald deleted
+    them. FileNotFoundError: one went during the look."""
     with open(MACHINE_ID) as f:
         machine = f.read().strip()
-    out, paths = {}, []
-    for d in JOURNALS:
-        d = os.path.join(d, machine)
+    out, paths, inodes = {}, [], set()
+    for d in (*(os.path.join(d, machine) for d in JOURNALS), KEPT):
         try:
             names = sorted(os.listdir(d))
         except FileNotFoundError:
@@ -216,10 +232,14 @@ def journal_files():
             if not name.endswith((".journal", ".journal~")):
                 continue
             path = os.path.join(d, name)
-            paths.append(path)
-            if name.endswith("~"):
+            inode = os.stat(path).st_ino
+            if d == KEPT and inode in inodes:
                 continue
+            inodes.add(inode)
+            paths.append(path)
             try:
+                if given_up(path):
+                    continue
                 with open(path, "rb") as f:
                     head = f.read(176)
             except PermissionError:
@@ -237,6 +257,62 @@ def seqnum_id(cursor):
     return cursor.split(";")[0].removeprefix("s=")
 
 
+def passed(i, seqnums, last, cursor):
+    """Whether the record is past the file `i` (its last line's number is
+    `last`) with this cursor, so that nobody needs it any more."""
+    at, _, needed = cursor.partition(" ~")[0].removeprefix("@").partition(" ")
+    number = re.search(r";i=([0-9a-f]+)", at)
+    return bool(number) and i not in needed.split(",") and (seqnums != seqnum_id(at) or last <= int(number[1], 16))
+
+
+def keep(uids, cursors):
+    """As root, a unit of its own before each `track`: hard links to
+    system.journal and to the journal files of the recorded units' users.
+    journald deletes archived files with the lowest first number first, and that is the file of a quiet
+    unit: when all files are rotated at once (the clock set back at a boot),
+    it goes in the same moment, with what was not read yet. A file with
+    another link keeps its content (systemd's unlinkat_deallocate()). A link
+    goes when journald has deleted the file and the record is past it
+    (`cursors`). They take up to KEPT_BYTES beside the journal's own limit;
+    over that, when a record stands still, the oldest go first."""
+    cursors = [c for unit, c in cursors.items() if unit in uids]    # another one stands still for ever
+    with open(MACHINE_ID) as f:
+        d = os.path.join(JOURNALS[0], f.read().strip())
+    mine = re.compile(rf"system\.journal|user-({'|'.join(str(u) for u in sorted(set(uids.values())))})(@.*)?\.journal~?")
+    for _ in range(5):
+        renamed = False
+        for name in os.listdir(d):
+            if mine.fullmatch(name):
+                path = os.path.join(d, name)
+                try:
+                    inode = os.stat(path).st_ino
+                    link = os.path.join(KEPT, f"{inode}.journal")
+                    if os.path.exists(link):
+                        continue
+                    os.link(path, link)
+                    if os.stat(link).st_ino != inode:   # a new file by now
+                        os.unlink(link)
+                        renamed = True
+                except FileNotFoundError:
+                    renamed = True
+        if not renamed:
+            break
+    size = 0
+    links = [(os.stat(p), p) for p in (os.path.join(KEPT, name) for name in os.listdir(KEPT))]
+    for st, path in sorted(links, key=lambda x: -x[0].st_mtime_ns):
+        if st.st_nlink > 1:
+            continue
+        with open(path, "rb") as f:
+            head = f.read(176)
+        if len(head) == 176:
+            i, seqnums, last = head[24:40].hex(), head[72:88].hex(), struct.unpack_from("<Q", head, 160)[0]
+            if not cursors or not all(passed(i, seqnums, last, c) for c in cursors):
+                size += st.st_blocks * 512
+                if size <= KEPT_BYTES:
+                    continue
+        os.unlink(path)
+
+
 def marker(uid, files, paths):
     """Where the journal ends now, for a unit (of user `uid`) that is quiet:
     `@<cursor of the newest line of all units> <file ids>`. By cursor, not by
@@ -250,15 +326,20 @@ def marker(uid, files, paths):
     `files` are those of `paths` in journal_files(), from before: one begun
     since then is covered by the order. A lost file is a gap already
     (journal()) and is not named here.
+    The newest archived one is the witness of the order: named last and
+    twice. It must still be journald's; for the others a link of keep() will
+    do then. Without a witness a link proves nothing (all_there()).
     Not covered, each only within the time between two runs:
-    - a damaged file (`.journal~`) that appears and is deleted again: these go
-      by time, so early only if the clock was also set back;
+    - a damaged file (`.journal~`) that appears and is deleted again, begun
+      after the last keep(): these go by time, not by number, and while there
+      is one a sound file may go before the witness, too; so do files of
+      different numberings;
     - nothing is archived in the current numbering (a new or emptied journal)
       and the unit has no file with entries: its first file is begun, archived
       and deleted, and the rest stays;
     - a file already known as lost takes a line, is archived and deleted."""
-    newest = None
-    for e in journalctl(paths, "--lines=1"):
+    newest, own = None, [p for p in paths if not only_kept(p)]
+    for e in journalctl(own, "--lines=1") if own else ():
         newest = e["__CURSOR"]
     if newest is None:
         raise Problem("the journal is empty")
@@ -272,17 +353,35 @@ def marker(uid, files, paths):
                 archived.append((first, i))
         elif uid is None or name in ("system.journal", f"user-{uid}.journal"):
             keep.append(i)
-    if archived:
-        keep.append(max(archived)[1])
+    keep = sorted(keep) + ([max(archived)[1]] * 2 if archived else [])
     if not keep:
         raise Problem("journald's files are not where they should be")
-    return f"@{newest} {','.join(sorted(keep))}"
+    return f"@{newest} {','.join(keep)}"
+
+
+def all_there(uid, needed, files, line):
+    """Whether no line of the unit (of user `uid`) can have been deleted since
+    a cursor named the files `needed`. `files`: journal_files() now. `line`:
+    the cursor is a marker(), or journald still has its line."""
+    def journalds(i):
+        return i in files and not only_kept(files[i][0])
+    # its own file: no file begun later can be gone, by the order
+    if any(journalds(i) and re.match(rf"user-{uid}[.@]", os.path.basename(files[i][0])) for i in needed):
+        return True
+    if len(needed) > 1 and needed[-1] == needed[-2]:
+        return journalds(needed[-1]) and set(needed) <= files.keys()
+    return line and all(journalds(i) for i in needed)
 
 
 def journal(unit, cursor, uids=None):
     """(events after cursor, new cursor, hole) of one unit. The entry of
     `cursor` must still be there, else lines may be missing between the two
-    reads. One cursor per unit: journald rotates each user's file alone.
+    reads; a cursor also names the files a marker() names, as the entry may
+    outlive later ones in a file of keep(). One cursor per unit: journald
+    rotates each user's file alone. While journald has the user's file, all
+    the unit's lines are there, whatever a flood of others pushed out. Not
+    covered: lines that went to system.journal instead (journald could not
+    open the user's file, or wrote to /run for a while) and were deleted.
     A unit without a line (a quiet one whose lines were all rotated away) is
     normal. When nothing new is there, the new cursor is a marker() taken
     before the read: next time the unit is read from there, and its last
@@ -294,8 +393,9 @@ def journal(unit, cursor, uids=None):
     itself notices; journalctl does not tell."""
     at, _, known = cursor.partition(" ~")
     since, _, needed = at.removeprefix("@").partition(" ")
+    uid = (uids or {}).get(unit)
     for _ in range(20):
-        out, first, last, problem = [], None, None, None
+        out, held, last, problem = [], None, None, None
         try:
             before, listed = journal_files()
             paths, lost = openable(listed)
@@ -303,15 +403,18 @@ def journal(unit, cursor, uids=None):
                 if not paths:
                     raise Problem("no journal file can be opened")
                 # before the read: a line written meanwhile is behind it
-                end = marker((uids or {}).get(unit), {i: f for i, f in before.items() if f[0] in paths}, paths)
+                end = marker(uid, {i: f for i, f in before.items() if f[0] in paths}, paths)
                 for e in journalctl(paths, f"_SYSTEMD_UNIT={unit}", f"--cursor={since}" if since else "--lines=1"):
                     last = e["__CURSOR"]
-                    first = first or last
                     if last == since or not cursor:
                         continue
                     ev = parse(e.get("MESSAGE"))
                     if ev:
                         out.append((int(e["__REALTIME_TIMESTAMP"]) / 1e6, ev))
+                # the cursor's own line, in a file of journald's
+                if since and not at.startswith("@"):
+                    own = [p for p in paths if not only_kept(p)]
+                    held = next((e["__CURSOR"] for e in journalctl(own, f"_SYSTEMD_UNIT={unit}", f"--cursor={since}")), None)
             except Problem as e:
                 problem = e
             files, now = journal_files()
@@ -330,11 +433,12 @@ def journal(unit, cursor, uids=None):
     if problem:
         raise problem
     if needed:
-        hole = not set(needed.split(",")) <= files.keys() or seqnum_id(since) != seqnum_id(end[1:])
+        hole = not all_there(uid, needed.split(","), files, at.startswith("@") or held == since) or seqnum_id(since) != seqnum_id(end[1:])
     else:
-        hole = bool(cursor) and first != since
+        hole = bool(cursor) and held != since
     hole = hole or bool(cursor) and not lost <= set(known.split(","))
-    new = end if last in (None, since) else last
+    # a link's line of an older numbering would hide the new lines behind it
+    new = end if last in (None, since) or seqnum_id(last) != seqnum_id(end[1:]) else f"{last} {end.partition(' ')[2]}"
     return out, new + (f" ~{','.join(sorted(lost))}" if lost else ""), hole
 
 
@@ -1038,10 +1142,20 @@ def dry_run(st, web, days, now):
 
 
 def main(argv):
-    if len(argv) != 2 or argv[1] not in ("track", "gc", "dry-run"):
-        raise SystemExit("usage: webtor-vault-gc track|gc|dry-run")
+    if len(argv) != 2 or argv[1] not in ("keep", "track", "gc", "dry-run"):
+        raise SystemExit("usage: webtor-vault-gc keep|track|gc|dry-run")
     with open(os.environ["VAULT_GC_CONFIG"]) as f:
         cfg = json.load(f)
+    if argv[1] == "keep":
+        try:
+            with open(os.path.join(cfg["stateDir"], "state.json")) as f:
+                cursors = json.load(f)["cursors"]
+        except FileNotFoundError:
+            cursors = {}        # nothing is known to be read
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log(f"the record cannot be read, every link stays: {type(e).__name__}")
+            cursors = {}
+        return keep(cfg["uids"], cursors)
     with open(os.path.join(os.environ["CREDENTIALS_DIRECTORY"], "key")) as f:
         web = Webtor(cfg, f.read().strip())
     days, units = cfg["days"], cfg["units"]

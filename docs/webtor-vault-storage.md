@@ -141,15 +141,20 @@ so does a film removed by hand, which is not pledged again. Finished dubs and th
 subtitles stay in /var/lib/dubbing, which holds a complete copy.
 
 **Quiet units.** dubd and nuvio-addon may log nothing for days, and journald
-may delete all their lines, often at a reboot. That fails no run. If unread
-lines may have been among them, the clocks start again, once; after that the
-unit's silence restarts nothing. The same for a journal file that is
+may delete all their lines, often at a reboot. That fails no run. Before
+each tracking run webtor-vault-gc-keep links the three units' own journal
+files to /var/log/webtor-vault-gc-journal, so lines written before it stay
+until they were read, also when journald deletes the file (at most 2 GiB
+beside the journal's own limit); and as long as journald has a unit's own
+file, other services may push out what they like. If unread lines may have
+been among them, the clocks start again, once; after that the unit's silence
+restarts nothing. The same for a journal file that is
 damaged or that the cleaner's user may not read, which journalctl leaves
 out: once per file, however long it stays, unless it is still written to.
 
 **Rollback** to a version from before 2026-12-29: that one cannot read the
 record's cursors that begin with `@`: every run fails and nothing is deleted
-(one that only ends with ` ~...` is a gap to it). As root on som, after the
+(one that only has a space is a gap to it). As root on som, after the
 rollback, turn them into cursors that no longer exist:
 
 ```

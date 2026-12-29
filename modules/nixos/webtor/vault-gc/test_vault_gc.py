@@ -1,5 +1,6 @@
 """The rules of vault_gc.py without Webtor: a fake record and a fake API."""
 import contextlib
+import hashlib
 import json
 import os
 import struct
@@ -872,7 +873,7 @@ class Distrust(unittest.TestCase):
 
     def test_journal_cursor(self):
         """journal() against a stand-in for journalctl."""
-        for name, stub in (("marker", lambda uid, files, paths: "@end f"), ("journal_files", lambda: ({}, ["/j/a.journal"])),
+        for name, stub in (("marker", lambda uid, files, paths: "@s=S;i=9 f"), ("journal_files", lambda: ({}, ["/j/a.journal"])),
                            ("opens", lambda paths: True)):
             p = mock.patch(f"vault_gc.{name}", stub)
             p.start()
@@ -885,16 +886,18 @@ class Distrust(unittest.TestCase):
                 [sys.executable, "-c", "import sys; print(sys.argv[1]); sys.exit(int(sys.argv[2]))", text, str(code)]
                 if text else ["false" if code else "true"], **kw))
         play = f"INFO dubd: played infohash={A} bytes=5"
-        with out("k1", "k2", message=play):
-            ev, last, hole = g.journal(UNITS[1], "k1")
-            self.assertEqual(([(t, e["hash"]) for t, e in ev], last, hole), ([(1.0, A)], "k2", False))
-            ev, last, hole = g.journal(UNITS[1], "k0")
-            self.assertEqual((len(ev), last, hole), (2, "k2", True))
-        with out("k9"):
-            self.assertEqual(g.journal(UNITS[0], ""), ([], "k9", False))
-        for bad in (out(code=1), out("k1", code=1), out("k1", "k2", message=thp(A).replace("bytes=50000000", "bytes=48MB"))):
+        with out("s=S;i=1", "s=S;i=2", message=play):
+            ev, last, hole = g.journal(UNITS[1], "s=S;i=1")
+            self.assertEqual(([(t, e["hash"]) for t, e in ev], last, hole), ([(1.0, A)], "s=S;i=2 f", False))
+            ev, last, hole = g.journal(UNITS[1], "s=S;i=0")
+            self.assertEqual((len(ev), last, hole), (2, "s=S;i=2 f", True))
+        with out("s=S;i=9"):
+            self.assertEqual(g.journal(UNITS[0], ""), ([], "s=S;i=9 f", False))
+        with out("s=T;i=8"):        # an older numbering's line: not from there on
+            self.assertEqual(g.journal(UNITS[0], "")[1], "@s=S;i=9 f")
+        for bad in (out(code=1), out("s=S;i=1", code=1), out("s=S;i=1", "s=S;i=2", message=thp(A).replace("bytes=50000000", "bytes=48MB"))):
             with bad, self.assertRaises(g.Problem):
-                g.journal(UNITS[0], "k1")
+                g.journal(UNITS[0], "s=S;i=1")
 
     def test_one_unit_lost_lines(self):
         w = World(A)
@@ -907,14 +910,15 @@ class Journald:
     """Journal files as journald writes, archives and deletes them."""
 
     def __init__(self):
-        self.seq, self.files, self.now, self.fail = 0, [], 1.8e9, False
+        self.seq, self.files, self.now, self.fail, self.salt = 0, [], 1.8e9, False, None
         self.log("system", "init.service", "boot")
 
     def log(self, owner, unit, message="x"):
         self.seq += 1
         f = next((f for f in self.files if f["owner"] == owner and not f["archived"]), None)
         if f is None:
-            f = {"id": f"f{self.seq}", "owner": owner, "archived": False, "rows": []}
+            i = f"f{self.seq}" if self.salt is None else hashlib.md5(f"{self.salt} {self.seq}".encode()).hexdigest()
+            f = {"id": i, "owner": owner, "archived": False, "rows": []}
             self.files.append(f)
         f["rows"].append((self.seq, unit, self.now, message))
 
@@ -923,9 +927,20 @@ class Journald:
             f["archived"] = True
 
     def vacuum(self, n):
-        """Deletes n archived files, the lowest first number first."""
-        old = sorted((f for f in self.files if f["archived"]), key=lambda f: f["rows"][0][0])[:n]
-        self.files = [f for f in self.files if f not in old]
+        """Deletes n archived files, the lowest first number first; keep()'s
+        link to one stays."""
+        for f in sorted((f for f in self.files if f["archived"] and not f.get("only_kept")), key=lambda f: f["rows"][0][0])[:n]:
+            if f.get("linked"):
+                f["only_kept"] = True
+            else:
+                self.files.remove(f)
+
+    def keep(self, uids, cursors):
+        """As vault_gc.keep()."""
+        for f in self.files:
+            f["linked"] = f.get("linked") or f["owner"] in {f"user-{u}" for u in uids.values()} or f["owner"] == "system" and not f["archived"]
+        self.files = [f for f in self.files if not (f.get("only_kept") and all(
+            g.passed(f["id"], f.get("seqnums", "S"), f["rows"][-1][0], c) for c in cursors.values()))]
 
     def file(self, owner):
         return next(f for f in self.files if f["owner"] == owner)
@@ -934,36 +949,42 @@ class Journald:
     def name(self, f):
         return f["owner"] + ("@x" if f["archived"] else "") + ".journal" + "~" * f.get("given_up", 0)
 
+    def path(self, f):
+        return f"{g.KEPT}/{f['id']}.journal" if f.get("only_kept") else "/j/" + self.name(f)
+
     def journal_files(self):
         """The header of a damaged file may still look sound."""
-        return ({f["id"]: ("/j/" + self.name(f), f.get("seqnums", "S"), len(f["rows"]), f["rows"][0][0] if f["rows"] else 0)
+        return ({f["id"]: (self.path(f), f.get("seqnums", "S"), len(f["rows"]), f["rows"][0][0] if f["rows"] else 0)
                  for f in self.files if not f.get("given_up") and not f.get("unreadable")},
-                ["/j/" + self.name(f) for f in self.files])
+                [self.path(f) for f in self.files])
+
+    def given_up(self, path):
+        return any(f.get("given_up") for f in self.files if self.path(f) == path)
 
     def file_mark(self, path):
         for f in self.files:
-            if path == "/j/" + self.name(f):
+            if path == self.path(f):
                 return f["id"]
         raise FileNotFoundError(path)
 
     def opens(self, paths):
         """One file that is gone or damaged fails them all."""
-        return set(paths) <= {"/j/" + self.name(f) for f in self.files if not f.get("damaged") and not f.get("unreadable")}
+        return set(paths) <= {self.path(f) for f in self.files if not f.get("damaged") and not f.get("unreadable")}
 
     def journalctl(self, paths, *args):
         if self.fail or not self.opens(paths):
             raise g.Problem("journalctl failed")
-        rows = sorted(r for f in self.files if "/j/" + self.name(f) in paths for r in f["rows"])
+        rows = sorted(r for f in self.files if self.path(f) in paths for r in f["rows"])
         for a in args:
             k, _, v = a.partition("=")
             if k == "_SYSTEMD_UNIT":
                 rows = [r for r in rows if r[1] == v]
             elif k == "--cursor":
-                rows = [r for r in rows if r[0] >= int(v.split("i=")[1])]
+                rows = [r for r in rows if r[0] >= int(v.split("i=")[1], 16)]
             elif a == "--lines=1":
                 rows = rows[-1:]
         for n, _, t, m in rows:
-            yield {"__CURSOR": f"s=S;i={n}", "__REALTIME_TIMESTAMP": str(int(t * 1e6)), "MESSAGE": m}
+            yield {"__CURSOR": f"s=S;i={n:x}", "__REALTIME_TIMESTAMP": str(int(t * 1e6)), "MESSAGE": m}
 
 
 class Quiet(unittest.TestCase):
@@ -971,10 +992,11 @@ class Quiet(unittest.TestCase):
     UIDS = {UNITS[0]: 1227, UNITS[1]: 1232}
     PLAY = f"INFO dubd: played infohash={A} bytes=90000000"
     real_files = staticmethod(g.journal_files)
+    real_given_up = staticmethod(g.given_up)
 
     def setUp(self):
         self.j = j = Journald()
-        for name in ("journal_files", "journalctl", "opens", "file_mark"):
+        for name in ("journal_files", "journalctl", "opens", "file_mark", "given_up"):
             p = mock.patch(f"vault_gc.{name}", getattr(j, name))
             p.start()
             self.addCleanup(p.stop)
@@ -1089,6 +1111,327 @@ class Quiet(unittest.TestCase):
                 j.vacuum(deleted)
                 w.tick()
                 self.assertEqual(g.idle(w.st, A), 0, (shared, deleted))
+
+    ALL = UIDS | {"nuvio-addon.service": 1234}
+
+    def kept_world(self, keep=True):
+        """As in service: keep() before each run."""
+        w = self.world()
+        w.read = lambda unit, cursor: g.journal(unit, cursor, self.ALL)
+        tick = w.tick
+
+        def track():
+            if keep:
+                self.j.keep(self.ALL, w.st["cursors"])
+            tick()
+        w.tick = track
+        if keep:
+            track()
+        return w
+
+    def test_all_files_rotated_at_once(self):
+        """som, 2026-12-29: the clock set back at a boot. The quiet unit's
+        file has the lowest number and goes first, unread lines and all.
+        (No run since the first file was archived: no witness of the order,
+        nothing proves what else went, a gap,
+        unless journald still has the units' own files.)"""
+        for quiet in (0, 1, 30):
+            for deleted in range(1, 8):
+                with self.subTest(quiet=quiet, deleted=deleted):
+                    self.setUp()
+                    self.dub()
+                    w = self.kept_world()
+                    self.run_for(w, 24)
+                    for _ in range(6):      # newer files, rotated by their size
+                        self.j.log("user-1005", "chat.service")
+                        for f in self.j.files:
+                            f["archived"] |= f["owner"] in ("system", "user-1005")
+                        self.j.log("system", "init.service")
+                    self.run_for(w, quiet)
+                    self.dub(self.PLAY)
+                    self.j.rotate()
+                    self.j.vacuum(deleted)
+                    self.webtor_line()
+                    self.j.log("system", "init.service")
+                    w.tick()
+                    gaps = 1 if not quiet and deleted > 1 else 0
+                    self.assertEqual((w.st["restarts"], g.idle(w.st, A)), (gaps, 0))
+                    self.run_for(w, 5)
+                    self.assertEqual((w.st["restarts"], g.idle(w.st, A)), (gaps, 5 * 3600))
+                    self.assertFalse([f for f in self.j.files if f.get("only_kept")])      # read: gone
+
+    def test_a_flood_by_another_service(self):
+        """Everything but the files still written to is pushed out."""
+        for play in (False, True):
+            with self.subTest(play=play):
+                self.setUp()
+                self.dub()
+                w = self.kept_world()
+                self.run_for(w, 24)
+                for _ in range(5):
+                    if play:
+                        self.dub(self.PLAY)
+                    for _ in range(8):
+                        self.j.log("system", "noisy.service")
+                        for f in self.j.files:
+                            f["archived"] |= f["owner"] == "system"
+                    self.j.log("system", "noisy.service")
+                    self.j.vacuum(99)
+                    self.run_for(w, 1)
+                self.assertEqual((w.st["restarts"], g.idle(w.st, A)), (0, 0 if play else 29 * 3600))
+
+    def test_what_keep_did_not_see_is_still_a_gap(self):
+        """A file begun and deleted between two runs, with files of the
+        recorded users linked and archived last of all."""
+        for line in (False, True):          # the cursor: a line or a marker
+            for deleted in range(12):
+                with self.subTest(line=line, deleted=deleted):
+                    self.setUp()
+                    self.dub()
+                    w = self.kept_world()
+                    self.run_for(w, 24)
+                    self.j.rotate()
+                    self.webtor_line()
+                    self.j.log("system", "init.service")
+                    if line:
+                        self.dub()
+                    w.tick()
+                    w.tick() if not line else None
+                    self.assertEqual(w.st["restarts"], 0)
+                    before = [f for f in self.j.files if f["owner"] == "user-1232" and not f["archived"]]
+                    self.j.rotate()
+                    self.dub(self.PLAY)     # a new file
+                    self.assertNotIn(self.j.files[-1], before)
+                    self.j.rotate()
+                    self.webtor_line()
+                    self.j.log("system", "init.service")
+                    self.j.vacuum(deleted)
+                    w.tick()
+                    self.assertEqual(g.idle(w.st, A), 0)
+
+    def test_no_witness_of_the_order(self):
+        """Nothing is archived, and the ids are random: links prove nothing.
+        Also with the version before's marker, sorted and without a witness."""
+        for salt in range(20):
+            for before in (False, True):
+                with self.subTest(salt=salt, before=before):
+                    self.setUp()
+                    self.j.salt = salt
+                    self.j.files.clear()
+                    self.j.log("system", "init.service")
+                    self.webtor_line()
+                    self.dub()
+                    w = self.kept_world()
+                    self.run_for(w, 24)
+                    c = w.st["cursors"]
+                    if before:
+                        at, ids = c[UNITS[1]].split(" ")
+                        c[UNITS[1]] = f"{at} {','.join(sorted(set(ids.split(','))))}"
+                    self.j.rotate()
+                    self.dub(self.PLAY)
+                    self.j.rotate()
+                    self.webtor_line()
+                    self.j.log("system", "init.service")
+                    self.j.vacuum(4)
+                    # by itself: another unit has a gap here, too
+                    self.assertTrue(g.journal(UNITS[1], c[UNITS[1]], self.ALL)[2])
+                    w.tick()
+                    self.assertEqual((w.st["restarts"], g.idle(w.st, A)), (1, 0))
+
+    def test_a_line_only_a_link_has(self):
+        """journald has neither the unit's file nor its last line, and the
+        cursor names no file (the version before) or only system.journal."""
+        for names in ("", " system"):
+            for linked in (False, True):
+                with self.subTest(names=names, linked=linked):
+                    self.setUp()
+                    self.dub()
+                    f, unit = self.j.file("user-1232"), UNITS[1]
+                    cursor = f"s=S;i={f['rows'][-1][0]:x}" + names.replace("system", self.j.file("system")["id"])
+                    f["archived"] = True
+                    self.assertFalse(g.journal(unit, cursor, self.UIDS)[2])
+                    if linked:
+                        f["only_kept"] = True
+                    else:
+                        self.j.files.remove(f)
+                    self.assertTrue(g.journal(unit, cursor, self.UIDS)[2])
+
+    def test_the_end_is_journalds_own(self):
+        """A link's lines may be of an older numbering, or later by the clock."""
+        self.dub()
+        f = self.j.file("user-1232")
+        f["archived"] = f["only_kept"] = True
+        n = max(x["rows"][-1][0] for x in self.j.files if x is not f)
+        files, paths = self.j.journal_files()
+        self.assertTrue(g.marker(1232, files, paths).startswith(f"@s=S;i={n:x} "))
+        with self.assertRaises(g.Problem):
+            g.marker(1232, files, [self.j.path(f)])
+
+    def test_a_linked_file_that_crashed_is_a_gap(self):
+        """journald gave it up and deleted it before the next run."""
+        for salt in range(8):
+            for quiet in (False, True):
+                with self.subTest(salt=salt, quiet=quiet):
+                    self.setUp()
+                    self.j.salt = salt
+                    self.dub()
+                    self.j.log("user-1005", "chat.service")
+                    self.j.files[-1]["archived"] = True
+                    w = self.kept_world()
+                    self.run_for(w, 24)
+                    if not quiet:
+                        self.dub()
+                        w.tick()
+                    f = self.j.file("user-1232")
+                    f |= {"archived": True, "given_up": 1, "only_kept": True}
+                    w.tick()
+                    self.assertEqual((w.st["restarts"], g.idle(w.st, A)), (1, 0))
+                    self.run_for(w, 5)
+                    self.assertEqual((w.st["restarts"], g.idle(w.st, A)), (1, 5 * 3600))
+
+    def test_the_own_file_archived_and_still_there(self):
+        """A line's cursor; the witness goes, journald has the own files."""
+        self.j.log("user-1005", "chat.service")
+        self.j.files[-1]["archived"] = True
+        self.dub()
+        w = self.kept_world()
+        self.run_for(w, 24)
+        self.dub()
+        w.tick()
+        self.j.file("user-1232")["archived"] = True
+        self.dub(self.PLAY)
+        self.j.files = [f for f in self.j.files if f["owner"] != "user-1005"]
+        w.tick()
+        self.assertEqual((w.st["restarts"], g.idle(w.st, A)), (0, 0))
+
+    def test_the_record_of_the_version_before_goes_on(self):
+        """Its cursors: a line's alone, or a marker."""
+        for quiet in (False, True):
+            self.setUp()
+            self.dub()
+            w = self.kept_world(keep=False)
+            self.run_for(w, 24 if quiet else 0)
+            c = w.st["cursors"]
+            for unit in c:
+                if not c[unit].startswith("@"):
+                    c[unit] = c[unit].split(" ")[0]
+            self.assertEqual(c[UNITS[1]].startswith("@"), quiet)
+            w.tick = type(w).tick.__get__(w)
+            self.j.keep(self.ALL, c)
+            self.run_for(w, 24)
+            self.assertEqual((w.st["restarts"], g.idle(w.st, A)), (0, (48 if quiet else 24) * 3600))
+
+    def test_keep_links_and_forgets(self):
+        def file(path, number, i, state=2):
+            with open(path, "wb") as f:
+                f.write(b"LPKSHHRH" + bytes(8) + bytes([state]) + bytes(7) + bytes([i]) * 16 + bytes(32) + b"\2" * 16 + bytes(64) + struct.pack("<QQQ", 1, number, 1) + bytes(96))
+        with tempfile.TemporaryDirectory() as d:
+            j, kept = d + "/m/", d + "/kept"
+            os.mkdir(j)
+            os.mkdir(kept)
+            with open(d + "/id", "w") as f:
+                f.write("m\n")
+            names = ["user-1227.journal", "user-1232@x-1-1.journal", "user-1232@1-1.journal~", "user-12320.journal", "user-5.journal", "system.journal"]
+            for i, name in enumerate(names):
+                file(j + name, 0x20, i + 1)
+            old = "s=" + "02" * 16
+            with (mock.patch("vault_gc.JOURNALS", (d,)), mock.patch("vault_gc.KEPT", kept), mock.patch("vault_gc.MACHINE_ID", d + "/id"),
+                  mock.patch("vault_gc.journal_files", self.real_files), mock.patch("vault_gc.given_up", self.real_given_up)):
+                def linked():
+                    return {n for n in names if os.path.exists(f"{kept}/{inodes[n]}.journal")}
+                inodes = {n: os.stat(j + n).st_ino for n in names}
+                for _ in range(2):
+                    g.keep(self.UIDS, {UNITS[0]: f"{old};i=20"})
+                    self.assertEqual(linked(), {*names[:3], "system.journal"})
+                self.assertEqual(sorted(g.journal_files()[1]), sorted(j + n for n in names))    # each once
+                os.unlink(j + names[1])
+                path = f"{kept}/{inodes[names[1]]}.journal"
+                self.assertIn(path, g.journal_files()[1])
+                self.assertEqual(g.journal_files()[0]["02" * 16][0], path)
+                for state in (0, 1):                # never closed: crashed
+                    file(path, 0x20, 2, state=state)
+                    self.assertNotIn("02" * 16, g.journal_files()[0])
+                with mock.patch("vault_gc.file_mark", str), mock.patch("vault_gc.opens", lambda p: True):
+                    self.assertIn(path, g.openable([path])[1])
+                    file(path, 0x20, 2)
+                    self.assertEqual(g.openable([path])[1], set())
+                a, b = UNITS[:2]
+                for cursors in ({}, {a: f"{old};i=1f"}, {a: f"{old};i=20", b: f"@{old};i=1f x"}, {a: f"@{old};i=30 {'02' * 16}"},
+                                {a: f"{old};i=30 y,{'02' * 16} ~z"}, {a: "broken"}):
+                    g.keep(self.UIDS, cursors)
+                    self.assertIn(names[1], linked(), cursors)
+                with mock.patch("vault_gc.KEPT_BYTES", 0):
+                    os.link(path, d + "/journald")      # not deleted by journald: no room to gain
+                    g.keep(self.UIDS, {})
+                    self.assertIn(names[1], linked())
+                    os.unlink(d + "/journald")
+                    g.keep(self.UIDS, {})
+                    self.assertNotIn(names[1], linked())
+                file(path, 0x20, 2)
+                g.keep(self.UIDS, {a: f"{old};i=20;b=1 x", b: f"@{old};i=21 y ~z", "no longer recorded": f"{old};i=1"})
+                self.assertEqual(linked(), {names[0], names[2], "system.journal"})
+                file(path, 0x20, 2)                 # an older numbering
+                g.keep(self.UIDS, {a: f"s={'03' * 16};i=1"})
+                self.assertNotIn(names[1], linked())
+
+                # the oldest go first
+                for n in (1, 2, 3):
+                    file(f"{kept}/{n}.journal", 0x20, 2)
+                    os.utime(f"{kept}/{n}.journal", (n, n))
+                with mock.patch("vault_gc.KEPT_BYTES", 2 * os.stat(f"{kept}/1.journal").st_blocks * 512):
+                    g.keep(self.UIDS, {})
+                self.assertEqual([os.path.exists(f"{kept}/{n}.journal") for n in (1, 2, 3)], [False, True, True])
+                # those read already take no room from an older, unread one
+                file(f"{kept}/2.journal", 0x40, 7)
+                os.utime(f"{kept}/2.journal", (2, 2))
+                with mock.patch("vault_gc.KEPT_BYTES", os.stat(f"{kept}/2.journal").st_blocks * 512):
+                    g.keep(self.UIDS, {a: f"{old};i=30"})
+                self.assertEqual([os.path.exists(f"{kept}/{n}.journal") for n in (2, 3)], [True, False])
+
+    def test_keep_as_a_program(self):
+        """With the record's cursors; one it cannot read is said, not fatal."""
+        with tempfile.TemporaryDirectory() as d:
+            with open(d + "/config", "w") as f:
+                json.dump({"stateDir": d, "uids": self.UIDS}, f)
+            for text, cursors, said in ((None, {}, 0), ('{"cursors": {"a": "b"}}', {"a": "b"}, 0), ("{", {}, 1), ("[]", {}, 1)):
+                if text is not None:
+                    with open(d + "/state.json", "w") as f:
+                        f.write(text)
+                with (mock.patch.dict(os.environ, VAULT_GC_CONFIG=d + "/config"), mock.patch("vault_gc.keep") as keep,
+                      mock.patch("vault_gc.log") as log):
+                    g.main(["x", "keep"])
+                keep.assert_called_once_with(self.UIDS, cursors)
+                self.assertEqual(log.call_count, said)
+
+    def test_a_file_of_a_longer_uid_is_not_the_units_own(self):
+        files = {"o": ("/j/user-12320.journal", "S", 1, 1), "w": (g.KEPT + "/1.journal", "S", 1, 1)}
+        self.assertFalse(g.all_there(1232, ["o", "w", "w"], files, True))
+        self.assertTrue(g.all_there(12320, ["o", "w", "w"], files, True))
+
+    def test_keep_while_journald_rotates(self):
+        """The file is renamed before the link, with a new one or without."""
+        for new in (False, True):
+            with self.subTest(new=new), tempfile.TemporaryDirectory() as d:
+                j, kept, link, seen = d + "/m/", d + "/kept", os.link, []
+                os.mkdir(j)
+                os.mkdir(kept)
+                for name, text in (("id", "m"), ("m/user-1232.journal", "old")):
+                    with open(f"{d}/{name}", "w") as f:
+                        f.write(text)
+
+                def rotated(src, dst):
+                    if not seen:
+                        seen.append(1)
+                        os.rename(src, j + "user-1232@1.journal")
+                        if new:
+                            with open(src, "w") as f:
+                                f.write("new")
+                    link(src, dst)
+                with (mock.patch("vault_gc.JOURNALS", (d,)), mock.patch("vault_gc.KEPT", kept), mock.patch("vault_gc.MACHINE_ID", d + "/id"),
+                      mock.patch("vault_gc.os.link", rotated)):
+                    g.keep(self.UIDS, {})
+                want = {f"{os.stat(j + n).st_ino}.journal" for n in os.listdir(j)}
+                self.assertEqual((set(os.listdir(kept)), len(want)), (want, 1 + new))
 
     def test_a_line_in_the_system_journal_deleted_unread_is_a_gap(self):
         j = self.j
@@ -1294,9 +1637,9 @@ class Quiet(unittest.TestCase):
 
         def needed(uid, files):
             return g.marker(uid, files, self.j.journal_files()[1]).split(" ", 1)[1].split(",")
-        own = ["system.journal 1", "user-1232.journal 2", "user-7@x.journal 5"]
+        own = ["system.journal 1", "user-1232.journal 2", *["user-7@x.journal 5"] * 2]     # the witness
         self.assertEqual(needed(1232, files), own)
-        self.assertEqual(needed(None, files), sorted([*own, "user-1005.journal 3"]))
+        self.assertEqual(needed(None, files), ["system.journal 1", "user-1005.journal 3", "user-1232.journal 2", *["user-7@x.journal 5"] * 2])
         with self.assertRaises(g.Problem):
             g.marker(1232, f("system.journal", 1, entries=0) | f("user-7@x.journal", 9, seqnums="T"), self.j.journal_files()[1])
 
@@ -1350,7 +1693,7 @@ class Reboot(unittest.TestCase):
         self.w = w = World(A, B)
         w.say = lambda message, at=None: self.say(UNITS[0], message)
         with (tempfile.TemporaryDirectory() as d, contextlib.ExitStack() as stack):
-            for name in ("journal_files", "journalctl", "opens", "file_mark"):
+            for name in ("journal_files", "journalctl", "opens", "file_mark", "given_up"):
                 stack.enter_context(mock.patch(f"vault_gc.{name}", getattr(j, name)))
             clock = [0.0]
             stack.enter_context(mock.patch("vault_gc.time.sleep", lambda n: clock.append(clock.pop() + n)))

@@ -354,7 +354,10 @@ pkgs.testers.runNixOSTest {
       systemd.services.webtor-torrent-web-seeder.environment.ALLOW_LOCAL_NETWORKS = "true";
       systemd.services.nuvio-addon = {
         wantedBy = [ "multi-user.target" ];
-        serviceConfig.Type = "oneshot";
+        serviceConfig = {
+          Type = "oneshot";
+          User = "nuvio-addon";
+        };
         script = "echo \"<7>$(cat /run/opened || echo recording)\"";
       };
       # the cleaner runs when the test says so
@@ -364,6 +367,11 @@ pkgs.testers.runNixOSTest {
       users.users.probe = {
         isNormalUser = true;
         uid = 1500;
+      };
+      # above 999 as in service: journald gives it its own files
+      users.users.nuvio-addon = {
+        isNormalUser = true;
+        uid = 1234;
       };
       environment.systemPackages = [
         browserPython
@@ -792,6 +800,10 @@ pkgs.testers.runNixOSTest {
         som.succeed(f"install -m 0600 -g root /dev/null {journals}/user-6.journal")
         run("webtor-vault-gc-track.service")
         assert metric("items") == 3 and metric("due_items") == 0 and metric("record_restarts_total") == 0, state()
+        # the journal files the record needs are linked
+        def kept(name):
+            return som.succeed(f"stat -c %i {journals}/{name}").strip() + ".journal" in som.succeed("ls /var/log/webtor-vault-gc-journal").split()
+        assert all(kept(n) for n in ("system.journal", "user-1227.journal", "user-1234.journal")) and not kept("user-6.journal")
         DAY = 86400
         def age(st, **days):
             st["clock"] = st["proven"] = st["last_play"] = 100.0 * DAY
@@ -982,6 +994,51 @@ pkgs.testers.runNixOSTest {
         st = state()
         idle = {n: st["clock"] - st["films"][h]["since"] for n, (h, _) in films.items()}
         assert idle["old"] < 60 and min(idle["played"], idle["young"]) > 30 * DAY, idle
+
+        # journald deletes files, the lowest first number first. First a
+        # flood by another service: all archived files go, and that is no gap
+        def archived():
+            """{first number: name} of journald's archived files."""
+            return {int(n.rsplit("-", 2)[1], 16): n for n in som.succeed(f"ls {journals}").split() if n.endswith(".journal") and "@" in n}
+        def flood():
+            before = set(archived().values())
+            while len({n for n in archived().values() if n.startswith("system@")} - before) < 3:
+                som.succeed("head -c 6000000 /dev/urandom | base64 -w 1000 | systemd-cat -t flood; journalctl --sync")
+        def opened(film):
+            som.succeed(f"echo opened infohash={films[film][0]} > /run/opened; systemctl start nuvio-addon; journalctl --sync")
+        def unplayed(film):
+            return (lambda st: st["clock"] - st["films"][films[film][0]]["since"])(state())
+        som.succeed("mkdir -p /run/systemd/journald.conf.d; printf '[Journal]\nSystemMaxFileSize=4M\n' > /run/systemd/journald.conf.d/x.conf; systemctl restart systemd-journald")
+        gaps = metric("record_restarts_total")
+        flood()
+        som.succeed("journalctl --sync; journalctl --vacuum-files=1")
+        assert not archived(), archived()
+        run("webtor-vault-gc-track.service")
+        assert metric("record_restarts_total") == gaps and unplayed("young") > 30 * DAY, state()
+
+        # all files rotated at once (a clock set back does that): the quiet
+        # unit's goes first, with a line nobody has read
+        flood()
+        run("webtor-vault-gc-track.service")
+        opened("young")
+        som.succeed("journalctl --rotate; journalctl --sync")
+        files = archived()
+        own = max(n for n, name in files.items() if name.startswith("user-1234@"))
+        assert max(files) > own, files
+        left = len(som.succeed(f"ls {journals}").split()) - sum(n <= own for n in files)
+        som.succeed(f"journalctl --vacuum-files={left}")
+        assert files[own] not in archived().values() and max(files) in archived(), (files, archived())
+        run("webtor-vault-gc-track.service")
+        assert metric("record_restarts_total") == gaps and unplayed("young") < 60 and unplayed("played") > 30 * DAY, state()
+
+        # a file that came and went between two runs: a gap
+        run("webtor-vault-gc-track.service")
+        som.succeed("journalctl --rotate")
+        opened("played")
+        som.succeed("journalctl --rotate; journalctl --vacuum-files=1")
+        run("webtor-vault-gc-track.service")
+        assert metric("record_restarts_total") > gaps and unplayed("played") < 60, state()
+        som.succeed("rm /run/systemd/journald.conf.d/x.conf; systemctl restart systemd-journald")
 
     with subtest("answer gate: another uid's listener on a gated port gets no handshake"):
         som.succeed("systemctl stop webtor-redis.service")
