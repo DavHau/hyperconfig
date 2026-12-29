@@ -224,5 +224,8 @@
     # its messages out of or into the trigram search index; a row left behind
     # read as "database disk image is malformed".
     ./patches/hermes-trigram-follows-session.patch
+    # The dashboard's roster asked for the newest sessions every 5 s, and each
+    # answer looked up the newest message of every session.
+    ./patches/hermes-dashboard-disk-reads.patch
   ];
 }
