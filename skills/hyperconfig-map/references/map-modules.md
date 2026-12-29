@@ -364,7 +364,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/auto-deploy/auto-deploy.sh — auto-deploy: the nightly deploy's mechanics (../auto-deploy.nix); the agent decides, this script does the steps the sam… <- modules/clan/oidc/test.nix, m/infra-space/auto-deploy.nix, m/infra-space/auto-deploy/collect-test.nix, m/infra-space/auto-deploy/package.nix, m/infra-space/auto-deploy/test.nix, m/infra-space/auto-deploy/wait-test.nix, m/spaces/agave-fleet-sync-test.nix
 - modules/nixos/infra-space/auto-deploy/collect-test.nix — auto-deploy.sh's detached som deploy, with ssh stubbed: <- flake.nix
 - modules/nixos/infra-space/auto-deploy/common.sh — shellcheck shell=bash What both deploy tools do the same way: <- m/infra-space/auto-deploy/collect-test.nix, m/infra-space/auto-deploy/package.nix, m/infra-space/auto-deploy/wait-test.nix, m/spaces/agave-fleet-sync-test.nix
-- modules/nixos/infra-space/auto-deploy/machines.nix — The fleet's deployable machines (the installer is never deployed), for both deployers' auto-deploy (./package.nix). <- m/infra-space/auto-deploy.nix, m/infra-space/patch-watch.nix, m/spaces/agave-fleet-deploy.nix
+- modules/nixos/infra-space/auto-deploy/machines.nix — The fleet's deployable machines (the installer is never deployed), for both deployers' auto-deploy (./package.nix). <- m/infra-space/auto-deploy.nix, m/infra-space/patch-watch.nix, m/infra-space/security-jobs.nix, m/spaces/agave-fleet-deploy.nix
 - modules/nixos/infra-space/auto-deploy/package.nix — The `auto-deploy` tool (./auto-deploy.sh) for one deployer. <- m/infra-space/auto-deploy.nix, m/spaces/agave-fleet-deploy.nix
 - modules/nixos/infra-space/auto-deploy/test.nix — auto-deploy.sh's reboot guard (can_auto_unlock) with ssh and nix stubbed: <- flake.nix
 - modules/nixos/infra-space/auto-deploy/wait-test.nix — A deploy's waits and its sources (./common.sh, ./auto-deploy.sh), no VM: <- flake.nix
@@ -404,6 +404,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/security-jobs/SKILL.md — The fleet's unattended security nights - cve-watch (daily), hygiene-report (Saturday), security-audit (Sunday), and patc <- m/infra-space/hermes.nix, m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/security-jobs/collect.sh — sec-collect: read-only collectors of the security nights (../security-jobs.nix), a plain helper the infra agent runs it… <- m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/security-jobs/cve_feeds.py — !/usr/bin/env python3 <- m/infra-space/security-jobs.nix
+- modules/nixos/infra-space/security-jobs/slot-age.nix — slot-age (./slot_age.py), its tests run at build. <- m/infra-space/security-jobs.nix
+- modules/nixos/infra-space/security-jobs/slot_age.py — - <- m/infra-space/security-jobs.nix, m/infra-space/security-jobs/slot-age.nix
+- modules/nixos/infra-space/security-jobs/test_slot_age.py — - <- m/infra-space/security-jobs/slot-age.nix
 - modules/nixos/io-stalls/default.nix — Records who used the disks while an fsync hung, so a host that stood still has a named suspect afterwards. <- modules/flake-parts/nixosConfigurations.nix, m/io-stalls/test.nix
 - modules/nixos/io-stalls/io_stalls.py — - <- m/io-stalls/default.nix, m/io-stalls/test.nix
 - modules/nixos/io-stalls/rule.nix — "Services stood still": a digest line for a host whose fsyncs hung for more than a minute in total within an hour, or t… <- m/io-stalls/default.nix, m/io-stalls/test.nix, m/monitoring-alerts.nix

@@ -1236,7 +1236,7 @@ pkgs.testers.runNixOSTest {
           # an unreadable database fails it
           status, _ = guest(memberA, "agent-stats --days 1 /nonexistent/state.db", check=False)
           assert status != 0
-          for tool in ["sec-collect", "sec-cve-feeds", "vulnix"]:
+          for tool in ["sec-collect", "sec-cve-feeds", "slot-age", "vulnix"]:
               guest(memberA, f"command -v {tool}")
           # a job waits for the bump's lock: it starts only once it is free
           guest(memberA, "mkdir /home/infra/hyperconfig")
@@ -1269,6 +1269,8 @@ pkgs.testers.runNixOSTest {
           assert "last line: " in journal, journal
           prompt = guest(memberA, "cat /home/infra/cve-watch/last-prompt")
           assert "JOB=cve-watch TAG=CVE-WATCH" in prompt and "LOCAL_DATE=" in prompt, prompt
+          # no machine with slots answers here; the run is told and goes on
+          assert "SLOT_AGE=not read: " in prompt, prompt
           # the failed run: a notice for the brief
           memberA.wait_until_succeeds(
               "nixos-container run infra-space -- runuser -u infra -- decision notice --list | grep -q 'cve-watch failed on '",

@@ -84,7 +84,11 @@ write those hosts' names or addresses into it, a commit message included.
   dave-hermes (skill `web-research-cli`). Kernels: `patch-watch status` has
   the running version of every host and what is known to be exploited; you
   judge the rest of the batch, for hosts whose users have a shell above
-  all.
+  all. Container slots with a system of their own are their owners' to
+  update: `slot-age` has already filed the old ones for the brief, so don't
+  repeat or change them. `SLOT_AGE=` in the prompt is `ok`; `not read:
+  <machine>` or `failed`: find out why (`slot-age --dry-run`,
+  cve-watch's journal) and repair it.
 - **hygiene-report** (Saturday 03:30): `nixpkgs-bump-nix run .#hygiene
   -- --report`, plus duplicated mechanisms (the map skill's Mechanisms
   table). Fix what you can without changing behaviour (toplevel drvPaths

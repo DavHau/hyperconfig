@@ -22,6 +22,9 @@
                   (./security-jobs/collect.sh)
     sec-cve-feeds NVD + GHSA advisories matched against an inventory
                   (./security-jobs/cve_feeds.py, ./security-jobs/watchlist.json)
+  and one that cve-watch runs before its prompt goes out:
+    slot-age      container slots whose own nixpkgs is over 30 days old, once
+                  each as a line of the morning brief (./security-jobs/slot_age.py)
   The jobs wait for the bump's lock and share one lock among themselves,
   so their builds never overlap.
 */
@@ -37,17 +40,8 @@ let
   sharedLock = "/run/agent-jobs/security.lock";
 
   # The deployable fleet (the installer is no running system).
-  machines = lib.concatStringsSep " " [
-    "amy"
-    "bam"
-    "cm-pi"
-    "edi"
-    "joy"
-    "nas"
-    "sgp"
-    "som"
-    "vit"
-  ];
+  machineList = import ./auto-deploy/machines.nix;
+  machines = lib.concatStringsSep " " machineList;
 
   collect = pkgs.writeShellApplication {
     name = "sec-collect";
@@ -72,6 +66,11 @@ let
     )
   );
 
+  slotAge = import ./security-jobs/slot-age.nix {
+    inherit pkgs;
+    machines = machineList;
+  };
+
   mkJob =
     {
       job,
@@ -79,37 +78,48 @@ let
       calendar,
       tag,
       timeout,
+      promptHook ? "",
     }:
-    import ./agent-job.nix { inherit config inputs lib pkgs; } {
-      name = job;
-      skill = "security-night";
-      inherit
-        description
-        calendar
-        timeout
-        sharedLock
-        ;
-      verdictTag = tag;
-      okVerdicts = [
-        "quiet"
-        "acted"
-      ];
-      quietVerdicts = [ "quiet" ];
-      waitFor = [
-        bumpLock
-        # the weekly inputs bump (./inputs-bump.nix)
-        "/run/agent-jobs/inputs-bump.lock"
-      ];
-      after = [ "nixpkgs-bump.service" ];
-      prompt = ''
-        This is the ${job} run of hyperconfig's security nights, started
-        by ${job}.timer on ${config.infraSpace.member}; nobody is watching.
-        Follow the security-night skill for this job: decide and act
-        yourself. End with the skill's ${tag} line.
-        JOB=${job} TAG=${tag}
-      '';
-      maxTurns = 3000;
-    };
+    import ./agent-job.nix
+      {
+        inherit
+          config
+          inputs
+          lib
+          pkgs
+          ;
+      }
+      {
+        name = job;
+        skill = "security-night";
+        inherit
+          description
+          calendar
+          timeout
+          promptHook
+          sharedLock
+          ;
+        verdictTag = tag;
+        okVerdicts = [
+          "quiet"
+          "acted"
+        ];
+        quietVerdicts = [ "quiet" ];
+        waitFor = [
+          bumpLock
+          # the weekly inputs bump (./inputs-bump.nix)
+          "/run/agent-jobs/inputs-bump.lock"
+        ];
+        after = [ "nixpkgs-bump.service" ];
+        prompt = ''
+          This is the ${job} run of hyperconfig's security nights, started
+          by ${job}.timer on ${config.infraSpace.member}; nobody is watching.
+          Follow the security-night skill for this job: decide and act
+          yourself. End with the skill's ${tag} line.
+          JOB=${job} TAG=${tag}
+        '';
+        maxTurns = 3000;
+      };
 in
 lib.mkMerge [
   {
@@ -123,6 +133,7 @@ lib.mkMerge [
     environment.systemPackages = [
       collect
       feeds
+      slotAge
       pkgs.vulnix
     ];
   }
@@ -132,6 +143,11 @@ lib.mkMerge [
     calendar = "*-*-* 02:30:00 Asia/Bangkok";
     tag = "CVE-WATCH";
     timeout = "12h";
+    promptHook = ''
+      slots=$(${lib.getExe slotAge}) || slots=failed
+      printf '%s\n' "$slots" >&2
+      echo "SLOT_AGE=$(tail -n 1 <<<"$slots")" >>"$query"
+    '';
   })
   (mkJob {
     job = "hygiene-report";
