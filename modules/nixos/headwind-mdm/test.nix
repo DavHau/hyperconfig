@@ -121,8 +121,6 @@ pkgs.testers.runNixOSTest {
         enable = true;
         publicHost = host;
         agent.package = agentApk;
-        # `permissions` below need the next agent; no phone is in this test
-        agent.versionCode = lib.mkForce 16421;
         configurations.agent-mode.apps = [
           "org.fdroid.fdroid"
           "com.aurora.store"
@@ -249,7 +247,7 @@ pkgs.testers.runNixOSTest {
         assert d["kioskMode"] is False, d.get("kioskMode")
         assert d["pushOptions"] == "polling", d.get("pushOptions")
         main = [a for a in d["applications"] if a["pkg"] == "com.hmdm.launcher"]
-        assert main and main[0]["url"] == "https://${host}/files/headwind-mdm-agent-6.42.apk", main
+        assert main and main[0]["url"] == "https://${host}/files/headwind-mdm-agent-${agentApk.version}.apk", main
         r = json.loads(curl(f"{U}/rest/public/sync/configuration/{n}"))
         assert r["status"] == "ERROR", r
         r = json.loads(curl(f"-H 'X-Request-Signature: {sig('intruder1')}' {U}/rest/public/sync/configuration/intruder1"))

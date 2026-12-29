@@ -20,7 +20,7 @@ package `modules/flake-parts/headwind-mdm.nix`
 | admin UI | `https://mdm.davhau.com/` behind pocket-id (lan-front), then Headwind's login `mdm-admin` / `clan vars get som headwind-mdm/admin-password`; upstream `admin/admin` is overwritten at every start |
 | device API | public without pocket-id: allowlist of method+path from the agent source (configuration, status report, notifications/long polling, files), 5 r/s per IP (burst 40), 16 connections, 2 MB bodies; `secure.enrollment=1`: configuration, push and file calls signed with `hash.secret` (clan vars); no devices created on demand: only pre-registered numbers enroll. Known gap (upstream): the status report `POST /rest/public/sync/info` is unsigned, so whoever knows a device number can spoof that device's reported info; the devicelog/deviceinfo plugin routes (unsigned upstream too) are not exposed |
 | push | HTTPS long polling on the same vhost; MQTT broker off (no port 31000): long polling covers config pushes for a handful of phones |
-| agent | hmdm-android v6.42 from source (gradle via mitm-cache lock), BASE_URL `https://mdm.davhau.com`, project path empty, no server prompt; secrets (hash secret, library key) added at signing on som, never in the store; signed on som with the `headwind-mdm-agent` keystore |
+| agent | hmdm-android v6.42 from source with our changes (`agent/package.nix`; gradle via mitm-cache lock), BASE_URL `https://mdm.davhau.com`, project path empty, no server prompt; secrets (hash secret, library key) added at signing on som, never in the store; signed on som with the `headwind-mdm-agent` keystore |
 | APK download | `/files/<apk>` (Headwind's main-app URL, for later updates) only with the agent's request signature; first install: `/enroll/<random>.apk` while `headwind-mdm-enroll-window.service` runs (max 2 h, fresh name per window in `/run/headwind-mdm-enroll.url`, each request logged, `journalctl -t headwind_enroll`) |
 | hashes | `https://mdm.davhau.com/agent.json` and `/var/lib/headwind-mdm/agent/agent.json`: package, device-admin component, version, APK SHA-256, signing-cert SHA-256 (hex + base64url) |
 | config | configuration `agent-mode`: our agent as main app, not the launcher (GrapheneOS's launcher stays home), no kiosk, permissive, polling push; device `papa-pixel10a` on it. `agent-mode-watch`: the same plus one app, no phone yet |
@@ -158,10 +158,12 @@ re-asserts on every start only what `server.nix` sets for the declared
 configurations (main app, not launcher, no kiosk, permissive, polling,
 device password, the pinned apps); everything else made in the UI stays.
 
-Agent updates: bump `version`/`tag`/`hash` and `passthru.versionCode`
-(the new APK's) in `agent/package.nix`,
+Agent updates: bump `upstream`/`version`/`hash` and `versionCode`
+(upstream's or, for a change of ours, higher) in `agent/package.nix`,
 refresh `agent/deps.json` (command in its header), deploy: the signing
-unit publishes the new file and points the main app at it; phones update.
+unit publishes the new file and points the main app at it; phones update
+silently at their next configuration update. Same signing key and hash secret,
+so device owner, device number and settings stay; nobody enrolls again.
 
 Server updates: bump `serverVersion` and the hashes in `server.nix` (WAR
 and the matching `hmdm-<x.y>-install-ubuntu.zip`), run the check, deploy.

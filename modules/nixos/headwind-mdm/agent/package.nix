@@ -16,6 +16,17 @@
 #     the signing unit adds from clan vars before zipalign + apksigner. No
 #     resource: the app throws at first use (fails closed, never falls back
 #     to upstream's public defaults).
+#   - `grant_permissions`, a setting of a managed app (../server.nix,
+#     `permissions`): the agent grants that app these runtime permissions
+#     only and leaves the others to the person, instead of granting and
+#     fixing all. Applied after an install and at each configuration update;
+#     what an earlier list granted and this one does not is taken back once.
+#     Taking back also ends a grant the person had made before the list named
+#     it, and Android then remembers it as refused; he can allow it again.
+#   - reports after every configuration update. Upstream does it only while
+#     its window is open, else at the next periodic job (15 min).
+#   - HyperUpdateReceiver: Android ends the agent when it updates itself, and
+#     upstream starts again only at the next boot or periodic job (15 min).
 #   - jcenter() (shut down) -> mavenCentral(); compileSdk 34 -> 36 and
 #     build-tools 36.0.0 (the builder's SDK; targetSdk stays 34, so runtime
 #     behaviour is unchanged).
@@ -28,6 +39,9 @@
 #
 # Refresh the lock after a version bump (from the repo root):
 #   nix build .#headwind-mdm-agent-apk.mitmCache.updateScript -o $TMPDIR/upd && $TMPDIR/upd
+# Then take "master-index" and "play-sdk/index/snapshot" out of it again:
+# lists of what Google publishes, for lint only. They change all the time, so
+# with them in the lock the agent can't be built any more some weeks later.
 {
   app,
   lib,
@@ -36,7 +50,10 @@
   baseUrl ? "https://mdm.davhau.com",
 }:
 let
-  version = "6.42";
+  upstream = "6.42";
+  # Ours, above upstream's 16420: the phones update by versionCode.
+  version = "6.42.1";
+  versionCode = 16421;
   field = name: value: ''
     grep -q 'buildConfigField("[A-Za-z]*", "${name}",' app/build.gradle
     sed -i 's|buildConfigField("\([A-Za-z]*\)", "${name}", .*)|buildConfigField("\1", "${name}", ${value})|' app/build.gradle
@@ -49,7 +66,7 @@ in
   src = fetchFromGitHub {
     owner = "h-mdm";
     repo = "hmdm-android";
-    tag = "v${version}";
+    tag = "v${upstream}";
     hash = "sha256-C0kh4dGKNqRrGRLmaavnTT8MnuAOD0fG3EX9qgZy9n0=";
   };
   jdks = [ jdk21_headless ];
@@ -73,6 +90,105 @@ in
       # placeholders only: the real values come from hyper-secrets.properties
       ${field "REQUEST_SIGNATURE" (str "unused")}
       ${field "LIBRARY_API_KEY" (str "unused")}
+
+      substituteInPlace app/build.gradle \
+        --replace-fail 'versionCode 16420' 'versionCode ${toString versionCode}' \
+        --replace-fail 'versionName "${upstream}"' 'versionName "${version}"'
+
+      substituteInPlace app/src/main/java/com/hmdm/launcher/util/Utils.java --replace-fail \
+        'int permissionState = isLocationPermission(permission) ? locationPermissionState : otherPermissionsState;' \
+        'int permissionState = isLocationPermission(permission) ? locationPermissionState : otherPermissionsState;
+                String only = com.hmdm.launcher.util.HyperPermissions.listFor(context, packageName);
+                if (only != null) {
+                    permissionState = java.util.Arrays.asList(only.split(",")).contains(permission) ?
+                            DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED : DevicePolicyManager.PERMISSION_GRANT_STATE_DEFAULT;
+                    if (permissionState == DevicePolicyManager.PERMISSION_GRANT_STATE_DEFAULT &&
+                            devicePolicyManager.getPermissionGrantState(adminComponentName, packageName, permission) ==
+                                    DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED) {
+                        // Granted by us, not by the person: DEFAULT alone would leave it granted
+                        if (!devicePolicyManager.setPermissionGrantState(adminComponentName, packageName, permission,
+                                DevicePolicyManager.PERMISSION_GRANT_STATE_DENIED)) {
+                            Log.w(Const.LOG_TAG, "Failed to take back permission " + permission);
+                            return false;
+                        }
+                    }
+                }'
+      substituteInPlace app/src/main/java/com/hmdm/launcher/helper/ConfigUpdater.java --replace-fail \
+        'setSelfPermissions(settingsHelper.getConfig() != null ? settingsHelper.getConfig().getAppPermissions() : null);' \
+        'setSelfPermissions(settingsHelper.getConfig() != null ? settingsHelper.getConfig().getAppPermissions() : null);
+                    if (settingsHelper.getConfig() != null && settingsHelper.getConfig().getApplications() != null) {
+                        for (Application app : settingsHelper.getConfig().getApplications()) {
+                            if (com.hmdm.launcher.util.HyperPermissions.listFor(context, app.getPkg()) != null) {
+                                Utils.autoGrantRequestedPermissions(context, app.getPkg(),
+                                        settingsHelper.getConfig().getAppPermissions(), false);
+                            }
+                        }
+                    }'
+      substituteInPlace app/src/main/java/com/hmdm/launcher/helper/ConfigUpdater.java --replace-fail \
+        'uiNotifier.onConfigUpdateComplete();' \
+        'uiNotifier.onConfigUpdateComplete();
+                } else {
+                    new com.hmdm.launcher.task.SendDeviceInfoTask(context).execute(
+                            com.hmdm.launcher.util.DeviceInfoProvider.getDeviceInfo(context, true, true));'
+      substituteInPlace app/src/main/AndroidManifest.xml --replace-fail \
+        '<service android:name=".service.PluginApiService"' \
+        '<receiver android:name=".receiver.HyperUpdateReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+            </intent-filter>
+        </receiver>
+
+        <service android:name=".service.PluginApiService"'
+      cat > app/src/main/java/com/hmdm/launcher/util/HyperPermissions.java <<'EOF'
+      package com.hmdm.launcher.util;
+
+      import android.content.Context;
+
+      import com.hmdm.launcher.helper.SettingsHelper;
+      import com.hmdm.launcher.json.ApplicationSetting;
+      import com.hmdm.launcher.json.ServerConfig;
+
+      public final class HyperPermissions {
+          // The server's `grant_permissions` for this app, or null. Not getAppPreference(): any app can write to that map
+          // through PluginApiService.
+          public static String listFor(Context context, String packageName) {
+              ServerConfig config = SettingsHelper.getInstance(context).getConfig();
+              if (config == null || config.getApplicationSettings() == null) {
+                  return null;
+              }
+              for (ApplicationSetting s : config.getApplicationSettings()) {
+                  if (packageName.equals(s.getPackageId()) && "grant_permissions".equals(s.getName())) {
+                      return s.getValue();
+                  }
+              }
+              return null;
+          }
+      }
+      EOF
+      cat > app/src/main/java/com/hmdm/launcher/receiver/HyperUpdateReceiver.java <<'EOF'
+      package com.hmdm.launcher.receiver;
+
+      import android.content.BroadcastReceiver;
+      import android.content.Context;
+      import android.content.Intent;
+
+      import com.hmdm.launcher.helper.Initializer;
+      import com.hmdm.launcher.helper.SettingsHelper;
+
+      // Starts the agent again after it updated itself.
+      public class HyperUpdateReceiver extends BroadcastReceiver {
+          @Override
+          public void onReceive(Context context, Intent intent) {
+              if (!Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())
+                      || !SettingsHelper.getInstance(context.getApplicationContext()).isBaseUrlSet()) {
+                  return;
+              }
+              Context app = context.getApplicationContext();
+              SettingsHelper.getInstance(app).setMainActivityRunning(false);
+              Initializer.init(app, () -> Initializer.startServicesAndLoadConfig(app));
+          }
+      }
+      EOF
 
       cat > app/src/main/java/com/hmdm/launcher/HyperSecrets.java <<'EOF'
       package com.hmdm.launcher;
@@ -119,6 +235,6 @@ in
     passthru = old.passthru // {
       packageName = "com.hmdm.launcher";
       adminReceiver = "com.hmdm.launcher/.AdminReceiver";
-      versionCode = 16420;
+      inherit versionCode;
     };
   })

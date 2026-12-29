@@ -436,9 +436,6 @@
   },
   "dl/android/maven2/com/google/android/material/material/1.1.0/material-1.1.0": {
    "aar": "sha256-WPT7blmG7I4BpzPqhenfg895Bg4DKf4Yq8GS2e2peyY="
-  },
-  "play-sdk/index/snapshot": {
-   "gz": "sha256-v2rB254avz2jr5BsBiBm0xSIgLqtgKFhrn+qR/cJgNM="
   }
  },
  "https://maven.google.com": {
@@ -640,9 +637,6 @@
   "com/google/testing/platform#core-proto/0.0.9-alpha03": {
    "jar": "sha256-0AHrDMu/yMueqhk6NY5jcSl0Y5d1ZHvpSasjLCsptAc=",
    "pom": "sha256-O7RSgN8d0clrmgFySmFFZrfWDTNFP81SwsdB+ZmcOk4="
-  },
-  "master-index": {
-   "xml": "sha256-pmf5qyFqnhS0dxKAVKmhKOCTUrujw+Xyxxof835d+qc="
   }
  },
  "https://repo.maven.apache.org/maven2": {

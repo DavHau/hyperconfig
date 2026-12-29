@@ -53,9 +53,9 @@ images"`, and requires the success line naming ECDSA key
 `SHA256:76bgcCAUVFSZK6VuQm/f1VyzoXGATL7R9ib+b8RIzDc`.
 
 Fill the enrollment settings: `cp scripts/enroll.env.example $TMPDIR/gos-enroll.env`;
-hashes, server and device number are already filled in (check the hashes
-against `https://mdm.davhau.com/agent.json`). Only the APK URL is per
-enrollment: `ssh som.d systemctl start headwind-mdm-enroll-window`, then put
+certificate hash, server and device number are already filled in (check the
+hash against `https://mdm.davhau.com/agent.json`). `AGENT_APK_SHA256` is
+`apkSha256` from there. The APK URL is per enrollment: `ssh som.d systemctl start headwind-mdm-enroll-window`, then put
 the URL from `/run/headwind-mdm-enroll.url` (root only, open 2 h) into
 `AGENT_APK_URL`. `enroll fetch` refuses while any value is `PLACEHOLDER`.
 Close the window after `verify`: `ssh som.d systemctl stop
