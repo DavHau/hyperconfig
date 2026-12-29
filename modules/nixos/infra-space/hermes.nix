@@ -511,6 +511,12 @@ in
           skillDirs = map (s: "${s}/share/skills") (nixSkills ++ cfg.extraSkills);
           settings = {
             terminal.timeout = 3600;
+            # Core's 90 s lets a chat reply finish before a restart. This
+            # gateway runs one-shot reviews and jobs of 10 min and more: 11
+            # of 116 ended within it (Dec 2026), the rest continue after
+            # the restart anyway, and the dashboard, ordered after this
+            # unit, kept every subagent stopped meanwhile.
+            agent.restart_drain_timeout = 10;
             platform_toolsets = lib.genAttrs platforms (_: allowedToolsets);
             # camofox: hyperhermes' browser plugin (./agent-tools-guest.nix),
             # capped too unless it is turned on: hermes enables a plugin's

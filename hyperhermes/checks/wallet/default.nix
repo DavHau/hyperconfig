@@ -112,9 +112,9 @@ pkgs.testers.runNixOSTest {
 
       with subtest("only the opted-in agent has the lnwallet CLI, the skill and the group"):
           env = machine.succeed("systemctl show -p Environment hermes-agent-alice.service")
-          assert "${lnwallet}/bin" in env, env
-          env = machine.succeed("systemctl show -p Environment hermes-agent-bob.service")
-          assert "${lnwallet}/bin" not in env, env
+          assert "/etc/hyperhermes/tools/alice/bin" in env, env
+          machine.succeed("test /etc/hyperhermes/tools/alice/bin/lnwallet -ef ${lnwallet}/bin/lnwallet")
+          machine.fail("test -e /etc/hyperhermes/tools/bob/bin/lnwallet")
           machine.succeed("grep -q 'agent-skill-lightning-wallet' ${configOf "alice"}")
           machine.fail("grep -q 'agent-skill-lightning-wallet' ${configOf "bob"}")
           machine.succeed("id -nG alice | grep -qw lightning-wallet")

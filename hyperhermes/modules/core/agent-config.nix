@@ -432,11 +432,31 @@ rec {
       ]
       ++ basePackages
       ++ cfg.extraPackages
-      ++ acfg.extraPackages
+      # The agent's own packages by a path that never changes (agentTools
+      # below): their store paths here would restart the gateway and the
+      # dashboard, and stop every subagent, at each new build of a CLI.
+      ++ lib.optional (acfg.extraPackages != [ ]) "/etc/${agentToolsEtc user}"
       # The agent's own scripts in ~/.local/bin: behind the tools above, before
       # the system's and the profile's. (One that found it missing on PATH made
       # ~/.nix-profile/bin by hand instead, which broke `nix profile`.)
       ++ [ "${home}/.local" ];
+    };
+
+  # agents.<name>.extraPackages as one directory under /etc (./agents.nix
+  # links it), so a switch changes what the running agent finds on PATH
+  # without touching its units. Earlier packages win, as on a PATH.
+  agentToolsEtc = user: "hyperhermes/tools/${user}";
+  agentTools =
+    user: acfg:
+    pkgs.buildEnv {
+      name = "hermes-agent-tools-${user}";
+      # as strings: a package's meta.priority would outrank the order
+      paths = map (p: "${lib.getBin p}") acfg.extraPackages;
+      pathsToLink = [
+        "/bin"
+        "/sbin"
+      ];
+      ignoreCollisions = true;
     };
 
   # The agent's seed-once model: its own initialModel, else the host-wide

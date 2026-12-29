@@ -908,6 +908,11 @@ in
       map (u: u.userManagerDropin) (lib.attrValues users)
     );
     environment.systemPackages = [ hermesShim ];
+    # agents.<name>.extraPackages, by the path the units' PATH names
+    # (./agent-config.nix, agentTools).
+    environment.etc = lib.mapAttrs' (
+      user: ucfg: lib.nameValuePair (ac.agentToolsEtc user) { source = ac.agentTools user ucfg; }
+    ) (lib.filterAttrs (_: a: a.extraPackages != [ ]) cfg.agents);
     environment.extraInit = lib.concatMapStrings (u: u.loginInit) (lib.attrValues users);
     # The venv's manylinux wheels dlopen host libraries; nix-ld serves the
     # standalone executables pip installs.

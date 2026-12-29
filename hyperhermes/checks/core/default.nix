@@ -428,6 +428,9 @@ pkgs.testers.runNixOSTest {
         out = as_alice(f"PATH={unit_path('alice')} remote box help")
         assert "says hello" in out, out
         machine.fail(f"PATH={unit_path('bob')} command -v remote")
+        # by a fixed path: a new build of the CLI must not restart the units
+        assert "/etc/hyperhermes/tools/alice/bin" in unit_path("alice").split(":"), unit_path("alice")
+        assert "/etc/hyperhermes/tools/bob/bin" not in unit_path("bob").split(":"), unit_path("bob")
 
     with subtest("memory: no soft caps, the gateways' reservation, the shedding budget and the arena cap"):
         def prop(unit, p):
