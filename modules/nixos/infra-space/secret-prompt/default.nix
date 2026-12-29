@@ -24,9 +24,8 @@
 
   On the guest's veth address (the host's nginx dials it, ../default.nix
   admits nginx to the port), where the dashboard is published (som). Inside
-  the guest only root may dial the port (an owner gate on the output path,
-  as hermes' own ports have), and the service answers the host's veth
-  address only.
+  the guest only root may dial the port (../root-only-ports.nix), and the
+  service answers the host's veth address only.
 
   Generate mode runs the generator through clan, in clan's bwrap sandbox:
   checked to work for infra in som's guest under this unit's hardening
@@ -90,6 +89,7 @@ in
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ tool ];
+    infraSpace.rootOnlyPorts = [ cfg.port ];
 
     systemd.tmpfiles.settings.clan-secret-prompt.${stateDir}.d = {
       user = "infra";
@@ -103,6 +103,7 @@ in
       after = [
         "network.target"
         "systemd-tmpfiles-setup.service"
+        "root-only-ports.service"
       ];
       inherit path;
       environment = {
@@ -136,40 +137,6 @@ in
         # clan's process groups go with the service
         KillMode = "control-group";
       };
-    };
-
-    # Inside the guest: the port for root only (the host's nginx comes in
-    # through the veth, not this path). Its own chain, rebuilt whenever the
-    # firewall flushes the tables, as hyperhermes' hermes-firewall does.
-    systemd.services.clan-secret-prompt-firewall = {
-      description = "Owner gate on clan-secret-prompt's port inside the guest";
-      wantedBy = [ "multi-user.target" ];
-      before = [ "clan-secret-prompt.service" ];
-      after = [
-        "firewall.service"
-        "nftables.service"
-      ];
-      partOf =
-        lib.optional config.networking.nftables.enable "nftables.service"
-        ++ lib.optional (!config.networking.nftables.enable) "firewall.service";
-      path = [ pkgs.iptables ];
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-      };
-      script = ''
-        iptables -w -N clan-secret-prompt 2>/dev/null || true
-        iptables -w -F clan-secret-prompt
-        iptables -w -A clan-secret-prompt -p tcp --dport ${toString cfg.port} -m owner --uid-owner 0 -j RETURN
-        iptables -w -A clan-secret-prompt -p tcp --dport ${toString cfg.port} -j REJECT --reject-with tcp-reset
-        iptables -w -C OUTPUT -o lo -p tcp -m conntrack --ctstate NEW -j clan-secret-prompt 2>/dev/null \
-          || iptables -w -I OUTPUT 1 -o lo -p tcp -m conntrack --ctstate NEW -j clan-secret-prompt
-      '';
-      preStop = ''
-        iptables -w -D OUTPUT -o lo -p tcp -m conntrack --ctstate NEW -j clan-secret-prompt 2>/dev/null || true
-        iptables -w -F clan-secret-prompt 2>/dev/null || true
-        iptables -w -X clan-secret-prompt 2>/dev/null || true
-      '';
     };
   };
 }

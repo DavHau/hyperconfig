@@ -90,6 +90,19 @@ let
   dashboardHost = "infra-space.test";
   # clan-secret-prompt's guest port (./dashboard.nix)
   secretPromptPort = 9121;
+  # the prompt page's (./dashboard.nix)
+  promptPagePort = 9125;
+  promptPageProbe = pkgs.writeShellScript "prompt-page-probe" ''
+    PATH=${pkgs.coreutils}/bin
+    shopt -s dotglob nullglob
+    echo "root:" /*
+    echo "elsewhere:" /etc/* /home/* /root/* /run/*
+    echo "hermes:" ${lockedHome}/*
+    cat /proc/net/dev
+    head -c 15 ${lockedHome}/state.db
+    echo
+    : >> ${lockedHome}/state.db || echo "not writable"
+  '';
   # a loopback OIDC issuer in memberA's guest (./test-oidc.py): a real
   # dashboard session for the secret page, without pocket-id
   oidcPort = 9898;
@@ -335,8 +348,24 @@ let
               (pkgs.writeShellScriptBin "infra-space-toolsets" ''
                 exec ${config.services.hyperhermes.package.hermesVenv}/bin/python3 ${./test-toolsets.py}
               '')
+              (pkgs.writeShellScriptBin "newest-prompt" ''
+                exec ${pkgs.python3}/bin/python3 ${./prompt-page/newest-prompt.py} "$@"
+              '')
               pkgs.curl
             ];
+            # the prompt page's unit with another program: what it can reach
+            systemd.services."prompt-page@".confinement.packages = [ promptPageProbe ];
+            systemd.services."prompt-page@probe" = {
+              overrideStrategy = "asDropin";
+              serviceConfig = {
+                Type = "oneshot";
+                StandardInput = "null";
+                ExecStart = [
+                  ""
+                  promptPageProbe
+                ];
+              };
+            };
             # the dashboard's issuer (below): signs sessions for its group
             systemd.services.test-oidc = {
               wantedBy = [ "multi-user.target" ];
@@ -1366,7 +1395,7 @@ pkgs.testers.runNixOSTest {
       with subtest("on the host only root and the forwarders reach the guest"):
           for m in members.values():
               for addr in ["${guestV4}", "${guestV6}"]:
-                  for port in [22, ${toString probePort}, ${toString dashboardPort}, ${toString secretPromptPort}]:
+                  for port in [22, ${toString probePort}, ${toString dashboardPort}, ${toString secretPromptPort}, ${toString promptPagePort}]:
                       m.fail(f"runuser -u tenant -- nc -z -w 5 {addr} {port}")
                   m.succeed(f"nc -z -w 5 {addr} 22", f"nc -z -w 5 {addr} ${toString probePort}")
           # nginx: the dashboard port only (on v4, where the guest serves it)
@@ -1760,6 +1789,52 @@ pkgs.testers.runNixOSTest {
           assert rc != 0, rc
           assert guest_root(m, f"curl -s -o /dev/null -w '%{{http_code}}' {service}/secret/{rid}").strip() == "403"
           m.succeed("runuser -u nginx -- nc -z -w 5 ${guestV4} ${toString secretPromptPort}")
+
+          # the prompt page, behind the same login: nothing without a session
+          prompts = "http://${guestV4}:${toString promptPagePort}/prompts"
+          guest_root(m, "systemctl is-active prompt-page.socket root-only-ports.service")
+          for cookie in ["", "-b hermes_session_at=forged"]:
+              out = m.succeed(f"curl -s -o /tmp/answer -w '%{{http_code}} %{{redirect_url}}' {cookie} {origin}/prompts").split()
+              assert out == ["302", "http://${dashboardHost}/login?next=/prompts"], out
+              assert "system prompt" not in m.succeed("cat /tmp/answer; rm /tmp/answer").lower()
+
+          def prompts_page(extra=""):
+              code = m.succeed(f"curl -s -D /tmp/headers -o /tmp/answer -w '%{{http_code}}' -H {shlex.quote('Cookie: hermes_session_at=' + at)} {extra} {origin}/prompts").strip()
+              return code, m.succeed("cat /tmp/headers; rm /tmp/headers").lower(), m.succeed("cat /tmp/answer; rm /tmp/answer")
+
+          # with one: the prompt hermes stored for its newest session
+          stored = guest(m, "newest-prompt ${lockedHome}/state.db").strip()
+          code, headers, html = prompts_page()
+          assert code == "200", (code, html[-2000:], guest_root(m, "journalctl -u 'prompt-page@*' --no-pager -n 30"))
+          assert len(stored) > 200 and stored in html, (stored, html[-3000:])
+          assert "cache-control: no-store" in headers and "default-src 'none'" in headers, headers
+          # again, from its cache; HEAD too
+          guest_root(m, "test -s /run/prompt-page/page.html")
+          assert prompts_page()[0] == "200"
+          out = m.succeed(f"curl -sI -H {shlex.quote('Cookie: hermes_session_at=' + at)} {origin}/prompts")
+          assert " 200" in out.splitlines()[0], out
+          # read-only
+          for extra in ["-X POST", "-X PUT", "-X DELETE", "--data x=1"]:
+              code, _, html = prompts_page(extra)
+              assert code == "405" and stored not in html, (extra, code)
+          # its process sees the database and the store, nothing else of
+          # infra's, and has no network (the same unit, another program)
+          guest_root(m, "systemctl start prompt-page@probe.service")
+          seen = guest_root(m, "journalctl -u prompt-page@probe.service -o cat --no-pager")
+          print(seen)
+          assert "SQLite format 3" in seen and "not writable" in seen, seen
+          sees = {k: v.split() for k, _, v in (line.partition(":") for line in seen.splitlines())}
+          assert set(sees["hermes"]) == {"${lockedHome}/state.db" + s for s in ["", "-wal", "-shm"]}, seen
+          assert not [f for f in sees["elsewhere"] if f.startswith(("/etc", "/home", "/root"))], seen
+          assert "/run/prompt-page" in sees["elsewhere"] and "/run/clan-secret-prompt" not in sees["elsewhere"], seen
+          assert "host0" not in seen and "eth0" not in seen, seen
+          # nothing left behind per request
+          guest_root(m, "bash -c '! ls -d /run/confinement/prompt-page@*'")
+          # its port: as the secret page's
+          rc, _ = guest(m, f"curl -s -o /dev/null --max-time 5 {prompts}", check=False)
+          assert rc != 0, rc
+          assert guest_root(m, f"curl -s -o /dev/null -w '%{{http_code}}' {prompts}").strip() == "403"
+          memberB.fail("nixos-container run infra-space -- systemctl cat prompt-page.socket")
 
           # refused: another page's post, a wrong token, unconfirmed values
           code, _ = post(rid, {"token": token(rid), "v0": value, "v0_confirm": value}, "-H 'Sec-Fetch-Site: cross-site'")

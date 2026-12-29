@@ -784,6 +784,13 @@
             pkgs = checkPkgs;
             hermesPackage = self.nixosConfigurations.som.config.services.hyperhermes.package;
           };
+          # The page with the infra agent's prompts: splitting, masking and
+          # escaping, on som's hermes package (it calls hermes' own code, so
+          # a hermes bump that moves it fails here).
+          prompt-page = import ./modules/nixos/infra-space/prompt-page/test.nix {
+            pkgs = checkPkgs;
+            hermesPackage = self.nixosConfigurations.som.config.services.hyperhermes.package;
+          };
           # hyperhermes' wheel-libs container check with som's own nix
           # (input `nix`, its own nixpkgs): an agent's terminal runs it,
           # which the venv's wheel libraries in the environment broke.

@@ -43,6 +43,10 @@
   file). The session's access-token cookie: the __Host- one if present,
   else the bare one (never both, never the first of several).
 
+  The agent's system prompts as a page (./prompt-page) are at /prompts,
+  behind the same check, from their own guest port: read-only, no cookie,
+  Authorization or body passed on.
+
   The pocket-id client (`clientId`, callback <url>/auth/callback, admitting
   `allowedGroup` only, which Dave's account joins) is declared in the clan
   inventory from ./dashboard-account.nix
@@ -89,31 +93,42 @@ let
       client_body_timeout 10m;
     '';
   };
-  # clan-secret-prompt's page (./secret-prompt), Dave's session checked first
-  secretPage = {
-    proxyPass = "http://${guestAddress}:${toString cfg.secretPromptPort}";
+  # a page of the guest's own, Dave's session checked first; without one the
+  # location `login` sends the browser to the sign-in
+  sessionPage = pagePort: login: extraConfig: {
+    proxyPass = "http://${guestAddress}:${toString pagePort}";
     recommendedProxySettings = false;
     extraConfig = ''
       auth_request /_infra_space_secret_auth;
-      error_page 401 = @infra_space_secret_login;
+      error_page 401 = ${login};
       proxy_set_header Host $host;
       proxy_set_header X-Forwarded-For $remote_addr;
       proxy_set_header X-Forwarded-Proto $scheme;
       proxy_set_header Cookie "";
       proxy_set_header Authorization "";
-      proxy_buffering off;
-      proxy_read_timeout 35m;
-      # The body holds the value: nginx keeps it in memory whole, never
-      # in a temp file (a body beyond client_body_buffer_size would be
-      # spooled to client_body_temp_path in plaintext). The cap is the
-      # buffer, so no accepted body is ever larger than it.
-      client_max_body_size 1m;
-      client_body_buffer_size 1m;
-      client_body_in_file_only off;
-      limit_req zone=infra_space_dashboard_login burst=10 nodelay;
-      limit_req_status 429;
-    '';
+    ''
+    + extraConfig;
   };
+  # clan-secret-prompt's page (./secret-prompt)
+  secretPage = sessionPage cfg.secretPromptPort "@infra_space_secret_login" ''
+    proxy_buffering off;
+    proxy_read_timeout 35m;
+    # The body holds the value: nginx keeps it in memory whole, never
+    # in a temp file (a body beyond client_body_buffer_size would be
+    # spooled to client_body_temp_path in plaintext). The cap is the
+    # buffer, so no accepted body is ever larger than it.
+    client_max_body_size 1m;
+    client_body_buffer_size 1m;
+    client_body_in_file_only off;
+    limit_req zone=infra_space_dashboard_login burst=10 nodelay;
+    limit_req_status 429;
+  '';
+  # the agent's prompts (./prompt-page), which refuses all but GET and HEAD
+  promptPage = sessionPage cfg.promptPagePort "@infra_space_prompts_login" ''
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+    client_max_body_size 1k;
+  '';
   secretAuth = {
     proxyPass = "http://${guestAddress}:${toString port}/api/auth/me";
     recommendedProxySettings = false;
@@ -198,6 +213,11 @@ in
       default = 9121;
       description = "The guest's clan-secret-prompt port on its veth address.";
     };
+    promptPagePort = lib.mkOption {
+      type = lib.types.port;
+      default = 9125;
+      description = "The guest's prompt page port on its veth address.";
+    };
     virtualHost = lib.mkOption {
       type = lib.types.attrsOf lib.types.anything;
       default = { };
@@ -226,6 +246,11 @@ in
           inherit (cfg) url;
           listenAddress = guestAddress;
           port = cfg.secretPromptPort;
+        };
+        infraSpace.promptPage = {
+          enable = true;
+          listenAddress = guestAddress;
+          port = cfg.promptPagePort;
         };
       }
     ];
@@ -289,6 +314,10 @@ in
         locations."= /_infra_space_secret_auth" = secretAuth;
         locations."@infra_space_secret_login".extraConfig = ''
           return 302 /login?next=/secret/$infra_space_secret_id;
+        '';
+        locations."= /prompts" = promptPage;
+        locations."@infra_space_prompts_login".extraConfig = ''
+          return 302 /login?next=/prompts;
         '';
         locations."= /auth/native/authorize" = signIn // {
           extraConfig = signIn.extraConfig + ''

@@ -390,6 +390,8 @@ in
   imports = [
     # off unless the dashboard is published (./dashboard.nix)
     ./secret-prompt
+    ./prompt-page
+    ./root-only-ports.nix
   ];
 
   options.infraSpace = {

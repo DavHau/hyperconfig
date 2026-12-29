@@ -33,8 +33,8 @@
       admits, so the same table's output chain refuses every other uid
       (users, agents, services) on every port and address of the guest,
       link-local included. Passing: root, the sshd socket proxy (its own
-      uid, below) to port 22, nginx to the dashboard's and
-      clan-secret-prompt's ports (som, ./dashboard.nix); packets of the
+      uid, below) to port 22, nginx to the dashboard's, clan-secret-prompt's
+      and the prompt page's ports (som, ./dashboard.nix); packets of the
       guest's own connections (replies of this host's resolved) and
       socketless ones (the kernel's: ND, resets).
     - /home/infra in the guest is /var/lib/infra-space/home here,
@@ -522,10 +522,11 @@ in
     })
     {
       # som's nginx to the dashboard port (./dashboard.nix)
-      # and to clan-secret-prompt's page (./secret-prompt)
+      # and to the pages behind its login (./secret-prompt, ./prompt-page)
       hyper.infraSpace.toGuestPortsFor.${config.services.nginx.user} = lib.mkIf cfg.dashboard.enable [
         { inherit (cfg.dashboard) port; }
         { port = cfg.dashboard.secretPromptPort; }
+        { port = cfg.dashboard.promptPagePort; }
       ];
       containers.${name}.config.infraSpace = {
         inherit (cfg)

@@ -170,6 +170,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - infraSpace.jobDoctor: modules/nixos/infra-space/job-doctor.nix
 - infraSpace.lostRuns: modules/nixos/infra-space/job-doctor.nix
 - infraSpace.patchWatch: modules/nixos/infra-space/patch-watch.nix
+- infraSpace.promptPage: modules/nixos/infra-space/prompt-page/default.nix
+- infraSpace.rootOnlyPorts: modules/nixos/infra-space/root-only-ports.nix
 - infraSpace.secretPrompt: modules/nixos/infra-space/secret-prompt/default.nix
 - infraSpace.voiceApi: modules/nixos/infra-space/voice-api.nix
 - instances: modules/nixos/spaces/agave/default.nix

@@ -339,7 +339,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/auto-deploy.nix — The nightly deploy: the infra agent with ./auto-deploy/SKILL.md (goal: every machine runs main@origin by morning, healt… <- m/infra-space/hermes.nix, m/restart-needed/default.nix
 - modules/nixos/infra-space/clan-secrets-sync.nix — clan-secrets-sync: keep a checkout of the clan vars' encrypted store (DavHau/hyperconfig-secrets) level with GitHub's m… <- m/infra-space/guest.nix, m/spaces/agave-fleet-deploy.nix
 - modules/nixos/infra-space/dashboard-account.nix — Who signs in to the infra-space dashboard (./dashboard.nix, on som), as plain data for the two evaluations that need it: <- machines/som/infra-space.nix, modules/flake-parts/nixosConfigurations.nix, m/dave-desktop/mesh-dashboards.nix, m/infra-space/dashboard.nix, m/infra-space/hermes.nix
-- modules/nixos/infra-space/dashboard.nix — The infra-space agent's hermes dashboard, published by this host's nginx (som only: <- m/agent-upload/default.nix, m/infra-space/default.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix
+- modules/nixos/infra-space/dashboard.nix — The infra-space agent's hermes dashboard, published by this host's nginx (som only: <- m/agent-upload/default.nix, m/infra-space/default.nix, m/infra-space/hermes.nix, m/infra-space/prompt-page/default.nix, m/infra-space/secret-prompt/default.nix
 - modules/nixos/infra-space/decisions-lost-test.nix — ./decisions.nix on a real systemd: <- flake.nix
 - modules/nixos/infra-space/decisions.nix — The fleet's decision registry: <- m/infra-space/agent-job-lost.nix, m/infra-space/agent-job.nix, m/infra-space/decisions-lost-test.nix, m/infra-space/hermes.nix, m/telegram-send/default.nix
 - modules/nixos/infra-space/default.nix — infra-space: a NixOS container on every member machine (./members.nix), identical on each, from which the fleet is mana… <- amy, som, m/infra-space/agent-tools-test.nix, m/infra-space/dashboard.nix, m/infra-space/fleet-access.nix, m/infra-space/gcroots.nix, m/infra-space/guest.nix, m/infra-space/hermes.nix, +11
@@ -358,6 +358,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/patch-watch.nix — patch-watch: a half-hourly check, without an LLM, whether any host we operate runs a kernel with a known exploit or lag… <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/infra-space/security-jobs.nix, m/infra-space/test.nix
 - modules/nixos/infra-space/public-members.nix — Every member of ./members.nix with its mesh address and its container's pinned host key, from the members' public clan… <- m/infra-space/default.nix, m/spaces/public.nix
 - modules/nixos/infra-space/review-jobs.nix — The infra agent's weekly reviews: <- m/infra-space/hermes.nix
+- modules/nixos/infra-space/root-only-ports.nix — Owner gate for the guest's pages behind the host's nginx (`infraSpace.rootOnlyPorts`): <- m/infra-space/guest.nix, m/infra-space/prompt-page/default.nix, m/infra-space/secret-prompt/default.nix
 - modules/nixos/infra-space/security-jobs.nix — The security nights of the infra agent: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/infra-space/review-jobs.nix
 - modules/nixos/infra-space/test-clan-stub.nix — What clan provides to ./default.nix in the VM tests (./test.nix, ./agent-tools-test.nix, ../pebble-link/test.nix): <- m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/pebble-link/test.nix, m/pebble-workshop/test.nix, m/tv-remote/pointer/chain-test.nix
 - modules/nixos/infra-space/test-oidc.py — - <- m/infra-space/test.nix
@@ -401,10 +402,15 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/patch-watch/promql-test.nix — ./promql.nix through promtool: <- flake.nix
 - modules/nixos/infra-space/patch-watch/promql.nix — The PromQL of patch-watch's alerts, shared by ../../monitoring-alerts.nix and ./promql-test.nix (promtool runs it on te… <- m/infra-space/patch-watch.nix, m/infra-space/patch-watch/promql-test.nix, m/monitoring-alerts.nix
 - modules/nixos/infra-space/patch-watch/test_patch_watch.py — - <- m/infra-space/patch-watch/package.nix
+- modules/nixos/infra-space/prompt-page/default.nix — A read-only page with the system prompts and tool definitions the infra agent sends to its model (./prompt_page.py), to… <- m/infra-space/dashboard.nix, m/infra-space/guest.nix
+- modules/nixos/infra-space/prompt-page/newest-prompt.py — - <- m/infra-space/test.nix
+- modules/nixos/infra-space/prompt-page/prompt_page.py — - <- m/infra-space/prompt-page/default.nix, m/infra-space/prompt-page/test.nix
+- modules/nixos/infra-space/prompt-page/test.nix — The prompt page's unit tests (./test_prompt_page.py) on hermes' python. <- flake.nix
+- modules/nixos/infra-space/prompt-page/test_prompt_page.py — - <- m/infra-space/prompt-page/test.nix
 - modules/nixos/infra-space/review-jobs/SKILL.md — The fleet's unattended weekly reviews - process-review (Monday), tool-health (Tuesday), build-perf (Wednesday). Measure  <- m/infra-space/hermes.nix, m/infra-space/review-jobs.nix
 - modules/nixos/infra-space/review-jobs/agent_stats.py — agent-stats: aggregate numbers from hermes state.db files, read-only. <- m/infra-space/review-jobs.nix
 - modules/nixos/infra-space/secret-prompt/clan-secret-prompt.py — - <- m/infra-space/secret-prompt/default.nix
-- modules/nixos/infra-space/secret-prompt/default.nix — clan-secret-prompt (./clan-secret-prompt.py): <- m/infra-space/dashboard.nix, m/infra-space/guest.nix
+- modules/nixos/infra-space/secret-prompt/default.nix — clan-secret-prompt (./clan-secret-prompt.py): <- m/infra-space/dashboard.nix, m/infra-space/guest.nix, m/infra-space/root-only-ports.nix
 - modules/nixos/infra-space/security-jobs/SKILL.md — The fleet's unattended security nights - cve-watch (daily), hygiene-report (Saturday), security-audit (Sunday), and patc <- m/infra-space/hermes.nix, m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/security-jobs/collect.sh — sec-collect: read-only collectors of the security nights (../security-jobs.nix), a plain helper the infra agent runs it… <- m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/security-jobs/cve_feeds.py — !/usr/bin/env python3 <- m/infra-space/security-jobs.nix
