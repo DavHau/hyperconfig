@@ -419,7 +419,7 @@ pkgs.testers.runNixOSTest {
         for pid in pids:
             machine.succeed(f"kill -0 {pid}")
         wait_dashboard(unit2, "${user2}", "${backend2}")
-        # One continue per endpoint per tick (both share the fake model's): about 15 s apart.
+        # One continue per endpoint per tick (both share the fake model's): a few seconds apart.
         for name in ("CHILDD", "CHILDE"):
             wait_step(f"{name}-TEST", "wait-handed-over", timeout=240)
             machine.succeed(f"touch {ws}/{name}.release")
