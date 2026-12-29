@@ -1,0 +1,210 @@
+A roster poll reads only what the roster shows.
+
+hermes-dashboard-disk-reads.patch ranks only the sessions that can be on the
+newest page. Two things still made a poll of the Bots roster (every 5 s per
+connection) read far more than it shows:
+
+- Every session that was active brought all its children along. A chat with
+  1,500 workers went over the limit with each heartbeat, so everything was
+  ranked again. A parent's change can only list a child when the parent ended
+  by a branch or a reset; only then are the children looked at.
+- The first message of each of the 20 rows was read for a preview, but at most
+  one is shown, and only for a chat without any message text. That one is now
+  read on its own.
+
+diff --git a/persistence/sqlite/conversation/_store/recent_page.py b/persistence/sqlite/conversation/_store/recent_page.py
+index 33827cd3..fdb4ef65 100644
+--- a/persistence/sqlite/conversation/_store/recent_page.py
++++ b/persistence/sqlite/conversation/_store/recent_page.py
+@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, Any, Optional
+ from persistence.housekeeping.maintenance import (
+     SESSION_CHANGE_JOURNAL, SESSIONS_LIST_REVISION_KEY, SESSIONS_LIST_REVISION_TRIGGERS,
+ )
+-from persistence.sqlite._schema_ddl import LIST_MARKER_TRIGGER, LIST_SURFACE_TRIGGER
++from persistence.sqlite._schema_ddl import LIST_MARKER_TRIGGER, LIST_SURFACE_TRIGGER, _RESET_END_REASONS_SQL
+ from persistence.sqlite._state.common import stat_db_file_identity
+ 
+ if TYPE_CHECKING:
+@@ -65,12 +65,16 @@ _MARKS_SQL = (
+ # Answered by the index alone.
+ _ABOVE_SQL = (f"SELECT rowid, COALESCE(last_activity_at, started_at) FROM sessions INDEXED BY {_ACTIVITY_INDEX} "
+               "WHERE COALESCE(last_activity_at, started_at) >= ? LIMIT ?")
+-# A row's listing depends on its parent, its rank on its descendants.
+-_WITH_RELATIVES_SQL = """
++# A row's rank depends on its descendants, its listing on its parent: a child without a marker of its own is listed
++# only below a parent that ended by a branch or a reset. Any other change of a parent can only take children off the
++# page, and those on it are read again anyway. A chat can have thousands of workers, and it heartbeats all the time.
++_WITH_RELATIVES_SQL = f"""
+     WITH RECURSIVE touched(id) AS (SELECT value FROM json_each(?)),
+     up(id) AS (
+         SELECT id FROM touched
+-        UNION SELECT c.id FROM touched t JOIN sessions c ON c.parent_session_id = t.id
++        UNION SELECT c.id FROM touched t CROSS JOIN sessions p ON p.id = t.id
++            CROSS JOIN sessions c ON c.parent_session_id = p.id
++            WHERE p.end_reason = 'branched' OR p.end_reason IN ({_RESET_END_REASONS_SQL})
+         UNION SELECT s.parent_session_id FROM up JOIN sessions s ON s.id = up.id WHERE s.parent_session_id IS NOT NULL
+     )
+     SELECT id FROM up LIMIT ?"""
+diff --git a/tests/persistence_sqlite/conversation/test_roster_poll_reads.py b/tests/persistence_sqlite/conversation/test_roster_poll_reads.py
+new file mode 100644
+index 00000000..8678f997
+--- /dev/null
++++ b/tests/persistence_sqlite/conversation/test_roster_poll_reads.py
+@@ -0,0 +1,131 @@
++"""hyperhermes: a roster poll does not rank every session because a chat with many workers is active, and it reads no
++preview it does not show."""
++
++import json
++from contextlib import closing
++
++import pytest
++
++from persistence.sqlite._holder import StoreHolder
++from persistence.sqlite._schema_ddl import _RESET_END_REASONS
++from persistence.sqlite.conversation._store import recent_page as rp
++from persistence.sqlite.conversation._store.messages import append_message
++from persistence.sqlite.conversation._store.sessions import list_sessions_rich
++
++NOW = 1_700_000_000.0
++
++
++@pytest.fixture(autouse=True)
++def _forget():
++    rp._pages.clear()
++    yield
++    rp._pages.clear()
++
++
++@pytest.fixture
++def db(tmp_path):
++    holder = StoreHolder(tmp_path / "state.db")
++    yield holder
++    holder.close()
++
++
++def _run(db, sql, params=()):
++    db._execute_write(lambda conn: conn.execute(sql, params))
++
++
++def _fill(db, chats, workers=0):
++    """*chats* chats, and *workers* older sessions below the first one."""
++    def do(conn):
++        conn.executemany("INSERT INTO sessions(id, source, started_at, session_key) VALUES (?, 'cli', ?, 'k')",
++                         [(f"s{i:05}", NOW + i) for i in range(chats)])
++        conn.executemany("INSERT INTO sessions(id, source, started_at, parent_session_id, model_config, session_key) "
++                         "VALUES (?, 'subagent', ?, 's00000', ?, 'k')",
++                         [(f"w{i:05}", NOW - 9000 + i, json.dumps({"_delegate_from": "s00000"})) for i in range(workers)])
++        conn.execute("INSERT INTO messages(session_id, role, content, timestamp) SELECT id, 'user', 'made up', started_at "
++                     "FROM sessions")
++    db._execute_write(do)
++
++
++def _list(db, **kw):
++    return [row["id"] for row in list_sessions_rich(db, order_by_last_active=True, compact_rows=True, **{"limit": 20, **kw})]
++
++
++@pytest.fixture
++def full(monkeypatch):
++    """How many answers ranked every session."""
++    count, real = [0], rp._candidates
++
++    def candidates(*args):
++        got = real(*args)
++        count[0] += got is None
++        return got
++    monkeypatch.setattr(rp, "_candidates", candidates)
++    return count
++
++
++@pytest.mark.parametrize("what", ["heartbeat", "message", "title", "compression"])
++def test_an_active_chat_with_many_workers_does_not_rank_everything(db, full, what):
++    _fill(db, 100, workers=1500)
++    _list(db)
++    if what == "heartbeat":
++        _run(db, "UPDATE sessions SET last_activity_at = ? WHERE id = 's00000'", (NOW + 5000,))
++    elif what == "message":
++        append_message(db, "s00000", "user", "new", timestamp=NOW + 5000)
++    else:
++        column = {"title": "title", "compression": "end_reason"}[what]
++        _run(db, f"UPDATE sessions SET last_activity_at = ?, {column} = ? WHERE id = 's00000'", (NOW + 5000, what))
++    assert _list(db)[0] == "s00000"
++    assert full[0] == 0
++
++
++@pytest.mark.parametrize("reason", ["branched", *_RESET_END_REASONS])
++def test_a_parent_that_ends_lists_its_child(db, full, reason):
++    _fill(db, 60)
++    _run(db, "INSERT INTO sessions(id, source, started_at, parent_session_id, session_key) VALUES ('c', 'cli', ?, 's00000', 'k')",
++         (NOW + 5000,))
++    assert _list(db)[0] == "s00059"
++    _run(db, "UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = 's00000'", (NOW + 4000, reason))
++    assert _list(db)[0] == "c"
++    _run(db, "UPDATE sessions SET ended_at = NULL, end_reason = NULL WHERE id = 's00000'")
++    assert _list(db)[0] == "s00059"
++    assert full[0] == 0
++
++
++def _roster(path, monkeypatch):
++    """The roster's two rows, and the SQL its handle ran."""
++    from persistence_assembly import open_persistence_reader
++    from tui_gateway import server
++    sql, real = [], StoreHolder._read_ctx
++
++    def traced(self, *args, **kw):
++        ctx = real(self, *args, **kw)
++
++        class Traced:
++            def __enter__(self):
++                conn = ctx.__enter__()
++                conn.set_trace_callback(sql.append)
++                return conn
++
++            def __exit__(self, *exc):
++                return ctx.__exit__(*exc)
++        return Traced()
++    monkeypatch.setattr(StoreHolder, "_read_ctx", traced)
++    with open_persistence_reader(path) as store:
++        return server._latest_profile_session_rows(store), sql
++
++
++@pytest.mark.parametrize("text, shown", [("the newest text", "the newest text"), (None, "made up")])
++def test_the_roster_shows_the_same_preview_and_reads_one(tmp_path, monkeypatch, text, shown):
++    with closing(StoreHolder(tmp_path / "state.db")) as db:
++        _fill(db, 40)
++        if text:
++            append_message(db, "s00039", "assistant", text, timestamp=NOW + 5000)
++        else:  # no active text: the row falls back to its first message
++            _run(db, "UPDATE messages SET active = 0 WHERE session_id = 's00039'")
++        _run(db, "INSERT INTO sessions(id, source, started_at) VALUES ('w', 'kanban', ?)", (NOW + 100,))
++    (human, worker), sql = _roster(tmp_path, monkeypatch)
++    assert (human["id"], human["preview"], worker["id"]) == ("s00039", shown, "w")
++    pages = [q for q in sql if "AS _effective_last_active" in q]
++    assert pages and all("NULL AS _preview_raw" in q for q in pages)
++    previews = [q for q in sql if "AS _preview_raw" in q and "NULL AS _preview_raw" not in q]
++    assert len(previews) == (0 if text else 1)
+diff --git a/tui_gateway/methods_profiles.py b/tui_gateway/methods_profiles.py
+index ba09c3ff..53cc9e6e 100644
+--- a/tui_gateway/methods_profiles.py
++++ b/tui_gateway/methods_profiles.py
+@@ -203,8 +203,10 @@ def _latest_profile_session_rows(persistence):
+     from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
+     try:
+         human = worker = None
++        # At most one row shows a preview, and only when it has no message text: the page is read without them.
+         for entry in persistence.sessions.list_sessions(
+-                SessionQuery(order=SessionOrder.LAST_ACTIVE), SessionWindow(limit=20), compact_rows=True):
++                SessionQuery(order=SessionOrder.LAST_ACTIVE), SessionWindow(limit=20), compact_rows=True,
++                include_preview=False):
+             s = entry.session
+             title, last_active = s.title or "", entry.last_active or s.started_at or 0
+             if _denied_source({"source": s.source}):
+@@ -213,7 +215,8 @@ def _latest_profile_session_rows(persistence):
+                               "title": title, "last_active": last_active}
+             elif human is None:  # rosters want "where the conversation IS": prefer the newest text
+                 human = {"id": s.session_id, "title": title,
+-                         "preview": _latest_message_preview(persistence, s.session_id) or entry.preview,
++                         "preview": _latest_message_preview(persistence, s.session_id)
++                         or persistence.sessions.previews_for([s.session_id]).get(s.session_id, ""),
+                          "started_at": s.started_at or 0, "last_active": last_active,
+                          "message_count": s.message_count or 0,
+                          **_display_count_field(persistence, s.session_id)}

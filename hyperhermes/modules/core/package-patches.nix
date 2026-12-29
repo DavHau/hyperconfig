@@ -230,5 +230,8 @@
     # "Disk quota exceeded" names ~/scratch. Order-free: only
     # tools/terminal_hints.py.
     ./patches/hermes-quota-hint.patch
+    # After dashboard-disk-reads (recent_page.py): an active chat with many
+    # workers no longer makes each roster poll rank every session.
+    ./patches/hermes-roster-poll-reads.patch
   ];
 }
