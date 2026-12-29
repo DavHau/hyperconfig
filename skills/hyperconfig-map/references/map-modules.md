@@ -622,6 +622,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/security-fixes/overlays.nix — Package overlays for security fixes (../security-fixes.nix applies them on every machine, ../spaces/host.nix in every s… <- m/security-fixes.nix, m/security-fixes/slot-test.nix, m/security-fixes/slot.nix, m/spaces/host.nix
 - modules/nixos/security-fixes/slot-test.nix — checks.x86_64-linux.slot-security-fixes: <- flake.nix
 - modules/nixos/security-fixes/slot.nix — The package security fixes (./overlays.nix) for a system with a nixpkgs of its own: <- modules/flake-parts/slot-module.nix, m/security-fixes/slot-test.nix
+- modules/nixos/security-fixes/kernel-6.18-tcp/default.nix — Kernel 6.18: two TCP holes without a fixed 6.18 release (as of 6.18.71). Both are open to local users who can make a us… <- m/security-fixes.nix
+- modules/nixos/security-fixes/kernel-6.18-tcp/test.nix — checks.x86_64-linux.kernel-6-18-tcp: <- flake.nix
+- modules/nixos/security-fixes/kernel-6.18-tcp/v4mapped.py — - <- m/security-fixes/kernel-6.18-tcp/test.nix
+- modules/nixos/security-fixes/kernel-6.18-tcp/zero-window.py — - <- m/security-fixes/kernel-6.18-tcp/test.nix
 - modules/nixos/self-heal/boot-counting-test.nix — VM test of ./boot-counting.nix (check self-heal-boot-counting), modelled on nixpkgs' nixos/tests/systemd-boot.nix bootC… <- flake.nix
 - modules/nixos/self-heal/boot-counting.nix — Self-heal part 3: boot counting on the systemd-boot machines (amy joy nas som vit; docs/self-heal.md has the full walk-… <- m/self-heal/default.nix
 - modules/nixos/self-heal/boot-report-test.nix — VM test of ./boot-report.nix (check self-heal-boot-report): <- flake.nix

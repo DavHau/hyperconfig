@@ -912,6 +912,11 @@
             pkgs = checkPkgs;
             som = self.nixosConfigurations.som;
           };
+          # The kernel fixes no 6.18 release has yet (VM).
+          kernel-6-18-tcp = import ./modules/nixos/security-fixes/kernel-6.18-tcp/test.nix {
+            pkgs = checkPkgs;
+            machine = self.nixosConfigurations.vit;
+          };
           # The alerts of the kernel check, on test series; the check's own
           # replay of December 2026 runs when its package is built.
           patch-watch-promql = import ./modules/nixos/infra-space/patch-watch/promql-test.nix {
