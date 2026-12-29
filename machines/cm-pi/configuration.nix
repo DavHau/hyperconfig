@@ -32,6 +32,15 @@
   hyper.firmwareOnly = [ ];
   hyper.diskHealth.enable = false; # an SD card only, no SMART
 
+  # The board's watchdog takes at most 357 s; systemd's 10 min were refused,
+  # so a hanging restart had none (modules/nixos/self-heal/hardware-watchdog.nix).
+  hyper.selfHeal.hardwareWatchdog.reboot = "350s";
+  # Nobody pings it during the last sync and up to 180 s of killing. By
+  # default 20 % of the RAM (1.4 GB) may wait for the SD card; 256 MiB fit
+  # into the rest down to 1.6 MB/s.
+  boot.kernel.sysctl."vm.dirty_bytes" = 256 * 1024 * 1024;
+  boot.kernel.sysctl."vm.dirty_background_bytes" = 64 * 1024 * 1024;
+
   # No EFI variables. The JH7110 shows its RAM (0x40000000-0x23fffffff) again
   # at +0x400000000, uncached (its manual, "System Memory Map": DDR for
   # system port).

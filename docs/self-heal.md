@@ -202,12 +202,24 @@ where it took 25 s (2026-11-19), so som runs 2 min. It only catches full
 hangs, never "sshd stopped".
 Where no device exists systemd logs it and carries on.
 
+`RebootWatchdogSec` guards the end of a restart, after the units have
+stopped. A poweroff has no watchdog, and the drivers used here stop it when
+the kernel begins its own restart, so a hang in there isn't covered. In the
+sync and the killing of leftover processes (up to 2 x 90 s) nobody pings, so
+the value must be well above 3 min plus a slow sync. A device that refuses
+the value is switched off by systemd. cm-pi did that until 2026-12-29 (10 min
+asked, 357 s possible); it has 350 s now. `selfheal-hardware-watchdog` checks
+both timeouts at boot and at every switch and fails when one isn't accepted
+(alert "Systemd unit failed"). It knows iTCO's limit (613 s), which that
+driver doesn't tell; with another such driver a refusal shows only after the
+next restart. A machine without a device passes.
+
 | Machine | Device | Setting |
 |---|---|---|
 | bam | SP5100 TCO (live, 2026-11-20) | on |
 | som | SP5100 TCO (live) | on, **2 min** (re-exec/reload took up to 25 s) |
 | edi | iTCO_wdt (live) | on |
-| cm-pi | StarFive (live, max 357 s) | on |
+| cm-pi | StarFive (live, max 357 s) | on, **350 s** for a restart |
 | vit | iTCO (already had 30 s; now from the module) | on |
 | joy | Intel 13th gen (Framework 12): iTCO expected; offline, unchecked | on |
 | nas | two devices (live, 2026-12-05): `intel_oc_wdt` (watchdog0, 60 s, max 1024 s) and `iTCO_wdt` (Lynx Point TCO, watchdog1, NO_REBOOT cleared at probe) | on, **iTCO_wdt**: `machines/nas/self-heal.nix` blacklists `intel_oc_wdt` (systemd only drives `/dev/watchdog0`; iTCO is the driver edi and vit run, the overclocking watchdog was never proven to reset this board), so iTCO becomes watchdog0. Live before this: RuntimeWatchdogUSec=0 (nas ran a system older than part 2) |

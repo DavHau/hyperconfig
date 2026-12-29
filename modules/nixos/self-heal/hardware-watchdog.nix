@@ -19,8 +19,18 @@
 # <= 3.3 s.
 #
 # RebootWatchdogSec=10min is systemd's default (already live); pinned here
-# so it is explicit. It starts at systemd-shutdown, which pings per
-# umount/detach round, so it only cuts a single call blocked for 10 min.
+# so it is explicit. It covers a restart from the end of the units' stop to
+# the kernel's own restart (the drivers here stop the watchdog there), not a
+# poweroff. systemd-shutdown pings it at most once per umount/detach round,
+# and not during the sync and the up to 2 x 90 s of killing before the first
+# round, nor after the last one.
+#
+# A device that refuses a timeout is switched off by systemd, not left at
+# the old one: until 2026-12-29 cm-pi (max 357 s) restarted without any
+# watchdog. selfheal-hardware-watchdog fails when that happens: from the
+# device's limit (iTCO's driver doesn't tell it: 613 s), or from the log of
+# the last restart, for other drivers that don't tell it. That second way
+# misses it after a boot that ended without a restart (crash, power cut).
 #
 # Suspend: PID 1 is frozen, so nobody pings while asleep. iTCO stops its
 # timer for s2idle (iTCO_wdt_suspend_noirq) and the firmware stops it for
@@ -33,6 +43,7 @@
 {
   config,
   lib,
+  pkgs,
   ...
 }:
 let
@@ -55,7 +66,7 @@ in
     reboot = lib.mkOption {
       type = lib.types.str;
       default = "10min";
-      description = "RebootWatchdogSec (systemd's default): a reboot or poweroff whose final stage hangs longer than this is forced.";
+      description = "RebootWatchdogSec (systemd's default): a restart whose final stage hangs longer than this is forced. The device has to accept it, or that stage has no watchdog at all.";
     };
   };
 
@@ -63,6 +74,79 @@ in
     systemd.settings.Manager = {
       RuntimeWatchdogSec = lib.mkDefault wcfg.runtime;
       RebootWatchdogSec = lib.mkDefault wcfg.reboot;
+    };
+
+    # Runs at boot and at every switch (it doesn't remain active).
+    systemd.services.selfheal-hardware-watchdog = {
+      description = "selfheal: the hardware watchdog accepts its timeouts";
+      wantedBy = [ "multi-user.target" ];
+      path = [
+        config.systemd.package
+        pkgs.gnugrep
+        pkgs.coreutils
+      ];
+      # exec: the boot doesn't wait for the device
+      serviceConfig.Type = "exec";
+      script = ''
+        usec() {
+          v=$(busctl get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+            org.freedesktop.systemd1.Manager "$1") && echo $((''${v#t } / 1000000))
+        }
+        # One look; fails while PID 1 doesn't answer (it re-executes or reloads).
+        look() {
+          runtime=$(usec RuntimeWatchdogUSec) && reboot=$(usec RebootWatchdogUSec) &&
+            reboot_text=$(systemctl show -P RebootWatchdogUSec) &&
+            dev=$(systemctl show -P WatchdogDevice) || return 1
+          sys=/sys/class/watchdog/''${dev##*/}
+          running=
+          if [ -n "$dev" ] && [ "$(cat "$sys/state")" = active ] && [ "$(cat "$sys/timeout")" = "$runtime" ]; then
+            running=1
+          fi
+        }
+
+        # the driver may load after this unit starts
+        answered=
+        for _ in $(seq 120); do
+          if look; then
+            answered=1
+            [ -z "$running" ] || break
+          else
+            answered=
+          fi
+          sleep 1
+        done
+        set -- /sys/class/watchdog/watchdog*
+        if [ ! -e "$1" ]; then
+          echo "no watchdog device here"
+          exit 0
+        fi
+        if [ -z "$answered" ]; then
+          echo "PID 1 doesn't answer: not checked"
+          exit 0
+        fi
+        bad=0
+        if [ -z "$running" ]; then
+          echo "the watchdog doesn't run with RuntimeWatchdogSec=$runtime s" >&2
+          bad=1
+        fi
+        max=0
+        if [ -n "$dev" ]; then
+          max=$(cat "$sys/max_timeout" 2>/dev/null || echo 0)
+          # doesn't tell its limit: 1023 ticks of 0.6 s
+          if [ "$max" = 0 ] && [ "$(cat "$sys/identity")" = iTCO_wdt ]; then max=613; fi
+        fi
+        if [ "$max" -gt 0 ] && [ "$reboot" -gt "$max" ]; then
+          echo "RebootWatchdogSec=$reboot s, but $dev takes at most $max s: a restart has no watchdog" >&2
+          bad=1
+        fi
+        # only the present value: an older one may be corrected by now
+        refused="Failed to set watchdog hardware timeout to $reboot_text:"
+        if journalctl -b -1 -n 1000 -o cat --no-pager 2>/dev/null | grep -F "$refused" > /dev/null; then
+          echo "$dev refused RebootWatchdogSec=$reboot s at the last restart, which had no watchdog" >&2
+          bad=1
+        fi
+        exit $bad
+      '';
     };
   };
 }
