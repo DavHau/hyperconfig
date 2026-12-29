@@ -28,20 +28,82 @@ let
   };
   # 5 min samples; GB as 1e9. 2 h flat, then 2 h of change.
   named = host: name: used: avail: step: [
-    (series "zfs_pool_used_bytes" ''instance="${host}",pool="${name}"'' "${used}e9x24 ${used}e9+${step}e9x24")
-    (series "zfs_pool_avail_bytes" ''instance="${host}",pool="${name}"'' "${avail}e9x24 ${avail}e9-${step}e9x24")
+    (series "zfs_pool_used_bytes" ''instance="${host}",pool="${name}"''
+      "${used}e9x24 ${used}e9+${step}e9x24"
+    )
+    (series "zfs_pool_avail_bytes" ''instance="${host}",pool="${name}"''
+      "${avail}e9x24 ${avail}e9-${step}e9x24"
+    )
   ];
   pool = host: named host "z";
-  ds = host: name: v: series "zfs_dataset_referenced_bytes" ''instance="${host}",dataset="${name}"'' v;
-  ownerIn = dataset: host: name: v: series "zfs_root_owner_used_bytes" ''instance="${host}",dataset="${dataset}",owner="${name}"'' v;
+  ds =
+    host: name: v:
+    series "zfs_dataset_referenced_bytes" ''instance="${host}",dataset="${name}"'' v;
+  ownerIn =
+    dataset: host: name: v:
+    series "zfs_root_owner_used_bytes" ''instance="${host}",dataset="${dataset}",owner="${name}"'' v;
   owner = ownerIn "z/root";
   tmp = "z/root/nobackup/var-tmp";
   # som on 2026-12-18 from 05:00 UTC, in 15 min steps (Mimir), stretched to
   # this test's 5 min samples: 223 GB into one user's /var/tmp, 06:45-09:00.
   stretch = map (v: "${toString v}e9 ${toString v}e9 ${toString v}e9");
-  usedThen = [ 2226 2225 2225 2228 2226 2221 2225 2227 2259 2274 2297 2331 2355 2377 2353 2354 2373 ];
-  availThen = [ 283 283 283 280 282 287 283 281 252 237 214 179 156 134 158 157 139 ];
-  rootThen = [ 158 158 158 158 158 158 158 158 185 202 238 273 295 318 341 364 381 ];
+  usedThen = [
+    2226
+    2225
+    2225
+    2228
+    2226
+    2221
+    2225
+    2227
+    2259
+    2274
+    2297
+    2331
+    2355
+    2377
+    2353
+    2354
+    2373
+  ];
+  availThen = [
+    283
+    283
+    283
+    280
+    282
+    287
+    283
+    281
+    252
+    237
+    214
+    179
+    156
+    134
+    158
+    157
+    139
+  ];
+  rootThen = [
+    158
+    158
+    158
+    158
+    158
+    158
+    158
+    158
+    185
+    202
+    238
+    273
+    295
+    318
+    341
+    364
+    381
+  ];
   # The owner's own series starts at 1 GB: absent before.
   grewThen = lib.drop 8 (map (v: v - 158) rootThen);
   dec18 = host: [
@@ -191,8 +253,81 @@ let
       ];
     }
   );
+  # ./plain-rule.nix: hourly samples, a flat day and then a day of growth.
+  p = import ./plain-rule.nix;
+  plainRules = pkgs.writeText "plain-rules.yml" (
+    builtins.toJSON {
+      groups = [
+        {
+          name = "t";
+          rules = [
+            {
+              alert = "who";
+              inherit (p) expr for;
+            }
+          ];
+        }
+      ];
+    }
+  );
+  dir =
+    host: name: v:
+    series "plain_dir_used_bytes" ''instance="${host}",dir="${name}"'' v;
+  left = host: v: series "plain_fs_avail_bytes" ''instance="${host}"'' v;
+  plainCases = pkgs.writeText "plain-cases.yml" (
+    builtins.toJSON {
+      rule_files = [ "${plainRules}" ];
+      evaluation_interval = "15m";
+      tests = [
+        {
+          # As often as Alloy scrapes, near enough: an instant query looks
+          # back 5 min only.
+          interval = "4m";
+          input_series = [
+            # 36 GB a day with 140 GB left; a neighbour that stays as it is
+            (left "tight" "140e9x800")
+            (dir "tight" "/home/a" "50e9x360 50e9+0.1e9x440")
+            (dir "tight" "/home/b" "300e9x800")
+            # the same with 460 GB left
+            (left "room" "460e9x800")
+            (dir "room" "/home/a" "50e9x360 50e9+0.1e9x440")
+            # new since: counts from 0
+            (left "new" "140e9x800")
+            (dir "new" "/home/b" "300e9x800")
+            (dir "new" "/var/lib/x" "_x360 2e9+0.1e9x440")
+          ];
+          alert_rule_test = [
+            {
+              eval_time = "24h";
+              alertname = "who";
+              exp_alerts = [ ];
+            }
+            {
+              eval_time = "46h";
+              alertname = "who";
+              exp_alerts = [
+                {
+                  exp_labels = {
+                    instance = "tight";
+                    dir = "/home/a";
+                  };
+                }
+                {
+                  exp_labels = {
+                    instance = "new";
+                    dir = "/var/lib/x";
+                  };
+                }
+              ];
+            }
+          ];
+        }
+      ];
+    }
+  );
 in
 pkgs.runCommand "zfs-growth" { nativeBuildInputs = [ pkgs.prometheus.cli ]; } ''
   promtool test rules ${cases}
+  promtool test rules ${plainCases}
   touch $out
 ''

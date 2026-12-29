@@ -100,6 +100,7 @@ in
     ./entity-storage
     ./rust-build-cache.nix
     ./disk-hygiene
+    ./zfs-growth
   ];
 
   # The agents' storage economy, as on som (./entity-storage, the storage
@@ -113,11 +114,33 @@ in
     users = lib.mapAttrs (_: _: { scratchPaths = [ "jobs" ]; }) agents;
     # ~/jobs ages out with the scratch tier (scratchPaths); ~/.cache here
     # too (unlike som's), Hugging Face's hub one model at a time.
-    scratchDirs = lib.concatMap (name: [
+    caches = lib.concatMap (name: [
       "/home/${name}/.cache"
       "/home/${name}/.cache/huggingface/hub"
+      "/home/${name}/.cache/huggingface/xet"
+      "/home/${name}/.cache/huggingface/datasets"
+      # One package at a time: uv's cache never gets old as a whole.
+      "/home/${name}/.cache/uv/archive-v0"
     ]) (lib.attrNames agents);
+    # TMPDIR (below).
+    scratchDirs = map (name: "/home/${name}/scratch/tmp") (lib.attrNames agents);
+    engineStores = lib.concatMap (name: [
+      "/home/${name}/.local/share/docker"
+      "/home/${name}/.local/share/containers"
+    ]) (lib.attrNames agents);
+    # Caches make room before the store GC (hyper.fastNixGc) and the
+    # builds (hyper.remoteChecks) run short; below the GC's target, or the
+    # disk would count as tight right after one.
+    pressure.freeBelow = lib.mkDefault (105 * 1000 * 1000 * 1000);
   };
+  # Who grows, long before the disk is full ("Disk growing: who").
+  hyper.zfsGrowth.plainDirs = lib.mkDefault [
+    "/home/*"
+    "/var/lib/*"
+    "/root"
+    "/var/tmp"
+    "/var/log"
+  ];
 
   hyper.ztEuLanGuard.noLan.users = lib.attrNames (lib.filterAttrs (_: a: !a.lan) agents);
 
@@ -154,6 +177,23 @@ in
   # som's tool-cache defaults (../../hyperhermes/modules/slot/vars.nix, as
   # ./toolchain-cache-dirs sets them for everyone on som), so downloads
   # land in ~/.cache, the scratch tier; the host's own users keep theirs.
+  # And TMPDIR there: /tmp is memory on this host (tmpfs). Units of their
+  # user manager (`systemd-run --user`) have no login shell: the same
+  # variables from an environment generator.
+  environment.etc."systemd/user-environment-generators/50-agent-scratch".source =
+    pkgs.writeShellScript "agent-scratch-env" ''
+      case $(${pkgs.coreutils}/bin/id -u) in
+        ${lib.concatMapStringsSep "|" (a: toString a.uid) (lib.attrValues agents)}) ;;
+        *) exit 0 ;;
+      esac
+      [ -n "''${HOME:-}" ] || exit 0
+      ${lib.concatStrings (
+        lib.mapAttrsToList (k: v: "echo \"${k}=${v}\"\n") (import ../../hyperhermes/modules/slot/vars.nix)
+      )}
+      if ${pkgs.coreutils}/bin/mkdir -p "$HOME/scratch/tmp" 2>/dev/null; then
+        echo "TMPDIR=$HOME/scratch/tmp"
+      fi
+    '';
   environment.extraInit = lib.concatStrings (
     lib.mapAttrsToList (name: a: ''
       if [ "$(${pkgs.coreutils}/bin/id -u)" = "${toString a.uid}" ]; then
@@ -161,6 +201,9 @@ in
         ${lib.concatStrings (
           lib.mapAttrsToList (k: v: "export ${k}=\"${v}\"\n") (import ../../hyperhermes/modules/slot/vars.nix)
         )}
+        if [ -d "$HOME/scratch/tmp" ] || ${pkgs.coreutils}/bin/mkdir -p "$HOME/scratch/tmp" 2>/dev/null; then
+          export TMPDIR="$HOME/scratch/tmp"
+        fi
       fi
     '') agents
   );

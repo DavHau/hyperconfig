@@ -33,11 +33,19 @@ switch-over needs it absent or empty).
 ## On the GPU host vit
 
 Same two tiers and the same rules for your account on vit (`ssh vit.d`),
-with three differences: nothing there is backed up (the home too: fetch
-what matters back), `~/jobs` belongs to the scratch tier next to
-`~/scratch` and `~/.cache` (each job dir idle for 15 days, no write and
-no read, is deleted), and the home limit is 10 GB. `df -h ~ ~/jobs`
-there shows both limits.
+with these differences:
+
+- Nothing there is backed up, the home too: fetch what matters back.
+- The home limit is tight, 2 GB for most accounts. `df -h ~ ~/jobs` there
+  shows both limits.
+- Scratch is also `~/jobs`, `~/.venv`, `~/.cargo/registry`, `~/.rustup`,
+  `~/.local/share/uv` and docker's and podman's stores.
+- `~/.cache` ages there too: each cache, each Hugging Face model and each
+  uv package goes after 15 days without a write or a read, after 3 days
+  while the disk is tight.
+- `TMPDIR` is `~/scratch/tmp`, because `/tmp` is memory there.
+- What was removed, and how to get it back, is in
+  `/var/lib/scratch-removed/<you>.tsv`.
 
 ## What goes where
 
@@ -55,6 +63,11 @@ there shows both limits.
     cmake/meson build dirs, `dist/`, images you can rebuild.
   - **Downloaded browsers**: `~/.agent-browser` and other headless
     browser downloads.
+  - **Git worktrees**: `git worktree add ~/scratch/<project>/wt-<topic>`
+    (the repo itself stays in `~`; push or merge the branch, an idle
+    worktree is deleted).
+  - **Virtualenvs and `node_modules`** of anything big: make the venv at
+    `~/scratch/<project>/.venv`.
   - **Run and experiment dirs**: replays, sweeps, benchmark and
     training output, logs, checkpoints, datasets, model weights,
     clones of big third-party repos.
@@ -147,7 +160,8 @@ operator only about data you can't judge yourself.
 ## Never fill a disk
 
 Check `df -h ~ ~/scratch` before a large download or a long run, and
-keep below about 80 % of each limit. A full home breaks your own
+keep below 80 % of each limit: from there the host sends you a message,
+and cleaning up is your job, not your owner's. A full home breaks your own
 sessions and tools (git, shells, editors, anything writing under `~`)
 until you delete something. If you need more space than your limits
 allow, ask the operator instead of working around them.

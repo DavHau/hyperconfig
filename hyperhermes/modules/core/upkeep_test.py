@@ -1,7 +1,10 @@
 """./upkeep.py's decisions, without systemd or nix (run when ./upkeep.nix builds it)."""
 import os
+import pathlib
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 import upkeep
 
@@ -242,6 +245,52 @@ class Run(unittest.TestCase):
         self.assertTrue(2 <= len(tries) <= 8, tries)
         self.assertTrue(all(b - a >= upkeep.RETRY for a, b in zip(tries, tries[1:])), tries)
         self.assertEqual(results[-1], 1)
+
+
+class Storage(unittest.TestCase):
+    DF = "/dev/x 1000 500 400 56% /\n"
+
+    def test_only_limits_of_its_own(self):
+        out = self.DF + "/dev/x 100 85 15 85% /\n" + self.DF + "-\n"
+        self.assertEqual(upkeep.limits_in(out, ["~", "~/a", "~/b"]), [{"dir": "~", "size": 100, "percent": 85}])
+        self.assertEqual(upkeep.limits_in("", ["~"]), [])
+        self.assertEqual(upkeep.limits_in("a banner\n" + out, ["~", "~/a", "~/b"]), [])
+
+    def test_a_host_that_hangs_is_left_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            ssh = pathlib.Path(d, "ssh")
+            ssh.write_text("#!/bin/sh\nfor a; do case $a in slow) sleep 300 & echo $! > " + d + "/pid; wait;; esac; done\n"
+                           "printf '/dev/x 1000 500 400 56%% /\\n/dev/x 100 85 15 85%% /\\n'\n")
+            ssh.chmod(0o755)
+            with mock.patch.multiple(upkeep, SSH=str(ssh), STORAGE={"slow": ["~"], "gpu": ["~/jobs"]}, STORAGE_TIMEOUT=1):
+                t = time.monotonic()
+                self.assertEqual(upkeep.storage(), [{"host": "gpu", "dir": "~/jobs", "size": 100, "percent": 85}])
+                self.assertLess(time.monotonic() - t, 8)
+            stat = pathlib.Path("/proc", pathlib.Path(d, "pid").read_text().strip(), "stat")
+            for _ in range(50):
+                if not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail("its helper still runs")
+
+    def test_told_once_until_it_was_cleaned_up(self):
+        state, told = {}, []
+        # 79, over, hovering, cleaned up for a day and more, full again
+        for i, pct in enumerate([79] * 4 + [81] * 4 + [78, 82] * 100 + [40] * 60 + [90] * 5):
+            f = facts()
+            f["storage"] = [{"host": "gpu", "dir": "~/jobs", "size": 10 << 20, "percent": pct}]
+            due = upkeep.update(state, f, set(), i * STEP)
+            if due:
+                told.append(i)
+                text, keys = upkeep.message(due, False)
+                self.assertIn("~/jobs on gpu", text)
+                self.assertIn(f"{pct} % of your limit of 10 GiB", text)
+                self.assertIn("~/scratch", text)
+                upkeep.told(state, keys, i * STEP)
+        self.assertEqual(len(told), 2, told)
+        self.assertLess(told[0], 12)
+        self.assertGreaterEqual(told[1], 268)
 
 
 class Message(unittest.TestCase):

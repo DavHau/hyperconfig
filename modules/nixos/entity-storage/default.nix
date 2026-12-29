@@ -134,24 +134,105 @@ let
     ];
   };
 
+  # read-quietly COMMAND...: runs it with every disk mounted noatime, in a
+  # mount namespace of its own, so that its reads don't count as use.
+  readQuietly = pkgs.writeShellApplication {
+    name = "read-quietly";
+    runtimeInputs = [ pkgs.util-linux ];
+    text = ''
+      if [ "''${READ_QUIETLY_INSIDE:-}" != 1 ]; then
+        if [ $# = 0 ] || [ "$(id -u)" != 0 ]; then
+          echo "usage, as root: read-quietly COMMAND..." >&2
+          exit 2
+        fi
+        READ_QUIETLY_INSIDE=1 exec unshare --mount --propagation private -- "$0" "$@"
+      fi
+      unset READ_QUIETLY_INSIDE
+      while IFS= read -r m; do
+        mount -o remount,bind,noatime "$(printf '%b' "$m")"
+      done < <(findmnt -rn -t ext4,xfs,btrfs,zfs -O rw -o TARGET)
+      exec "$@"
+    '';
+  };
+
+  maxAge = if cfg.scratchMaxAgeDays == null then 15 else cfg.scratchMaxAgeDays;
+  treeRm = pkgs.writers.writePython3Bin "tree-rm" {
+    flakeIgnore = [ "E501" ];
+  } (builtins.readFile ./tree-rm.py);
+
   scratchDirsAgeOut = pkgs.writeShellApplication {
     name = "scratch-dirs-age-out";
     runtimeInputs = [
+      pkgs.acl
       pkgs.coreutils
       pkgs.findutils
       pkgs.gawk
       pkgs.jq
       pkgs.util-linux
+      treeRm
     ];
     runtimeEnv = {
-      SCRATCH_DIRS_CONFIG = pkgs.writeText "scratch-dirs.json" (builtins.toJSON cfg.scratchDirs);
+      SCRATCH_DIRS_CONFIG = pkgs.writeText "scratch-dirs.json" (
+        builtins.toJSON (
+          map (path: {
+            kind = "scratch";
+            inherit path;
+            days = null;
+          }) cfg.scratchDirs
+          ++ map (c: {
+            kind = "cache";
+            inherit (c) path;
+            days = if c.maxAgeDays == null then maxAge else c.maxAgeDays;
+          }) cfg.caches
+          ++ map (path: {
+            kind = "engine";
+            inherit path;
+            days = maxAge;
+          }) cfg.engineStores
+        )
+      );
+      PRESSURE_FS = cfg.fileSystem;
+      PRESSURE_FREE = toString cfg.pressure.freeBelow;
+      PRESSURE_DAYS = toString cfg.pressure.cacheDays;
       SCRATCH_MAX_AGE_DAYS = toString (
         if cfg.scratchMaxAgeDays == null then 15 else cfg.scratchMaxAgeDays
       );
     };
     text = builtins.readFile ./age-out-lib.sh + builtins.readFile ./scratch-dirs-age-out.sh;
   };
-  dirsAgeOut = cfg.scratchDirs != [ ] && cfg.scratchMaxAgeDays != null;
+  # A quota ("10G") in MiB, and the sum of every user's two limits.
+  mib =
+    q:
+    let
+      m = builtins.match "([0-9]+)([KMGTP]?)" q;
+    in
+    lib.toInt (lib.head m)
+    * {
+      "" = 1.0 / 1048576;
+      K = 1.0 / 1024;
+      M = 1.0;
+      G = 1024.0;
+      T = 1048576.0;
+      P = 1073741824.0;
+    }
+    .${lib.elemAt m 1};
+  limitsMiB = lib.foldl' (
+    sum: u:
+    sum
+    + mib (if u.homeQuota != null then u.homeQuota else cfg.defaults.homeQuota)
+    + mib (if u.scratchQuota != null then u.scratchQuota else cfg.defaults.scratchQuota)
+  ) 0.0 (lib.attrValues cfg.users);
+  dirsAgeOut =
+    (cfg.scratchDirs != [ ] || cfg.caches != [ ] || cfg.engineStores != [ ])
+    && cfg.scratchMaxAgeDays != null;
+  ageOutService = {
+    Type = "oneshot";
+    SyslogIdentifier = "scratch-dirs-age-out";
+    Nice = 19;
+    IOSchedulingClass = "idle";
+    CPUSchedulingPolicy = "idle";
+    TimeoutStartSec = "6h";
+  };
 in
 {
   imports = [ ./ext4.nix ];
@@ -207,6 +288,80 @@ in
         `enable` and without ZFS.
       '';
     };
+    caches = lib.mkOption {
+      default = [ ];
+      example = [
+        "/home/*/.cache"
+        {
+          path = "/var/lib/x/huggingface/hub";
+          maxAgeDays = 30;
+        }
+      ];
+      description = ''
+        Like scratchDirs (same globs, same guards), for what can be
+        downloaded or built again: these also go early when the disk gets
+        tight (`pressure`). A Hugging Face `hub` goes model by model.
+      '';
+      type = lib.types.listOf (
+        lib.types.coercedTo (lib.types.strMatching "/[^[:space:]]+") (path: { inherit path; }) (
+          lib.types.submodule {
+            options = {
+              path = lib.mkOption {
+                type = lib.types.strMatching "/[^[:space:]]+";
+                description = "Directory (shell glob); its top-level entries age.";
+              };
+              maxAgeDays = lib.mkOption {
+                type = lib.types.nullOr lib.types.ints.positive;
+                default = null;
+                description = "Days without a read or a change; null: scratchMaxAgeDays.";
+              };
+            };
+          }
+        )
+      );
+    };
+    engineStores = lib.mkOption {
+      type = lib.types.listOf (lib.types.strMatching "/[^[:space:]]+");
+      default = [ ];
+      example = [ "/home/*/.local/share/docker" ];
+      description = ''
+        Stores of container engines (globs), emptied whole once unused for
+        scratchMaxAgeDays; never one that holds a container or a volume.
+      '';
+    };
+    capacity = {
+      size = lib.mkOption {
+        type = lib.types.nullOr quotaType;
+        default = null;
+        example = "899G";
+        description = ''
+          What the disk can hold (df: used + avail). Set: the evaluation
+          fails when every limit in use at once, plus `reserve`, would not
+          fit, so that the limits really keep the disk from filling up.
+        '';
+      };
+      reserve = lib.mkOption {
+        type = quotaType;
+        default = "0G";
+        description = "Room for what has no limit: the store, the system, builds.";
+      };
+    };
+    pressure = {
+      freeBelow = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 0;
+        description = ''
+          Hourly, while less than this many bytes are free on `fileSystem`:
+          `caches` and `engineStores` unused for cacheDays go. 0: never.
+        '';
+      };
+      cacheDays = lib.mkOption {
+        # atimes are only accurate to a day (relatime).
+        type = lib.types.ints.between 2 365;
+        default = 3;
+        description = "Days without use after which a cache goes while the disk is tight.";
+      };
+    };
     defaults = {
       homeQuota = lib.mkOption {
         type = quotaType;
@@ -235,6 +390,11 @@ in
               default = null;
               description = "quota of scratch; null: defaults.scratchQuota.";
             };
+            projectId = lib.mkOption {
+              type = lib.types.nullOr lib.types.ints.positive;
+              default = null;
+              description = "ext4 backend: quota project of the home; null: the uid. For a service user whose uid isn't declared.";
+            };
             scratchPaths = lib.mkOption {
               type = lib.types.listOf (lib.types.strMatching "[^/[:space:]][^[:space:]]*");
               default = [ ];
@@ -246,7 +406,8 @@ in
                 ext4 backend: more directories of the home (relative paths)
                 in the scratch tier, next to ~/scratch, ~/.cache and co.:
                 tagged in place, they count against scratchQuota and their
-                top-level entries age out like ~/scratch's. (ZFS:
+                top-level entries age out like ~/scratch's. A name may
+                hold * and ? (`runs-*`). (ZFS:
                 entity-storage-migrate --to-scratch moves such paths into
                 ~/scratch.)
               '';
@@ -259,21 +420,26 @@ in
 
   config = lib.mkMerge [
     { system.build.scratchDirsAgeOut = scratchDirsAgeOut; }
+    {
+      assertions = lib.optional (cfg.capacity.size != null) {
+        assertion = limitsMiB + mib cfg.capacity.reserve <= mib cfg.capacity.size;
+        message = "hyper.entityStorage: all limits (${
+          toString (builtins.floor (limitsMiB / 1024))
+        }G) plus the reserve ${cfg.capacity.reserve} don't fit on the disk (${toString cfg.capacity.size}): lower one";
+      };
+    }
     (lib.mkIf dirsAgeOut {
-      environment.systemPackages = [ scratchDirsAgeOut ];
+      environment.systemPackages = [
+        scratchDirsAgeOut
+        readQuietly
+      ];
       # Each deletion is in the journal under
       # SYSLOG_IDENTIFIER=scratch-dirs-age-out; `scratch-dirs-age-out
       # --dry-run` lists what would go.
       systemd.services.scratch-dirs-age-out = {
         description = "Delete scratch entries unused for ${toString cfg.scratchMaxAgeDays} days";
-        serviceConfig = {
-          Type = "oneshot";
+        serviceConfig = ageOutService // {
           ExecStart = lib.getExe scratchDirsAgeOut;
-          SyslogIdentifier = "scratch-dirs-age-out";
-          Nice = 19;
-          IOSchedulingClass = "idle";
-          CPUSchedulingPolicy = "idle";
-          TimeoutStartSec = "6h";
         };
       };
       systemd.timers.scratch-dirs-age-out = {
@@ -282,6 +448,23 @@ in
           OnCalendar = "daily";
           RandomizedDelaySec = "1h";
           Persistent = true;
+        };
+      };
+      # Not idle class: a disk that fills is busy, and this must get a turn.
+      systemd.services.scratch-dirs-pressure = lib.mkIf (cfg.pressure.freeBelow > 0) {
+        description = "Delete caches unused for ${toString cfg.pressure.cacheDays} days while the disk is tight";
+        serviceConfig = ageOutService // {
+          ExecStart = "${lib.getExe scratchDirsAgeOut} --pressure";
+          IOSchedulingClass = "best-effort";
+          IOSchedulingPriority = 7;
+          CPUSchedulingPolicy = "other";
+        };
+      };
+      systemd.timers.scratch-dirs-pressure = lib.mkIf (cfg.pressure.freeBelow > 0) {
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnBootSec = "65min";
+          OnUnitInactiveSec = "1h";
         };
       };
     })

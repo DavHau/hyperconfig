@@ -36,8 +36,8 @@ age_out_parse_args() {
   cutoff=$((now - days * 86400))
 }
 
-# Every mount target on the host, read once per run (a mount added later
-# still stops find -xdev and rm --one-file-system): an entry with one
+# Every mount target on the host, as of the call (a mount added later still
+# stops find -xdev, rm --one-file-system and ./tree-rm.py): an entry with one
 # below it is left alone whole. findmnt -r escapes blanks and the like
 # as \xNN; printf %b turns them back into the real path.
 mounts=()

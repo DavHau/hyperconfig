@@ -15,6 +15,7 @@ import pwd
 import re
 import resource
 import select
+import signal
 import subprocess
 import sys
 import time
@@ -36,6 +37,10 @@ RETRY = 6 * 3600         # after a message that could not be delivered
 MAYBE = 5                # hermes-notify's exit code when the message may have arrived
 OUT_LINK_AGE = 3 * 86400  # out-links count for 7 days at the GC: say so before
 MAX_LISTED = 25
+FULL = 80                # percent of a storage limit
+STORAGE = json.loads(os.environ.get("HERMES_UPKEEP_STORAGE", "{}"))   # "" (here) or an ssh host: [directories]
+SSH = os.environ.get("HERMES_UPKEEP_SSH", "ssh")
+STORAGE_TIMEOUT = 10     # seconds per host
 MAX_LINKS = 500          # per directory
 MAX_FAULTS = 200
 MAX_PATHS = 3000
@@ -100,6 +105,49 @@ def unit_links(directory: str) -> list[str]:
             if os.path.islink(f) and not os.path.normpath(os.path.join(top, os.readlink(f))).startswith(f"{directory}/"):
                 found.append(f)
     return sorted(found)[:MAX_LINKS]
+
+
+def limits_in(out: str, dirs: list[str]) -> list[dict]:
+    """df's lines for /home and then `dirs` ("-" for one that is missing). A directory without a limit of its own
+    shows the whole disk, the same size as /home: not the agent's to clean up, left out."""
+    lines = out.splitlines()
+    if len(lines) != len(dirs) + 1:
+        return []
+    whole = lines[0].split()[1]
+    found = []
+    for d, line in zip(dirs, lines[1:]):
+        cols = line.split()
+        if line == "-" or cols[1] == whole:
+            continue
+        size, used, avail = (int(x) for x in cols[1:4])
+        if used + avail > 0:
+            found.append({"dir": d, "size": size, "percent": round(100 * used / (used + avail))})
+    return found
+
+
+def storage() -> list[dict]:
+    """How full the agent's own limits are, here and on the machines where it has an account."""
+    found = []
+    for host, dirs in STORAGE.items():
+        script = "for d in /home " + " ".join(dirs) + "; do LC_ALL=C df -Pk \"$d\" 2>/dev/null | sed -n 2p | grep . || echo -; done"
+        argv = ["sh", "-c", script]
+        if host:
+            argv = [SSH, "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlPath=none", host, script]
+        try:
+            # A session of its own: the agent's ssh config may start helpers, which end with it.
+            with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                  stdin=subprocess.DEVNULL, start_new_session=True) as p:
+                try:
+                    out = p.communicate(timeout=STORAGE_TIMEOUT)[0]
+                finally:
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            found += [{"host": host, **x} for x in limits_in(out, dirs)]
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            pass    # a machine that is off: its own alerts say so
+    return found
 
 
 def scan() -> dict:
@@ -167,7 +215,8 @@ def scan() -> dict:
     for where, p in inside:
         look(where, p)
     blocked = os.path.isdir(f"{home}/.nix-profile") and not os.path.islink(f"{home}/.nix-profile")
-    return {"units": units, "paths": paths, "profiles": tops, "profile_blocked": blocked, "error": error}
+    return {"units": units, "paths": paths, "profiles": tops, "profile_blocked": blocked, "error": error,
+            "storage": storage()}
 
 
 def through_profile(links: list) -> bool:
@@ -235,6 +284,12 @@ def update(state: dict, facts: dict, kept: set[str] | None, now: float) -> list[
             # A target that was at risk and is gone now is a fault of its own.
             seen["path " + short(f"{p['where']} {p['path']}") + ("" if p["exists"] else " gone")] = (str(p["where"]), why)
     faults = state.setdefault("faults", {})
+    for s in facts.get("storage", []):
+        where = f"{s['dir']} on {s['host'] or 'this machine'}"
+        key = f"storage {where}"
+        # Once told, it is over below 70 %: a value around 80 % is one fault, not one a day.
+        if s["percent"] >= (FULL if faults.get(key, {}).get("open", True) else FULL - 10):
+            seen[key] = (key, f"{s['percent']} % of your limit of {s['size'] / 2**20:.0f} GiB is used")
     for key in list(faults):
         if now - faults[key]["last"] > AGAIN:
             del faults[key]
@@ -298,6 +353,11 @@ def message(due: list[tuple[str, str, str]], blocked: bool) -> tuple[str, list[s
         if blocked:
             lines.append("Your ~/.nix-profile is a plain directory, so `nix profile add` fails: run "
                          "`adopt-nix-profile` first. It makes a real profile of it; its programs keep their paths.")
+    if any(k.startswith("storage ") for k in keys):
+        lines.append("Storage: clean up now, before writes fail with \"Disk quota exceeded\" (skill storage). The home is "
+                     "only for code, configuration and results that matter: move what can be rebuilt or downloaded "
+                     "again to ~/scratch. In scratch delete finished runs, old build trees and models. This is yours "
+                     "to do, your owner need not decide it.")
     lines.append("Change only what is yours, and tell your owner if something they rely on was down.")
     return "\n".join(lines), keys
 
@@ -317,7 +377,8 @@ def facts_of(user: str) -> dict:
         [sys.executable, "-I", os.path.abspath(__file__), "scan"],
         user=pw.pw_uid, group=pw.pw_gid, extra_groups=[], cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        env={"HOME": pw.pw_dir, "XDG_RUNTIME_DIR": f"/run/user/{pw.pw_uid}", "HERMES_UPKEEP_SYSTEMCTL": SYSTEMCTL})
+        env={"HOME": pw.pw_dir, "XDG_RUNTIME_DIR": f"/run/user/{pw.pw_uid}", "HERMES_UPKEEP_SYSTEMCTL": SYSTEMCTL,
+             "HERMES_UPKEEP_SSH": SSH, "HERMES_UPKEEP_STORAGE": json.dumps(STORAGE), "PATH": os.environ.get("PATH", "")})
     out, deadline = b"", time.monotonic() + SCAN_TIMEOUT
     try:
         while len(out) <= MAX_OUTPUT:
@@ -416,6 +477,8 @@ def list_faults(agents: list[str]) -> int:
             last = load(os.path.join(STATE_DIR, f"{user}.json")).get("restarts", {})
             due = [("", f"unit {n}", why) for n, why in bad_units(facts["units"], last).items()]
             due += [("", str(p["where"]), why) for p in facts["paths"] if (why := path_fault(p, kept, now))]
+            due += [("", f"storage {s['dir']} on {s['host'] or 'this machine'}", f"{s['percent']} % of the limit is used")
+                    for s in facts["storage"] if s["percent"] >= FULL]
             if facts["error"]:
                 print(f"{user}: {clean(str(facts['error']))}")
             for line, _ in grouped(due):

@@ -10,6 +10,9 @@
 #   - ZFS pool past 85 % and something in it grew by a third of what is
 #     left within 2 h: names the dataset or owner (critical;
 #     ./zfs-growth)
+#   - without ZFS: a directory that at its pace fills the disk within a week
+#     (warning; ./zfs-growth/plain-rule.nix)
+#   - ext4 storage limits not active for 3 days (warning; ./entity-storage)
 #   - always-on host sent no samples for 15 min (critical), held 15 min
 #   - system service unit failed for 15 min (warning)
 #   - a system service that has kept dying and being restarted for 5 h
@@ -414,6 +417,19 @@ in
                 summary = "som has {{ with .Values.A }}{{ humanize .Value }}B{{ end }} left (docs/storage-layout.md, \"The pool is filling\")";
               })
               (rule (import ./zfs-growth/rule.nix))
+              (rule (import ./zfs-growth/plain-rule.nix))
+              (rule {
+                uid = "fleet-storage-limits-off";
+                title = "Storage limits not active";
+                # Days are normal after a first deploy (old boot entries go with
+                # the store GC); one made by hand kept vit's off for good.
+                expr = "max_over_time(entity_storage_limits_active[10m])";
+                op = "lt";
+                threshold = 1;
+                for = "3d";
+                severity = "warning";
+                summary = "{{ .Labels.instance }}: the users' storage limits have been off for 3 days. Boot entries that hold them back are listed there in /var/lib/entity-storage-ext4/blocked; if none is, it needs a restart";
+              })
               (rule (import ./io-stalls/rule.nix))
               (rule {
                 uid = "fleet-host-down";

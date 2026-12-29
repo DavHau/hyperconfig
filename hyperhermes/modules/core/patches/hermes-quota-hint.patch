@@ -1,0 +1,63 @@
+hermes v1.0.6: a failed command that hit a storage limit says where to write.
+
+An agent's home has a small limit and ~/scratch a larger one (hyperconfig
+modules/nixos/entity-storage). "Disk quota exceeded" alone names neither, and
+agents tried again or asked their owner. The terminal tool's failure hints get
+one more entry; it also reads the end of a long output, where a build log says
+that the disk is full. Own test tests/hyperhermes/test_quota_hint.py.
+
+diff --git a/tools/terminal_hints.py b/tools/terminal_hints.py
+--- a/tools/terminal_hints.py
++++ b/tools/terminal_hints.py
+@@ -43,6 +43,12 @@
+         f"`{missing}` is not installed or not on PATH. Verify with `which {missing}`; install it "
+         "or use an absolute path instead of retrying the same command.")
+ 
++
++_STORAGE_HINT = _regex_hint(r"Disk quota exceeded|EDQUOT|No space left on device|ENOSPC",
++    "One of your storage limits is full, or the disk is. `df -h ~ ~/scratch` shows which. "
++    "The home (~) is small and only for what must stay: write rebuildable or downloaded "
++    "data to ~/scratch/<project>/ instead, move what is there already, and delete what is "
++    "finished. Then run the command again.")
+ 
+ # Ordered by production frequency — first match wins.
+ _OUTPUT_HINTS: list[Callable[[str, str], Optional[str]]] = [
+@@ -67,6 +73,7 @@
+     _regex_hint(r"API rate limit|was submitted too quickly",
+                 "GitHub API rate limit hit — immediate retries will keep failing. Continue with "
+                 "other work and retry this operation later."),
++    _STORAGE_HINT,
+     _regex_hint(r"Permission denied|EACCES",
+                 "Permission denied. Check ownership/mode of the target path (`ls -la`); prefer a "
+                 "user-writable location. Only escalate to sudo if the task genuinely requires it."),
+@@ -186,6 +193,8 @@
+     if exit_code == 126 and (hint := _wrapper_cd_hint(output)):
+         return hint
+     window = (output or "")[:_SCAN_CHARS]
++    if len(output or "") > _SCAN_CHARS and (hint := _STORAGE_HINT(command or "", output[-_SCAN_CHARS:])):
++        return hint
+     for fn in _OUTPUT_HINTS if window else ():
+         try:
+             if hint := fn(command or "", window):
+diff --git a/tests/hyperhermes/test_quota_hint.py b/tests/hyperhermes/test_quota_hint.py
+new file mode 100644
+--- /dev/null
++++ b/tests/hyperhermes/test_quota_hint.py
+@@ -0,0 +1,17 @@
++"""hyperhermes: a full storage limit names the scratch directory."""
++from tools import terminal_hints
++
++
++def test_quota_names_scratch():
++    for text in ("cp: error writing 'x': Disk quota exceeded", "OSError: [Errno 28] No space left on device"):
++        assert "~/scratch" in terminal_hints.annotate_failure("cp a x", 1, text)
++
++
++def test_at_the_end_of_a_long_log():
++    log = "compiling\n" * 2000 + "ld: final link failed: Disk quota exceeded"
++    assert "~/scratch" in terminal_hints.annotate_failure("make", 2, log)
++
++
++def test_others_unchanged():
++    assert "~/scratch" not in (terminal_hints.annotate_failure("cat x", 1, "cat: x: Permission denied") or "")
++    assert terminal_hints.annotate_failure("true", 0, "Disk quota exceeded") is None

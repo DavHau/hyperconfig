@@ -43,14 +43,14 @@ Short interactive checks can run in the foreground: `ssh vit.d 'cd jobs/<name> &
 - Your files on vit are yours only; leave other users' jobs alone.
 - Write results under `~/jobs/<name>/out`, never into `/vault`.
 - `~/jobs` and `~/.cache` on vit are scratch: not backed up, and each job
-  dir (each cache entry, each Hugging Face model; an idle
-  `~/.cache/huggingface` whole, login token included) is deleted
-  automatically once nothing in it was written or read for 15 days.
+  dir (each cache entry, each Hugging Face model; your login token stays)
+  is deleted automatically once nothing in it was written or read for 15
+  days. The list with the way back: `/var/lib/scratch-removed/<you>.tsv`.
   Fetch results back to som as soon as a job ends; nothing on vit is
   kept for you. Keep job dirs under `~/jobs`, not elsewhere in your home.
 - Your vit home has the same two limits as on som (storage skill): the
-  rest of `~` is small (10 GB: code, config, your venv), `~/jobs`,
-  `~/.cache` and `~/scratch` share the larger scratch limit. `df -h ~
+  rest of `~` is small (2 GB for most: code and config), `~/jobs`,
+  `~/.cache`, `~/.venv` and `~/scratch` share the larger scratch limit. `df -h ~
   ~/jobs` on vit shows both. Anything big outside them fails with
   `Disk quota exceeded`: put it under `~/jobs/<name>` or `~/scratch`.
 - Clean up finished job directories you no longer need.

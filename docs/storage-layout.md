@@ -128,39 +128,68 @@ set (`zfs get refreservation zroot/reserved`); set it again afterwards.
 
 ## vit (ext4, no ZFS, no backup)
 
-vit's root is LUKS + ext4 (938G), so there are no datasets or snapshots;
-vit is in no borg job (`dave-backup` clients: amy, som), so nothing there
-is backed up. Its GPU agents get som's economy all the same (Dave,
-2026-12-16: one system, not two): entity storage with
-`backend = "ext4"` (`modules/nixos/entity-storage/ext4.nix`). Each agent's
-home is split into two ext4 project quotas, tagged in place (nothing
-moves): a 10G home, and the scratch tier (`~/scratch`, `~/.cache`,
-`~/.local/share/containers`, `~/.local/share/docker`,
-`~/.local/state/sbox`, `~/jobs` plus
-per-user `scratchPaths`; 200G, dave-hermes 400G); the top-level
-entries of `~/scratch`, `~/jobs`, `~/.cache` and the `scratchPaths` age out after 15 days without a write or a read
-(`scratch-dirs-age-out`: never an entry a process uses, nothing in the
-first hour after boot). The project quota feature is switched on in the
-initrd at the first boot once no boot entry from before the change is
-left (they could not mount the root with it; the store GC drops them),
-so the limits start days after the deploy, the age-out at once; from
-then on every generation needs the quota modules in its initrd.
-`entity-storage-ext4`
-(hourly) tags and sets the limits; the quota series are the ZFS hosts'
-(`zfs_dataset_quota_*`, dataset `ext4:/home/<u>` / `ext4:/scratch/<u>`),
-so the fleet's agent quota alerts apply. Why project quotas: the root
-can't become ZFS without a reinstall, and a loop image per home would
-need every home moved while the agents' jobs run; tagging is in place.
+vit's root is LUKS + ext4 (938G): no datasets, no snapshots, in no borg job,
+so nothing there is backed up. It is a worker. Its users get som's economy
+all the same (Dave, 2026-12-16: one system, not two): entity storage with
+`backend = "ext4"` (`modules/nixos/entity-storage/ext4.nix`), each home split
+into two project quotas, tagged in place, nothing moves.
 
-| Scratch | Set in |
-| --- | --- |
-| every GPU agent's `~/scratch`, `~/jobs`, `~/.cache` (+ `huggingface/hub` per model) | `modules/nixos/hermes-agents-gpu-host.nix` |
-| dave-hermes' `omd2-check`, `omd2-bgate`, `omd2-jobs/{wt,target}`, `fidfix*`; janine's `models`, `.rembg`; daniel's `.nuget-fpv` (the one-time sort, 2026-12-16) | `machines/vit/storage.nix` (`scratchPaths`) |
-| dave-hermes' `omd2-*/root/work`; `agent`'s `~/.cache`; `/var/lib/voice-realtime` | `machines/vit/storage.nix` (`scratchDirs`) |
+| Kind | What | Limit |
+| --- | --- | --- |
+| permanent | the home, except the paths below | tight: 2G; adam 3G, stefan 4G, dave-hermes 10G |
+| scratch | `~/scratch`, `~/jobs`, `~/.cache`, `~/.venv`, `~/.local/share/{uv,containers,docker}`, `~/.local/state/sbox`, `~/.cargo/{registry,git}`, `~/.rustup`, `~/.npm`, `~/.nv`, and per user `scratchPaths` | looser: 10G; daniel 25G, janine 40G, adam 120G, dave-hermes 170G |
+| services | the homes of `dub-worker` and `speech` in `/var/lib` | 35G, 10G |
+
+All limits together plus a reserve for the store, the system, the check queue
+and root's own directories must fit on the disk: `capacity` in
+`machines/vit/storage.nix`, an evaluation fails otherwise. Root passes every
+quota, so its directories have none: `/var/lib/wakeword`, `dub-bench/runs`
+and dub-bench's models are scratch, the rest of dub-bench (6G) stays.
+
+### What goes by itself
+
+`scratch-dirs-age-out`, daily, entries of the declared directories after 15
+days without a write or a read; never one a process uses, nothing in the first
+hour after boot:
+
+- `scratchDirs`: job directories, work directories, `~/scratch/tmp` (TMPDIR).
+- `caches`: the same, for what can be downloaded or built again. While less
+  than 105 GB are free (`scratch-dirs-pressure`, hourly) they go after 3 days
+  already, before the store GC (90 GB) and the check queue (40 GiB) run short.
+  A Hugging Face hub goes model by model, with its files in the shared store.
+- `engineStores`: a docker or podman store as a whole, only without a
+  container, a volume or a secret in it.
+
+What went, and how to get it back: `/var/lib/scratch-removed/<user>.tsv`.
+
+Three ways the clean-up missed 270G until 2026-12-29, and what changed:
+
+- Root's directories in `/var/lib` were in nobody's list: listed now.
+- It judges whole entries, so one fresh file kept a 60G tree, and two of
+  root's files inside kept another for good: big trees and caches are listed
+  one level deeper, and foreign files no longer keep an entry.
+- Reads count as use, our own scans' too, and nothing can tell them apart
+  later: run a scan that opens files under `read-quietly` (`du` and `find` open none).
+
+### The limits' switch
+
+The quota feature is turned on in the initrd, at the first boot at which every
+boot entry can mount the root with it. The store GC takes old `nixos-*`
+entries; one made by hand never goes, and one of those kept the limits off
+from the start. Entries whose kernel is gone no longer count, the others are
+in `/var/lib/entity-storage-ext4/blocked`, and "Storage limits not active"
+warns after 3 days. From then on every generation needs the quota modules in
+its initrd. Then `entity-storage-ext4` (hourly) tags and sets the limits,
+never below what is in use: who is over keeps that plus a tenth of the limit
+until it shrinks.
+
+### Who is told
+
+- The user's own agent, at 80 % of a limit, by `hermes-upkeep` on som, which
+  asks vit as that agent.
+- "Disk growing: who" (digest): a directory that at its pace fills the disk
+  within a week (`modules/nixos/zfs-growth/plain-rule.nix`).
 
 Also: omp worktrees (`afk-worktree-age-out`), cargo build dirs
 (`disk-hygiene`'s cargo-build-gc), store GC (fast-nix-gc, 7 days, 2
-rollback generations), `/var/tmp` (systemd's 30 days). Not scratch, left
-to their owners: `/var/lib/wakeword` (training inputs, venvs),
-`/var/lib/speech` (the speech service's state), the dub worker's and
-bench's state.
+rollback generations), `/var/tmp` (systemd's 30 days).

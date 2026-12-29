@@ -28,9 +28,24 @@ pkgs.testers.runNixOSTest {
         homeQuota = "50M";
         scratchQuota = "100M";
       };
-      users.alice.scratchPaths = [ "jobs" ];
+      users.alice.scratchPaths = [
+        "jobs"
+        "run*"
+      ];
       users.bob = { };
+      # A service's state directory; its uid is nobody's business.
+      users.svc = {
+        projectId = 900001;
+        homeQuota = "20M";
+      };
     };
+    users.users.svc = {
+      isSystemUser = true;
+      group = "svc";
+      home = "/var/lib/svc";
+      createHome = true;
+    };
+    users.groups.svc = { };
     # Under test control.
     systemd.timers.entity-storage-ext4.enable = false;
     systemd.timers.scratch-dirs-age-out.enable = false;
@@ -54,8 +69,29 @@ pkgs.testers.runNixOSTest {
     print(out)
     assert "without the quota modules in their initrd: 1 of 2" in out, out
     machine.fail("test -e /var/lib/entity-storage-ext4/initrd-ready")
+    # Reported, by name and as a metric.
+    machine.succeed("grep -qx old.conf /var/lib/entity-storage-ext4/blocked")
+    machine.succeed("systemctl start entity-storage-ext4-metrics.service")
+    prom = machine.succeed("cat /run/entity-storage-ext4/entity-storage-ext4.prom")
+    assert "entity_storage_limits_active 0" in prom and "entity_storage_limits_blocked 1" in prom, prom
     # The old entry gone (store GC): ready; the next boot switches it on.
-    machine.succeed("rm /tmp/entries/old.conf")
+    # One whose kernel is gone can't boot and holds nothing back.
+    machine.succeed(
+        "rm /tmp/entries/old.conf",
+        "printf 'linux /EFI/gone.efi\\noptions init=/nix/store/x/init\\n' > /tmp/entries/hand-made.conf",
+    )
+    # Entries that may still boot do: a kernel that is there, a path in a
+    # spelling the check can't follow, a unified kernel image.
+    for make, undo in [
+        ("mkdir -p /EFI/Linux && touch /EFI/gone.efi", "rm /EFI/gone.efi"),
+        ("printf 'linux \\\\EFI\\\\old.efi\\n' > /tmp/entries/odd.conf", "rm /tmp/entries/odd.conf"),
+        ("touch /EFI/Linux/uki.efi", "rm /EFI/Linux/uki.efi"),
+    ]:
+        machine.succeed(make)
+        out = machine.succeed("ENTITY_STORAGE_EXT4_ENTRIES=/tmp/entries entity-storage-ext4 2>&1")
+        assert "initrd: 1 of 2" in out, out
+        machine.fail("test -e /var/lib/entity-storage-ext4/initrd-ready")
+        machine.succeed(undo)
     machine.succeed("ENTITY_STORAGE_EXT4_ENTRIES=/tmp/entries entity-storage-ext4")
     machine.succeed("grep -qx ready /var/lib/entity-storage-ext4/initrd-ready")
     machine.shutdown()
@@ -70,7 +106,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed(
         "su - alice -c 'mkdir -p ~/jobs/old ~/jobs/live ~/code ~/.cache/pip'",
         "su - alice -c 'head -c 20M /dev/zero > ~/jobs/old/blob && head -c 5M /dev/zero > ~/jobs/live/blob'",
-        "su - alice -c 'head -c 5M /dev/zero > ~/code/src && head -c 3M /dev/zero > ~/.cache/pip/w'",
+        "su - alice -c 'head -c 5M /dev/zero > ~/code/src && head -c 3M /dev/zero > ~/.cache/pip/w; mkdir ~/.cache/stale'",
         "su - alice -c 'ln -s /etc ~/jobs/etc-link && ln -s /root ~/code/root-link'",
         "mkdir -p /home/alice/code/rootdir && echo r > /home/alice/code/rootdir/f",
         "mkdir -p /srv/outside && echo keep > /srv/outside/f && su - alice -c 'ln -s /srv/outside ~/jobs/out-link'",
@@ -125,6 +161,9 @@ pkgs.testers.runNixOSTest {
     # while his limit was lifted, as a home is before its first run).
     machine.succeed("setquota -P 1102 0 0 0 0 /")
     machine.succeed("su - bob -c 'head -c 70M /dev/zero > ~/big'")
+    # And 95M of 100M scratch, a job still writing as the limits begin.
+    machine.succeed("setquota -P 1001102 0 0 0 0 /; rm -f /var/lib/entity-storage-ext4/bob.scratch.*")
+    machine.succeed("su - bob -c 'mkdir -p ~/scratch; head -c 95M /dev/zero > ~/scratch/run'")
     machine.succeed("rm -f /var/lib/entity-storage-ext4/bob")
     # A first tagging inside the age-out's boot grace waits.
     out = machine.succeed("entity-storage-ext4 2>&1")
@@ -133,6 +172,32 @@ pkgs.testers.runNixOSTest {
     print(out)
     assert "bob home: uses" in out, out
     machine.succeed("su - bob -c 'echo more >> ~/small'")
+    machine.succeed("entity-storage-ext4")
+    machine.succeed("su - bob -c 'head -c 8M /dev/zero >> ~/scratch/run'")
+    machine.fail("su - bob -c 'head -c 20M /dev/zero >> ~/scratch/run' 2>&1")
+    # A raised limit helps at once also who was over the old one.
+    machine.succeed(
+        "tool=$(readlink -f $(command -v entity-storage-ext4)); cfg=$(grep -oE '/nix/store/[^ \"]*entity-storage-ext4.json' $tool | head -n1);"
+        " ${pkgs.jq}/bin/jq '.users.bob.scratchQuota = \"108M\"' $cfg > /tmp/raised.json; sed \"s#$cfg#/tmp/raised.json#\" $tool > /tmp/raised; bash /tmp/raised",
+        "su - bob -c 'head -c 5M /dev/zero > ~/scratch/more'",
+        "test -s /var/lib/entity-storage-ext4/bob.scratch.over",
+        "su - bob -c 'rm ~/scratch/more ~/scratch/run'",
+        "bash /tmp/raised",
+        "test ! -e /var/lib/entity-storage-ext4/bob.scratch.over",
+        "entity-storage-ext4",
+        "test ! -e /var/lib/entity-storage-ext4/bob.scratch.over",
+    )
+
+    # A service user: a limit, no ~/scratch.
+    assert proj("/var/lib/svc") == "900001", proj("/var/lib/svc")
+    machine.fail("test -e /var/lib/svc/scratch")
+    machine.fail("runuser -u svc -- dd if=/dev/zero of=/var/lib/svc/big bs=1M count=30")
+    # Full is full: the next run gives nothing extra.
+    machine.succeed("sync; entity-storage-ext4")
+    machine.fail("runuser -u svc -- dd if=/dev/zero of=/var/lib/svc/more bs=1M count=3")
+    # A pattern in scratchPaths.
+    machine.succeed("su - alice -c 'mkdir ~/run1' && touch -d '-2 days' /var/lib/entity-storage-ext4/alice && entity-storage-ext4")
+    assert proj("/home/alice/run1") == "1001101", proj("/home/alice/run1")
 
     # Metrics in the same shape as the ZFS hosts'.
     machine.succeed("systemctl start entity-storage-ext4-metrics.service")
@@ -140,6 +205,7 @@ pkgs.testers.runNixOSTest {
     print(prom)
     assert 'zfs_dataset_quota_bytes{dataset="ext4:/home/alice",kind="quota"} 52428800' in prom, prom
     assert 'dataset="ext4:/scratch/alice"' in prom, prom
+    assert "entity_storage_limits_active 1" in prom, prom
 
     # Idempotent; project ids reset by the owner are put back, also into
     # a project at its limit (60M of 100M used, 50M moved out and back).

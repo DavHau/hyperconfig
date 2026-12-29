@@ -310,6 +310,8 @@
         # Offline: tool_describe and tool_call take the tool names an
         # Anthropic OAuth prompt shows.
         bridge-oauth-names = import ./checks/bridge-oauth-names { inherit pkgs hermesPackage hermes-agent; };
+        # A full storage limit names ~/scratch.
+        quota-hint = import ./checks/quota-hint { inherit pkgs hermesPackage hermes-agent; };
         # Offline: a gateway stop during a system shutdown fits the unit's
         # budget; a deploy restart keeps the full drain.
         system-shutdown-stop = import ./checks/system-shutdown-stop { inherit pkgs hermesPackage hermes-agent; };

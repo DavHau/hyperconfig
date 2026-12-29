@@ -6,7 +6,9 @@
 #     is gone, or that neither a profile nor the host's system holds: the
 #     store cleanup removes it. A link made by hand is no GC root, and a
 #     `nix build -o` link is one for days only (2026-12-28: an agent's
-#     downloader had been restarting every 30 s for days on such a link).
+#     downloader had been restarting every 30 s for days on such a link);
+#   - a storage limit of its own that is 80 % used, here or on a machine where
+#     it has an account (`upkeep.storage`, asked over ssh as the agent).
 #
 # The message goes to the agent the fault belongs to, into a new chat session
 # through ./agent-notify.nix, once per fault; one that went away and came
@@ -41,11 +43,35 @@ let
   tool = pkgs.writeShellScriptBin "hermes-upkeep" ''
     export HERMES_UPKEEP_AGENTS=${lib.escapeShellArg (lib.concatStringsSep " " agents)}
     export HERMES_UPKEEP_SYSTEMCTL=${config.systemd.package}/bin/systemctl
+    export HERMES_UPKEEP_SSH=${pkgs.openssh}/bin/ssh
+    export HERMES_UPKEEP_STORAGE=${lib.escapeShellArg (builtins.toJSON cfg.upkeep.storage)}
+    export PATH=${
+      lib.makeBinPath [
+        pkgs.bash
+        pkgs.coreutils
+        pkgs.gnugrep
+        pkgs.gnused
+      ]
+    }
     export HERMES_UPKEEP_NIX_STORE=${config.nix.package}/bin/nix-store
     exec ${pkgs.python3}/bin/python3 -I ${script} "$@"
   '';
 in
 {
+  options.services.hyperhermes.upkeep.storage = lib.mkOption {
+    type = lib.types.attrsOf (lib.types.listOf (lib.types.strMatching "~[A-Za-z0-9/._-]*"));
+    default = { };
+    example = {
+      "" = [ "~" ];
+      "gpu.example" = [ "~/jobs" ];
+    };
+    description = ''
+      Directories whose limit an agent is told about once it is 80 % used:
+      "" is this machine, any other name an ssh host. Skipped where one is
+      missing or has no limit of its own, or the agent can't log in.
+    '';
+  };
+
   config = lib.mkIf (agents != [ ]) {
     environment.systemPackages = [ tool ];
     systemd.services.hermes-upkeep = {

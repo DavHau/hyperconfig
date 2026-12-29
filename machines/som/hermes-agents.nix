@@ -584,6 +584,18 @@ in
   ];
   # The storage skill for every agent.
   services.hyperhermes.skillDirs = [ "${storageSkill}/share/skills" ];
+  # An agent hears itself that one of its limits is 80 % used, here or on
+  # the GPU host, and cleans up.
+  services.hyperhermes.upkeep.storage = {
+    "" = [
+      "~"
+      "~/scratch"
+    ];
+    ${gpuHost} = [
+      "~"
+      "~/jobs"
+    ];
+  };
 
   # The agents' private /tmp, as in their own sessions
   # (../../modules/nixos/per-user-tmp).

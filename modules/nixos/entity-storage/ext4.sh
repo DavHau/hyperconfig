@@ -7,8 +7,9 @@
 # or scratch paths change (a stamp under /var/lib/entity-storage-ext4) or
 # with --retag; new files land in the right project anyway (inherit flag).
 # A limit is never set below what the project already uses: then it is
-# the use plus 1G, logged, and the quota metric (the configured limit)
-# shows it over 100 %, which fires the agent quota alerts.
+# the use plus a tenth of the limit (1G at least), logged, and the quota
+# metric (the configured limit) shows it over 100 %, which fires the agent
+# quota alerts.
 #
 # Does nothing (exit 0, logged) while the filesystem has no project quota
 # feature yet: ./ext4.nix turns it on in the initrd, at the next boot.
@@ -28,20 +29,41 @@ esac
 # backend lack. Each entry's system carries a marker when its initrd has
 # them (./ext4.nix); the verdict goes to a file on the root filesystem,
 # which the initrd reads with debugfs before the root is mounted.
-# Type 1 entries only (systemd-boot's loader entries; no UKIs here).
 initrd_ready() {
-  local entries=${ENTITY_STORAGE_EXT4_ENTRIES:-/boot/loader/entries} e init n=0 bad=0
+  local entries=${ENTITY_STORAGE_EXT4_ENTRIES:-/boot/loader/entries} e init kernel names='' n=0 bad=0
   for e in "$entries"/*.conf; do
     [ -e "$e" ] || continue
+    # An entry whose kernel is gone from the ESP can't boot anyway. NixOS
+    # never removes one it didn't write: a hand-made entry of August kept
+    # vit's limits off for good.
+    # Only when that is certain: one kernel line with a plain path. Any
+    # other spelling (backslashes, blanks) counts as an entry that boots.
+    kernel=$(awk '$1 ~ /^(linux|efi|uki|uki-url)$/ { n++; k = $0 } END { if (n == 1) print k }' "$e")
+    if [[ $kernel =~ ^[[:space:]]*(linux|efi)[[:space:]]+(/?[A-Za-z0-9._+/-]+)$ ]] &&
+      [ ! -e "$entries/../../${BASH_REMATCH[2]}" ]; then
+      echo "boot entry $(basename "$e"): its kernel is gone, not counted"
+      continue
+    fi
     n=$((n + 1))
     init=$(awk '$1 == "options" { for (i = 2; i <= NF; i++) if ($i ~ /^init=/) print substr($i, 6) }' "$e")
-    [ -n "$init" ] && [ -e "$(dirname "$init")/entity-storage-ext4-quota-initrd" ] || bad=$((bad + 1))
+    [ -n "$init" ] && [ -e "$(dirname "$init")/entity-storage-ext4-quota-initrd" ] || {
+      bad=$((bad + 1))
+      names+="$(basename "$e")"$'\n'
+    }
   done
+  # Unified kernel images boot without an entry; nothing tells what is in them.
+  for e in "$entries"/../../EFI/Linux/*.[eE][fF][iI]; do
+    [ -e "$e" ] || continue
+    n=$((n + 1)) bad=$((bad + 1))
+    names+="EFI/Linux/$(basename "$e")"$'\n'
+  done
+  # For the metrics: the entries that keep the limits off.
+  printf '%s' "$names" >"$state/blocked"
   if [ "$n" -gt 0 ] && [ "$bad" = 0 ]; then
     [ "$(cat "$state/initrd-ready" 2>/dev/null)" = ready ] || echo ready >"$state/initrd-ready"
   else
     rm -f "$state/initrd-ready"
-    echo "boot entries without the quota modules in their initrd: $bad of $n; quotas wait for them to go (store GC)"
+    echo "boot entries without the quota modules in their initrd: $bad of $n; quotas wait for them to go (the store GC takes nixos-* ones, any other only you): ${names//$'\n'/ }"
   fi
 }
 
@@ -82,20 +104,31 @@ used_kib() {
   repquota -P -n "$fs" | awk -v id="#$1" '$1 == id { print $3; f = 1 } END { if (!f) print 0 }'
 }
 
-# set_limit WHO ID LIMIT KEY: a project already over its limit gets its
-# use + 1G, frozen at the first time seen (state/KEY.over), until it is
-# back under the limit.
+# set_limit WHO ID LIMIT KEY: a project over its limit, or within a tenth of
+# it when the limit is new (KEY.limit), gets its use plus some room for what
+# runs, frozen at the first time seen (KEY.over), until it is a tenth below
+# the limit. Who merely fills a limit already in force gets nothing.
 set_limit() {
-  local who=$1 id=$2 limit=$3 over=$state/$4.over lim used
+  local who=$1 id=$2 limit=$3 over=$state/$4.over known=$state/$4.limit lim used tenth room new=0
   lim=$(kib "$limit")
   used=$(used_kib "$id")
-  if [ "$used" -ge "$lim" ]; then
-    [ -s "$over" ] || echo $((used + 1024 * 1024)) >"$over"
-    lim=$(cat "$over")
-    echo "$who: uses $(numfmt --to=iec $((used * 1024))), over its limit $limit: held at $(numfmt --to=iec $((lim * 1024))) until it shrinks"
+  tenth=$((lim / 10))
+  if [ "$(cat "$known" 2>/dev/null)" != "$limit" ]; then
+    new=1
+    rm -f "$over"
+  fi
+  # ext4 lets its own blocks pass a full limit: up to 1 % over is just full.
+  if [ "$used" -gt $((lim + lim / 100)) ] ||
+    { { [ "$new" = 1 ] || [ -s "$over" ]; } && [ $((used + tenth)) -gt "$lim" ]; }; then
+    room=$tenth
+    [ "$used" -le "$lim" ] || [ "$room" -ge $((1024 * 1024)) ] || room=$((1024 * 1024))
+    [ -s "$over" ] || echo $((used + room)) >"$over"
+    [ "$(cat "$over")" -le "$lim" ] || lim=$(cat "$over")
+    echo "$who: uses $(numfmt --to=iec $((used * 1024))), limit $limit: held at $(numfmt --to=iec $((lim * 1024))) until it shrinks"
   else
     rm -f "$over"
   fi
+  echo "$limit" >"$known"
   setquota -P "$id" 0 "$lim" 0 0 "$fs" || {
     echo "$who: setting the limit failed"
     failed=1
@@ -103,7 +136,7 @@ set_limit() {
 }
 
 failed=0
-while IFS=$'\t' read -r user home hid sid hq sq rels; do
+while IFS=$'\t' read -r user home hid sid hq sq mkscratch rels; do
   read -r -a scratch <<<"$rels"
   if [ ! -d "$home" ] || [ -L "$home" ]; then
     echo "$user: no home at $home, skipped"
@@ -130,7 +163,7 @@ while IFS=$'\t' read -r user home hid sid hq sq rels; do
     fi
     # The tier's own dir exists from the start (as the user, in their
     # home: whatever they put there is theirs).
-    runuser -u "$user" -- mkdir -p -- "$home/scratch" || true
+    [ "$mkscratch" = false ] || runuser -u "$user" -- mkdir -p -- "$home/scratch" || true
     cd /
     if out=$(setpriv --reuid="$user" --regid="$(id -g "$user")" --init-groups \
       --inh-caps=-all,+sys_resource --ambient-caps=-all,+sys_resource \
@@ -147,5 +180,5 @@ while IFS=$'\t' read -r user home hid sid hq sq rels; do
   set_limit "$user home" "$hid" "$hq" "$user.home"
   set_limit "$user scratch" "$sid" "$sq" "$user.scratch"
 done < <(jq -r '.users | to_entries[] | [.key, .value.home, .value.homeId, .value.scratchId,
-  .value.homeQuota, .value.scratchQuota, (.value.scratchPaths | join(" "))] | @tsv' "$ENTITY_STORAGE_EXT4_CONFIG")
+  .value.homeQuota, .value.scratchQuota, .value.makeScratch, (.value.scratchPaths | join(" "))] | @tsv' "$ENTITY_STORAGE_EXT4_CONFIG")
 exit "$failed"

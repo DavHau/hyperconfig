@@ -18,6 +18,7 @@
 # home itself can't be opened.
 import errno
 import fcntl
+import fnmatch
 import os
 import stat
 import struct
@@ -30,7 +31,15 @@ FMT = "IIIII12s"  # fsx_xflags, extsize, nextents, projid, cowextsize, pad
 
 home, home_id, scratch_id = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 scratch = {os.path.normpath(r) for r in sys.argv[4:]}
+globs = [p.split("/") for p in scratch if set(p) & set("*?")]
 counts = {"changed": 0, "ok": 0, "foreign": 0, "error": 0}
+
+
+def in_scratch(rel):
+    if rel in scratch:
+        return True
+    parts = rel.split("/")
+    return any(len(g) == len(parts) and all(map(fnmatch.fnmatchcase, parts, g)) for g in globs)
 
 
 def tag(fd, want, is_dir, nlink=1):
@@ -61,7 +70,7 @@ def walk(dirfd, rel, want, dev, uid):
         return
     for name in names:
         crel = name if rel == "." else f"{rel}/{name}"
-        cwant = scratch_id if crel in scratch else want
+        cwant = scratch_id if in_scratch(crel) else want
         try:
             st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
         except FileNotFoundError:

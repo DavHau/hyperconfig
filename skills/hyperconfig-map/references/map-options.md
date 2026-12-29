@@ -154,6 +154,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.zfsArcMax: modules/nixos/zfs-arc-max.nix
 - hyper.zfsEphemeralTmp.dataset: modules/nixos/zfs-ephemeral-tmp.nix
 - hyper.zfsGrowth.ownerDatasets: modules/nixos/zfs-growth/default.nix
+- hyper.zfsGrowth.plainDirs: modules/nixos/zfs-growth/default.nix
 - hyper.zfsMountGuard.enable: modules/nixos/zfs-mount-guard/default.nix
 - hyper.zfsMountGuard.legacyOnly: modules/nixos/zfs-mount-guard/default.nix
 - hyper.ztEuLanGuard: modules/nixos/zt-eu-lan-guard/default.nix
@@ -209,6 +210,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - services.hyperhermes.software.skill: hyperhermes/modules/core/software.nix
 - services.hyperhermes.sso: hyperhermes/modules/sso.nix
 - services.hyperhermes.stt: hyperhermes/modules/stt/default.nix
+- services.hyperhermes.upkeep.storage: hyperhermes/modules/core/upkeep.nix
 - services.noctalia: modules/nixos/noctalia/default.nix
 - services.porkbun: modules/clan/oidc/test.nix
 - services.spaces.niri.binds: modules/nixos/niri-spaces/niri.nix

@@ -57,6 +57,14 @@ let
     ".local/share/containers"
     ".local/share/docker"
     ".local/state/sbox"
+    # Rebuilt or downloaded again, big, and at a fixed place in the home.
+    ".venv"
+    ".local/share/uv"
+    ".cargo/registry"
+    ".cargo/git"
+    ".rustup"
+    ".npm"
+    ".nv"
   ];
   scratchIdOffset = 1000000;
   stateDir = "/var/lib/entity-storage-ext4";
@@ -70,8 +78,10 @@ let
     in
     {
       inherit (acc) home;
-      homeId = acc.uid;
-      scratchId = scratchIdOffset + acc.uid;
+      homeId = if u.projectId != null then u.projectId else acc.uid;
+      scratchId = scratchIdOffset + (if u.projectId != null then u.projectId else acc.uid);
+      # A service's state directory gets no ~/scratch.
+      makeScratch = acc.isNormalUser;
       homeQuota = if u.homeQuota != null then u.homeQuota else cfg.defaults.homeQuota;
       scratchQuota = if u.scratchQuota != null then u.scratchQuota else cfg.defaults.scratchQuota;
       scratchPaths = paths;
@@ -83,6 +93,9 @@ let
           "scratch"
           ".cache"
           ".cache/huggingface/hub"
+          ".cache/huggingface/xet"
+          ".cache/huggingface/datasets"
+          ".cache/uv/archive-v0"
         ]
         ++ u.scratchPaths
       );
@@ -127,7 +140,7 @@ let
       pkgs.quota
     ];
     runtimeEnv.ENTITY_STORAGE_EXT4_CONFIG = configFile;
-    text = builtins.readFile ./ext4-metrics.sh;
+    text = "state=${stateDir}\n" + builtins.readFile ./ext4-metrics.sh;
   };
 in
 {
@@ -156,13 +169,28 @@ in
         }
       ]
       ++ lib.mapAttrsToList (name: u: {
-        assertion = lib.all (p: !lib.elem "." (lib.splitString "/" p) && !lib.elem ".." (lib.splitString "/" p)) u.scratchPaths;
+        assertion = lib.all (
+          p: !lib.elem "." (lib.splitString "/" p) && !lib.elem ".." (lib.splitString "/" p)
+        ) u.scratchPaths;
         message = "hyper.entityStorage.users.${name}.scratchPaths: plain relative paths, no . or .. segments";
       }) cfg.users
       ++ lib.mapAttrsToList (name: _: {
-        assertion = (config.users.users.${name}.uid or null) != null;
-        message = "hyper.entityStorage.users.${name}: the ext4 backend needs a fixed uid (it is the quota project id)";
-      }) cfg.users;
+        assertion = cfg.users.${name}.projectId != null || (config.users.users.${name}.uid or null) != null;
+        message = "hyper.entityStorage.users.${name}: the ext4 backend needs a fixed uid (it is the quota project id) or projectId";
+      }) cfg.users
+      ++ [
+        {
+          assertion = lib.allUnique (
+            lib.concatLists (
+              lib.mapAttrsToList (n: u: [
+                (userConf n u).homeId
+                (userConf n u).scratchId
+              ]) cfg.users
+            )
+          );
+          message = "hyper.entityStorage.users: two users share a quota project (projectId)";
+        }
+      ];
 
       # ~/scratch and the extra scratch paths age out like ~/scratch on
       # ZFS hosts, by the plain-directory job.
@@ -282,7 +310,7 @@ in
       hyper.textfileMetrics.entity-storage-ext4 = {
         unit = "entity-storage-ext4-metrics";
         interval = "5min";
-        keep = "zfs_dataset_quota_(used_)?bytes";
+        keep = "zfs_dataset_quota_(used_)?bytes|entity_storage_limits_(active|blocked)";
         service.description = "Write the ext4 entity storage quotas for Alloy";
         files = [
           {

@@ -227,5 +227,8 @@
     # The dashboard's roster asked for the newest sessions every 5 s, and each
     # answer looked up the newest message of every session.
     ./patches/hermes-dashboard-disk-reads.patch
+    # "Disk quota exceeded" names ~/scratch. Order-free: only
+    # tools/terminal_hints.py.
+    ./patches/hermes-quota-hint.patch
   ];
 }

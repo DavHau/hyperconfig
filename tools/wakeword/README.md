@@ -151,7 +151,8 @@ different distances (0.5-4 m), speeds and loudness, some with the TV or
 music on. Any phone recorder works; then on vit:
 
     mkdir -p /var/lib/wakeword/data/positives/dave
-    # copy the files there, then convert to 16 kHz mono wav:
+    # copy the files there (keep the originals elsewhere: this directory is
+    # scratch, what is unused for 15 days is deleted), then convert to 16 kHz mono wav:
     for f in *.m4a; do ffmpeg -i "$f" -ac 1 -ar 16000 "${f%.*}.wav"; done
     rm -r /var/lib/wakeword/features/positives /var/lib/wakeword/trained_models
     systemd-run --unit=ww-train ... bash /var/lib/wakeword/train.sh

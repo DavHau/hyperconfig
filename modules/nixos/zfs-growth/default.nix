@@ -7,6 +7,9 @@
 # reads ZFS' own accounting, no scan. Not in here: space that only snapshots
 # or zvols hold.
 #
+# Without ZFS (vit): `plainDirs`, measured with du (./plain.sh), and an
+# alert of their own (./plain-rule.nix).
+#
 # A unit of its own, not part of ../monitoring-zfs-pools.nix: if this fails,
 # the pools' capacity metrics must go on.
 {
@@ -50,41 +53,77 @@ in
     description = "Datasets that many users share, besides the root filesystem: measured, and named by the alert, per owner.";
   };
 
-  config = lib.mkIf config.boot.zfs.enabled {
-    hyper.textfileMetrics.zfs-growth = {
-      unit = "zfs-growth-metrics";
-      interval = "2min";
-      keep = "zfs_dataset_referenced_bytes|zfs_root_owner_used_bytes";
-      service = {
-        description = "Write what each ZFS dataset and owner holds for Alloy";
-        # After the files are in place, so only the failure alert is added.
-        serviceConfig.ExecStartPost = pkgs.writeShellScript "zfs-growth-unreadable" ''
-          [ ! -e /run/zfs-growth/unreadable ] || {
-            echo "zfs userspace failed for: $(</run/zfs-growth/unreadable)" >&2
-            exit 1
+  options.hyper.zfsGrowth.plainDirs = lib.mkOption {
+    type = lib.types.listOf (lib.types.strMatching "/[^[:space:]]*");
+    default = [ ];
+    example = [ "/home/*" ];
+    description = ''
+      Hosts whose root is not ZFS: directories (shell globs) on the root
+      filesystem whose size is measured every hour (./plain-rule.nix names
+      the one that grows). What none of them holds is one figure, "the rest".
+    '';
+  };
+
+  config = lib.mkMerge [
+    (lib.mkIf (config.hyper.zfsGrowth.plainDirs != [ ]) {
+      hyper.textfileMetrics.plain-growth = {
+        unit = "plain-growth-metrics";
+        interval = "1h";
+        onBoot = "10min";
+        keep = "plain_dir_used_bytes|plain_fs_avail_bytes";
+        service = {
+          description = "Write how much each directory of the root filesystem holds for Alloy";
+          serviceConfig = {
+            Nice = 19;
+            IOSchedulingClass = "idle";
+            CPUSchedulingPolicy = "idle";
+            TimeoutStartSec = "50min";
+          };
+        };
+        files = [
+          {
+            file = "plain.prom";
+            command = "${pkgs.writeShellScript "plain-growth" (builtins.readFile ./plain.sh)} ${lib.escapeShellArgs config.hyper.zfsGrowth.plainDirs}";
           }
-        '';
-        path = [
-          config.boot.zfs.package
-          pkgs.gawk
-          pkgs.getent
-          pkgs.util-linux
         ];
       };
-      files = [
-        {
-          file = "referenced.prom";
-          command = ''
-            zfs list -Hp -t filesystem -o name,referenced | awk -F'\t' '
-              BEGIN { print "# TYPE zfs_dataset_referenced_bytes gauge" }
-              $2 >= 1e9 { printf "zfs_dataset_referenced_bytes{dataset=\"%s\"} %s\n", $1, $2 }'
+    })
+    (lib.mkIf config.boot.zfs.enabled {
+      hyper.textfileMetrics.zfs-growth = {
+        unit = "zfs-growth-metrics";
+        interval = "2min";
+        keep = "zfs_dataset_referenced_bytes|zfs_root_owner_used_bytes";
+        service = {
+          description = "Write what each ZFS dataset and owner holds for Alloy";
+          # After the files are in place, so only the failure alert is added.
+          serviceConfig.ExecStartPost = pkgs.writeShellScript "zfs-growth-unreadable" ''
+            [ ! -e /run/zfs-growth/unreadable ] || {
+              echo "zfs userspace failed for: $(</run/zfs-growth/unreadable)" >&2
+              exit 1
+            }
           '';
-        }
-        {
-          file = "owners.prom";
-          command = "${owners}";
-        }
-      ];
-    };
-  };
+          path = [
+            config.boot.zfs.package
+            pkgs.gawk
+            pkgs.getent
+            pkgs.util-linux
+          ];
+        };
+        files = [
+          {
+            file = "referenced.prom";
+            command = ''
+              zfs list -Hp -t filesystem -o name,referenced | awk -F'\t' '
+                BEGIN { print "# TYPE zfs_dataset_referenced_bytes gauge" }
+                $2 >= 1e9 { printf "zfs_dataset_referenced_bytes{dataset=\"%s\"} %s\n", $1, $2 }'
+            '';
+          }
+          {
+            file = "owners.prom";
+            command = "${owners}";
+          }
+        ];
+      };
+    })
+  ];
 }

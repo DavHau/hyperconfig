@@ -2,12 +2,22 @@
 # the same series the ZFS hosts write (../monitoring-zfs-pools.nix), so
 # the fleet's agent quota alerts (../monitoring-alerts.nix: dataset
 # .../home/<u> and .../scratch/<u>) cover both: dataset="ext4:<fs>/home/<u>",
-# kind="quota", limit = the configured one (not the use + 1G a project
+# kind="quota", limit = the configured one (not the higher one a project
 # over its limit gets), used = the project's use.
 fs=$(jq -r .fileSystem "$ENTITY_STORAGE_EXT4_CONFIG")
 echo "# TYPE zfs_dataset_quota_bytes gauge"
 echo "# TYPE zfs_dataset_quota_used_bytes gauge"
-[[ "$(quotaon -Ppv "$fs" 2>&1 || true)" == *" is on"* ]] || exit 0
+# Whether the limits hold, and how many boot entries keep them off (listed
+# by ./ext4.sh): "Storage limits not active" (../monitoring-alerts.nix).
+quota=$(quotaon -Ppv "$fs" 2>&1 || true)
+active=0 blocked=0
+[[ $quota != *"(enforced)"* ]] || active=1
+[ ! -s "$state/blocked" ] || blocked=$(wc -l <"$state/blocked")
+echo "# TYPE entity_storage_limits_active gauge"
+echo "entity_storage_limits_active $active"
+echo "# TYPE entity_storage_limits_blocked gauge"
+echo "entity_storage_limits_blocked $blocked"
+[[ $quota == *" is on"* ]] || exit 0
 declare -A used
 while read -r id _ kb _; do
   used[${id#\#}]=$((kb * 1024))

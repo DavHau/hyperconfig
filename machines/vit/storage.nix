@@ -2,45 +2,95 @@
 # (docs/storage-layout.md, vit). Store GC: ../../modules/nixos/fast-nix-gc;
 # alerts: ../../modules/nixos/monitoring-alerts.nix.
 {
-  # The GPU agents' homes: som's economy on ext4 project quotas (10G home,
-  # the rest scratch: ~/scratch, ~/jobs, ~/.cache and co.;
+  # Two kinds of space per user, on ext4 project quotas: the home, tight,
+  # for what stays, and scratch, looser, for what can be rebuilt or
+  # downloaded again (~/scratch, ~/jobs, ~/.cache, ~/.venv and co.;
   # ../../modules/nixos/hermes-agents-gpu-host.nix,
-  # ../../modules/nixos/entity-storage/ext4.nix). Their bulk elsewhere in
-  # the home, sorted into scratch once (2026-12-16, sizes then):
-  # dave-hermes' OMD2 replay trees (omd2-check 93G, -bgate 16G), the
-  # worktrees and build dirs of omd2-jobs and the fidfix runs, janine's
-  # model downloads (models 5G, .rembg 2G), daniel's NuGet cache. Each
-  # agent's own code, config and tooling stays home (2.4G at most; with
-  # dave-hermes' original game files omd2-orig, 2.2G, not re-creatable
-  # by a script).
+  # ../../modules/nixos/entity-storage/ext4.nix), plus here the bulk that
+  # agents keep elsewhere in their homes (scratchPaths).
   hyper.entityStorage = {
     backend = "ext4";
+    # All limits in use at once still fit, checked at evaluation (Dave,
+    # 2026-12-29). Measured that day, home + scratch: dave-hermes 3G (8G with
+    # the game files omd2-orig shares with omd2-bgate by hard link) + 140G,
+    # 23G of it retired recordings; adam 1G + 34G; janine 0.2G + 23G; daniel
+    # 0.1G + 11G; stefan 2.4G + 0; the others under 30M.
+    capacity = {
+      # df's used + avail.
+      size = "899G";
+      # The store 160, the system and other homes 40, what the checks leave
+      # free and one build 55, root's /var/lib/dub-bench 35 (no limit holds root).
+      reserve = "290G";
+    };
+    defaults = {
+      homeQuota = "2G";
+      scratchQuota = "10G";
+    };
     users = {
+      # Services with state in /var/lib, 24G and 6G in use.
+      dub-worker = {
+        homeQuota = "35G";
+        scratchQuota = "1G";
+      };
+      speech = {
+        # Its uid is not declared; no account has this number.
+        projectId = 900982;
+        homeQuota = "10G";
+        scratchQuota = "1G";
+      };
+      adam = {
+        homeQuota = "3G";
+        # His LTX-2.5 models (84G) fit in again next to the rest.
+        scratchQuota = "120G";
+      };
+      stefan.homeQuota = "4G";
+      daniel = {
+        scratchQuota = "25G";
+        scratchPaths = [ ".nuget-fpv" ];
+      };
+      janine = {
+        scratchQuota = "40G";
+        scratchPaths = [
+          "models"
+          ".rembg"
+        ];
+      };
       dave-hermes = {
-        scratchQuota = "400G";
+        homeQuota = "10G";
+        scratchQuota = "170G";
         scratchPaths = [
           "omd2-check"
           "omd2-bgate"
           "omd2-jobs/wt"
           "omd2-jobs/target"
-          "fidfix10"
-          "fidfix18"
-          "fidfix47"
+          "fidfix*"
         ];
       };
-      janine.scratchPaths = [
-        "models"
-        ".rembg"
-      ];
-      daniel.scratchPaths = [ ".nuget-fpv" ];
     };
-    # More scratch outside the tiers (entries unused for 15 days go):
-    # dave-hermes' OMD2 work trees, `agent`'s cache, the realtime voice
-    # service's files.
+    # More scratch outside the tiers (entries unused for 15 days go).
     scratchDirs = [
       "/home/dave-hermes/omd2-*/root/work"
-      "/home/agent/.cache"
+      # One level deeper where the entries are runs of their own: one fresh
+      # one kept a tree of 60G. Not the gates': their parts belong together.
+      "/home/dave-hermes/omd2-*/root/work/origreplay"
+      "/home/dave-hermes/omd2-*/root/work/gate-cache"
+      "/home/dave-hermes/omd2-*/root/work/postcheck-remote"
       "/var/lib/voice-realtime"
+      # Root's work directories (tools/dub-bench, tools/wakeword), in nobody's
+      # list until 2026-12-29. The rest of dub-bench (6G) is its inputs and
+      # references: not listed.
+      "/var/lib/dub-bench/runs"
+      "/var/lib/wakeword"
+    ];
+    caches = [
+      "/home/agent/.cache"
+      "/var/lib/dub-bench/hf/hub"
+      # Fetched again at the next dub (23G): kept longer than the agents'
+      # caches unless the disk is tight.
+      {
+        path = "/var/lib/dub-worker/cache/huggingface/hub";
+        maxAgeDays = 30;
+      }
     ];
   };
 
