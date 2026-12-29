@@ -248,5 +248,10 @@
     # subagent reads which of its calls a restart interrupted, by tool and
     # command, and may make those again that never started.
     ./patches/hermes-interrupted-call-names.patch
+    # After roster-count-kept (shown_rows.py), roster-poll-reads
+    # (recent_page.py) and auto-resume-idle: a dashboard's start counted its
+    # largest chat again (up to 1 GB from disk), and its polls read rows and
+    # finished records nobody had touched.
+    ./patches/hermes-dashboard-start-reads.patch
   ];
 }

@@ -77,6 +77,8 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/tools/test_subagent_shutdown_error.py"
     # hermes-auto-resume-idle.patch: a store left alone never hides a subagent to resume
     "tests/tools/test_auto_resume_idle_reads.py"
+    "tests/tools/test_output_log_retirement.py"
+    "tests/persistence_sqlite/authority/test_poll_reads.py"
     # hermes-code-kernel-scope.patch, and upstream's tests of the kernel and of the scope it shares
     "tests/tools/test_code_kernel_scope.py"
     "tests/tools/test_code_kernel.py"

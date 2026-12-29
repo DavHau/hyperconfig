@@ -1,5 +1,5 @@
-# Offline check of ../../modules/core/patches/hermes-dashboard-disk-reads.patch
-# and hermes-roster-poll-reads.patch on the patched hermes package: a poll of the newest sessions costs the same
+# Offline check of ../../modules/core/patches/hermes-dashboard-disk-reads.patch,
+# hermes-roster-poll-reads.patch and hermes-dashboard-start-reads.patch on the patched hermes package: a poll of the newest sessions costs the same
 # in a store of any size, and under random writes every answer equals the full
 # ranking. Plus the existing tests of the session list it must not break.
 # Runs in upstream's tests/ tree with every patch's test hunks (../patch-tests.nix).
