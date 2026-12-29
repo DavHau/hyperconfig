@@ -91,6 +91,12 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/agent/test_redact_leak_shapes.py"
     "tests/gateway/test_stream_consumer_secret_holdback.py"
     "tests/gateway/test_stream_consumer_long_secret_holdback.py"
+    # hermes-plugin-timeout-fenced.patch, and upstream's tests of the deadline, the stop and the plugin wrappers
+    "tests/tools/test_plugin_timeout_fenced.py"
+    "tests/agent/test_sequential_tool_timeout.py"
+    "tests/agent/test_concurrent_stop_phase.py"
+    "tests/agent/test_terminal_approval_batch.py"
+    "tests/hermes_cli/test_plugins_middleware_chain.py"
     # hermes-interrupted-call-names.patch, and upstream's tests of the effect fence it changes
     "tests/tools/test_interrupted_call_names.py"
     "tests/agent/subagents/test_resume_effect_fence.py"

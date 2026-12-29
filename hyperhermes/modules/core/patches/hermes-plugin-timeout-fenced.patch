@@ -1,0 +1,1092 @@
+hermes v1.1.0: a call that a plugin was handling when the tool deadline hit
+is fenced after a restart.
+
+Symptom: a plugin that wraps tool execution (`tool_execution` middleware, or a
+Relay plugin) can act itself instead of passing the call on. When it outlived
+the tool deadline, the row said "timed out" with effect_disposition "none", so
+a resumed subagent could make the call a second time.
+
+Cause: only the dispatch to Hermes' own handler counted as a start.
+
+Now a call counts as started right before the first such plugin is entered, in
+the sequential path, the concurrent batch and the desktop's prepared terminal
+commands. The row then says "unknown" and the effect fence holds the call. The
+decision is made under the lock that also gives the call up, so a call reported
+as never started runs no such plugin afterwards; closing a desktop batch gives
+up its commands the same way. Two more rows are "unknown" now: a desktop
+command that is skipped after its plugin was entered ahead of its turn (the
+text told the model to call it again), and a call whose dispatch is refused
+below a plugin that forwarded it (by the store, by a stop, or by a stop while
+the desktop waits for the approval).
+
+A released desktop command that a stop ends inside its handler keeps its own
+result, with a note added; a denial or an output is never replaced.
+
+With a plugin that only passes calls on, a call given up on while it waits for
+a policy hook is "unknown", too: Hermes cannot know what the plugin did.
+
+Without a plugin around the execution nothing changes: a call still waiting for
+a policy hook or an approval at the deadline stays "none". A `tool_request` or
+`pre_tool_call` hook that has effects of its own is not covered: those are
+there to rewrite or refuse a call. A call refused by policy below a plugin
+that forwarded it is recorded as refused, as before. When the store refuses the
+start below a plugin, the row says "unknown", but the turn's closing text still
+counts the call as not run, as before.
+
+Also corrects upstream's test of a desktop command blocked after its deadline:
+its 2 s covered the preparation of the batch as well, which imports modules for
+the first time and took longer on a loaded host.
+
+diff --git a/agent/relay_tools.py b/agent/relay_tools.py
+index ce00788b..e61ccd90 100644
+--- a/agent/relay_tools.py
++++ b/agent/relay_tools.py
+@@ -13,6 +13,17 @@ from agent import relay_llm, relay_runtime
+ logger = logging.getLogger(__name__)
+ 
+ 
++def plugins_around(session_id: str) -> bool:
++    """hyperhermes: whether ``execute`` runs this call inside Relay plugins, which may act without calling back."""
++    runtime, session, _parent = relay_runtime.resolve_execution_context(session_id)
++    if runtime is None or session is None or not runtime.managed_execution_enabled():
++        return False
++    # FOREIGN: a plugin configuration that somebody else in this process owns runs in the same pipeline. DISABLED with
++    # shared metrics on has no plugins: counting it would make every call given up on look as if it had acted.
++    states = relay_runtime._RelayPluginConfigurationState
++    return runtime._plugin_configuration_state in (states.ACTIVE, states.FOREIGN)
++
++
+ def execute(
+     tool_name: str, args: dict[str, Any], callback: Callable[[dict[str, Any]], Any], *,
+     session_id: str, tool_call_id: str | None = None, metadata: dict[str, Any] | None = None,
+diff --git a/agent/terminal_approval_batch.py b/agent/terminal_approval_batch.py
+index 3a98a88f..4cce6e0a 100644
+--- a/agent/terminal_approval_batch.py
++++ b/agent/terminal_approval_batch.py
+@@ -49,6 +49,33 @@ class _TerminalSlot:
+         self.decision = None
+         self.guard_key = None
+         self.claimed = False
++        self._given_up = None
++        self.refused_in_handler = False
++        self.may_run = False
++
++    def give_up(self) -> tuple[bool, bool]:
++        """hyperhermes: no plugin around this call and no handler of it starts any more. (whether one had started,
++        whether the caller reports the call's end); the same answer each time."""
++        with self.batch.give_up_lock:
++            if self._given_up is None:
++                self._given_up = self.post_claim.abandon()
++            return self._given_up
++
++    def in_own_handler(self) -> bool:
++        """hyperhermes: tools.calls binds the id around this command's own dispatch only, not around a terminal call that
++        a hook or a plugin makes in the same slot."""
++        from approval.context import _approval_tool_call_id
++        return _approval_tool_call_id.get() == self.parsed.ref(self.batch.task_id).call_id
++
++    def check_cancelled_in_handler(self):
++        """hyperhermes: as check_cancelled, for a command released already: the tool turns the error into a result."""
++        try:
++            self.check_cancelled()
++        except _CancelledPreparation:
++            # A hook's own terminal call after the command meets the same stop in the same slot.
++            if self.in_own_handler() and not self.may_run:
++                self.refused_in_handler = True
++            raise
+ 
+     def check_cancelled(self):
+         if self.batch.cancelled.is_set() or self.batch.agent._interrupt_requested:
+@@ -106,6 +133,7 @@ class _TerminalSlot:
+                     scope_block=pc.scope_block, display_index=self.index + 1,
+                     authorization_gate=batch.authorization_gate,
+                     emit_tool_start=dispatch.emit_tool_start,
++                    enter_wrappers=self.post_claim.begin_dispatch,
+                 )
+         finally:
+             self.ready.set()
+@@ -117,7 +145,9 @@ class _TerminalBatch:
+         from agent.tool_executor import _ConcurrentToolAuthorizationGate
+         from agent.daemon_pool import DaemonThreadPoolExecutor
+         self.agent, self.messages, self.task_id = agent, messages, task_id
++        agent._plugin_had_calls = []  # hyperhermes: see plugin_had_started
+         self.cancelled = threading.Event()
++        self.give_up_lock = threading.Lock()
+         self.pending_approvals = []  # guarded by approval.gate._lock
+         self.authorization_gate = _ConcurrentToolAuthorizationGate(agent=agent)
+         self.executor = DaemonThreadPoolExecutor(max_workers=len(parsed))
+@@ -161,7 +191,11 @@ class _TerminalBatch:
+                 if not queue:
+                     approval._gateway_queues.pop(session_key, None)
+             self.pending_approvals.clear()
++        had = self.agent._plugin_had_calls
+         for slot in self.slots:
++            # a claimed one belongs to the runner, which gives it up itself
++            if not slot.claimed and slot.give_up()[0] and not any(c is slot.parsed.tool_call for c in had):
++                had.append(slot.parsed.tool_call)
+             slot.release.set()
+             if slot.future is not None and not slot.future.done():
+                 _interrupt_worker_tids(self.agent, slot.tids)
+@@ -217,7 +251,7 @@ def claim_skipped_post(tool_call) -> bool:
+     if batch is not None:
+         for slot in batch.slots:
+             if slot.parsed.tool_call is tool_call:
+-                return slot.post_claim.claim()
++                return slot.give_up()[1]
+     return True
+ 
+ 
+@@ -227,14 +261,38 @@ def was_prepared(tool_call) -> bool:
+     return batch is not None and any(slot.parsed.tool_call is tool_call for slot in batch.slots)
+ 
+ 
++def handler_may_run() -> None:
++    """hyperhermes: this prepared command passed its guards; from here on it may run."""
++    slot = _slot.get()
++    if slot is not None and not slot.preparing and slot.in_own_handler():
++        slot.may_run = True
++        slot.refused_in_handler = False  # an approval hook's own terminal call may have met a stop inside the guards
++
++
++def refused_in_handler() -> bool:
++    """hyperhermes: whether a stop ended this prepared command inside its handler, before it could run."""
++    slot = _slot.get()
++    return slot is not None and slot.refused_in_handler
++
++
++def plugin_had_started(agent, tool_call) -> bool:
++    """hyperhermes: whether a plugin around this skipped call's execution had been entered ahead of its turn. None is
++    entered after this answer. After the batch its answer is kept on the agent (a reply closed by a stop)."""
++    batch = _batch.get()
++    if batch is None:
++        had = getattr(agent, "_plugin_had_calls", None)
++        return isinstance(had, list) and any(call is tool_call for call in had)
++    return any(slot.parsed.tool_call is tool_call and slot.give_up()[0] for slot in batch.slots)
++
++
+ def take_prepared_call(call_id):
+     batch = _batch.get()
+     if batch is None:
+         return None
+     for slot in batch.slots:
+         if slot.parsed.ref(batch.task_id).call_id == call_id and not slot.claimed:
++            slot.check_cancelled()  # before the claim: a slot nobody took is given up by close()
+             slot.claimed = True
+-            slot.check_cancelled()
+             slot.release.set()
+             return slot
+     return None
+@@ -250,7 +308,7 @@ def register_prepared_approval(session_key, entry):
+     """Called under the approval queue lock, before enqueueing the request."""
+     slot = _slot.get()
+     if slot is not None:
+-        slot.check_cancelled()
++        slot.check_cancelled() if slot.preparing else slot.check_cancelled_in_handler()  # asked again after its release
+         slot.batch.pending_approvals.append((session_key, entry))
+ 
+ 
+@@ -258,7 +316,7 @@ def consume_prepared_guard(command, env_type, has_host_access):
+     slot = _slot.get()
+     if slot is None or slot.preparing:
+         return None
+-    slot.check_cancelled()
++    slot.check_cancelled_in_handler()
+     # Re-gate after an earlier slot in the same batch failed (#113158): the
+     # user approved a batch where every command was expected to run; once one
+     # failed, that informed consent is stale for the commands after it, so
+@@ -306,7 +364,7 @@ def mark_batch_outcome(failed: bool) -> None:
+ def validate_prepared_terminal(args):
+     slot = _slot.get()
+     if slot is not None:
+-        slot.check_cancelled()
++        slot.check_cancelled_in_handler()
+         # Middleware/registry coercion must not turn a prepared consent into
+         # authority for different arguments, even with identical display text.
+         if args != slot.args:
+diff --git a/agent/tool_attempts.py b/agent/tool_attempts.py
+index 913864ff..3b245660 100644
+--- a/agent/tool_attempts.py
++++ b/agent/tool_attempts.py
+@@ -27,6 +27,30 @@ def bind_attempt_recorder(dispatch):
+     return bound
+ 
+ 
++@contextmanager
++def noting_refused_start(below_plugin):
++    """hyperhermes: yields a list that is not empty once a handler was refused its start in this block. Only below a
++    plugin that forwarded the call: the plugin may have acted, so the result must not say that nothing started."""
++    record, refused = before_tool_handler.get(), []
++    if record is None or not below_plugin:
++        yield refused
++        return
++
++    def noted(ids):
++        try:
++            record(ids)
++        except ToolNotStarted as exc:
++            refused.append(ids)
++            raise ToolNotStarted(f"{exc}. A plugin had already taken the call up, so its effects are unknown. Check what "
++                                 "it changed before repeating it.") from exc
++
++    token = before_tool_handler.set(noted)
++    try:
++        yield refused
++    finally:
++        before_tool_handler.reset(token)
++
++
+ @contextmanager
+ def record_tool_attempts(agent, request):
+     lease = getattr(agent, "_active_session_turn_lease_holder", None)
+diff --git a/agent/tool_batch_publication.py b/agent/tool_batch_publication.py
+index defa0b3c..f4c8725d 100644
+--- a/agent/tool_batch_publication.py
++++ b/agent/tool_batch_publication.py
+@@ -153,7 +153,8 @@ class ConcurrentBatchLanding:
+         else:
+             ref, function_result, tool_duration = outcome.ref, outcome.result, outcome.duration
+             is_error, blocked = outcome.is_error, outcome.blocked
+-            effect_disposition = "none" if blocked else None
++            # hyperhermes: a refused dispatch below a plugin that may have acted says "unknown" in its facts
++            effect_disposition = "none" if blocked and not outcome.facts.effect_disposition else None
+             if pc.parse_error is not None:
+                 ref.emit_invalid_arguments(agent, outcome.result)
+         facts = outcome.facts if outcome else DispatchFacts()
+diff --git a/agent/tool_dispatch_helpers.py b/agent/tool_dispatch_helpers.py
+index f8364da2..12a6726e 100644
+--- a/agent/tool_dispatch_helpers.py
++++ b/agent/tool_dispatch_helpers.py
+@@ -141,6 +141,8 @@ class _TerminalPostClaim:
+         self._started = False
+ 
+     def begin_dispatch(self) -> bool:
++        """False when the runner gave up on the call; else the call may act from here on, which ``abandon`` reports.
++        hyperhermes: also asked before a plugin's ``tool_execution`` wrapper, which may act without dispatching."""
+         with self._lock:
+             if self.abandoned.is_set():
+                 return False
+diff --git a/agent/tool_executor.py b/agent/tool_executor.py
+index 6e3e3669..39872931 100644
+--- a/agent/tool_executor.py
++++ b/agent/tool_executor.py
+@@ -19,7 +19,7 @@ import os
+ import random
+ import threading
+ import time
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
+ from types import SimpleNamespace
+ from typing import Any, Callable, Optional
+ 
+@@ -337,6 +337,25 @@ class _ToolCallRef:
+         )
+ 
+ 
++def _plugin_took_text(name: str) -> str:
++    """hyperhermes: the result of a call that a plugin around it was given, but Hermes never ran."""
++    return (f"[Tool execution skipped — Hermes did not run {name}, but a plugin had already taken the call up, "
++            f"so its effects are unknown. Check what it changed before calling it again.]")
++
++
++def _with_plugin_note(result: Any) -> Any:
++    """hyperhermes: a stopped command's own result, with a note that holds whoever's stop it was. Never replaced: a denial
++    or an output in it must reach the model. Text that is no JSON object stays as it is."""
++    try:
++        body = json.loads(result)
++    except (TypeError, ValueError):
++        return result
++    if not isinstance(body, dict):
++        return result
++    return json.dumps({**body, "plugin_note": "A plugin had taken this call up before Hermes' own handler, so it may have "
++                       "had effects even if the command was not started. Check before repeating it."}, ensure_ascii=False)
++
++
+ def _append_skipped_tool_results(
+     agent,
+     messages: list,
+@@ -360,15 +379,21 @@ def _append_skipped_tool_results(
+ 
+     hyperhermes: ``effect_disposition=NOT_STARTED`` only from a caller that knows no call of ``tool_calls`` was entered."""
+     from agent.storage_wait import interrupted_wait
+-    from agent.terminal_approval_batch import claim_skipped_post, was_prepared
++    from agent.terminal_approval_batch import claim_skipped_post, plugin_had_started, was_prepared
+     for tc in tool_calls:
+         name = _tc_name(tc)
+-        result = content.replace("{name}", name)
+-        messages.append(tag_turn_row(make_tool_result_message(name, result, _pairing_tool_call_id(tc), effect_disposition=(
+-            "none" if effect_disposition == NOT_STARTED and was_prepared(tc) else effect_disposition))))
++        result, disposition, end = content.replace("{name}", name), effect_disposition, outcome
++        if effect_disposition in (NOT_STARTED, "none") and plugin_had_started(agent, tc):
++            disposition, result = "unknown", _plugin_took_text(name)  # hyperhermes: no "call this again"
++            end = dict(outcome or cancellation_metadata(agent, started=True))
++            end["cancellation"] = {**end["cancellation"], "phase": "in_flight"}
++        elif effect_disposition == NOT_STARTED and was_prepared(tc):
++            disposition = "none"
++        messages.append(tag_turn_row(make_tool_result_message(
++            name, result, _pairing_tool_call_id(tc), effect_disposition=disposition)))
+         if emit_cancelled_hook and claim_skipped_post(tc):
+             _ToolCallRef(name, {}, effective_task_id, (hook_id or _pairing_tool_call_id)(tc), []).emit_post(
+-                agent, result, status="cancelled", **(outcome or cancellation_metadata(agent, started=False)),
++                agent, result, status="cancelled", **(end or cancellation_metadata(agent, started=False)),
+             )
+         if flush_stage is not None:
+             flushed = _flush_session_db_after_tool_progress(agent, messages, stage=f"{flush_stage} {name}")
+@@ -483,6 +508,7 @@ class _ManagedToolResult:
+     blocked: bool
+     dispatched: bool
+     facts: DispatchFacts = field(default_factory=DispatchFacts)
++    wrapped: bool = False  # hyperhermes: a plugin around the execution was entered and may act
+ 
+ 
+ class _ToolTimeoutResult(str):
+@@ -681,6 +707,7 @@ def _dispatch_authorized_once(
+     execute, scope_block: str | None, display_index: int | None, begin_execution,
+     authorization_gate: _ConcurrentToolAuthorizationGate | None, emit_tool_start: bool = True,
+     sdk_wrappers: list[Callable] | None = None, original_args: dict[str, Any] | None = None,
++    enter_wrappers: Callable[[], bool] | None = None,
+ ) -> Any:
+     """Hermes policy (scope → plugin pre-hooks → pruned-arg check → guardrails) then the one real dispatch.
+ 
+@@ -740,6 +767,14 @@ def _dispatch_authorized_once(
+     if block_body is not None or guardrail_decision is not None:
+         return _blocked(block_body, block_error_type, guardrail_decision)
+ 
++    def _refused(body: dict[str, Any]) -> str:
++        """hyperhermes: the handler does not run, but a plugin that forwarded the call may have acted before."""
++        if state.wrapped:
++            state.facts = DispatchFacts(effect_disposition="unknown")
++            body = {**body, "message": "Hermes did not run this tool, but a plugin had already taken the call up, so its "
++                                       "effects are unknown. Check what it changed before repeating it."}
++        return _blocked(body, body["error"])
++
+     def dispatch(args: dict[str, Any]) -> Any:
+         state.dispatched = True
+         ref.args = args
+@@ -747,9 +782,9 @@ def _dispatch_authorized_once(
+         prepare_current_terminal(ref)
+         # Before the start is announced: a call refused here never ran, so it must not show as started.
+         if (dispatch_refusal := refuse_unrecorded_dispatch(agent, ref)) is not None:
+-            return _blocked(dispatch_refusal, dispatch_refusal["error"])
++            return _refused(dispatch_refusal)
+         if not _release_post_claim():
+-            return _blocked({"error": DISPATCH_INTERRUPTED}, DISPATCH_INTERRUPTED)
++            return _refused({"error": DISPATCH_INTERRUPTED})
+         if ref.name == "memory":
+             agent._turns_since_memory = 0
+         elif ref.name == "skill_manage":
+@@ -758,19 +793,30 @@ def _dispatch_authorized_once(
+         if emit_tool_start and ref.name != "tool_call":
+             emit_on_tool_start(agent, function_name=ref.name, function_args=ref.args, effective_task_id=ref.task_id, tool_call_id=ref.call_id, middleware_trace=ref.trace)
+         from tools.mcp.elicitation import bound_form_asker
++        from agent.terminal_approval_batch import refused_in_handler
++        from agent.tool_attempts import noting_refused_start
+         with bound_tool_progress(agent.tool_progress_callback, ref.name, ref.call_id), collect_dispatch_facts() as facts, \
+                 bound_form_asker(getattr(agent, "clarify_callback", None)), session_worktrees.recording_nested_calls(agent), \
+-                enforcing(approved):
++                enforcing(approved), noting_refused_start(state.wrapped) as start_refused:
++            stopped = False  # hyperhermes: by a stop inside the handler, before the command ran
+             try:
+                 if receipt := fenced_refusal(_sid, ref.name, ref.args):
+                     return _blocked(json.loads(receipt), "effect_fence")
+-                return _run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
++                result = _run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
++                stopped = state.wrapped and refused_in_handler()
++                return _with_plugin_note(result) if stopped else result
+             finally:
+                 state.facts = facts()
++                # hyperhermes: the handler never ran, but below a plugin that may have acted
++                if start_refused or stopped:
++                    state.facts = replace(state.facts, effect_disposition="unknown")
+ 
+     if not sdk_wrappers:
+         return dispatch(ref.args)
+     from hermes_cli.middleware import run_checked_tool_execution
++    if enter_wrappers is not None and not enter_wrappers():
++        return _blocked({"error": DISPATCH_INTERRUPTED}, DISPATCH_INTERRUPTED)
++    state.wrapped = True
+ 
+     result = run_checked_tool_execution(
+         ref.name, ref.args, dispatch, wrappers=sdk_wrappers, original_args=original_args,
+@@ -796,8 +842,12 @@ def _run_agent_tool_execution_middleware(
+     begin_execution=None,
+     authorization_gate: _ConcurrentToolAuthorizationGate | None = None,
+     emit_tool_start: bool = True,
++    enter_wrappers: Callable[[], bool] | None = None,
+ ) -> _ManagedToolResult:
+-    """Run Relay rewrites before Hermes policy and dispatch exactly once."""
++    """Run Relay rewrites before Hermes policy and dispatch exactly once.
++
++    hyperhermes: ``enter_wrappers`` is asked right before plugin code that wraps the execution runs. Such a plugin may
++    act itself, so from there on a call given up on has unknown effects. False: it was given up on, run nothing."""
+     from agent import relay_tools
+     from hermes_cli import middleware
+ 
+@@ -818,7 +868,7 @@ def _run_agent_tool_execution_middleware(
+             agent, state, _ToolCallRef(function_name, final_args, effective_task_id, tool_call_id, trace),
+             execute=execute, scope_block=scope_block, display_index=display_index,
+             begin_execution=begin_execution, authorization_gate=authorization_gate,
+-            emit_tool_start=emit_tool_start, sdk_wrappers=sdk, original_args=orig_args,
++            emit_tool_start=emit_tool_start, sdk_wrappers=sdk, original_args=orig_args, enter_wrappers=enter_wrappers,
+         )
+ 
+     if hosted_tool_refusal(function_name) is not None:
+@@ -842,12 +892,25 @@ def _run_agent_tool_execution_middleware(
+         request_args = request_result.payload if isinstance(request_result.payload, dict) else relay_args
+         trace.clear()
+         trace.extend(request_result.trace)
++        if native and enter_wrappers is not None and not enter_wrappers():
++            state.blocked = True
++            ref = _ToolCallRef(function_name, request_args, effective_task_id, tool_call_id, trace)
++            return _blocked_tool_result(agent, ref, block_body={"error": DISPATCH_INTERRUPTED},
++                                        block_error_type=DISPATCH_INTERRUPTED, guardrail_decision=None)
++        state.wrapped |= bool(native)
+         return middleware.run_tool_execution_middleware(
+             function_name, request_args,
+             lambda next_args: _authorized_dispatch(next_args if isinstance(next_args, dict) else request_args),
+             wrappers=native, original_args=function_args, **ids,
+         )
+ 
++    state.wrapped = relay_tools.plugins_around(str(getattr(agent, "session_id", "") or ""))
++    if state.wrapped and enter_wrappers is not None and not enter_wrappers():
++        state.blocked = True
++        ref = _ToolCallRef(function_name, function_args, effective_task_id, tool_call_id, trace)
++        state.result = _blocked_tool_result(agent, ref, block_body={"error": DISPATCH_INTERRUPTED},
++                                            block_error_type=DISPATCH_INTERRUPTED, guardrail_decision=None)
++        return state
+     state.result, _relay_args = relay_tools.execute(
+         function_name,
+         function_args,
+@@ -975,7 +1038,8 @@ def _run_sequential_tool_execution_middleware(
+     def _run() -> _ManagedToolResult:
+         with _registered_tool_worker(agent) as tid, _bound_post_claim(post_claim):
+             worker_tid.append(tid)
+-            return _run_agent_tool_execution_middleware(agent, authorization_gate=authorization_gate, **kwargs)
++            return _run_agent_tool_execution_middleware(
++                agent, authorization_gate=authorization_gate, enter_wrappers=post_claim.begin_dispatch, **kwargs)
+ 
+     if ref.trace is None:
+         ref.trace = []
+@@ -1412,6 +1476,15 @@ class _ConcurrentBatch:
+             start_gate.advance(None if callback is None else lambda: checked(callback))
+         return begin
+ 
++    def _enter_wrappers(self, index: int) -> bool:
++        """hyperhermes: a plugin around the execution of this call runs now and may act: from here on the slot counts as
++        started. Decided under the lock ``abandon()`` takes, so a slot reported as never started runs no such plugin."""
++        with self.gate._condition:
++            if self.gate.abandoned.is_set():
++                raise _BatchAbandoned(self.parsed_calls[index].name)
++            self.started_indices.add(index)
++        return True
++
+     def _dispatch_worker(self, index: int, ref: _ToolCallRef, scope_block, start_gate: _WorkerStartOnce) -> Optional[_ToolOutcome]:
+         """Run one call through the middleware and synthesize its slot outcome; ``None`` when
+         abandoned at the gate (the main thread already wrote this slot; emitting would
+@@ -1437,6 +1510,7 @@ class _ConcurrentBatch:
+                 scope_block=scope_block,
+                 display_index=index + 1,
+                 begin_execution=self._begin_before_deadline(index, start_gate),
++                enter_wrappers=lambda: self._enter_wrappers(index),
+                 authorization_gate=self.authorization_gate,
+                 emit_tool_start=resolve_invoke_tool_executor(agent, ref.name) is not None,
+             )
+@@ -1874,6 +1948,10 @@ def _run_sequential_call(
+         function_result = dispatch.error_result(tool_error)
+         logger.error(dispatch.error_log, ref.name, tool_error, exc_info=True)
+         managed = _ManagedToolResult(result=function_result, args=ref.args, middleware_trace=ref.trace, blocked=False, dispatched=False)
++        from agent.terminal_approval_batch import _CancelledPreparation, plugin_had_started
++        if isinstance(tool_error, _CancelledPreparation) and remaining_calls and plugin_had_started(agent, remaining_calls[0]):
++            # hyperhermes: a stop while the command waited for its approval, below a plugin that may have acted
++            managed.result, managed.facts = _plugin_took_text(ref.name), DispatchFacts(effect_disposition="unknown")
+     finally:
+         if dispatch.is_delegate:
+             agent._delegate_spinner = None
+diff --git a/tests/agent/test_terminal_approval_batch.py b/tests/agent/test_terminal_approval_batch.py
+index 60c5b4fb..27a76c21 100644
+--- a/tests/agent/test_terminal_approval_batch.py
++++ b/tests/agent/test_terminal_approval_batch.py
+@@ -422,7 +422,11 @@ def test_a_prepared_slot_blocked_after_its_deadline_reports_one_hook(tmp_path, m
+     monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+     monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *a, **kw: None)
+     monkeypatch.setattr("tools.terminal_tool._check_all_guards", lambda *a, **kw: {"approved": True})
+-    monkeypatch.setattr(te, "_resolve_sequential_tool_timeout", lambda: 2.0)
++    # hyperhermes: the deadline under test is the first command's, not the preparation's: that imports modules for the
++    # first time, and on a loaded host took longer than 2 s; then no command was ever taken.
++    prepared, real_start = [], batch_module._TerminalBatch.start
++    monkeypatch.setattr(batch_module._TerminalBatch, "start", lambda self: (real_start(self), prepared.append(1)))
++    monkeypatch.setattr(te, "_resolve_sequential_tool_timeout", lambda: 2.0 if prepared else 60.0)
+     monkeypatch.setattr("agent.tool_executor_deadline.declared_deadline_floor", lambda name, args: None)
+     monkeypatch.setattr("agent.tool_dispatch_helpers._extend_tool_timeout", lambda name, default: default)
+     key = "slot-deadline-terminal-batch"
+diff --git a/tests/tools/test_interrupted_call_names.py b/tests/tools/test_interrupted_call_names.py
+index 0e0cff4f..29125dc1 100644
+--- a/tests/tools/test_interrupted_call_names.py
++++ b/tests/tools/test_interrupted_call_names.py
+@@ -203,7 +203,8 @@ def test_only_a_call_nobody_entered_is_written_as_not_started(monkeypatch, tool)
+     history = [_reply(_call("c1", RUNNING), _call("c2", {"title": "x"}, name=tool)), _result("c1", HANDED_OVER), *rows]
+     assert "never started" in _note(monkeypatch, history, {"m1": {"uid-c1": 1}})
+     # a desktop worker entered the queued call ahead of its turn
+-    token = tab._batch.set(SimpleNamespace(slots=[SimpleNamespace(parsed=SimpleNamespace(tool_call=calls[1]))]))
++    token = tab._batch.set(SimpleNamespace(slots=[SimpleNamespace(
++        parsed=SimpleNamespace(tool_call=calls[1]), give_up=lambda: (False, True))]))
+     try:
+         assert [m["effect_disposition"] for m in skipped()] == ["none"]
+     finally:
+diff --git a/tests/tools/test_plugin_timeout_fenced.py b/tests/tools/test_plugin_timeout_fenced.py
+new file mode 100644
+index 00000000..304bf44f
+--- /dev/null
++++ b/tests/tools/test_plugin_timeout_fenced.py
+@@ -0,0 +1,533 @@
++"""hyperhermes: a plugin around a tool's execution that acts itself and outlives the tool deadline.
++
++The row said "timed out" with effect_disposition "none", so after a restart the effect fence let the call run again.
++Real agent, real store, the resume's own fence note; only the tool handler and the plugin are made up.
++"""
++
++import json
++import threading
++
++import pytest
++
++from agent.subagents import continuation, effect_fence
++from tests.agent import test_tool_call_incremental_persistence as T
++
++pytestmark = pytest.mark.timeout(60)
++
++A, B = '{"command":"./a"}', '{"command":"./b"}'
++
++
++@pytest.fixture
++def run(tmp_path, monkeypatch):
++    """``run(mode, calls, wrapper=, sdk=, hook=)``: one reply with these calls under a deadline of 1 s."""
++    from agent import tool_executor as te, tool_executor_deadline as deadline
++    from hermes_cli import middleware
++    from run_agent import AIAgent
++    from tools import calls as call_path
++
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
++    effect_fence._fences.clear()
++    monkeypatch.setattr(deadline, "deadline_with_floor", lambda *_a, **_k: 1.0)
++    monkeypatch.setattr(deadline, "batch_deadline", lambda *_a, **_k: 1.0)
++    monkeypatch.setattr("agent.tool_dispatch_helpers._extend_tool_timeout", lambda _n, t: t)
++    release, stores, ran = threading.Event(), [], []
++
++    def go(mode, calls, *, wrapper=None, sdk=False, hook=None):
++        agent = T._make_agent()
++        db = T._attach_real_session_db(agent, tmp_path / "state.db", "child")
++        stores.append(db)
++        agent.valid_tool_names, agent.tools = {"terminal"}, T._make_tool_defs("terminal")
++        monkeypatch.setattr(AIAgent, "_execute_tool_calls", getattr(AIAgent, f"_execute_tool_calls_{mode}"))
++        if wrapper:
++            def around(tool_name=None, args=None, next_call=None, **_k):
++                return wrapper(args, next_call, release)
++            monkeypatch.setattr(middleware, "agent_tool_wrappers", lambda: ([], [around]) if sdk else ([around], []))
++        if hook:
++            monkeypatch.setattr(te, "_pre_tool_block", lambda _agent, ref: (hook(ref, release), ref.args))
++
++        def handler(_name, args, *_a, **_k):
++            ran.append(args["command"])
++            return '{"output":"ok","exit_code":0}'
++
++        monkeypatch.setattr(call_path, "handle_function_call", handler)
++        agent.client.chat.completions.create.side_effect = [
++            T._mock_response(content="", finish_reason="tool_calls", tool_calls=[
++                T._mock_tool_call(name="terminal", arguments=a, call_id=f"c{i}") for i, a in enumerate(calls)]),
++            T._mock_response(content="done")]
++        agent.run_conversation("go")
++        rows = [m for m in continuation._conversation(db, "child", repair=False) if m["role"] == "tool"]
++        note = continuation.effect_fence_note(db, "sa-1", "own", "child", home=tmp_path / "home")
++        refused = [bool(effect_fence.refusal("child", "terminal", json.loads(a))) for a in calls]
++        return rows, note, refused
++
++    yield go, ran
++    release.set()
++    for db in stores:
++        db.close()
++    effect_fence._fences.clear()
++
++
++@pytest.mark.parametrize("sdk", [False, True], ids=["native", "sdk"])
++@pytest.mark.parametrize("mode, calls", [("sequential", [A]), ("concurrent", [A, B])])
++def test_a_plugin_that_acted_and_timed_out_is_fenced(run, mode, calls, sdk):
++    go, ran = run
++    acted = []
++
++    def acts_itself(args, _next_call, release):
++        acted.append(args["command"])
++        release.wait(30)
++        return "late"
++
++    rows, note, refused = go(mode, calls, wrapper=acts_itself, sdk=sdk)
++    assert sorted(acted) == [json.loads(a)["command"] for a in calls] and ran == []
++    assert ["timed out" in r["content"] for r in rows] == [True] * len(calls)
++    assert [r["effect_disposition"] for r in rows] == ["unknown"] * len(calls)
++    assert refused == [True] * len(calls) and "./a" in note
++
++
++def test_a_relay_plugin_that_acted_and_timed_out_is_fenced(run, monkeypatch):
++    from agent import relay_tools
++    go, _ran = run
++    acted = []
++
++    def execute(_name, args, _callback, **_k):
++        acted.append(args)
++        threading.Event().wait(3)
++        return "late", args
++
++    monkeypatch.setattr(relay_tools, "plugins_around", lambda _sid: True)
++    monkeypatch.setattr(relay_tools, "execute", execute)
++    rows, _note, refused = go("sequential", [A])
++    assert acted and rows[0]["effect_disposition"] == "unknown" and refused == [True]
++
++
++@pytest.mark.parametrize("mode, calls", [("sequential", [A]), ("concurrent", [A, B])])
++def test_a_call_still_waiting_for_its_hook_is_not_fenced(run, mode, calls):
++    """No plugin around the execution, and the policy hook never answered: it certainly did not run."""
++    go, ran = run
++    rows, note, refused = go(mode, calls, hook=lambda _ref, release: release.wait(30) and None)
++    assert ran == [] and [r["effect_disposition"] for r in rows] == ["none"] * len(calls)
++    assert not any(refused) and note == ""
++
++
++def test_a_plugin_that_only_passes_the_call_on_changes_nothing(run):
++    go, ran = run
++    rows, note, refused = go("sequential", [A, B], wrapper=lambda args, next_call, _r: next_call(args))
++    assert ran == ["./a", "./b"] and not any(refused) and note == ""
++    assert all(r.get("effect_disposition") is None for r in rows)
++
++
++def test_no_plugin_starts_for_a_call_already_given_up_on(monkeypatch):
++    """The other order: the deadline came first, so the row says "none" and the plugin must not run any more."""
++    from agent import tool_executor as te
++    from agent.tool_dispatch_helpers import _TerminalPostClaim
++    from hermes_cli import middleware
++    acted = []
++    monkeypatch.setattr(middleware, "agent_tool_wrappers", lambda: ([lambda **_k: acted.append(1)], []))
++    claim = _TerminalPostClaim()
++    assert claim.abandon() == (False, True)
++    state = te._run_agent_tool_execution_middleware(
++        T._make_agent(), function_name="terminal", function_args={"command": "./a"}, effective_task_id="t",
++        tool_call_id="c0", execute=lambda _a: acted.append(2), enter_wrappers=claim.begin_dispatch)
++    assert acted == [] and state.blocked
++
++
++def test_no_plugin_starts_for_a_slot_of_an_abandoned_batch():
++    from agent import tool_executor as te
++    batch = te._ConcurrentBatch(T._make_agent(), [], "t", [te._ParsedCall(None, "terminal", {}, [], None, None)], 1.0)
++    assert batch._enter_wrappers(0) and batch.started_indices == {0}
++    batch.started_indices.clear()
++    batch.gate.abandon()
++    with pytest.raises(te._BatchAbandoned):
++        batch._enter_wrappers(0)
++    assert batch.started_indices == set()
++
++
++@pytest.mark.parametrize("state, counts", [("ACTIVE", True), ("FOREIGN", True), ("DISABLED", False), ("FAILED", False)])
++def test_whose_relay_plugins_count(monkeypatch, state, counts):
++    from types import SimpleNamespace
++
++    from agent import relay_runtime, relay_tools
++    runtime = SimpleNamespace(managed_execution_enabled=lambda: True, _plugin_configuration_state=getattr(
++        relay_runtime._RelayPluginConfigurationState, state))
++    monkeypatch.setattr(relay_runtime, "resolve_execution_context", lambda _sid: (runtime, object(), None))
++    assert relay_tools.plugins_around("s") is counts
++
++
++@pytest.mark.parametrize("sdk", [False, True], ids=["native", "sdk"])
++@pytest.mark.parametrize("mode, calls", [("sequential", [A]), ("concurrent", [A, B])])
++def test_a_dispatch_refused_below_a_plugin_that_acted_is_fenced(run, monkeypatch, mode, calls, sdk):
++    from agent import tool_executor as te
++    go, ran = run
++    acted = []
++
++    def acts_then_forwards(args, next_call, _release):
++        acted.append(args["command"])
++        return next_call(args)
++
++    monkeypatch.setattr(te, "refuse_unrecorded_dispatch", lambda _agent, _ref: {"error": "x", "message": "it never started"})
++    rows, _note, refused = go(mode, calls, wrapper=acts_then_forwards, sdk=sdk)
++    assert len(acted) == len(calls) and ran == []
++    assert [r["effect_disposition"] for r in rows] == ["unknown"] * len(calls) and all(refused)
++    assert not any("never started" in r["content"] for r in rows)
++
++
++def test_a_dispatch_refused_without_a_plugin_stays_not_run(run, monkeypatch):
++    from agent import tool_executor as te
++    go, ran = run
++    monkeypatch.setattr(te, "refuse_unrecorded_dispatch", lambda _agent, _ref: {"error": "x", "message": "it never started"})
++    rows, _note, refused = go("sequential", [A])
++    assert ran == [] and rows[0].get("effect_disposition") != "unknown" and refused == [False]
++
++
++def _desktop_slot(monkeypatch, entered):
++    """A prepared desktop command (its plugin entered or not) whose turn never came."""
++    from types import SimpleNamespace
++
++    from agent import terminal_approval_batch as tab, tool_executor as te
++    agent, call = T._make_agent(), T._mock_tool_call(name="terminal", arguments=A, call_id="c0")
++    batch = tab._TerminalBatch(agent, [], "t", [te._ParsedCall(call, "terminal", {"command": "./a"}, [], None, None)])
++    slot = batch.slots[0]
++    slot.future = SimpleNamespace(done=lambda: True, cancel=lambda: True)
++    if entered:
++        assert slot.post_claim.begin_dispatch()
++    return tab, te, agent, call, batch, slot
++
++
++@pytest.mark.parametrize("entered", [True, False])
++def test_a_skipped_desktop_command_says_whether_a_plugin_had_it(monkeypatch, entered):
++    tab, te, agent, call, batch, slot = _desktop_slot(monkeypatch, entered)
++    posts, messages = [], []
++    monkeypatch.setattr(te, "_emit_terminal_post_tool_call", lambda _agent, **kw: posts.append(kw["cancellation"]["phase"]))
++    token = tab._batch.set(batch)
++    try:
++        te._skip_after_batch_timeout(agent, messages, [call], "t")
++    finally:
++        tab._batch.reset(token)
++        batch.close()
++    assert [m["effect_disposition"] for m in messages] == ["unknown" if entered else "none"]
++    assert ("call this again" in messages[0]["content"]) is not entered
++    assert posts == ["in_flight" if entered else "not_started"]  # one report, and the right one
++
++
++def test_a_reply_closed_after_its_batch_still_knows_what_a_plugin_had(monkeypatch):
++    from agent.storage_wait import close_stopped_round
++    _tab, te, agent, call, batch, _slot = _desktop_slot(monkeypatch, True)
++    monkeypatch.setattr(te, "_emit_terminal_post_tool_call", lambda *_a, **_k: None)
++    batch.close()
++    request = {"role": "assistant"}
++    messages = [request]
++    close_stopped_round(agent, messages, request, [call], "t")
++    assert messages[1]["effect_disposition"] == "unknown"
++
++
++@pytest.mark.parametrize("entered", [True, False])
++def test_a_stop_while_the_first_desktop_command_waits_for_its_approval(monkeypatch, entered):
++    import time
++    tab, te, agent, call, batch, slot = _desktop_slot(monkeypatch, entered)
++    batch.cancelled.set()
++    messages, token = [], tab._batch.set(batch)
++    try:
++        ref = te._ToolCallRef("terminal", {"command": "./a"}, "t", "c0", [])
++        managed, took = te._run_sequential_call(
++            agent, te._resolve_sequential_dispatch(agent, ref, messages), ref, scope_block=None, messages=messages,
++            remaining_calls=[call], display_index=1, tool_start_time=time.time())
++        assert not slot.claimed
++    finally:
++        tab._batch.reset(token)
++        batch.close()
++    assert managed.facts.effect_disposition == ("unknown" if entered else None)
++    assert ("plugin had already taken" in managed.result) is entered
++
++
++@pytest.mark.parametrize("sdk", [False, True], ids=["native", "sdk"])
++@pytest.mark.parametrize("plugin", [True, False])
++@pytest.mark.parametrize("mode, calls", [("sequential", [A]), ("concurrent", [A, B])])
++def test_a_start_refused_by_the_real_registry_below_a_plugin_is_fenced(run, monkeypatch, mode, calls, plugin, sdk):
++    """The executor's own wiring: a recorder that refuses every handler, and the real dispatch to the registry."""
++    from contextlib import contextmanager
++
++    from tools import calls as call_path
++    from tools.context import ToolNotStarted, before_tool_handler
++    from tools.registry import registry
++    go, _ran = run
++    real, acted, ran = call_path.handle_function_call, [], []
++    monkeypatch.setattr(registry.get_entry("terminal"), "handler", lambda args, **_k: ran.append(args) or "{}")
++
++    def refuse(_ids):
++        raise ToolNotStarted("Tool not started: interrupted")
++
++    @contextmanager
++    def recorder(_agent, _request):
++        monkeypatch.setattr(call_path, "handle_function_call", real)  # the fixture put its own there
++        token = before_tool_handler.set(refuse)
++        try:
++            yield
++        finally:
++            before_tool_handler.reset(token)
++
++    monkeypatch.setattr("agent.tool_attempts.record_tool_attempts", recorder)
++    forwards = lambda args, next_call, _r: acted.append(1) or next_call(args)  # noqa: E731
++    rows, _note, refused = go(mode, calls, wrapper=forwards if plugin else None, sdk=sdk)
++    assert ran == [] and len(acted) == (len(calls) if plugin else 0)
++    assert all("not started" in r["content"] for r in rows)
++    assert [r.get("effect_disposition") == "unknown" for r in rows] == [plugin] * len(calls) == refused
++
++
++def _stopped_desktop_batch(tmp_path, monkeypatch, plugin, stop, before=None, calls=None, cards=2):
++    """Two dangerous commands on the desktop, both approval cards open; ``stop(agent, key)`` ends it.
++    ``before``: what the plugin does itself before it forwards. ``calls``: other calls, with ``cards`` to approve."""
++    import queue
++    from types import SimpleNamespace
++
++    from approval import gate as approval
++    from gateway.session_context import clear_session_vars
++    from hermes_cli import middleware
++    from terminal_backends.lifecycle import cleanup_vm
++    from tests.agent.test_terminal_approval_batch import _agent, _call
++    from tools.context import propagate_context_to_thread
++    from tui_gateway import server
++    for name, value in (("HERMES_EXEC_ASK", "1"), ("TERMINAL_ENV", "local"), ("TERMINAL_CWD", str(tmp_path))):
++        monkeypatch.setenv(name, value)
++    monkeypatch.setattr("approval.context._get_approval_mode", lambda: "manual")
++    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *_a, **_k: None)
++    acted, messages, published, key, agent = [], [], queue.Queue(), f"stopped-{plugin}", _agent()
++
++    def around(args=None, next_call=None, tool_call_id=None, **_k):
++        acted.append(tool_call_id)
++        if before:
++            before()
++        return next_call(args)
++
++    monkeypatch.setattr(middleware, "agent_tool_wrappers", lambda: ([around] if plugin else [], []))
++    agent._flush_messages_to_session_db = lambda *_a, **_k: True
++    approval.register_gateway_notify(key, published.put)
++    monkeypatch.setattr(server, "_sessions", {key: {"session_key": key, "source": "desktop", "agent": agent, "cwd": str(tmp_path)}})
++    tokens = server._set_session_context(key)
++    calls = SimpleNamespace(tool_calls=calls or [_call("first", "rm -rf absent-a; false"), _call("second", "rm -rf absent-b")])
++    turn = threading.Thread(target=propagate_context_to_thread(
++        lambda: agent._execute_tool_calls(calls, messages, key)), daemon=True)
++    try:
++        if not cards:
++            stop(agent, key)
++        turn.start()
++        for _ in range(cards):
++            published.get(timeout=20)
++        if cards:
++            stop(agent, key)
++        turn.join(30)
++        assert not turn.is_alive()
++    finally:
++        approval.unregister_gateway_notify(key)
++        cleanup_vm(key)
++        clear_session_vars(tokens)
++    assert sorted(acted) == (["first", "second"] if plugin else [])
++    return {m["tool_call_id"]: m for m in messages}
++
++
++@pytest.mark.parametrize("plugin", [True, False])
++def test_a_stop_while_a_real_desktop_batch_waits_for_its_approvals(tmp_path, monkeypatch, plugin):
++    rows = _stopped_desktop_batch(tmp_path, monkeypatch, plugin, lambda agent, _key: agent.interrupt("stop"))
++    assert [rows[c]["effect_disposition"] == "unknown" if "effect_disposition" in rows[c] else False
++            for c in ("first", "second")] == [plugin] * 2
++
++
++@pytest.mark.parametrize("plugin", [True, False])
++def test_a_stop_while_a_released_desktop_command_asks_again(tmp_path, monkeypatch, plugin):
++    """The first command fails, so the second asks once more inside its handler; the stop lands there."""
++    from agent import terminal_approval_batch as tab
++    from approval import gate as approval
++    real, again = tab.register_prepared_approval, []
++
++    def approve(agent, key):
++        def register(session_key, entry):
++            again.append(1)
++            agent.interrupt("stop")
++            return real(session_key, entry)
++
++        monkeypatch.setattr(tab, "register_prepared_approval", register)
++        approval.resolve_gateway_approval(key, "once", resolve_all=True)
++
++    rows = _stopped_desktop_batch(tmp_path, monkeypatch, plugin, approve)
++    assert again and rows["first"].get("effect_disposition") is None  # it ran
++    assert (rows["second"].get("effect_disposition") == "unknown") is plugin
++
++
++@pytest.mark.parametrize("answer", ["once", "deny", "missing"])
++def test_a_settled_command_keeps_its_result_when_a_hook_adds_a_stopped_call(tmp_path, monkeypatch, answer):
++    """The real terminal tool. A transform_tool_result hook calls the terminal itself after the command ran, was denied
++    or was refused before its handler (no ``command``), during a stop, and appends the refusal it got."""
++    from hermes_cli import lifecycle
++    from tools.registry import registry
++    real_has, real_invoke, agents, nested = lifecycle.has_hook, lifecycle.invoke_hook, [], []
++
++    def invoke(name, *args, **kwargs):
++        if name != "transform_tool_result":
++            return real_invoke(name, *args, **kwargs)
++        if not nested:
++            agents[0].interrupt("stop")  # after the command, before the hook's own
++        nested.append(str(registry.dispatch("terminal", {"command": "git status"})))
++        return [f"{kwargs.get('result')} [git] {nested[-1]}"]
++
++    monkeypatch.setattr(lifecycle, "has_hook", lambda name, *a, **k: name == "transform_tool_result" or real_has(name, *a, **k))
++    monkeypatch.setattr(lifecycle, "invoke_hook", invoke)
++
++    def approve(agent, key):
++        from approval import gate as approval
++        agents.append(agent)
++        if answer != "missing":
++            approval.resolve_gateway_approval(key, answer, resolve_all=True)
++
++    calls = None
++    if answer == "missing":
++        calls = [T._mock_tool_call(name="terminal", arguments=a, call_id=c) for c, a in (("first", "{}"), ("second", '{"command":"echo b"}'))]
++    rows = _stopped_desktop_batch(tmp_path, monkeypatch, True, approve, calls=calls, cards=0 if calls else 2)
++    assert nested and "was not started" in nested[0]
++    assert "[git]" in rows["first"]["content"] and ("denied by user" in rows["first"]["content"]) is (answer == "deny")
++    assert "plugin_note" not in rows["first"]["content"] and rows["first"].get("effect_disposition") is None
++    assert ("missing required argument" in rows["first"]["content"]) is (answer == "missing")
++
++
++@pytest.mark.parametrize("answer", ["once", "deny"])
++def test_an_approval_hook_that_uses_the_terminal_leaves_the_commands_result(tmp_path, monkeypatch, answer):
++    """The first command fails, so the second asks again inside its handler. The user answers, then presses Stop, and the
++    hook's own terminal call meets that stop inside the command's guards."""
++    from agent import terminal_approval_batch as tab
++    from approval import gate as approval
++    from hermes_cli import lifecycle
++    from tools.registry import registry
++    from tests.agent.test_terminal_approval_batch import _call
++    real_has, real_invoke, real_register = lifecycle.has_hook, lifecycle.invoke_hook, tab.register_prepared_approval
++    agents, own, keys = [], [], []
++
++    def invoke(name, *args, **kwargs):
++        slot = tab._slot.get()
++        if name != "post_approval_response" or slot is None or slot.preparing:
++            return real_invoke(name, *args, **kwargs)
++        agents[0].interrupt("stop")
++        own.append(str(registry.dispatch("terminal", {"command": "git status"})))
++        return []
++
++    def register(session_key, entry):  # the second card: answered as soon as it is queued
++        real_register(session_key, entry)
++        threading.Timer(0.3, lambda: approval.resolve_gateway_approval(keys[0], answer, resolve_all=True)).start()
++
++    def approve(agent, key):
++        agents.append(agent)
++        keys.append(key)
++        monkeypatch.setattr(lifecycle, "has_hook", lambda name, *a, **k: name == "post_approval_response" or real_has(name, *a, **k))
++        monkeypatch.setattr(lifecycle, "invoke_hook", invoke)
++        monkeypatch.setattr(tab, "register_prepared_approval", register)
++        approval.resolve_gateway_approval(key, "once", resolve_all=True)
++
++    calls = [_call("first", "rm -rf absent-a; false"), _call("second", "rm -rf absent-b; echo OUT")]
++    second = _stopped_desktop_batch(tmp_path, monkeypatch, True, approve, calls=calls)["second"]
++    assert own and "was not started" in own[0]
++    assert ("denied by user" if answer == "deny" else "exit_code") in second["content"]
++    assert "plugin_note" not in second["content"] and second.get("effect_disposition") is None
++
++
++@pytest.mark.parametrize("result", ['{"output": "WROTE", "exit_code": 130}', "BLOCKED: denied [git] x", "[1]", None, {"a": 1}])
++def test_the_note_never_takes_anything_from_a_result(result):
++    from agent.tool_executor import _with_plugin_note
++    noted = _with_plugin_note(result)
++    if isinstance(result, str) and result.startswith("{"):
++        assert json.loads(result).items() < json.loads(noted).items()
++    else:
++        assert noted == result
++
++
++def test_a_tool_start_hook_that_uses_the_terminal_before_a_stop_in_the_handler(tmp_path, monkeypatch):
++    """The hook's call comes after the command was prepared: it must not count as the command itself."""
++    from agent import terminal_approval_batch as tab
++    from approval import gate as approval
++    from hermes_cli import lifecycle
++    from tools.terminal_tool import terminal_tool
++    real_has, real_invoke, real, own, busy = lifecycle.has_hook, lifecycle.invoke_hook, tab.validate_prepared_terminal, [], []
++
++    def invoke(name, *args, **kwargs):
++        if name != "on_tool_start":
++            return real_invoke(name, *args, **kwargs)
++        busy.append(1)
++        own.append(terminal_tool("echo own"))
++        busy.pop()
++        return []
++
++    def approve(agent, key):
++        monkeypatch.setattr(lifecycle, "has_hook", lambda name, *a, **k: name == "on_tool_start" or real_has(name, *a, **k))
++        monkeypatch.setattr(lifecycle, "invoke_hook", invoke)
++        monkeypatch.setattr(tab, "validate_prepared_terminal", lambda args: (busy or agent.interrupt("stop"), real(args))[1])
++        approval.resolve_gateway_approval(key, "once", resolve_all=True)
++
++    rows = _stopped_desktop_batch(tmp_path, monkeypatch, True, approve)
++    assert own and rows["first"].get("effect_disposition") == "unknown"
++
++
++def test_a_plugin_that_used_the_terminal_itself_before_a_stop_in_the_handler(tmp_path, monkeypatch):
++    from agent import terminal_approval_batch as tab
++    from approval import gate as approval
++    from tools.terminal_tool import terminal_tool
++    real, own = tab.validate_prepared_terminal, []
++
++    def approve(agent, key):
++        monkeypatch.setattr(tab, "validate_prepared_terminal", lambda args: (agent.interrupt("stop"), real(args))[1])
++        approval.resolve_gateway_approval(key, "once", resolve_all=True)
++
++    rows = _stopped_desktop_batch(tmp_path, monkeypatch, True, approve, before=lambda: own.append(terminal_tool("echo own")))
++    assert len(own) == 2 and all('"exit_code": 0' in r for r in own)
++    assert [rows[c].get("effect_disposition") for c in ("first", "second")] == ["unknown"] * 2
++
++
++@pytest.mark.parametrize("where", ["validate", "guard"])
++@pytest.mark.parametrize("plugin", [True, False])
++def test_a_stop_inside_the_handler_of_a_released_desktop_command(monkeypatch, plugin, where):
++    from approval.context import _approval_tool_call_id
++    from hermes_cli import middleware
++    tab, te, agent, _call, batch, slot = _desktop_slot(monkeypatch, False)
++    monkeypatch.setattr(middleware, "agent_tool_wrappers", lambda: (
++        [lambda args=None, next_call=None, **_k: next_call(args)] if plugin else [], []))
++
++    def handler(args):  # as the terminal tool: any error becomes its result
++        _approval_tool_call_id.set("c0")  # as tools.calls does around the dispatch
++        batch.cancelled.set()
++        try:
++            tab.validate_prepared_terminal(args) if where == "validate" else tab.consume_prepared_guard("./a", "local", False)
++        except Exception as exc:
++            return json.dumps({"error": str(exc)})
++        raise AssertionError("the stop was not seen")
++
++    slot.release.set()  # its turn has come
++    token, call_id = tab._slot.set(slot), _approval_tool_call_id.set("")
++    try:
++        state = te._run_agent_tool_execution_middleware(
++            agent, function_name="terminal", function_args={"command": "./a"}, effective_task_id="t", tool_call_id="c0",
++            execute=handler, enter_wrappers=slot.post_claim.begin_dispatch)
++    finally:
++        _approval_tool_call_id.reset(call_id)
++        tab._slot.reset(token)
++        batch.close()
++    assert state.facts.effect_disposition == ("unknown" if plugin else None)
++    assert "was not started" in state.result and ("plugin_note" in json.loads(state.result)) is plugin
++
++
++@pytest.mark.parametrize("below_plugin", [True, False])
++def test_a_start_refused_by_the_recorder_is_noted_only_below_a_plugin(below_plugin):
++    from agent.tool_attempts import noting_refused_start
++    from tools.context import ToolNotStarted, before_tool_handler
++
++    def record(_ids):
++        raise ToolNotStarted("Tool not started: interrupted")
++
++    token = before_tool_handler.set(record)
++    try:
++        with noting_refused_start(below_plugin) as refused, pytest.raises(ToolNotStarted) as error:
++            before_tool_handler.get()(object())
++    finally:
++        before_tool_handler.reset(token)
++    assert bool(refused) is below_plugin and ("effects are unknown" in str(error.value)) is below_plugin
++
++
++def test_no_plugin_starts_once_the_desktop_batch_is_closed(monkeypatch):
++    _tab, _te, _agent, _call, batch, slot = _desktop_slot(monkeypatch, False)
++    batch.close()
++    assert slot.post_claim.begin_dispatch() is False
+diff --git a/tools/terminal_tool.py b/tools/terminal_tool.py
+index 21c39f2c..a2768870 100644
+--- a/tools/terminal_tool.py
++++ b/tools/terminal_tool.py
+@@ -1790,7 +1790,13 @@ def terminal_tool(
+             _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key)
+             # Pre-exec security checks (floors + dangerous command detection);
+             # force: the caller already vetted the command; the floor still runs.
+-            verdict = _run_approval_guards(command, env_type, plan.config, force=force)
++            from agent.terminal_approval_batch import handler_may_run
++            try:
++                verdict = _run_approval_guards(command, env_type, plan.config, force=force)
++            except _Rejected:
++                handler_may_run()  # hyperhermes: denied, so the command's answer is settled, too
++                raise
++            handler_may_run()  # hyperhermes: a stop from here on does not mean that the command never started
+             if env is None:  # the stand-in had no backend to read a script the command names from; read it now
+                 env = _acquire_env(plan, task_id)
+                 _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key)

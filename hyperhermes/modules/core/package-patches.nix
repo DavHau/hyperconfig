@@ -257,5 +257,9 @@
     # masked. Order-free: agent/redact.py, gateway/stream_consumer_redact.py
     # and a file of its own (one of its tests needs interrupted-call-names).
     ./patches/hermes-redact-login-flags.patch
+    # After interrupted-call-names (tool_executor.py): a call that a plugin was
+    # handling when the tool deadline hit has unknown effects, so a resumed
+    # subagent does not make it again.
+    ./patches/hermes-plugin-timeout-fenced.patch
   ];
 }
