@@ -1,0 +1,450 @@
+hermes v1.1.0: a foreground command whose tee starts late keeps its output and
+its exit status.
+
+On a restart-safe host a foreground command's output goes through a tee that
+also makes the log a restart hands over (hermes-restart-durability-v2). The
+command does not wait for that tee. When a loaded host started it late:
+- a short command returned without its output;
+- a command handed over at a restart was reported as lost (exit -1), or left
+  out of the next checkpoint;
+- a command left by a crash was not adopted;
+- a command moved to the background lost its output.
+
+Now a missing log of a command that has a hand-over record means "not yet": the
+readers wait for it, up to 10 s after the command ended, and the next host
+adopts by the record. The call itself waits no longer than until 3 s before the
+command's own time limit, or until a stop, and then returns the real status
+without the late output, as before. The record is removed before the log, so a
+collected command is never taken for one that still waits. A command adopted
+from the checkpoint is noted in its record, so a later host does not adopt it a
+second time.
+
+With a tee that starts in time the call waits no longer than before. The last
+look at a handed-over log takes 0.2 s longer, or up to 1 s when a process the
+command left behind keeps writing. A tee that never makes its log (a full disk)
+costs up to 10 s, but only while a process the command left behind holds the
+output open; otherwise the output's end ends the wait.
+
+Also corrects test_foreground_command_is_handed_over_at_shutdown_and_reported_
+by_the_next_host, which read the log, and the pid in the record, before they
+had to be there.
+
+diff --git a/terminal_backends/environment.py b/terminal_backends/environment.py
+index 494a695d..b3e039ca 100644
+--- a/terminal_backends/environment.py
++++ b/terminal_backends/environment.py
+@@ -619,6 +619,10 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
+ 
+         # The drain thread exits promptly after bash does (~300ms idle check);
+         # a long join here would itself indicate a bug in the drain loop.
++        # hyperhermes: first the command's tee has to be there, which a loaded host starts late.
++        from terminal_backends.process_registry_restart import await_tee
++        await_tee(proc, deadline, lambda: (not drain_thread.is_alive() or is_interrupted()
++                                           or is_thread_interrupted(watch_interrupt_tid)))
+         drain_thread.join(timeout=2)
+         try:
+             proc.stdout.close()
+diff --git a/terminal_backends/environment_output.py b/terminal_backends/environment_output.py
+index d31e0d36..cf10cbd9 100644
+--- a/terminal_backends/environment_output.py
++++ b/terminal_backends/environment_output.py
+@@ -586,6 +586,8 @@ def _drain_fd_select(proc, fd: int, output: _BoundedOutputCollector, decoder, st
+ 
+ def _drain_fd_waiter(proc, fd: int, waiter, output: _BoundedOutputCollector, decoder, stop) -> None:
+     idle_after_exit = 0
++    # hyperhermes: the output of a command a restart can hand over comes through a tee, which may start late
++    from terminal_backends.process_registry_restart import tee_missing
+     while True:
+         if stop is not None and stop.is_set():
+             return
+@@ -601,6 +603,8 @@ def _drain_fd_waiter(proc, fd: int, waiter, output: _BoundedOutputCollector, dec
+         elif proc.poll() is not None:
+             # bash is gone and the pipe was idle ~100ms; allow two more cycles
+             # for a buffered tail, then stop (a grandchild may hold the pipe).
++            if tee_missing(proc):  # until await_tee gives up on it
++                continue
+             idle_after_exit += 1
+             if idle_after_exit >= 3:
+                 return
+diff --git a/terminal_backends/process_registry_checkpoint.py b/terminal_backends/process_registry_checkpoint.py
+index 82518ce2..52dac97d 100644
+--- a/terminal_backends/process_registry_checkpoint.py
++++ b/terminal_backends/process_registry_checkpoint.py
+@@ -84,12 +84,15 @@ class ProcessCheckpointMixin:
+         the process is alive (same start time) or its recorded exit is waiting to be read."""
+         from pathlib import Path
+         from terminal_backends.process_registry_output_log import _exit_path, adoptable_log
++        from terminal_backends.process_registry_restart import _sidecar
+         try:
+             on_disk = json.loads(path.read_text(encoding="utf-8-sig"))
+         except (OSError, ValueError):
+             return []
+         return [entry for entry in on_disk if isinstance(entry, dict) and entry.get("session_id") not in known
+-                and (log := adoptable_log(entry.get("output_log"))) and Path(log).exists()
++                and (log := adoptable_log(entry.get("output_log")))
++                # hyperhermes: a handed-over command's tee may not have made its log yet; then its record is there
++                and (Path(log).exists() or _sidecar(Path(log)).exists())
+                 and (_exit_path(log).exists() or self._detached_host_fate(
+                     entry.get("pid"), entry.get("host_start_time")) == "running")]
+ 
+diff --git a/terminal_backends/process_registry_output_log.py b/terminal_backends/process_registry_output_log.py
+index dd8c5e07..75961d63 100644
+--- a/terminal_backends/process_registry_output_log.py
++++ b/terminal_backends/process_registry_output_log.py
+@@ -21,6 +21,8 @@ from hermes_constants import get_hermes_home
+ logger = logging.getLogger("terminal_backends.process_registry")
+ 
+ _TAIL_SECONDS = 0.2
++# hyperhermes: a tee may lag this much behind its command; a process the command left behind may write for ever.
++_TEE_TAIL_SECONDS = 1.0
+ # After the process ended: an orphaned grandchild may keep appending; stop draining after this.
+ _FINAL_DRAIN_MAX_BYTES = 1 << 20
+ # hyperhermes: every foreground command prepares a log. Looking at each finished one of the last 7 days (1,000 in a
+@@ -130,6 +132,19 @@ class ProcessOutputLogMixin:
+             if proc is not None:
+                 return proc.poll() is None
+             return self._detached_host_fate(session.pid, session.host_start_time) == "running"
++        # hyperhermes: a foreground command's log is written by a tee, which may open it late and lag behind the
++        # command's end; every other log is there before its process and written by it directly.
++        teed = Path(session.output_log).with_name(Path(session.output_log).stem + ".fg.json").exists()
++        if teed:
++            from terminal_backends.process_registry_restart import TEE_START_S
++            gone_at = None
++            while not os.path.exists(session.output_log):
++                if gone_at is None and not running():
++                    gone_at = time.monotonic()
++                if gone_at is not None and time.monotonic() - gone_at > TEE_START_S:
++                    break
++                time.sleep(0.05)
++        idle_after_exit, tail_until = 0, None
+         try:
+             with open(session.output_log, "rb") as stream:
+                 drained = 0
+@@ -141,9 +156,16 @@ class ProcessOutputLogMixin:
+                         if text := decoder.decode(chunk):
+                             ingest(text)
+                         drained += 0 if alive else len(chunk)
++                        idle_after_exit = 0
+                         if drained < _FINAL_DRAIN_MAX_BYTES:
+                             continue
+                     if not alive:
++                        idle_after_exit += 1
++                        tail_until = tail_until or time.monotonic() + _TEE_TAIL_SECONDS
++                        if teed and idle_after_exit < 3 and time.monotonic() < tail_until \
++                                and drained < _FINAL_DRAIN_MAX_BYTES:
++                            time.sleep(0.1)  # as the pipe reader's tail (environment_output)
++                            continue
+                         break
+                     time.sleep(_TAIL_SECONDS)
+         except OSError as exc:
+diff --git a/terminal_backends/process_registry_restart.py b/terminal_backends/process_registry_restart.py
+index c3872c2a..cfb1909d 100644
+--- a/terminal_backends/process_registry_restart.py
++++ b/terminal_backends/process_registry_restart.py
+@@ -367,6 +367,32 @@ def prepare_foreground(args: list[str], run_env: dict, *, login: bool, stdin_dat
+ 
+ 
+ 
++# How long after a command's end its tee may still be on its way (a loaded host starts programs late). Only waited out
++# when no tee comes at all while something still holds the output open.
++TEE_START_S = 10.0
++
++
++def tee_missing(proc: Any) -> bool:
++    """The command's tee has not opened its log yet (only tee makes that file), so what the command wrote is still on
++    its way, also when the command itself has ended. Never after ``await_tee`` gave up on it."""
++    info = getattr(proc, "_hermes_handover", None)
++    return (bool(info) and not info.get("handed") and not getattr(proc, "_hermes_tee_given_up", False)
++            and not Path(info["log"]).exists())
++
++
++def await_tee(proc: Any, deadline: float, stopped: Any) -> None:
++    """The command has ended: wait for a tee that is still to start, until shortly before the command's own time limit
++    (*deadline*) or *stopped* (a stop, or the output has ended). Its output reader goes on meanwhile. What follows this
++    wait may take 4 s (the output reader, then the secret hand-off's), and the bound around the call, 2 s past the
++    limit, would report a command that has ended as timed out."""
++    until = min(deadline - 3.0, time.monotonic() + TEE_START_S)
++    while tee_missing(proc):
++        if time.monotonic() >= until or stopped():
++            proc._hermes_tee_given_up = True
++            return
++        time.sleep(0.02)
++
++
+ def _write_sidecar(log: Path, info: dict) -> None:
+     path = _sidecar(log)
+     tmp = path.with_suffix(".tmp")
+@@ -391,9 +417,10 @@ def foreground_finished(proc: Any) -> None:
+     info = getattr(proc, "_hermes_handover", None)
+     if not info or info.get("handed"):
+         return
++    proc._hermes_tee_given_up = True  # an output reader still at it: the log goes now, that is no tee still to come
+     # Also a command this call stopped (timeout, a person's stop): it is not the next host's to report.
+     log = Path(info["log"])
+-    for path in (log, log.with_suffix(".exit"), _sidecar(log)):
++    for path in (_sidecar(log), log, log.with_suffix(".exit")):  # the record first: the next host adopts by it
+         with _contextlib.suppress(OSError):
+             path.unlink()
+ 
+@@ -533,7 +560,13 @@ def adopt_foreground_sidecars(registry: Any) -> int:
+             continue
+         sid = str(info.get("id") or "")
+         log = Path(str(info.get("log") or ""))
+-        if not sid or sid in known or info.get("adopted") or log.parent != output_dir() or not log.exists():
++        if not sid or info.get("adopted") or log.parent != output_dir():
++            continue
++        if sid in known:  # adopted from the checkpoint; its last host died before it could say so here
++            with _contextlib.suppress(OSError):
++                _write_sidecar(log, {**info, "adopted": True})
++            continue
++        if not info.get("pid") and not log.exists():  # never started; with a pid its tee was only not there yet
+             continue
+         # After a reboot both hosts start: this one is the other's. Left alone for good when an agent changes to a
+         # single host meanwhile: the command itself runs on, only its notice is lost.
+diff --git a/tests/tools/test_late_tee.py b/tests/tools/test_late_tee.py
+new file mode 100644
+index 00000000..4d36fbfd
+--- /dev/null
++++ b/tests/tools/test_late_tee.py
+@@ -0,0 +1,216 @@
++"""hyperhermes: a foreground command whose tee starts late (a loaded host) loses neither its output nor its status.
++
++The output of a command a restart can hand over goes through a ``tee`` that also makes its log. The command does not
++wait for it, so the command can be handed over, left by a crash, or be finished before that log is there.
++Real processes, logs and checkpoints; the tee sleeps before it starts.
++"""
++import json
++import os
++import shutil
++import threading
++import time
++from pathlib import Path
++
++import pytest
++
++from tests.tools.test_restart_durability_v2 import _host, _run_fg, _wait
++
++pytestmark = [pytest.mark.platforms("linux"), pytest.mark.timeout(120)]
++LATE = 3
++COMMAND = "echo one; sleep {}; echo two; exit 5"
++
++
++@pytest.fixture
++def host(tmp_path, monkeypatch):
++    bin_dir = tmp_path / "bin"
++    bin_dir.mkdir()
++    tee = bin_dir / "tee"
++    tee.write_text(f'#!/bin/sh\nsleep {LATE}\nexec {shutil.which("tee")} "$@"\n')
++    tee.chmod(0o755)
++    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
++    return _host(monkeypatch, tmp_path)
++
++
++def _files(tmp_path):
++    return list((tmp_path / "logs" / "process-output").glob("proc_*"))
++
++
++def _start(tmp_path, rs, command):
++    from terminal_backends.local import LocalEnvironment
++    out: dict = {}
++    thread = threading.Thread(target=_run_fg, args=(
++        rs, LocalEnvironment(cwd=str(tmp_path), timeout=60), command, str(tmp_path), out))
++    thread.start()
++
++    def started():
++        for path in _files(tmp_path):
++            if path.name.endswith(".fg.json") and (info := json.loads(path.read_text())).get("pid"):
++                out["info"] = info
++                return True
++        return False
++    assert _wait(started)
++    return thread, out
++
++
++def test_a_command_that_ends_before_its_tee_starts_keeps_its_output(tmp_path, host):
++    from terminal_backends.local import LocalEnvironment
++    out: dict = {}
++    _run_fg(host[1], LocalEnvironment(cwd=str(tmp_path), timeout=60), "echo hello; exit 4", str(tmp_path), out)
++    assert out["value"]["returncode"] == 4 and "hello" in out["value"]["output"], out["value"]
++    assert _files(tmp_path) == []
++
++
++@pytest.mark.parametrize("runs_for", [2, 5], ids=["ends-before-the-tee", "ends-after-the-tee"])
++def test_the_next_host_reports_a_command_handed_over_before_its_tee(tmp_path, host, runs_for):
++    from tools.context import set_interrupt
++    pr, rs, reg = host
++    thread, out = _start(tmp_path, rs, COMMAND.format(runs_for))
++    rs.begin_host_shutdown(reg)
++    set_interrupt(True, out["tid"])
++    try:
++        assert _wait(lambda: getattr(reg, "_handed_over_foreground", False) or not thread.is_alive())
++        thread.join(20)
++        pr.ProcessRegistry()._write_checkpoint()  # another process of this home rewrites the file meanwhile
++        assert not os.path.exists(out["info"]["log"]), "the tee was not late: this proves nothing"
++        new = pr.ProcessRegistry()
++        assert new.recover_from_checkpoint() == 1
++    finally:
++        set_interrupt(False, out["tid"])
++    assert out["value"].get("hermes_restart_handover"), out["value"]
++    job = new.get(out["info"]["id"])
++    assert _wait(lambda: job.exited, 30)
++    assert (job.exit_code, job.completion_reason) == (5, "exited"), "reported as lost"
++    assert "one" in job.output_buffer and "two" in job.output_buffer
++
++
++def test_a_command_moved_to_the_background_before_its_tee_keeps_its_output(tmp_path, host):
++    from terminal_backends import environment_foreground as foreground
++    _pr, rs, reg = host
++    thread, _out = _start(tmp_path, rs, COMMAND.format(2.5))
++    job = rs.yield_foreground(reg, next(iter(foreground._live_foreground.values()))[1])
++    assert _wait(lambda: job.exited, 30)
++    thread.join(20)
++    assert job.exit_code == 5 and "one" in job.output_buffer and "two" in job.output_buffer
++
++
++CHATTY = "(for i in $(seq 1 600); do [ -e enough ] && exit; echo x; sleep 0.05; done) & echo $! > left; "
++
++
++def _readers():
++    return [t for t in threading.enumerate() if "_drain_stdout" in t.name]
++
++
++def _left_behind(tmp_path):
++    """Whether the process the command left behind still runs; it is told to end here."""
++    alive = os.path.exists(f"/proc/{int((tmp_path / 'left').read_text())}")
++    (tmp_path / "enough").touch()
++    return alive
++
++
++def test_a_process_left_behind_that_keeps_writing_does_not_hold_the_call(tmp_path, monkeypatch):
++    """The tee is in time: nothing waits longer than without this patch, and the call's bound does not kill the rest."""
++    from terminal_backends.local import LocalEnvironment
++    _pr, rs, _reg = _host(monkeypatch, tmp_path)
++    monkeypatch.setattr(rs, "TEE_START_S", 60.0, raising=False)
++    env, out = LocalEnvironment(cwd=str(tmp_path), timeout=60), {}
++    real = env.execute
++    env.execute = lambda command, **kw: real(command, **{**kw, "timeout": 20})
++    began = time.monotonic()
++    _run_fg(rs, env, CHATTY + "(exit 3)", str(tmp_path), out)
++    took = time.monotonic() - began
++    assert _readers(), "the reader is not found by its name any more: the last look below proves nothing"
++    assert _left_behind(tmp_path) and out["value"]["returncode"] == 3, out["value"]
++    assert _wait(lambda: not _readers()), "the output reader outlives the call for good"
++    assert took < 15, took  # 2 s on an idle host; the process left behind writes for 30 s
++
++
++def test_a_process_left_behind_that_keeps_writing_does_not_hold_the_report(tmp_path, monkeypatch):
++    from terminal_backends import environment_foreground as foreground
++    _pr, rs, reg = _host(monkeypatch, tmp_path)
++    thread, out = _start(tmp_path, rs, CHATTY + "sleep 1.5; exit 5")
++    job = rs.yield_foreground(reg, next(iter(foreground._live_foreground.values()))[1])
++    assert _wait(lambda: job.exited, 15), "the job never ended"
++    thread.join(20)
++    assert _left_behind(tmp_path) and job.exit_code == 5
++
++
++def test_a_tee_that_never_makes_its_log_costs_nothing_once_the_output_ended(tmp_path, host, monkeypatch):
++    from terminal_backends.local import LocalEnvironment
++    monkeypatch.setattr(host[1], "TEE_START_S", 60.0, raising=False)
++    (tmp_path / "bin" / "tee").write_text(f'#!/bin/sh\nexec {shutil.which("cat")}\n')
++    out: dict = {}
++    began = time.monotonic()
++    _run_fg(host[1], LocalEnvironment(cwd=str(tmp_path), timeout=60), "echo hello; exit 4", str(tmp_path), out)
++    assert out["value"]["returncode"] == 4 and "hello" in out["value"]["output"], out["value"]
++    assert time.monotonic() - began < 15
++
++
++@pytest.mark.parametrize("ended_by", ["time-limit", "stop"])
++def test_waiting_for_a_tee_keeps_the_time_limit_and_a_stop(tmp_path, host, monkeypatch, ended_by):
++    """The command is done; what is given up is its late output, never its exit status."""
++    from terminal_backends.local import LocalEnvironment
++    from tools.context import set_interrupt
++    monkeypatch.setattr(host[1], "TEE_START_S", 60.0, raising=False)
++    (tmp_path / "bin" / "tee").write_text("#!/bin/sh\nexec sleep 30\n")
++    env, out, limit = LocalEnvironment(cwd=str(tmp_path), timeout=60), {}, 8 if ended_by == "time-limit" else 25
++    real = env.execute
++    env.execute = lambda command, **kw: real(command, **{**kw, "timeout": limit})
++    thread = threading.Thread(target=_run_fg, args=(host[1], env, "touch done; exit 4", str(tmp_path), out))
++    began = time.monotonic()
++    thread.start()
++    if ended_by == "stop":
++        assert _wait(lambda: (tmp_path / "done").exists())
++        time.sleep(0.5)  # the wait for the tee has begun
++        set_interrupt(True, out["tid"])
++    thread.join(40)
++    set_interrupt(False, out["tid"])
++    assert out["value"]["returncode"] == 4 and not out["value"].get("hermes_timed_out"), out["value"]
++    assert time.monotonic() - began < 20
++
++
++def test_a_command_adopted_from_the_checkpoint_is_not_adopted_again(tmp_path, monkeypatch):
++    """The last host died between the checkpoint and the note in the record."""
++    from tools.context import set_interrupt
++    pr, rs, reg = _host(monkeypatch, tmp_path)  # a tee in time
++    thread, out = _start(tmp_path, rs, COMMAND.format(4))
++    rs.begin_host_shutdown(reg)
++    set_interrupt(True, out["tid"])
++    thread.join(20)
++    set_interrupt(False, out["tid"])
++    log = Path(out["info"]["log"])
++    rs._write_sidecar(log, {**out["info"], "adopted": False, "owner_pid": 2 ** 22 + 1})
++    new = pr.ProcessRegistry()
++    assert new.recover_from_checkpoint() == 1 and rs.adopt_foreground_sidecars(new) == 0
++    assert _wait(lambda: new.get(out["info"]["id"]).exited, 30)
++    assert rs.adopt_foreground_sidecars(pr.ProcessRegistry()) == 0, "reported twice"
++
++
++def test_a_command_left_by_a_crash_before_its_tee_is_adopted(tmp_path, host, monkeypatch):
++    pr, rs, _reg = host
++    thread, out = _start(tmp_path, rs, "echo one; sleep 5; exit 5")
++    monkeypatch.setattr(rs, "_owner_alive", lambda _info: False)
++    new = pr.ProcessRegistry()
++    assert rs.adopt_foreground_sidecars(new) == 1 and new.get(out["info"]["id"])
++    thread.join(20)
++
++
++def test_a_command_that_never_started_is_not_adopted(tmp_path, host, monkeypatch):
++    pr, rs, _reg = host
++    from terminal_backends.process_registry_output_log import prepare_output_log
++    log = prepare_output_log("proc_never")
++    rs._write_sidecar(log, {"id": "proc_never", "log": str(log), "host": rs._host_kind()})
++    monkeypatch.setattr(rs, "_owner_alive", lambda _info: False)
++    assert rs.adopt_foreground_sidecars(pr.ProcessRegistry()) == 0
++
++
++def test_a_log_that_never_comes_ends_as_lost(tmp_path, host, monkeypatch):
++    pr, rs, _reg = host
++    from terminal_backends.process_registry_output_log import prepare_output_log
++    monkeypatch.setattr(rs, "TEE_START_S", 0.5, raising=False)
++    monkeypatch.setattr(rs, "_owner_alive", lambda _info: False)
++    log = prepare_output_log("proc_gone")
++    rs._write_sidecar(log, {"id": "proc_gone", "log": str(log), "pid": 2 ** 22 + 1, "host": rs._host_kind()})
++    new = pr.ProcessRegistry()
++    assert rs.adopt_foreground_sidecars(new) == 1
++    job = new.get("proc_gone")
++    assert _wait(lambda: job.exited, 20) and job.completion_reason == "lost"
+diff --git a/tests/tools/test_restart_durability_v2.py b/tests/tools/test_restart_durability_v2.py
+index 4dd73747..e91e9923 100644
+--- a/tests/tools/test_restart_durability_v2.py
++++ b/tests/tools/test_restart_durability_v2.py
+@@ -80,10 +80,16 @@ def test_foreground_command_is_handed_over_at_shutdown_and_reported_by_the_next_
+     out: dict = {}
+     t = threading.Thread(target=_run_fg, args=(rs, env, cmd, str(tmp_path), out))
+     t.start()
+-    assert _wait(lambda: list((tmp_path / "logs" / "process-output").glob("proc_*.fg.json")))
+-    sidecar = json.loads(next((tmp_path / "logs" / "process-output").glob("proc_*.fg.json")).read_text())
+-    assert sidecar["tool_call_id"] == "call_fg_1" and sidecar.get("pid")
+-    assert _wait(lambda: "part-one" in (tmp_path / "logs" / "process-output" / f"{sidecar['id']}.log").read_text())
++    def started():  # the pid goes into the sidecar after the spawn, in a second write
++        for path in (tmp_path / "logs" / "process-output").glob("proc_*.fg.json"):
++            if (info := json.loads(path.read_text())).get("pid"):
++                return info
++        return None
++    assert _wait(started)
++    sidecar = started()
++    assert sidecar["tool_call_id"] == "call_fg_1"
++    log = tmp_path / "logs" / "process-output" / f"{sidecar['id']}.log"  # made by the command's tee, maybe later
++    assert _wait(lambda: log.exists() and "part-one" in log.read_text())
+     # The host shuts down: the turn's interrupt reaches the wait, the command is handed over, not killed.
+     rs.begin_host_shutdown(reg)
+     set_interrupt(True, out["tid"])

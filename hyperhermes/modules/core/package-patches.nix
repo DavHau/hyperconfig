@@ -268,5 +268,9 @@
     # calls with device="agent" in one desktop reply are no longer refused, and
     # a target changed after the consent is.
     ./patches/hermes-terminal-batch-device.patch
+    # After restart-durability-v2, handover-settle and output-log changes
+    # (process_registry_restart.py): a foreground command whose tee starts late
+    # keeps its output and is handed over with its exit status.
+    ./patches/hermes-late-tee.patch
   ];
 }
