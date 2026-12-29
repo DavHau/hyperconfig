@@ -119,6 +119,16 @@ pkgs.testers.runNixOSTest {
           devices.same-configuration.configuration = "agent-mode";
           devices.other-configuration.configuration = "later";
         };
+        # Its signed apps have no APK here, on purpose, and each start of the setup starts this: without the condition it fails.
+        specialisation.moved.configuration.systemd.services =
+          lib.genAttrs
+            [
+              "headwind-mdm-signed-apps"
+              "headwind-mdm-signed-apps-again"
+            ]
+            (_: {
+              unitConfig.ConditionPathExists = "/nonexistent";
+            });
         # his phone's configuration is copied from another one
         specialisation.moved.configuration.hyper.headwindMdm = {
           devices.his-phone.configuration = "signed";
