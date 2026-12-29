@@ -597,9 +597,9 @@ class Distrust(unittest.TestCase):
         w = g.Webtor({"api": "http://127.0.0.1:1", "front": "http://127.0.0.1:1", "publicHost": "webtor.example"}, "k")
         with mock.patch("vault_gc.http.client.HTTPConnection") as c:
             c.return_value.request.side_effect = TimeoutError
-            for ask in (w.films, lambda: w.pledge(A), lambda: w.videos(A)):
+            for ask in (w.films, lambda: w.pledge(A), lambda: w.videos(A), lambda: w.canary(A, "n")):
                 self.assertRaises(g.NotYet, ask)
-        self.assertEqual([x.kwargs["timeout"] for x in c.call_args_list], [15, 15, 15])
+        self.assertEqual([x.kwargs["timeout"] for x in c.call_args_list], [15] * 4)
 
     def test_pledges_to_a_slow_webtor(self):
         """It drops a request whose client hangs up. For each film how long

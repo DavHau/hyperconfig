@@ -409,7 +409,7 @@ class Webtor:
 
     def canary(self, h, nonce):
         """The first bytes of a stored film the way a player gets them."""
-        _, d = self.call("GET", f"/resource/{h}/list?limit=100", {200})
+        _, d = self.call("GET", f"/resource/{h}/list?limit=100", {200}, timeout=15)
         try:
             files = [i for i in d["items"] if i["type"] == "file"]
             best = urllib.parse.quote(max(files, key=lambda i: i.get("size") or 0)["id"], safe="")
