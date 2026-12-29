@@ -308,6 +308,26 @@ in
       thaigersprint = {
         description = "thaigersprint - hermes agent, no vault access";
         sshKeys = adminKeys;
+        # Element (Matrix) gets the final reply only (Dave, 2026-12-29).
+        settings = {
+          matrix.gateway_restart_notification = false;
+          display = {
+            # These two exist only per agent, not per platform.
+            memory_notifications = "off";
+            background_process_notifications = "off";
+            platforms.matrix = {
+              tool_progress = "off";
+              streaming = false;
+              interim_assistant_messages = false;
+              thinking_progress = false;
+              show_reasoning = false;
+              long_running_notifications = false;
+              busy_ack_detail = false;
+              busy_steer_ack_enabled = false;
+              suppress_warning_notifications = true;
+            };
+          };
+        };
       };
 
       # fpv: Project FPV, shared by dave and adam. Both own it
