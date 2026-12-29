@@ -359,6 +359,14 @@
             # with the network controller, which the test needs
             zerotierone = self.nixosConfigurations.edi.config.services.zerotierone.package;
           };
+          # Alloy stops before the mesh and within seconds; zerotier-one
+          # stops at once and doesn't abort.
+          clean-stop = import ./modules/nixos/clean-stop-test {
+            pkgs = checkPkgs;
+            sgp = self.nixosConfigurations.sgp.config;
+            # with the network controller, which the test needs
+            controller = self.nixosConfigurations.edi.config.services.zerotierone.package;
+          };
           # Patched yggdrasil: a no-transit node carries only its own traffic.
           yggdrasil-no-transit = import ./modules/nixos/yggdrasil/test.nix {
             pkgs = checkPkgs;

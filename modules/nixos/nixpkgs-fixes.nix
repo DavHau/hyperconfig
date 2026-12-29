@@ -1,10 +1,11 @@
-# Build fixes for packages the current nixpkgs-unstable ships broken, until
-# nixpkgs has them (security fixes: ./security-fixes.nix). On every machine
-# but the installer (./common.nix), in every space's guest
-# (./spaces/host.nix), whose nixpkgs is evaluated without the host's
-# overlays, and in the checks ../../flake.nix defines (`checkPkgs`). Each
-# fix applies only while its condition holds, so a bump past it needs no
-# edit here; delete an entry once it no longer applies.
+# Fixes for packages the current nixpkgs-unstable ships broken (most don't
+# build, zerotierone stops late or with an abort), until nixpkgs has them
+# (security fixes: ./security-fixes.nix). On every machine but the installer
+# (./common.nix), in every space's guest (./spaces/host.nix), whose nixpkgs
+# is evaluated without the host's overlays, and in the checks
+# ../../flake.nix defines (`checkPkgs`). Each fix applies only while its
+# condition holds (zerotierone's always, see there), so a bump past it needs
+# no edit here; delete an entry once it no longer applies.
 { ... }:
 {
   nixpkgs.overlays = [
@@ -103,6 +104,15 @@
             prev.uefi-firmware-parser.overrideAttrs { dontCheckPythonMetadata = true; }
           else
             prev.uefi-firmware-parser;
+
+        # Aborts at some stops and takes a second per managed route at every
+        # one, often past its unit's 5 s. Not fixed upstream as of 1.16.2. No
+        # condition: without the patch nobody would notice, and a version
+        # that has the fixes fails to build here; then drop this. Test:
+        # ./clean-stop-test
+        zerotierone = prev.zerotierone.overrideAttrs (old: {
+          patches = (old.patches or [ ]) ++ [ ./nixpkgs-fixes/zerotierone-clean-stop.patch ];
+        });
 
         # The Vulkan backend of these llama.cpp versions downloads Shaderc in
         # its build (../../pkgs/ggml-shaderc-sources):

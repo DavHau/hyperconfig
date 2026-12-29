@@ -114,7 +114,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/nix-ssh-client.nix — Unified ssh client key for the nix daemon. <- m/dave.nix
 - modules/nixos/nix.nix — The nix package on Dave's desktops: <- m/dave.nix
 - modules/nixos/nixpkgs-config.nix — nixpkgs `config` for the whole fleet (imported, not a module): <- modules/flake-parts/nixosConfigurations.nix, m/dave.nix
-- modules/nixos/nixpkgs-fixes.nix — Build fixes for packages the current nixpkgs-unstable ships broken, until nixpkgs has them (security fixes: <- flake.nix, m/common.nix, m/spaces/host.nix
+- modules/nixos/nixpkgs-fixes.nix — Fixes for packages the current nixpkgs-unstable ships broken (most don't build, zerotierone stops late or with an abort… <- flake.nix, m/common.nix, m/spaces/host.nix
 - modules/nixos/no-ca-derivations.nix — Keeps nix's experimental `ca-derivations` feature off on every machine (imported by ./common.nix), see docs/security/ni… <- m/common.nix
 - modules/nixos/ntop.nix — ntop: nix-native htop from the local ../ntop checkout (input in flake.nix). One TUI for live builds, substituter transf… <- m/dave.nix
 - modules/nixos/nvidia-patchelf-split.nix — nvidia-smi, nvidia-powerd and nvidia-cuda-mps-* segfault in ld.so before main: <- m/nvidia.nix
@@ -228,6 +228,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/charge-limit/default.nix — Charge limit of a laptop's battery (hyper.chargeLimit.percent), with a one-time full charge before a trip: <- joy, m/charge-limit/test.nix, m/laptop.nix
 - modules/nixos/charge-limit/test.nix — checks.x86_64-linux.charge-limit and charge-limit-sysfs: <- flake.nix
 - modules/nixos/clan-unlock/default.nix — clan-unlock <machine> on Dave's desktops: <- m/dave.nix
+- modules/nixos/clean-stop-test/default.nix — A shutdown does not wait for metrics, and zerotier-one stops cleanly. <- flake.nix
 - modules/nixos/cloudflare-warp/default.nix — Cloudflare WARP client + noctalia bar icon toggling the tunnel. <- amy
 - modules/nixos/cloudflare-warp/nft-wrap.sh — Stands in for /usr/sbin/nft inside warp-svc's mount namespace. <- m/cloudflare-warp/default.nix
 - modules/nixos/cooler-lcd/default.nix — Show the NixOS snowflake on the LCD of a Thermalright AIO pump head (USB 0416:5302 "USBDISPLAY", firmware 4.07, PM=51 F… <- som

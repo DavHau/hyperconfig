@@ -46,6 +46,18 @@
 # while offline loses the queued batches (the journal cursor has moved on;
 # Loki's WAL is experimental); suspend keeps them.
 #
+# At a stop Alloy sends what it still has, for up to a minute (Mimir, fixed
+# in its source) and 15 s (Loki). At a shutdown the mesh stopped beside it,
+# so that minute was spent on a dead connection and the last data was lost
+# all the same. Now it stops before the mesh daemons (`after`) and is
+# killed when it isn't done after 5 s (`flushSeconds`; Alloy's own setting
+# for Loki needs its experimental features switched on). Lost is what
+# couldn't be sent in that time, samples and log lines: with edi reachable
+# over a normal link nothing; on a slow link, or while a failed push waits
+# for its next try, the last batches; with edi away what has queued up since
+# (a new process sends neither its predecessor's samples nor its queue).
+# Test: ./clean-stop-test
+#
 # The receiving side (./monitoring-server.nix, edi) takes late samples:
 # Mimir's out-of-order window is 8 d (./monitoring-teamclaude), Loki
 # accepts entries up to a week old (reject_old_samples_max_age), in order
@@ -207,6 +219,21 @@ let
   upstream = builtins.readFile config.services.alloy.configPath;
   patched = lib.foldl' patch upstream patches;
 
+  # How long a stop may take (see the header).
+  flushSeconds = 5;
+  # Not TimeoutStopSec: that would leave a failed unit.
+  stop = pkgs.writeShellScript "alloy-stop" ''
+    [ -n "''${MAINPID:-}" ] || exit 0
+    kill -TERM "$MAINPID" || exit 0
+    end=$((SECONDS + ${toString flushSeconds}))
+    while [ "$SECONDS" -lt "$end" ]; do
+      kill -0 "$MAINPID" 2>/dev/null || exit 0
+      ${pkgs.coreutils}/bin/sleep 0.1
+    done
+    echo "<4>alloy-stop: not finished after ${toString flushSeconds} s, killed; what it hadn't sent is lost"
+    kill -KILL "$MAINPID" 2>/dev/null || true
+  '';
+
   # Alloy's default --server.http.listen-addr (no extraFlags change it).
   uiPort = 12345;
 in
@@ -236,6 +263,12 @@ in
   };
 
   config = {
+    systemd.services.alloy = {
+      after = config.hyper.selfHeal.meshUnits or [ ];
+      serviceConfig.ExecStop = stop;
+      serviceConfig.SuccessExitStatus = "SIGKILL";
+    };
+
     networking.nftables = lib.mkIf (cfg.uiUsers != null) {
       enable = true;
       tables.alloy-gate = {

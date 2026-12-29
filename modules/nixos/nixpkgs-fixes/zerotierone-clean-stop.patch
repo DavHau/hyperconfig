@@ -1,0 +1,56 @@
+Stop without an abort and in about a second.
+
+- OneService: a control plane thread that has already left when the
+  destructor looks is not joined, and destroying a joinable std::thread
+  aborts the process ("terminate called without an active exception").
+  https://github.com/zerotier/ZeroTierOne/issues/2649
+- LinuxNetLink: removing a route waits for the kernel's answer without
+  asking for one, which takes the socket's whole timeout of 1 s, one after
+  another for every managed route at a stop. Asked for now, also where
+  addresses are added and removed.
+
+--- a/service/OneService.cpp
++++ b/service/OneService.cpp
+@@ -1016,11 +1016,11 @@
+ #endif
+ 
+ 		_controlPlane.stop();
+-		if (_serverThreadRunning) {
++		if (_serverThread.joinable()) {
+ 			_serverThread.join();
+ 		}
+ 		_controlPlaneV6.stop();
+-		if (_serverThreadRunningV6) {
++		if (_serverThreadV6.joinable()) {
+ 			_serverThreadV6.join();
+ 		}
+ 		_rxPacketVector_m.lock();
+--- a/osdep/LinuxNetLink.cpp
++++ b/osdep/LinuxNetLink.cpp
+@@ -897,7 +897,7 @@
+ 	}
+ 
+ 	req.nl.nlmsg_len = NLMSG_LENGTH(rtl);
+-	req.nl.nlmsg_flags = NLM_F_REQUEST;
++	req.nl.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+ 	req.nl.nlmsg_type = RTM_DELROUTE;
+ 	req.nl.nlmsg_pid = 0;
+ 	req.nl.nlmsg_seq = ++_seq;
+@@ -1021,7 +1021,7 @@
+ 	}
+ 
+ 	req.nl.nlmsg_len = NLMSG_LENGTH(rtl);
+-	req.nl.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL;
++	req.nl.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK;
+ 	req.nl.nlmsg_type = RTM_NEWADDR;
+ 	req.nl.nlmsg_pid = 0;
+ 	req.nl.nlmsg_seq = ++_seq;
+@@ -1135,7 +1135,7 @@
+ 	}
+ 
+ 	req.nl.nlmsg_len = NLMSG_LENGTH(rtl);
+-	req.nl.nlmsg_flags = NLM_F_REQUEST;
++	req.nl.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+ 	req.nl.nlmsg_type = RTM_DELADDR;
+ 	req.nl.nlmsg_pid = 0;
+ 	req.nl.nlmsg_seq = ++_seq;

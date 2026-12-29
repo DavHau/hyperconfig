@@ -20,6 +20,15 @@ in
   # files changing under it. Grafana's own database is backed up.
   clan.core.state.monitoring.folders = lib.mkForce [ ];
 
+  # This machine's own Alloy pushes through these: it stops before them
+  # (./monitoring-client.nix, `flushSeconds`). At boot it starts after them,
+  # so this machine's metrics begin that much later.
+  systemd.services.alloy.after = [
+    "nginx.service"
+    "mimir.service"
+    "loki.service"
+  ];
+
   services.mimir.configuration = {
     limits.compactor_blocks_retention_period = retention;
 
