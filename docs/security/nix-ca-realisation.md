@@ -38,8 +38,7 @@ The table was only read, not changed.
 - The same module asserts the feature is absent (also from
   `nix.extraOptions`); evaluating any machine fails otherwise and points
   here.
-- `common.nix` and the standalone `guests/bam-inference/common.nix` no
-  longer list it.
+- `common.nix` no longer lists it.
 - Still to do at the source: spaces' `modules/nixos/nix.nix`
   (git.geninf.io/spaces/spaces-os) should stop adding it.
 
@@ -70,8 +69,7 @@ Reproducer: pending (Dave).
   settings (feature on) until their connection closes. The fix is
   complete on a machine only once no pre-switch `nix-daemon` worker is
   left (`ps -o pid,lstart,args -C nix-daemon`) or after a reboot.
-- `guests/bam-inference` is a standalone flake without this guard and is
-  switched separately: its line is removed, it takes effect on its own
-  next deploy.
+- bam's inference guest is built from gi-infra (`machines/inference`),
+  without this guard.
 - Before the feature is ever turned back on (only once a fixed nix is
   in use): delete the old unsigned realisations from som's DB first.

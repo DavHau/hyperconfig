@@ -61,7 +61,7 @@ in
         # unknown counts as text-only (v0.22.5 agent/image_routing.py
         # _lookup_supports_vision, decide_image_input_mode), so a Qwen
         # session got descriptions instead of pixels. Both names the
-        # endpoint answers to (guests/bam-inference/vllm-qwen36-27b.nix).
+        # endpoint answers to (served by gi-infra's inference machine).
         models = {
           qwen.supports_vision = true;
           "Qwen3.8-27B-FP8".supports_vision = true;

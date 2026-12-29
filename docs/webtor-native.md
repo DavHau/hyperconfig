@@ -19,7 +19,7 @@ from the rootless podman container to systemd units built from source.
 
 - `modules/nixos/virtualisation.nix`: podman on for dave.nix machines (vit
   ad-hoc use); som's only declared user is Webtor.
-- `guests/bam-inference/*`: vLLM/SGLang CUDA images in bam's inference VM.
+- bam's inference VM (gi-infra's `machines/inference`): vLLM CUDA images.
 - nas: docker (not podman).
 
 ## Cut-over on som (step 3)

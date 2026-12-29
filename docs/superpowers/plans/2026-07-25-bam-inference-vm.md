@@ -1,5 +1,9 @@
 # bam Inference VM Implementation Plan
 
+> Carried out, history only. The guest's flake (`guests/bam-inference`) is
+> gone from this repo: the VM's system is gi-infra's `machines/inference`,
+> and only that may be deployed to it.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Turn bam into a thin NixOS host running one KVM VM that owns the RTX PRO 6000 (VFIO), the 1TB NVMe (VFIO), 14 of 16 cores, and 108GB RAM, serving MiniMax-M2.7-REAP via SGLang on port 30000.

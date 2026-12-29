@@ -1,5 +1,13 @@
 # bam Inference VM — Handoff (2026-07-25)
 
+**The guest's system is gi-infra's `machines/inference`** (since
+2026-12-11; it deploys itself daily, and its current handoff is there).
+Hyperconfig keeps only the host side: `machines/bam/inference-*.nix`.
+Below is the history of the guest while its flake was in this repo
+(`guests/bam-inference`, removed 2026-12-29; engines gi-infra did not take
+over: `git show 569daaf7f:guests/bam-inference/<file>`). Bare `.nix` names
+of engines and `network.nix` mean files of that flake.
+
 Plan: `docs/superpowers/plans/2026-07-25-bam-inference-vm.md`
 Spec: `docs/superpowers/specs/2026-07-25-bam-inference-vm-design.md`
 
@@ -13,8 +21,8 @@ Spec: `docs/superpowers/specs/2026-07-25-bam-inference-vm-design.md`
   28 vCPUs pinned 1:1 (cores 1-7 + 9-15, SMT sibling = +16), emulator on
   8,24; 108GiB locked 1G-hugepage RAM; GPU + NVMe passthrough; q35 + OVMF
   with 256GiB 64-bit MMIO aperture (`opt/ovmf/X-PciMmio64Mb=262144`).
-- **Guest OS:** standalone flake `guests/bam-inference` (NOT part of the
-  clan inventory). NixOS 26.11pre (nixos-unstable e2587ca), root xfs on the
+- **Guest OS:** gi-infra's `machines/inference` (then a standalone flake
+  here, NixOS 26.11pre, nixos-unstable e2587ca), root xfs on the
   passed-through NVMe (disko, mounts by partlabel). Reachable ONLY at
   its public IPv6 `2405:9800:b901:94e3::feed:da7a` (routed via bam's
   br-inf since 2026-07-26; formerly bridged on br0 as 192.168.8.107).
@@ -27,7 +35,7 @@ OpenAI-compatible API: `http://[2405:9800:b901:94e3::feed:da7a]:30000/v1`
 change (2026-07-26, see below); the old LAN address 192.168.8.107 is
 gone. Active model ids: `Qwen3.8-27B-FP8` + `default` (vLLM, swap #4).
 (A second co-hosted engine on :30001 ran briefly — swap #5, parked;
-re-enable kit in guests/bam-inference/dual-engine/.) omp discovers
+re-enable kit in dual-engine/.) omp discovers
 the catalog at runtime (`discovery: openai-models-list`, provider
 source: modules/nixos/omp-common.nix) — run `omp models refresh`
 after every engine swap or address change.
@@ -88,7 +96,7 @@ code (mid-string quote mismatches). Replaced with Qwen3-Coder-Next-FP8
 (80B-A3B, official Qwen FP8, 74.2% SWE-bench Verified, non-reasoning,
 256K ctx, hybrid DeltaNet attention → tiny KV). Old weights kept at
 `/var/lib/models/m51Lab-MiniMax-M2.7-REAP-139B-A10B-NVFP4` for rollback
-(config flip in `guests/bam-inference/vllm.nix`). NVFP4 quants of the
+(config flip in `vllm.nix`). NVFP4 quants of the
 Qwen model exist (RedHatAI/GadflyII) but run slower than FP8 on SM120
 until vLLM ships native FP4 kernels — revisit then. The deviations list
 below is the historical record of the original MiniMax bring-up.
@@ -100,7 +108,7 @@ failed above) at unsloth Dynamic 2.0 4-bit (`UD-IQ4_XS`, 101GiB GGUF).
 Model > 96GiB VRAM, so llama.cpp with expert offload: `--n-cpu-moe 20`
 keeps the expert tensors of 20 layers (~31GiB) in guest RAM; attention,
 shared weights and 128K q8_0 KV stay on GPU (89.8GiB used). Config:
-`guests/bam-inference/llama-minimax.nix` (native nixpkgs `llama-cpp`
+`llama-minimax.nix` (native nixpkgs `llama-cpp`
 b10063, CUDA 12.9, sm_120 only).
 
 Measured (2026-07-26): **gen 40 t/s** short ctx / **31 t/s @ 31K ctx**;
@@ -131,7 +139,7 @@ flip back = model path + alias + `--n-cpu-moe 20` in llama-minimax.nix.
 Client id changes to `MiniMax-M2.7-IQ3_XXS`.
 
 **vLLM GGUF route — tried and rejected (2026-07-26):**
-`guests/bam-inference/vllm-minimax-gguf.nix` (parked; `systemctl start
+`vllm-minimax-gguf.nix` (parked; `systemctl start
 podman-vllm-minimax` to re-test). The stack works functionally —
 vllm-openai:v0.25.1-x86_64-cu129 + vllm-gguf-plugin 0.0.4 wheel +
 startup shim for the `hf_config` plugin-API skew, minimax_m2
@@ -148,7 +156,7 @@ Revive only when upstream ships sm_120 wheels (or source-build with
 TORCH_CUDA_ARCH_LIST=12.0 against the exact container torch).
 
 **ik_llama.cpp A/B (2026-07-26):** packaged in
-`guests/bam-inference/ik-llama-cpp.nix` (+ parked unit
+`ik-llama-cpp.nix` (+ parked unit
 `ik-llama-minimax`, manual `systemctl start` for A/B; Conflicts=
 swaps engines). Result: prefill parity (1873 vs 1888 t/s), gen @31K
 ctx 28.4 vs 31.2 t/s — mainline llama.cpp keeps the autostart. ik's
@@ -160,7 +168,7 @@ kernels don't compile without `-march=native`) and a static build
 
 ## Model swap #3 (2026-07-26): Qwen3.6-27B dense via llama.cpp
 
-`guests/bam-inference/llama-qwen36.nix`. Qwen3.6-27B (dense, hybrid
+`llama-qwen36.nix`. Qwen3.6-27B (dense, hybrid
 Gated DeltaNet, multimodal, 262K native ctx) as unsloth UD-Q8_K_XL
 (35.3G, near-lossless) + BF16 mmproj, plus **MTP speculative decoding**:
 ggml-org's standalone `mtp-Qwen3.6-27B-Q8_0.gguf` head (3.2G) via
@@ -189,7 +197,7 @@ prompt-cache interaction untested).
 
 ## Model swap #4 (2026-07-26): Qwen3.8-27B-FP8 via vLLM — ACTIVE
 
-`guests/bam-inference/vllm-qwen36-27b.nix` (container `vllm-qwen36-27b`,
+`vllm-qwen36-27b.nix` (container `vllm-qwen36-27b`,
 image `vllm-openai:v0.26.0-cu129-ubuntu2404` — cu129 tag mandatory on
 the 12.9 driver). Official `Qwen/Qwen3.8-27B-FP8` (29G) at
 `/var/lib/models/Qwen3.8-27B-FP8`, serving `Qwen3.8-27B-FP8` +
@@ -293,12 +301,12 @@ KV (27B 475K tokens + 35B 157K @131K/req vs 891K @262K solo — see
 the OOM post-mortem below for why the cushion cannot shrink). The
 27B is back to its solo config (60GiB pool, 891,289 tokens, no
 utilization flag). The whole dual-engine setup is preserved,
-unimported, in `guests/bam-inference/dual-engine/` — README there
+unimported, in `dual-engine/` — README there
 has the exact re-enable steps (27B flag changes, firewall 30001,
 omp provider). 35B weights remain on disk. Section kept for the
 benchmarks and hard-won co-tenancy lessons:
 
-`guests/bam-inference/dual-engine/vllm-qwen36-35b.nix` (container
+`dual-engine/vllm-qwen36-35b.nix` (container
 `vllm-qwen36-35b`, same v0.26.0-cu129 image), port 30001, serving
 `unsloth/Qwen3.6-35B-A3B-NVFP4-Fast` (23.7G weights at
 `/var/lib/models/Qwen3.6-35B-A3B-NVFP4-Fast`). NOT a swap — runs NEXT
@@ -395,7 +403,7 @@ AIME25 91.67 vs BF16 85.75/86.36/92.50 — within noise. The planned
    native W4A4 kernels are broken on SM120 in both engines:
    flashinfer#2577, sglang#18954). User pre-approved fallback; GGUF
    (llama.cpp) was the alternate fallback but vLLM keeps the preferred
-   NVFP4 checkpoint. `guests/bam-inference/sglang.nix` kept (unimported)
+   NVFP4 checkpoint. `sglang.nix` kept (unimported)
    for reference.
    The "Marlin weight-only" startup warning is expected, not a bug: the
    checkpoint has FP16 activations by construction.
@@ -405,7 +413,7 @@ AIME25 91.67 vs BF16 85.75/86.36/92.50 — within noise. The planned
    No prefix delegation: bam answers LAN NDP for the single public
    address `2405:9800:b901:94e3::feed:da7a` (networkd IPv6ProxyNDP, no
    daemon) and routes the /128 to the VM (static config in
-   `guests/bam-inference/network.nix`; guest gw = 10.42.0.1/fe80::1).
+   `network.nix`; guest gw = 10.42.0.1/fe80::1).
    Policy (iptables chain `inf-fwd` on bam): VM->LAN dropped both
    families (hairpin-proof — LAN dsts die on bam), VM->internet free
    (v4 masqueraded), inbound to the VM = tcp 22/30000 + ICMPv6 to the
@@ -486,8 +494,6 @@ systemctl status nixvirt libvirtd
 ssh root@2405:9800:b901:94e3::feed:da7a   # keys: grmpf, grmpf@amy
 journalctl -u podman-vllm-qwen36-27b -f
 curl -s "http://[2405:9800:b901:94e3::feed:da7a]:30000/v1/models"
-# deploy
-nixos-rebuild switch --flake .#bam --target-host root@bam.d          # host
-nixos-rebuild switch --flake ./guests/bam-inference#inference \
-  --target-host "root@[2405:9800:b901:94e3::feed:da7a]"              # guest
+# deploy (host; the guest only from gi-infra, machines/inference)
+nixos-rebuild switch --flake .#bam --target-host root@bam.d
 ```
