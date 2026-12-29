@@ -20,6 +20,9 @@
 
   networking.useDHCP = true;
 
+  # Started by BIOS, no EFI variables. RAM here: 4G-0x179ffffff (and below 2G).
+  hyper.selfHeal.bootReport.ramLogAddress = "0x170000000";
+
   # KVM guest (virtio only): loads no firmware file, and its host owns the
   # microcode. ../../modules/nixos/firmware-only.nix
   hyper.firmwareOnly = [ ];

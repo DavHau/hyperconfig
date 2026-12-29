@@ -20,6 +20,9 @@
 
   clan.core.networking.targetHost = "root@38.89.142.76:21";
 
+  # No EFI variables. RAM here: 1M-0x3ffd9fff; GRUB fills it from the top.
+  hyper.selfHeal.bootReport.ramLogAddress = "0x30000000";
+
   # Proxmox guest (virtio only): loads no firmware file, and its host owns
   # the microcode. ../../modules/nixos/firmware-only.nix
   hyper.firmwareOnly = [ ];

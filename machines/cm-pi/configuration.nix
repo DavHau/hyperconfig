@@ -32,6 +32,14 @@
   hyper.firmwareOnly = [ ];
   hyper.diskHealth.enable = false; # an SD card only, no SMART
 
+  # No EFI variables. The JH7110 shows its RAM (0x40000000-0x23fffffff) again
+  # at +0x400000000, uncached (its manual, "System Memory Map": DDR for
+  # system port).
+  hyper.selfHeal.bootReport = {
+    ramLogAddress = "0x230000000";
+    uncachedOffset = "0x400000000";
+  };
+
   system.stateVersion = "25.05";
   systemd.tpm2.enable = false;
   boot.initrd.systemd.tpm2.enable = false;

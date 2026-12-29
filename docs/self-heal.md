@@ -1024,13 +1024,31 @@ failing); no restart comes then.
 | unclean, and no log is known to survive here | neither | page, "Machine went down without a shutdown" |
 
 The kernel's last log is in the EFI variables where there are any. sgp,
-cm-pi and edi have none: there `reserve_mem` sets 256 KiB of RAM aside and
-ramoops writes the log into it. RAM outlives a restart if the firmware
-leaves it alone, which no manual promises. So a planned restart leaves a log
-as well, and the first one that comes back proves that it works on this
-machine; until then an unclean end pages. The kernel may place the area
-elsewhere at any boot (address randomisation); that log is lost and the end
-reads as a power cut.
+cm-pi and edi have none: there 256 KiB of RAM at a fixed address
+(`hyper.selfHeal.bootReport.ramLogAddress`) are set aside and ramoops writes
+the log into them. RAM outlives a restart if nothing on the way overwrites
+it, which no manual promises. So a planned restart leaves a log as well, and
+the last planned restart decides (`traceWorks` in
+`/var/lib/selfheal/running.json`): if its log came back, an unclean end
+without one reads as a power cut, otherwise it pages. A new machine without
+EFI variables has no such log until it gets an address.
+
+Why a fixed address: on 2026-12-29 no log came back on any of the three. The
+kernel had chosen the place (`reserve_mem` with a 4 KiB alignment), read from
+the RAM afterwards:
+
+| Machine | What was in the area after the restart | Now |
+|---|---|---|
+| sgp | GRUB's font: GRUB fills the RAM from the top, as the kernel does | 0x30000000, 256 MiB below the top |
+| edi | the remains of the log, but the area had moved by 8 KiB | 0x170000000 |
+| cm-pi | same place, older data of an earlier boot, no log. Most likely it was still in the processor's cache, which the reset drops (not proven) | 0x230000000, written through the RAM's uncached second address (+0x400000000) |
+
+`selfheal-ramoops` fails instead of writing when the area isn't set aside in
+the machine's memory map (the provider changed the RAM). On cm-pi it first
+writes a few bytes from a process: if the chip refused that inside the
+kernel, the next restart would hang. cm-pi's log needs its usual restart,
+through the board's reset line; one through the power chip switches the RAM
+off. Whether a reset by its hardware watchdog keeps the RAM is not known.
 
 EFI variables keep no log of an orderly restart, so `reboot -f` by hand on
 such a machine reads as a power cut too (digest), as does sysrq `b`.
@@ -1040,8 +1058,9 @@ deploy (there is no record yet), and a boot that died before `selfheal boot`
 ran, if the one before it ended as planned.
 
 The kernel parameter needs one restart to take effect, so the second one is
-the first that can leave a log. cm-pi has no hardware
-clock: `selfheal-boot-stamp` gives the report the right time once NTP has it.
+the first that can leave a log. The same holds after a change of the address.
+cm-pi has no hardware clock: `selfheal-boot-stamp` gives the report the right
+time once NTP has it.
 
 ## Per-machine policy
 

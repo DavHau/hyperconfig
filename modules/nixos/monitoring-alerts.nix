@@ -507,7 +507,7 @@ in
                 expr = ''max by (instance) (time() - selfheal_boot_after_power_loss_timestamp_seconds{trace="unknown"} < 7200)'';
                 for = "0s";
                 severity = "critical";
-                summary = "{{ .Labels.instance }} went down without a shutdown: a power cut, a reset, or a failure whose record was lost (it isn't known to keep one). Check its disk: `journalctl -b -1`, SMART (docs/self-heal.md, part 10)";
+                summary = "{{ .Labels.instance }} went down without a shutdown: a power cut, a reset, or a failure whose record was lost (its last planned restart didn't show that it keeps one). Check its disk: `journalctl -b -1`, SMART (docs/self-heal.md, part 10)";
               })
               # Repairs that worked are routine; the digest lists the
               # machines that needed one in the last day.

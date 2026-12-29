@@ -1,7 +1,9 @@
 # VM test of ./boot-report.nix (check self-heal-boot-report): a machine
-# without EFI variables, like sgp and cm-pi. The restarts happen inside one
-# qemu process, whose RAM stays as it is.
+# without EFI variables, like sgp: BIOS, 1 GiB of RAM, and GRUB, whose heap
+# lies over what the kernel would pick for the log. The restarts happen
+# inside one qemu process, whose RAM stays as it is.
 #   (a) planned restarts: silent, and they show that the RAM keeps a record;
+#       (a2) the log is not put where no RAM is set aside;
 #   (b) the root disk fails and the watcher restarts the VM, with a panic and
 #       (cm-pi's kernel has no sysrq) without one: both are reported;
 #   (c) a reset without a shutdown: a power cut, by that name;
@@ -15,9 +17,15 @@ pkgs.testers.runNixOSTest {
     {
       imports = [ ./default.nix ];
       virtualisation.memorySize = 1024;
-      environment.systemPackages = [ pkgs.e2fsprogs ];
+      virtualisation.useBootLoader = true;
+      # the disk image has its own store: what the script calls goes in here
+      environment.systemPackages = [
+        pkgs.e2fsprogs
+        pkgs.xfsprogs
+      ];
       hyper.selfHeal = {
         enable = true;
+        bootReport.ramLogAddress = "0x30000000"; # sgp's
         deployGuard.enable = false;
         bootCounting.enable = false;
         watchdog.enable = false;
@@ -61,6 +69,14 @@ pkgs.testers.runNixOSTest {
     with subtest("(a) planned restarts are silent"):
         assert planned() == ""
         assert planned() == ""
+        machine.succeed("grep -q '\"traceWorks\": true' /var/lib/selfheal/running.json")
+
+    with subtest("(a2) RAM that is not set aside is never written to"):
+        script = machine.succeed("systemctl show -P ExecStart selfheal-ramoops | grep -o '/nix/store/[^ ;]*' | head -1").strip()
+        machine.succeed(f"bash -e {script}")
+        machine.succeed(f"sed 's/0x30000000/0x20000000/g' {script} > /tmp/other")
+        out = machine.fail("bash -e /tmp/other 2>&1")
+        assert "20000000-2003ffff is not set aside" in out, out
 
     with subtest("(b) the root failed: reported, once"):
         out = root_fails()
