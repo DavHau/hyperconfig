@@ -1,6 +1,5 @@
-# Shared by the `spaces`, `infra-space` and `infra-space-agent-tools` VM
-# tests (./test.nix, ../infra-space/test.nix,
-# ../infra-space/agent-tools-test.nix, which uses only hostModule): a test
+# Shared by the VM tests of hosts with containers (./test.nix,
+# ../infra-space/test.nix; hostModule alone: `git grep test-daemon.nix`): a test
 # host whose containers run in their own user namespaces (./host.nix,
 # privateUsers) and still build through its
 # nix-daemon, and the checks that they are untrusted clients of it.
@@ -9,28 +8,104 @@
 # such a container. The test driver's default store, an overlay on the
 # host's virtiofs share, cannot be idmapped (overlayfs has no
 # FS_ALLOW_IDMAP), and the read-only erofs image the slot tests use
-# cannot be built into. So these hosts boot from a disk image whose ext4
-# root holds the store, as som's and amy's zfs does.
+# cannot be built into. So these hosts have an ext4 root that holds the
+# store, as som's and amy's zfs does.
+#
+# rootImage writes that filesystem in one pass, from a tar stream. Not
+# virtualisation.useBootLoader: nixpkgs' make-disk-image copies the store
+# twice, installs GRUB in a VM and converts the result (200 to 1670 s a test
+# on vit, 2026-12-29). The kernel is booted directly, so a test of the boot
+# loader can't use this. The VM writes to an overlay in its state directory,
+# which stays when a test shuts the machine down and starts it again.
 { pkgs }:
 let
   inherit (pkgs) lib;
   cacheKey = ./test-keys/cache.sec;
   cachePub = lib.trim (builtins.readFile ./test-keys/cache.pub);
+  rootLabel = "test-root";
+  # The root filesystem of a test host: its closure, registered in the nix
+  # database, and what nixos-install leaves beside it.
+  rootImage =
+    config:
+    let
+      closure = pkgs.closureInfo { rootPaths = config.virtualisation.additionalPaths; };
+    in
+    # (the name by which ../fast-nix-gc/test-images.sh deletes it after the test)
+    pkgs.runCommand "nixos-disk-image"
+      {
+        nativeBuildInputs = [
+          pkgs.e2fsprogs
+          pkgs.gnutar
+          pkgs.nix
+        ];
+      }
+      ''
+        set -o pipefail
+        mkdir -p $out root/nix/store root/nix/var/nix/{db,profiles,gcroots} root/etc
+        touch root/etc/NIXOS
+        ln -s ${config.system.build.toplevel} root/nix/var/nix/profiles/system-1-link
+        ln -s system-1-link root/nix/var/nix/profiles/system
+        NIX_REMOTE= NIX_STATE_DIR=$PWD/root/nix/var/nix nix-store --load-db < ${closure}/registration
+
+        # The closure and some 2.5 GiB for the test, at least 8 GiB; sparse.
+        size=$(($(cat ${closure}/total-nar-size) * 11 / 10 / 1048576 + 3072))
+        [ "$size" -ge 8192 ] || size=8192
+        truncate -s "''${size}M" $out/root.img
+        # (the names without their leading /: "nix/store/...")
+        find root -mindepth 1 -printf '%P\n' | sort > skeleton
+        sed 's|^/||' ${closure}/store-paths > paths
+        tar --create --owner=0 --group=0 --numeric-owner --hard-dereference \
+          --verbatim-files-from \
+          --no-recursion -C $PWD/root --files-from=$PWD/skeleton \
+          --recursion -C / --files-from=$PWD/paths \
+          | mkfs.ext4 -q -i 8192 -L ${rootLabel} -d - $out/root.img
+      '';
+  # Prints the path of the VM's disk, made at its first start.
+  overlay =
+    config:
+    pkgs.writeShellScript "test-root-overlay" ''
+      set -e
+      disk=$PWD/root.qcow2
+      [ -e "$disk" ] || ${pkgs.qemu-utils}/bin/qemu-img create -q -f qcow2 -F raw -b ${rootImage config}/root.img "$disk" >&2
+      echo "$disk"
+    '';
 in
 {
-  hostModule = {
-    virtualisation.useBootLoader = true;
-    virtualisation.diskSize = 8192;
-    boot.growPartition = true;
-    virtualisation.fileSystems."/".autoResize = true;
-    # the guests' builds and substitutions (a signed file cache below)
-    nix.settings = {
-      substituters = lib.mkForce [ "file:///var/lib/test-cache" ];
-      trusted-public-keys = [ cachePub ];
-      experimental-features = [ "nix-command" ];
+  hostModule =
+    { config, ... }:
+    {
+      virtualisation = {
+        mountHostNixStore = false;
+        # the root is the drive below
+        diskImage = null;
+        fileSystems."/" = lib.mkForce {
+          device = "/dev/disk/by-label/${rootLabel}";
+          fsType = "ext4";
+        };
+        # first, so that it stays /dev/vda beside emptyDiskImages
+        qemu.drives = lib.mkBefore [
+          {
+            name = "root";
+            # (part of the VM's start script, in its state directory)
+            file = ''"$(${overlay config})"'';
+            driveExtraOpts = {
+              format = "qcow2";
+              cache = "unsafe";
+              # a full disk here fails the test instead of pausing the VM
+              werror = "report";
+            };
+            deviceExtraOpts.serial = "root";
+          }
+        ];
+      };
+      # the guests' builds and substitutions (a signed file cache below)
+      nix.settings = {
+        substituters = lib.mkForce [ "file:///var/lib/test-cache" ];
+        trusted-public-keys = [ cachePub ];
+        experimental-features = [ "nix-command" ];
+      };
+      environment.etc."test-cache.sec".source = cacheKey;
     };
-    environment.etc."test-cache.sec".source = cacheKey;
-  };
 
   # check_untrusted(machine, container, user, busybox): from inside the
   # container, root and the user are both untrusted daemon clients, a

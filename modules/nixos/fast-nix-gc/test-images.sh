@@ -8,7 +8,8 @@
 # uses it, its nix-daemon worker holds a temp root; not so for a build that
 # another machine sends here, until its VM runs. So none goes before it and
 # its test are an hour old ($1, seconds; ctime: nix sets the mtime to 1970).
-# (`nixos-disk-image` is the default name of nixpkgs' make-disk-image: an
+# (`nixos-disk-image` is the default name of nixpkgs' make-disk-image, and
+# that of ../spaces/test-daemon.nix' images: an
 # image built on purpose without a root goes as well.)
 # The test's driver and VM scripts refer to the image: they go along
 # (--also-referrers), or nix would call the image alive.
