@@ -1,0 +1,502 @@
+The auto-resume tick leaves a store alone while nothing was written to it.
+
+The scheduler that resumes interrupted subagents ticks every profile every 15 s,
+in the dashboard and in the messaging gateway. Each tick opened every profile's
+store again and probed its header, schema and open descriptors, though most
+stores had no record to act on and had not been written for hours.
+
+A tick that finds no record to act on now remembers the identity, time and size
+of the store's file and WAL. While they are the same, the next ticks do not open
+the store. Every write brings the read back at the next tick, so nothing is
+resumed later than before. Not remembered: a store with any record to act on
+(also one that waits for its time), a failed read, a file written in the last
+2 s, a store that is being written (a commit moves the files before it can be
+read, so the state is taken under the write lock, which is not waited for), and
+anything while a hand-back is queued. The memory is the process's own: after a
+restart the first tick reads every store.
+
+The health probe that came with each tick is left out for an unmoved store, too.
+
+diff --git a/agent/subagents/auto_resume.py b/agent/subagents/auto_resume.py
+index bc01fbc3..74c55797 100644
+--- a/agent/subagents/auto_resume.py
++++ b/agent/subagents/auto_resume.py
+@@ -302,18 +302,72 @@ def _settle_disabled(now: float) -> None:
+         _give_up(record, EXPIRED if record["expired"] else TURNED_OFF)
+ 
+ 
++# hyperhermes: ``home -> (scheduler kind, the store files' state)`` of each store in which a tick of this process found
++# no record to act on (never one of a profile with ``auto_resume`` off). The schedulers tick every profile every 15 s,
++# and every tick opened and probed every store again.
++_nothing_due: dict[str, tuple[Optional[str], tuple]] = {}
++
++
++def _store_state(scope: Any) -> Optional[tuple]:
++    """Identity, time and size of the store's file and its WAL; every commit moves one of them, though before it can be read.
++    None when that cannot be relied on: no store, a file written so lately that another write may share its time, or
++    a checkpoint meanwhile."""
++    from utils import mtime_is_racy
++    path = os.path.realpath(os.path.join(scope.hermes_home_key, "state.db"))  # a linked store has its WAL at the target
++
++    def stat(name: str) -> Optional[tuple]:
++        try:
++            got = os.stat(name)
++        except FileNotFoundError:
++            return None
++        return got.st_dev, got.st_ino, got.st_mtime_ns, got.st_size
++    try:
++        store, wal = stat(path), stat(path + "-wal")
++        if store is None or store != stat(path):
++            return None
++    except OSError:
++        return None
++    if wal is not None and wal[3] == 0:  # opening a store creates one; it holds nothing
++        wal = None
++    return None if any(part and mtime_is_racy(part[2]) for part in (store, wal)) else (path, store, wal)
++
++
++def nothing_due(home: Any) -> bool:
++    """Whether a tick for *home* can be left out without opening its store: this process read it before, found no record
++    to act on, and it has not been written since. Time alone brings up no record: one that waits for its time is a
++    record to act on. A hand-back that failed is not in the store yet, and the next tick has to retry it.
++    The health probe of ``store_exists`` is left out with the tick: an unmoved store was probed before."""
++    from agent.subagents.resumable import hand_backs_pending
++    from persistence_assembly import profile_scope
++    scope = profile_scope(home=home)
++    known = _nothing_due.get(scope.hermes_home_key)
++    return known is not None and not hand_backs_pending() and known == (_LOCAL_SCHEDULER, _store_state(scope))
++
++
+ def _candidates(now: float, *, owed_only: bool = False) -> list[dict[str, Any]]:
+     """Records the scheduler acts on, each with ``expired`` set once its TTL passed (``_apply_limits`` may already
+     have moved it to ``expired``): only an owed one is read then, so its give-up still reports."""
++    scope, state = _db(), None
++
+     def read(ledger):
++        nonlocal state
++        # Before the read, and while no commit is under way: a commit moves the files first and can be read only later
++        # (after its fsync), so a state taken in between would stand for rows this read does not see.
++        state = None if owed_only or _store_state(scope) is None else ledger.between_commits(lambda: _store_state(scope))
+         # The owner fields come from the record (the process that RAN it); a claim moves only the columns.
+         return [{**row.document, "subagent_id": row.subagent_id, "pinned": int(row.pinned),
+                  "stop_cause": row.stop_cause,
+                  "expired": row.state.value == "expired" or (row.expires_at is not None and row.expires_at <= now)}
+                 for row in ledger.list_auto_resume_candidates(owed_only=owed_only)]
+-    return [r for r in (_write(read) or []) if r.get("resume_mode") in (AUTO_AT, AUTO_ON_BOOT)
+-            and r.get("scheduler") == _LOCAL_SCHEDULER  # hyperhermes: only the records this kind of process runs
+-            and (not r["expired"] or (r.get("auto_promised") and not r.get("auto_gave_up")))]
++    rows = _write(read)
++    found = [r for r in (rows or []) if r.get("resume_mode") in (AUTO_AT, AUTO_ON_BOOT)
++             and r.get("scheduler") == _LOCAL_SCHEDULER  # hyperhermes: only the records this kind of process runs
++             and (not r["expired"] or (r.get("auto_promised") and not r.get("auto_gave_up")))]
++    if rows is None or found or state is None:  # None: the read failed
++        _nothing_due.pop(scope.hermes_home_key, None)
++    else:
++        _nothing_due[scope.hermes_home_key] = (_LOCAL_SCHEDULER, state)
++    return found
+ 
+ 
+ def _unit_row(unit_id: Any) -> Optional[dict[str, Any]]:
+diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
+index 3b16e1ad..5a379198 100644
+--- a/agent/subagents/resumable.py
++++ b/agent/subagents/resumable.py
+@@ -1097,6 +1097,12 @@ def hand_back_or_queue(commit: Callable[[], bool]) -> bool:
+     return False
+ 
+ 
++def hand_backs_pending() -> bool:
++    """Whether a hand-back still waits for the next scheduler tick."""
++    with _PENDING_HAND_BACKS_LOCK:
++        return bool(_PENDING_HAND_BACKS)
++
++
+ def retry_hand_backs() -> None:
+     """Scheduler tick: retry each queued hand-back once, keeping only the ones that still failed."""
+     with _PENDING_HAND_BACKS_LOCK:
+diff --git a/gateway/run_auto_resume.py b/gateway/run_auto_resume.py
+index 2f9f3aee..9b9891ac 100644
+--- a/gateway/run_auto_resume.py
++++ b/gateway/run_auto_resume.py
+@@ -144,9 +144,11 @@ def tick_profiles(runner: Any) -> list[str]:
+     """One scheduler pass over every served profile, each under its own scope (blocking: run off the loop)."""
+     from gateway.run import _profile_runtime_scope
+     from persistence_assembly import profile_scope, store_exists
+-    from agent.subagents.auto_resume import tick
++    from agent.subagents.auto_resume import nothing_due, tick
+     resumed: list[str] = []
+     for name, home in _profile_homes(runner):
++        if nothing_due(home):
++            continue
+         if not store_exists(profile_scope(home=home)):
+             continue
+         try:
+diff --git a/persistence/authority/subagents.py b/persistence/authority/subagents.py
+index 1b1967b5..1610417c 100644
+--- a/persistence/authority/subagents.py
++++ b/persistence/authority/subagents.py
+@@ -11,13 +11,15 @@ Every write is for an existing profile store: a write whose profile was removed
+ 
+ from __future__ import annotations
+ 
+-from collections.abc import Mapping, Sequence
++from collections.abc import Callable, Mapping, Sequence
+ from dataclasses import dataclass
+ from enum import StrEnum
+-from typing import Literal, Optional, Protocol
++from typing import Literal, Optional, Protocol, TypeVar
+ 
+ from ..core.identity import DelegationId, JsonValue, SessionId
+ 
++T = TypeVar("T")
++
+ __all__ = [
+     "AUTO_RESUME_CANCELLED",
+     "AUTO_RESUME_MAX_ATTEMPTS",
+@@ -210,6 +212,10 @@ class SubagentLedger(Protocol):
+         """The scheduler's rows: ``resumable`` ones, and ``expired`` ones still owed; with ``owed_only`` only owed rows; oldest ``updated_at`` first."""
+         ...
+ 
++    def between_commits(self, look: Callable[[], T]) -> Optional[T]:
++        """hyperhermes: ``look()`` at a moment when no write to the store is under way, by any process: every commit so far can be read, and a later one begins after it. None when a write is under way (it is not waited for) or that cannot be told; only a store replaced on disk may take the time its next write would."""
++        ...
++
+     def has_owed_subagents(self) -> bool:
+         """Whether a ``resumable`` or ``expired`` row is owed its report. A read only: a missing store answers False and is not created."""
+         ...
+diff --git a/persistence/sqlite/authority/subagents.py b/persistence/sqlite/authority/subagents.py
+index a005387d..0f392248 100644
+--- a/persistence/sqlite/authority/subagents.py
++++ b/persistence/sqlite/authority/subagents.py
+@@ -278,6 +278,30 @@ class SubagentLedgerVerbs:
+                   f"(state='resumable' OR (state='expired' AND {OWED_SQL}))" + (f" AND {OWED_SQL}" if owed_only else "")
+                   + " ORDER BY updated_at"), ())
+ 
++    def between_commits(self, look: Callable[[], T]) -> Optional[T]:
++        holder = self._store.holder()
++        if not holder._lock.acquire(blocking=False):
++            return None
++        try:
++            conn = holder._conn
++            if conn is None or conn.in_transaction:
++                return None
++            holder._raise_if_db_replaced()
++            wait_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
++            conn.execute("PRAGMA busy_timeout=0")
++            try:
++                conn.execute("BEGIN IMMEDIATE")  # a commit gives this lock back only after it can be read
++                try:
++                    return look()
++                finally:
++                    conn.rollback()
++            finally:
++                conn.execute(f"PRAGMA busy_timeout={int(wait_ms)}")
++        except Exception:  # health: allow BLE001 -- busy or unusable here: the caller's own read meets the cause
++            return None
++        finally:
++            holder._lock.release()
++
+     def has_owed_subagents(self) -> bool:
+         self._store.require_open()
+         db = self._store.store_path
+diff --git a/tests/contracts/_reference/authority/coordination_subagents.py b/tests/contracts/_reference/authority/coordination_subagents.py
+index dc644374..6215f3c4 100644
+--- a/tests/contracts/_reference/authority/coordination_subagents.py
++++ b/tests/contracts/_reference/authority/coordination_subagents.py
+@@ -124,6 +124,9 @@ class SubagentRecords:
+             return listed and (not owed_only or _owed(row))
+         return tuple(_record(row) for row in self._listed(keep))
+ 
++    def between_commits(self, look):
++        return look()
++
+     def has_owed_subagents(self) -> bool:
+         return any(row["state"] in (S.RESUMABLE, S.EXPIRED) and _owed(row) for row in self._peek_subagents().values())
+ 
+diff --git a/tests/contracts/authority/test_subagent_ledger_contract.py b/tests/contracts/authority/test_subagent_ledger_contract.py
+index 930effb4..bb40ea3e 100644
+--- a/tests/contracts/authority/test_subagent_ledger_contract.py
++++ b/tests/contracts/authority/test_subagent_ledger_contract.py
+@@ -126,6 +126,14 @@ def test_owed_reads(coord):
+     assert {r.subagent_id for r in coord.list_waiting_subagents(now=T0 + 20)} == {"owed"}
+ 
+ 
++def test_between_commits_answers_the_look_and_leaves_the_store_writable(coord):
++    seed(coord, "a", now=T0)
++    # CONTRACT: hyperhermes: the look's own answer on a store nobody writes to; the next write and read work as before.
++    assert coord.between_commits(lambda: "seen") == "seen"
++    seed(coord, "b", now=T0 + 1)
++    assert [r.subagent_id for r in coord.list_auto_resume_candidates()] == ["a", "b"]
++
++
+ def test_has_owed_is_false_on_an_empty_store(store):
+     assert store.coordination.has_owed_subagents() is False
+     assert store.coordination.list_pinned_subagents(max_resumable=5) == ()
+diff --git a/tests/tools/test_auto_resume_idle_reads.py b/tests/tools/test_auto_resume_idle_reads.py
+new file mode 100644
+index 00000000..b9759a8f
+--- /dev/null
++++ b/tests/tools/test_auto_resume_idle_reads.py
+@@ -0,0 +1,243 @@
++"""hyperhermes: the auto-resume tick leaves a store alone while nothing was written to it, and never misses a child."""
++import json
++import os
++import sqlite3
++import time
++from pathlib import Path
++from unittest.mock import patch
++
++import pytest
++
++from tests.tools.test_delegate_auto_resume import _enable, _scheduler, _settled
++from tests.tools.test_dashboard_subagent_auto_resume import _limited_child, dashboard_scheduler  # noqa: F401
++from tests.tools.test_delegate_continue import _parent
++
++
++@pytest.fixture(autouse=True)
++def _settled_clock(monkeypatch):
++    """Files count as settled at once: the 2 s margin would hide a missed write from these tests."""
++    import agent.subagents.auto_resume as ar
++    monkeypatch.setattr("utils.mtime_is_racy", lambda _mtime: False)
++    getattr(ar, "_nothing_due", {}).clear()
++    yield
++    getattr(ar, "_nothing_due", {}).clear()
++
++
++def _home():
++    from hermes_constants import get_hermes_home
++    return Path(get_hermes_home())
++
++
++def _dashboard_tick(start=None):
++    from tui_gateway import subagent_auto_resume as sar
++    with patch.object(sar, "_homes", return_value=[(None, _home())]), \
++            patch.object(sar, "_start_continue", lambda _p, _h, record, unit, message: start(record, unit, message)):
++        return sar.tick_once()
++
++
++def _gateway_tick(start=None):
++    from gateway import run_auto_resume as gar
++    with patch.object(gar, "_profile_homes", return_value=[("default", _home())]), \
++            patch.object(gar, "_start_continue", lambda _r, record, unit, message: start(record, unit, message)):
++        return gar.tick_profiles(None)
++
++
++@pytest.fixture
++def opened(monkeypatch):
++    """The state.db opens of this process."""
++    seen, real = [], sqlite3.connect
++
++    def connect(database, *args, **kw):
++        if "state.db" in str(database):
++            seen.append(str(database))
++        return real(database, *args, **kw)
++    monkeypatch.setattr(sqlite3, "connect", connect)
++    return seen
++
++
++def _write_store(sql="CREATE TABLE IF NOT EXISTS other(x)"):
++    conn = sqlite3.connect(_home() / "state.db")  # another process, as far as this one can tell
++    with conn:
++        conn.execute(sql)
++        conn.execute("INSERT INTO other VALUES (1)")
++    conn.close()
++
++
++@pytest.mark.parametrize("tick", [_dashboard_tick, _gateway_tick])
++def test_an_unmoved_store_is_not_opened_again(tmp_path, opened, tick):
++    from persistence_assembly import open_persistence, profile_scope
++    _enable()
++    with open_persistence(profile_scope(), eager=True):
++        pass
++    for _ in range(3):  # the first open may still settle the file
++        tick()
++    assert opened
++    opened.clear()
++    for _ in range(20):
++        assert tick() == []
++    assert opened == []
++    _write_store()
++    opened.clear()
++    tick()
++    assert opened  # any write brings the read back
++
++
++def test_a_child_that_stops_after_idle_ticks_is_resumed_by_the_next_one(tmp_path, dashboard_scheduler):  # noqa: F811
++    from agent.subagents.auto_resume import nothing_due
++    _enable(gateway=False)
++    _parent()
++    for _ in range(3):
++        _dashboard_tick()
++    assert nothing_due(_home())
++    parent, model, sid, _first = _limited_child(tmp_path)
++    dispatched = []
++    with patch("run_agent.AIAgent", side_effect=model):
++        assert _dashboard_tick(_scheduler(parent, dispatched)) == [sid]
++        _settled(dispatched[-1])
++
++
++def test_a_child_that_waits_for_its_time_is_resumed_without_a_write(tmp_path, dashboard_scheduler):  # noqa: F811
++    from agent.subagents.auto_resume import nothing_due
++    _enable(gateway=False)
++    parent, model, sid, _first = _limited_child(tmp_path)
++    conn = sqlite3.connect(_home() / "state.db")
++    with conn:
++        conn.execute("UPDATE resumable_subagents SET record_json=json_set(record_json, '$.next_attempt_at', ?)",
++                     (time.time() + 1000,))
++    conn.close()
++    for _ in range(3):
++        assert _dashboard_tick() == [] and not nothing_due(_home())
++    dispatched, real = [], time.time
++    with patch("run_agent.AIAgent", side_effect=model):
++        with patch("agent.subagents.auto_resume.time.time", lambda: real() + 1001):
++            assert _dashboard_tick(_scheduler(parent, dispatched)) == [sid]
++        _settled(dispatched[-1])
++
++
++def test_a_new_process_reads_every_store_at_its_first_tick():
++    """What a restart of the gateway, the container or the host leaves: nothing is remembered outside the process."""
++    import subprocess
++    import sys
++    from agent.subagents.auto_resume import nothing_due
++    _enable()
++    _parent()
++    for _ in range(3):
++        _gateway_tick()
++    assert nothing_due(_home())
++    out = subprocess.run([sys.executable, "-c", "import sys; from agent.subagents.auto_resume import nothing_due; "
++                          "print(nothing_due(sys.argv[1]))", str(_home())], capture_output=True, text=True, timeout=60)
++    assert out.stdout.strip() == "False", out.stderr
++
++
++def test_a_write_during_the_read_is_seen_by_the_next_tick():
++    import agent.subagents.auto_resume as ar
++    _enable()
++    _parent()
++    _gateway_tick()
++    real = ar._write
++
++    def write(fn):
++        got = real(fn)
++        _write_store()
++        return got
++    ar._nothing_due.clear()
++    with patch.object(ar, "_write", write):  # the write lands right after the read
++        ar._candidates(time.time())
++    assert not ar.nothing_due(_home())
++
++
++def test_a_commit_under_way_is_not_taken_for_an_idle_store():
++    """A commit writes its files first, syncs, and only then can be read. A tick in between sees the final files and
++    the rows before it."""
++    import agent.subagents.auto_resume as ar
++    _enable()
++    _parent()
++    _write_store()
++    writer = sqlite3.connect(_home() / "state.db", isolation_level=None)
++    writer.execute("BEGIN IMMEDIATE")
++    started = time.monotonic()
++    ar._candidates(time.time())
++    assert not ar.nothing_due(_home())
++    assert time.monotonic() - started < 0.9  # not waited for: the writer comes first
++    writer.execute("ROLLBACK")
++    ar._candidates(time.time())
++    assert ar.nothing_due(_home())
++    writer.execute("BEGIN IMMEDIATE")  # and the look left no lock behind
++    writer.execute("ROLLBACK")
++    writer.close()
++
++
++def test_the_look_gives_the_writer_connection_its_lock_wait_back():
++    from persistence_assembly import open_persistence, profile_scope
++    with open_persistence(profile_scope(), eager=True) as store:
++        ledger = store.coordination
++        conn = ledger._store.holder()._conn
++        before = conn.execute("PRAGMA busy_timeout").fetchone()[0]
++        assert before > 0
++        assert ledger.between_commits(lambda: 1) == 1
++        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == before
++        writer = sqlite3.connect(_home() / "state.db", isolation_level=None)
++        writer.execute("BEGIN IMMEDIATE")
++        assert ledger.between_commits(lambda: 1) is None
++        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == before
++        writer.execute("ROLLBACK")
++        writer.close()
++
++
++def test_a_linked_store_shows_its_writes(tmp_path):
++    from persistence_assembly import close_all_stores, open_persistence, profile_scope
++    from agent.subagents.auto_resume import nothing_due
++    _enable()
++    with open_persistence(profile_scope(), eager=True):
++        pass
++    close_all_stores()
++    (tmp_path / "volume").mkdir()
++    for file in _home().glob("state.db*"):
++        file.rename(tmp_path / "volume" / file.name)
++    (_home() / "state.db").symlink_to(tmp_path / "volume" / "state.db")
++    with open_persistence(profile_scope(), eager=True):  # held open: a commit stays in the WAL
++        for _ in range(3):
++            _gateway_tick()
++        assert nothing_due(_home())
++        _write_store()
++        assert not nothing_due(_home())
++
++
++def test_a_failed_read_a_fresh_file_and_a_queued_hand_back_are_not_idle(monkeypatch):
++    import agent.subagents.auto_resume as ar
++    from agent.subagents import resumable
++    _enable()
++    _parent()
++    for _ in range(3):
++        _gateway_tick()
++    assert ar.nothing_due(_home())
++    monkeypatch.setattr(resumable, "_PENDING_HAND_BACKS", [lambda: False])
++    assert not ar.nothing_due(_home())
++    monkeypatch.setattr(resumable, "_PENDING_HAND_BACKS", [])
++    with patch("utils.mtime_is_racy", lambda _m: True):
++        assert not ar.nothing_due(_home())
++        ar._candidates(time.time())
++    assert not ar.nothing_due(_home())  # a state taken from a fresh file is not kept
++    ar._candidates(time.time())
++    assert ar.nothing_due(_home())
++    real = ar._write
++    with patch.object(ar, "_write", lambda fn: (real(fn), None)[1]):  # it failed after the state was taken
++        ar._candidates(time.time())
++    assert not ar.nothing_due(_home())
++
++
++def test_a_replaced_store_and_another_scheduler_kind_are_read(tmp_path):
++    import agent.subagents.auto_resume as ar
++    _enable()
++    _parent()
++    for _ in range(3):
++        _gateway_tick()
++    assert ar.nothing_due(_home())
++    with patch.object(ar, "_LOCAL_SCHEDULER", "dashboard"):
++        assert not ar.nothing_due(_home())
++    db = _home() / "state.db"
++    stat = db.stat()
++    (tmp_path / "copy").write_bytes(db.read_bytes())
++    os.utime(tmp_path / "copy", ns=(stat.st_atime_ns, stat.st_mtime_ns))
++    os.replace(tmp_path / "copy", db)
++    assert not ar.nothing_due(_home())
+diff --git a/tui_gateway/subagent_auto_resume.py b/tui_gateway/subagent_auto_resume.py
+index 9b671ded..7303d89d 100644
+--- a/tui_gateway/subagent_auto_resume.py
++++ b/tui_gateway/subagent_auto_resume.py
+@@ -136,11 +136,13 @@ def _start_continue(profile: Optional[str], home: Path, record: dict[str, Any],
+ 
+ def tick_once() -> list[str]:
+     """One pass over every profile home this dashboard serves (blocking: run off the loop)."""
+-    from agent.subagents.auto_resume import tick
++    from agent.subagents.auto_resume import nothing_due, tick
+     from persistence_assembly import profile_scope, store_exists
+     from tui_gateway import server as S
+     resumed: list[str] = []
+     for profile, home in _homes():
++        if nothing_due(Path(home)):
++            continue
+         if not store_exists(profile_scope(home=Path(home))):
+             continue
+         try:

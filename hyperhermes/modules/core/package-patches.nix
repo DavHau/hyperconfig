@@ -237,5 +237,8 @@
     # load (hermes-agent was listed as claude-code). Upstream's fix, in no
     # release yet. Order-free: only agent/anthropic_adapter.py.
     ./patches/hermes-oauth-skill-wire-name.patch
+    # After subagent-shutdown-error (resumable.py): the auto-resume tick no
+    # longer opens every profile's store every 15 s while nothing was written.
+    ./patches/hermes-auto-resume-idle.patch
   ];
 }

@@ -75,6 +75,9 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/tools/test_auto_resume_busy_credentials.py"
     # hermes-subagent-shutdown-error.patch
     "tests/tools/test_subagent_shutdown_error.py"
+    # hermes-auto-resume-idle.patch: a store left alone never hides a subagent to resume
+    "tests/tools/test_auto_resume_idle_reads.py"
+    "tests/contracts/authority/test_subagent_ledger_contract.py"
     "tests/tools/test_delegate_auto_resume_route.py"
     "tests/tools/test_dashboard_subagent_auto_resume.py"
     "tests/agent/test_credential_pool.py"
