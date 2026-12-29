@@ -275,5 +275,8 @@
     # Tests only: the 0.3 s deadlines of test_tool_dispatch_evidence.py begin
     # when the worker is there.
     ./patches/hermes-dispatch-evidence-test-deadline.patch
+    # Tests only: a test's systemd scope probe leaves nothing for the next test.
+    # Order-free: tests/conftest.py and a file of its own.
+    ./patches/hermes-scope-probe-test-isolation.patch
   ];
 }

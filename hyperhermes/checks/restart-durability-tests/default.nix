@@ -103,6 +103,9 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/tools/test_late_tee.py"
     # hermes-dispatch-evidence-test-deadline.patch
     "tests/agent/test_tool_dispatch_evidence.py"
+    # hermes-scope-probe-test-isolation.patch, and upstream's test that the leftover broke
+    "tests/gateway/test_systemd_scope_probe_isolation.py"
+    "tests/hermes_cli/test_kanban_gateway_restart_handoff.py"
     # hermes-interrupted-call-names.patch, and upstream's tests of the effect fence it changes
     "tests/tools/test_interrupted_call_names.py"
     "tests/agent/subagents/test_resume_effect_fence.py"

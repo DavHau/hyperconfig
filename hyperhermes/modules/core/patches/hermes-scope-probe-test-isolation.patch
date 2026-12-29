@@ -1,0 +1,58 @@
+hermes v1.1.0, tests only: what one test's systemd scope probe found no longer
+reaches the next test (tests/conftest.py).
+
+The probe keeps two results in gateway/systemd_scope.py: the verdict, and the
+`choom` prefix that every scoped command gets. A successful probe in one test (a
+user systemd, or a stand-in systemd-run) left the prefix behind, and later tests
+that fake only the verdict found `choom` in the command they compare:
+test_local_foreground_scope.py (2 tests) and
+test_kanban_gateway_restart_handoff.py (1) failed, depending on the order.
+What they assert is unchanged. The gateway and the dashboard are not affected:
+a probe that says yes has just set the prefix, and a command reads the prefix
+only after a yes.
+
+diff --git a/tests/conftest.py b/tests/conftest.py
+index fe731b37..52ecfbb9 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -442,6 +442,16 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
+         monkeypatch.setattr(toolsets_mod, "_gateway_plugin_toolsets", None)
+         monkeypatch.setattr(toolsets_mod, "_gateway_plugin_toolset_platforms", None)
+ 
++    # hyperhermes: what the systemd scope probe found is process-global too. One successful probe (a user
++    # systemd, or a test's stand-in ``systemd-run``) left its ``choom`` prefix in the commands of every later
++    # test that fakes only the verdict. All of it together: the probe never says yes without setting the prefix.
++    scope_mod = sys.modules.get("gateway.systemd_scope")
++    if scope_mod is not None:
++        monkeypatch.setattr(scope_mod, "_SYSTEMD_SCOPE_AVAILABLE", None)
++        monkeypatch.setattr(scope_mod, "_SYSTEMD_SCOPE_PROBED_AT", 0.0)
++        monkeypatch.setattr(scope_mod, "_SYSTEMD_RUN_NO_EXPAND", True)
++        monkeypatch.setattr(scope_mod, "_OOM_PREFERENCE_PREFIX", [])
++
+     # 4. Deterministic locale / timezone / hashseed. CI runs in UTC with
+     #    C.UTF-8 locale; local dev often doesn't. Pin everything.
+     monkeypatch.setenv("TZ", "UTC")
+diff --git a/tests/gateway/test_systemd_scope_probe_isolation.py b/tests/gateway/test_systemd_scope_probe_isolation.py
+new file mode 100644
+index 00000000..3e144e16
+--- /dev/null
++++ b/tests/gateway/test_systemd_scope_probe_isolation.py
+@@ -0,0 +1,18 @@
++"""hyperhermes: what one test's systemd scope probe found does not reach the next test (tests/conftest.py)."""
++
++import pytest
++
++from gateway import systemd_scope
++
++
++@pytest.mark.parametrize("run", ["first", "second"])
++def test_no_probe_result_of_an_earlier_test_is_left(run):
++    """Both runs leave behind, as a real probe does, what the other must not see (in either order)."""
++    assert systemd_scope._SYSTEMD_SCOPE_AVAILABLE is None
++    assert systemd_scope._SYSTEMD_SCOPE_PROBED_AT == 0.0
++    assert systemd_scope._OOM_PREFERENCE_PREFIX == []
++    assert systemd_scope._SYSTEMD_RUN_NO_EXPAND is True
++    systemd_scope._SYSTEMD_SCOPE_AVAILABLE = True
++    systemd_scope._SYSTEMD_SCOPE_PROBED_AT = systemd_scope.time.monotonic()
++    systemd_scope._OOM_PREFERENCE_PREFIX = ["/usr/bin/choom", "-n", "1000", "--"]
++    systemd_scope._SYSTEMD_RUN_NO_EXPAND = False
