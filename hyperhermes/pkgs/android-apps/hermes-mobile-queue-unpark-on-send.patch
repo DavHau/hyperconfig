@@ -1,0 +1,112 @@
+Subject: [PATCH] fix(chat): writing on after a Stop releases the parked sends
+
+A Stop parks this chat's queued messages. Only Resume or "send now" on a row
+released them, so a message sent directly afterwards overtook them and they
+stayed parked for as long as the user went on writing.
+
+Any message the user sends in that chat now returns the parked ones to the
+queue. In an idle chat the new message queues behind them, oldest first. A
+Stop alone still sends nothing.
+
+Not covered: a slash command and a live voice call's own prompts release
+nothing; a Stop pressed while the new message's attachment is still being
+copied does not hold that message.
+
+diff --git a/app/src/main/java/com/m57/hermescontrol/ui/chat/ChatViewModel.kt b/app/src/main/java/com/m57/hermescontrol/ui/chat/ChatViewModel.kt
+index 90bd238..bb6a10c 100644
+--- a/app/src/main/java/com/m57/hermescontrol/ui/chat/ChatViewModel.kt
++++ b/app/src/main/java/com/m57/hermescontrol/ui/chat/ChatViewModel.kt
+@@ -4515,12 +4515,21 @@ class ChatViewModel(
+         recordPromptHistory(trimmed)
+         val wasStreaming = mainTurnBusy
+         val clickedMainTurnEpoch = mainTurnEpoch
++        // Writing on releases what an earlier Stop parked. This message goes behind it, oldest first.
++        val releasedParked =
++            try {
++                releaseParkedSends()
++            } catch (e: Exception) {
++                _uiState.update { it.copy(errorMessage = "Could not save message for delivery") }
++                return false
++            }
+         val hasOutstandingDelivery =
+-            sendStore.all().any {
+-                it.scope == sendScope() &&
+-                    it.sessionId == _uiState.value.currentSessionId &&
+-                    it.state == PendingSendState.SENDING
+-            } ||
++            releasedParked ||
++                sendStore.all().any {
++                    it.scope == sendScope() &&
++                        it.sessionId == _uiState.value.currentSessionId &&
++                        it.state == PendingSendState.SENDING
++                } ||
+                 hasPendingSendReservation(sendScope(), _uiState.value.currentSessionId)
+         val busy = wasStreaming || hasOutstandingDelivery || replyPaused
+         val selectedMode = modeOverride ?: _uiState.value.busySendMode
+@@ -7265,6 +7274,21 @@ class ChatViewModel(
+         }
+     }
+ 
++    /** Return this chat's sends that a Stop parked to the queue. True when there were any. */
++    private fun releaseParkedSends(): Boolean {
++        val storageId = _uiState.value.currentSessionId ?: return false
++        val scope = sendScope()
++        if (sendStore.all().none {
++                it.scope == scope && it.sessionId == storageId && it.state == PendingSendState.PARKED
++            }
++        ) {
++            return false
++        }
++        sendStore.unpark(scope, storageId)
++        publishPendingSends()
++        return true
++    }
++
+     /** Release a Stop's hold on the owner's shared queue and continue this device's parked sends. */
+     fun resumeQueue() {
+         val sessionId = runtimeSessionId ?: return
+diff --git a/app/src/test/java/com/m57/hermescontrol/ui/chat/ChatViewModelTest.kt b/app/src/test/java/com/m57/hermescontrol/ui/chat/ChatViewModelTest.kt
+index 7ff8b90..3d328eb 100644
+--- a/app/src/test/java/com/m57/hermescontrol/ui/chat/ChatViewModelTest.kt
++++ b/app/src/test/java/com/m57/hermescontrol/ui/chat/ChatViewModelTest.kt
+@@ -4838,6 +4838,40 @@ class ChatViewModelTest {
+             verify(exactly = 1) { HermesWsClient.sendMessage(sessionId, "Later", any(), true) }
+         }
+ 
++    @Test
++    fun writingOnAfterAStopSendsTheParkedMessageFirst() =
++        runTest {
++            val (viewModel, sessionId) = createViewModelWithSession()
++            mockEventsFlow.emit(WsEvent.MessageStart(sessionId))
++            advanceUntilIdle()
++            viewModel.sendMessage("Older", BusySendMode.QUEUE)
++            advanceUntilIdle()
++            viewModel.interruptSession()
++            advanceUntilIdle()
++            val stopId = sentRequestMethods.last { it.first == WsMethods.SESSION_INTERRUPT }.second
++            mockEventsFlow.emit(WsEvent.RpcResult(stopId, mapOf("status" to "interrupted")))
++            mockEventsFlow.emit(WsEvent.MessageComplete("", sessionId))
++            advanceUntilIdle()
++            // The Stop alone sends nothing.
++            verify(exactly = 0) { HermesWsClient.sendMessage(any(), any(), any(), any()) }
++
++            viewModel.sendMessage("Newer")
++            advanceUntilIdle()
++
++            verify(exactly = 1) { HermesWsClient.sendMessage(sessionId, "Older", any(), true) }
++            verify(exactly = 0) { HermesWsClient.sendMessage(any(), "Newer", any(), any()) }
++            assertTrue(
++                viewModel.uiState.value.pendingSends
++                    .none { it.state == PendingSendState.PARKED },
++            )
++            assertEquals(
++                PendingSendState.QUEUED,
++                viewModel.uiState.value.pendingSends
++                    .single { it.text == "Newer" }
++                    .state,
++            )
++        }
++
+     @Test
+     fun stopHoldsTheSharedQueueAndResumeReleasesIt() =
+         runTest {

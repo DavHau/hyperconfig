@@ -60,13 +60,19 @@ history reload (1-3 MB of JSON, two or three times per return).
   with nothing (upstream wants its CI keystore, or falls back to the debug
   key); the module signs. Hermes Mobile needs none since v4: its release
   build type signs with nothing upstream already.
+- `hermes-mobile-queue-unpark-on-send.patch`,
+  `hermes-relay-queue-unpark-on-send.patch`: messages a Stop paused stayed
+  paused while the user went on writing in the chat. Their next message now
+  releases them, oldest first (as in the desktop app,
+  `../hermes-desktop/patches/desktop-queue-unpark-on-send.patch`).
 
-Upstream: not reported yet; ready-to-paste PR texts for both fixes are in
+Upstream: not reported yet; ready-to-paste PR texts for the first two are in
 infra-space's `~/.local/share/reminders/hermes-app-prs/`.
 
 ## Updating
 
-Bump `version`, `tag` and `hash` in `default.nix`, rebase the patches
+Bump `version`, `tag` and `hash` in `default.nix` (a changed patch alone: the
+last part of `version`, our patch level, or Obtainium offers no update), rebase the patches
 (`git am` on the new tag, `git format-patch`), then refresh the locks.
 The apps build from their own nixpkgs, the hyperhermes input
 `nixpkgs-android-apps` (pinned by rev): the locks hold exactly what its

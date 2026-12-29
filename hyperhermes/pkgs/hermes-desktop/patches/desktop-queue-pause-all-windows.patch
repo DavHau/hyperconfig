@@ -1,0 +1,1052 @@
+On top of desktop-queue-unpark-on-send.patch; upstream lacks both
+(hermes-agent v1.1.0, apps/desktop). Every window of the app sends from one
+shared queue, but the pause a Stop sets lived in the window it was pressed in:
+another idle window sent the queued messages anyway.
+
+- The pause of the app's own queued messages is stored next to the queue
+  (localStorage), so it holds, and is released, in every window. It therefore
+  also outlives an app restart, as the queue does; the panel names its reason.
+  An automatic send checks it once more right before it sends. A hold a gateway
+  keeps itself is not stored: that gateway tells each window.
+- A chat that gets a new internal id while a steer is unanswered: the queue's
+  Stop and release times move with it, also for an empty queue, and refused
+  words are queued under the chat's current id (store/composer-queue.ts
+  noteMove, stopWatcher).
+- A queued row on its way into the running turn as a steer is not sent a second
+  time by this window's background drain after a switch to another chat.
+- A retry whose text was rewritten is a new message and can be steered again.
+- Clicking an answer on a question card releases a paused queue, as a typed or
+  spoken answer does.
+
+Not covered: a row steered in one window can still be sent by another window if
+the turn ends before the steer is answered; a Stop pressed while nothing is
+queued is known only to its own window; a slash command does not release the
+queue.
+
+Tests: src/store/composer-queue-windows.test.ts, and cases added to
+hooks/paused-queue-order, use-background-queue-drain and clarify-set-form.
+
+diff --git a/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx b/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
+index 8102463f..4237df58 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
++++ b/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
+@@ -16,7 +16,8 @@ import {
+   parkQueuedPrompts,
+   parkReleaser,
+   reconcileOwnerQueueHold,
+-  stopWatcher
++  stopWatcher,
++  updateQueuedPromptText
+ } from '@/store/composer-queue'
+ import { setSessionsLoading } from '@/store/session'
+ 
+@@ -122,7 +123,7 @@ it('follows a queue through several key moves, and knows an older Stop from a ne
+ 
+   // The Stop is older than both: it is not news, and the message releases it where the queue is now.
+   expect(isQueueParked('key-c')).toBe(true)
+-  expect(stopped()).toBe(false)
++  expect(stopped()).toEqual({ key: 'key-c', stopped: false })
+   release()
+   expect(isQueueParked('key-c')).toBe(false)
+ 
+@@ -133,7 +134,7 @@ it('follows a queue through several key moves, and knows an older Stop from a ne
+   migrateQueuedPrompts('key-c', 'key-a')
+   late()
+   expect(isQueueParked('key-a')).toBe(true)
+-  expect(seen()).toBe(true)
++  expect(seen()).toEqual({ key: 'key-a', stopped: true })
+ })
+ 
+ it("does not take the owner's echo of an earlier Stop for a newer one", () => {
+@@ -201,3 +202,56 @@ it('waits for every steered row before it drains the rest', async () => {
+   expect(onSubmit).not.toHaveBeenCalled()
+   expect(getQueuedPrompts(KEY)).toEqual([])
+ })
++
++it('knows a Stop pressed on the new key of a queue that was empty when it moved', () => {
++  const back = stopWatcher('empty-old')
++  migrateQueuedPrompts('empty-old', 'empty-new')
++  parkQueuedPrompts('empty-new')
++
++  // The refused words follow the chat to its new key, and wait there.
++  expect(back()).toEqual({ key: 'empty-new', stopped: true })
++})
++
++it('counts a Stop as over after the user wrote on, also when the queue moves back', () => {
++  add('older', 'round-a')
++  const back = stopWatcher('round-a')
++  parkQueuedPrompts('round-a')
++  add('written on', 'round-a')
++  migrateQueuedPrompts('round-a', 'round-b')
++  migrateQueuedPrompts('round-b', 'round-a')
++
++  expect(back()).toEqual({ key: 'round-a', stopped: false })
++})
++
++it('keeps the Stop of a queue that moves onto a key released later', () => {
++  add('older', 'late-a')
++  const back = stopWatcher('late-a')
++  parkQueuedPrompts('late-a')
++  add('other', 'late-b')
++  migrateQueuedPrompts('late-a', 'late-b')
++
++  expect(isQueueParked('late-b')).toBe(true)
++  expect(back()).toEqual({ key: 'late-b', stopped: true })
++})
++
++it('removes a steered row from the key its queue moved to meanwhile', async () => {
++  const row = add('row')
++  let answer!: (accepted: boolean) => void
++  const hook = mountQueue({ onSteer: () => new Promise<boolean>(resolve => (answer = resolve)), onSubmit: vi.fn() })
++  let steered!: Promise<unknown>
++  await act(async () => void (steered = Promise.resolve(hook.result.current.steerQueuedNow(row.id))))
++  act(() => void migrateQueuedPrompts(KEY, 'moved-key'))
++  await act(async () => {
++    answer(true)
++    await steered
++  })
++
++  expect(getQueuedPrompts('moved-key')).toEqual([])
++})
++
++it('lets a rewritten retry be steered: it is a new message', () => {
++  enqueueQueuedPrompt(KEY, { attachments: [], id: 'retry-id', retry: true, text: 'uncertain' })
++  updateQueuedPromptText(KEY, 'retry-id', 'rewritten')
++
++  expect(isSteerableEntry(getQueuedPrompts(KEY)[0]!)).toBe(true)
++})
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
+index 5865b212..df8d623b 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
++++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
+@@ -13,10 +13,12 @@ import { resetBrowseState } from '@/store/composer-input-history'
+ import {
+   $parkedQueueSessions,
+   $queuedPromptsBySession,
++  $steeringRows,
+   clearQueuedPromptDrainFailures,
+   compileQueuedDrainBatch,
+   enqueueQueuedPrompt,
+   getQueuedPrompts,
++  isQueueParkedInAnyWindow,
+   isSteerableEntry,
+   MAX_AUTO_DRAIN_ATTEMPTS,
+   migrateQueuedPrompts,
+@@ -24,10 +26,12 @@ import {
+   pinQueuedDrainBatch,
+   promoteQueuedPrompt,
+   type QueuedPromptEntry,
++  queueKeyOfRow,
+   removeQueuedPrompt,
+   removeSentQueuedPrompt,
+   resolveQueuedPromptTransport,
+   serverOwnsComposerQueue,
++  setRowSteering,
+   shouldAutoDrain,
+   stopWatcher,
+   unparkQueuedPrompts,
+@@ -245,9 +249,7 @@ export function useComposerQueue({
+   currentQueueKeyRef.current = activeQueueSessionKey
+   const prevQueueKeyRef = useRef(activeQueueSessionKey)
+   const drainingQueueRef = useRef(false)
+-  // Rows on their way into the running turn. The steer itself releases a paused queue, before the row is
+-  // removed: the auto-drain must not take that row then.
+-  const steeringRowsRef = useRef(new Set<string>())
++  const steeringRows = useStore($steeringRows)
+   // The row a send-now promoted while busy: the settle drain sends it alone, as the per-row send it is.
+   const sendNowIdRef = useRef<null | string>(null)
+   const drainFailuresRef = useRef(new Map<string, number>())
+@@ -795,7 +797,7 @@ export function useComposerQueue({
+       triggerHaptic('submit')
+       const releaseQueue = parkReleaser(activeQueueSessionKey)
+ 
+-      steeringRowsRef.current.add(id)
++      setRowSteering(id, true)
+ 
+       try {
+         const accepted = await Promise.resolve(onSteer(resolved.transportText))
+@@ -808,11 +810,10 @@ export function useComposerQueue({
+         }
+ 
+         drainFailuresRef.current.delete(id)
+-        removeQueuedPrompt(activeQueueSessionKey, id)
++        // The chat can have got a new id, and its queue a new key, meanwhile.
++        removeQueuedPrompt(queueKeyOfRow(id), id)
+       } finally {
+-        steeringRowsRef.current.delete(id)
+-        // A turn that settled meanwhile found the drain held: look again.
+-        setDrainRetryTick(tick => tick + 1)
++        setRowSteering(id, false)
+       }
+ 
+       // A steer is the same "keep it moving" intent as a manual send — a park
+@@ -871,7 +872,7 @@ export function useComposerQueue({
+       // stays, paused.
+       return (
+         steered ||
+-        (!stoppedSince() &&
++        (!stoppedSince().stopped &&
+           busyRef.current &&
+           getQueuedPrompts(activeQueueSessionKey!).some(e => e.id === id) &&
+           sendQueuedUnlessPaused(id))
+@@ -900,7 +901,7 @@ export function useComposerQueue({
+       busy ||
+       queueParked ||
+       drainingQueueRef.current ||
+-      queuedPrompts.some(entry => steeringRowsRef.current.has(entry.id)) ||
++      queuedPrompts.some(entry => steeringRows.has(entry.id)) ||
+       !activeQueueSessionKey
+     ) {
+       return
+@@ -936,8 +937,11 @@ export function useComposerQueue({
+     }
+ 
+     // By id: inside the claim the head may already be gone — sent by another
+-    // window — which is not a failed send.
+-    void runDrain(entries => entries.find(e => e.id === entry.id), sendNowIdRef.current !== entry.id)
++    // window, or parked by a Stop there — which is not a failed send.
++    void runDrain(
++      entries => (isQueueParkedInAnyWindow(activeQueueSessionKey) ? undefined : entries.find(e => e.id === entry.id)),
++      sendNowIdRef.current !== entry.id
++    )
+       .then(sent => {
+         if (sent === false) {
+           onFail()
+@@ -951,7 +955,7 @@ export function useComposerQueue({
+       cancelled = true
+       clearTimeout(retryTimer)
+     }
+-  }, [activeQueueSessionKey, backendSwitching, busy, pickDrainHead, queueParked, queuedPrompts, runDrain, t])
++  }, [activeQueueSessionKey, backendSwitching, busy, pickDrainHead, queueParked, queuedPrompts, runDrain, steeringRows, t])
+ 
+   // Re-key on a runtime session-id change. A stable stored id (queueSessionKey)
+   // never churns, so a change there is a real session switch and must NOT
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts
+index 06a3c036..d5f2c3ac 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts
++++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts
+@@ -392,14 +392,17 @@ export function useComposerSubmit({
+           // Refused after a Stop pressed meanwhile, it waits behind that Stop.
+           const stoppedSince = stopWatcher(queueKey)
+ 
+-          const enqueue = (key: string | null = queueKey, id?: string) =>
+-            void enqueueQueuedPrompt(key, {
++          const enqueue = (scope: string | null = null, id?: string) => {
++            const now = stoppedSince()
++
++            enqueueQueuedPrompt(scope ?? now.key, {
+               text,
+               attachments: [],
+-              parked: stoppedSince(),
++              parked: now.stopped,
+               ...(id ? { id, retry: true as const } : {}),
+               ...(displayKind ? { displayKind } : {})
+             })
++          }
+ 
+           // The chat's reply is paused for its automatic continuation (store/paused-replies.ts), which may
+           // already be running as a turn of its own. Like a typed message the request waits in the chat's
+@@ -429,7 +432,7 @@ export function useComposerSubmit({
+               [],
+               displayKind,
+               undefined,
+-              displayKind ? () => {} : (scope, id) => enqueue(scope ?? queueKey, id)
++              displayKind ? () => {} : (scope, id) => enqueue(scope, id)
+             )
+ 
+             return
+@@ -960,7 +963,7 @@ export function useComposerSubmit({
+     const stoppedSince = stopWatcher(activeQueueSessionKey)
+ 
+     const keep = () => {
+-      const parked = stoppedSince()
++      const { key, stopped: parked } = stoppedSince()
+ 
+       if (!activeQueueSessionKey) {
+         loadIntoComposer(frozen.displayText, [])
+@@ -975,7 +978,7 @@ export function useComposerSubmit({
+         })
+       } else {
+         // After a Stop pressed meanwhile the words wait here, paused: a submit would release the owner's hold.
+-        enqueueQueuedPrompt(activeQueueSessionKey, {
++        enqueueQueuedPrompt(key, {
+           text: frozen.displayText,
+           attachments: [],
+           parked,
+diff --git a/apps/desktop/src/app/session/hooks/use-background-queue-drain.test.tsx b/apps/desktop/src/app/session/hooks/use-background-queue-drain.test.tsx
+index 2846d9ce..84aafcfe 100644
+--- a/apps/desktop/src/app/session/hooks/use-background-queue-drain.test.tsx
++++ b/apps/desktop/src/app/session/hooks/use-background-queue-drain.test.tsx
+@@ -12,7 +12,8 @@ import {
+   MAX_AUTO_DRAIN_ATTEMPTS,
+   migrateQueuedPrompts,
+   parkQueuedPrompts,
+-  resetFrozenQueuedTransportsForTests
++  resetFrozenQueuedTransportsForTests,
++  setRowSteering
+ } from '@/store/composer-queue'
+ import { $notifications, clearNotifications } from '@/store/notifications'
+ import { endReplyPause, markReplyPaused } from '@/store/paused-replies'
+@@ -80,6 +81,7 @@ describe('useBackgroundQueueDrain', () => {
+     // #46732) — stale persisted entries from an earlier test would be adopted
+     // into the atom and drained here as if they were fresh queue state.
+     window.localStorage.removeItem('hermes.desktop.composerQueue.v1')
++    window.localStorage.removeItem('hermes.desktop.composerQueueParks.v1')
+     resetFrozenQueuedTransportsForTests()
+     // Production drain waits for the sidebar list. Tests that assert drain
+     // behavior are post-load unless they opt into the loading gate.
+@@ -179,6 +181,35 @@ describe('useBackgroundQueueDrain', () => {
+     }
+   })
+ 
++  it('leaves a row alone that is on its way into the running turn as a steer', async () => {
++    const submitText = vi.fn(async () => true)
++    const runtimeMap = { current: new Map([['stored-session-a', 'rt-session-a']]) }
++    const row = enqueueQueuedPrompt('stored-session-a', { text: 'steered', attachments: [] })!
++    setRowSteering(row.id, true)
++
++    // The user switched to chat B, and A's turn ended before the steer was answered.
++    render(<Harness runtimeMap={runtimeMap} submitText={submitText} />)
++    await act(async () => void (await new Promise(resolve => window.setTimeout(resolve, 20))))
++    expect(submitText).not.toHaveBeenCalled()
++
++    // Refused: the row goes as the next turn.
++    act(() => setRowSteering(row.id, false))
++    await waitFor(() => expect(submitText).toHaveBeenCalledTimes(1))
++  })
++
++  it('sends nothing another window has stopped, even before that window’s event arrives', async () => {
++    const submitText = vi.fn(async () => true)
++    const runtimeMap = { current: new Map([['stored-session-a', 'rt-session-a']]) }
++    enqueueQueuedPrompt('stored-session-a', { text: 'held there', attachments: [] })
++    window.localStorage.setItem('hermes.desktop.composerQueueParks.v1', JSON.stringify({ 'stored-session-a': 'stop-1' }))
++
++    render(<Harness runtimeMap={runtimeMap} submitText={submitText} />)
++    await act(async () => void (await new Promise(resolve => window.setTimeout(resolve, 20))))
++
++    expect(submitText).not.toHaveBeenCalled()
++    expect(getQueuedPrompts('stored-session-a')).toHaveLength(1)
++  })
++
+   it('forwards queued displayText so frozen @terminal chips render in the bubble', async () => {
+     const runtimeMap = { current: new Map([['stored-session-a', 'rt-session-a']]) }
+     const submitText = vi.fn(async () => true)
+diff --git a/apps/desktop/src/app/session/hooks/use-background-queue-drain.ts b/apps/desktop/src/app/session/hooks/use-background-queue-drain.ts
+index 88ca6d68..12aa328e 100644
+--- a/apps/desktop/src/app/session/hooks/use-background-queue-drain.ts
++++ b/apps/desktop/src/app/session/hooks/use-background-queue-drain.ts
+@@ -8,7 +8,9 @@ import { resetBrowseState } from '@/store/composer-input-history'
+ import {
+   $parkedQueueSessions,
+   $queuedPromptsBySession,
++  $steeringRows,
+   compileQueuedDrainBatch,
++  isQueueParkedInAnyWindow,
+   MAX_AUTO_DRAIN_ATTEMPTS,
+   noteQueuedPromptDrainFailure,
+   pinQueuedDrainBatch,
+@@ -71,6 +73,7 @@ export function useBackgroundQueueDrain({
+   const backendTransitions = useStore($backendTransitions)
+   const queuedPromptsBySession = useStore($queuedPromptsBySession)
+   const parkedQueueSessions = useStore($parkedQueueSessions)
++  const steeringRows = useStore($steeringRows)
+   const sessionsLoading = useStore($sessionsLoading)
+   const workingSessionIds = useStore($workingSessionIds)
+   const pausedChats = usePausedChats()
+@@ -184,8 +187,8 @@ export function useBackgroundQueueDrain({
+       void withQueueDrainClaim(sessionKey, async queue => {
+         const liveEntry = queue.find(candidate => candidate.id === entry.id)
+ 
+-        // Server-owned rows are already admitted to the gateway FIFO.
+-        if (!liveEntry || liveEntry.serverStatus) {
++        // Server-owned rows are already admitted to the gateway FIFO; a Stop in another window holds the rest.
++        if (!liveEntry || liveEntry.serverStatus || isQueueParkedInAnyWindow(sessionKey)) {
+           return true
+         }
+ 
+@@ -287,6 +290,7 @@ export function useBackgroundQueueDrain({
+       if (
+         isSelected ||
+         drainingSessionIdsRef.current.has(sessionKey) ||
++        entries.some(candidate => steeringRows.has(candidate.id)) ||
+         !shouldAutoDrain({
+           isBusy,
+           parked: Boolean(parkedQueueSessions[sessionKey]),
+@@ -314,6 +318,7 @@ export function useBackgroundQueueDrain({
+     retryTick,
+     selectedStoredSessionId,
+     sessionsLoading,
++    steeringRows,
+     workingSessionIds
+   ])
+ }
+diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.ts
+index e4474491..cef7c3b2 100644
+--- a/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.ts
++++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.ts
+@@ -1,4 +1,5 @@
+ import { resumeHeldQueue } from '@/app/chat/composer/discard-lost-prompt'
++import type { HermesGateway } from '@/hermes'
+ import { parkReleaser } from '@/store/composer-queue'
+ import { activeGateway } from '@/store/gateway'
+ import { $sessions, resolveComposerSessionKey } from '@/store/session'
+@@ -40,9 +41,8 @@ export function releaseQueueOnCorrection(
+ /** The same for words that answer a card the turn waits on, typed or spoken: call the result once delivered. */
+ export function releaseQueueOnAnswer(
+   queueKey: null | string | undefined,
+-  runtimeId: null | string | undefined
++  runtimeId: null | string | undefined,
++  gateway: null | Pick<HermesGateway, 'request'> = activeGateway()
+ ): (() => void) | undefined {
+-  const gateway = activeGateway()
+-
+   return runtimeId && gateway ? releaseQueueOnCorrection(queueKey, runtimeId, gateway.request.bind(gateway)) : undefined
+ }
+diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts
+index a3709bbb..f12bf1f1 100644
+--- a/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts
++++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts
+@@ -292,12 +292,16 @@ export function sessionCommandHandlers<C extends { arg: string }>(env: SessionCo
+ 
+   // The next-turn queue the composer uses while busy: the owner's durable FIFO for a canonical
+   // session (a `queued` admission), the local composer queue otherwise.
+-  // `parked`: a Stop pressed since the words left holds them, here also for a canonical session (a submit
+-  // would release the owner's hold).
+-  async function enqueue(out: SlashOutput, text: string, parked = false): Promise<boolean> {
++  // `refused`: the words come back from a steer. A Stop pressed since they left holds them, here also for a
++  // canonical session (a submit would release the owner's hold).
++  async function enqueue(
++    out: SlashOutput,
++    text: string,
++    refused = { key: null as null | string, stopped: false }
++  ): Promise<boolean> {
+     const { sessionId, storedSessionId } = out
+ 
+-    const accepted = !parked && serverOwnsComposerQueue(storedSessionId ?? sessionId)
++    const accepted = !refused.stopped && serverOwnsComposerQueue(storedSessionId ?? sessionId)
+       ? await submitPromptText(text, {
+           destination,
+           fromQueue: true,
+@@ -305,7 +309,13 @@ export function sessionCommandHandlers<C extends { arg: string }>(env: SessionCo
+           storedSessionId,
+           ...(env.attachments?.length ? { attachments: env.attachments } : {})
+         })
+-      : Boolean(enqueueQueuedPrompt(queueKeyFor(out), { attachments: env.attachments ?? [], parked, text }))
++      : Boolean(
++          enqueueQueuedPrompt(refused.key ?? queueKeyFor(out), {
++            attachments: env.attachments ?? [],
++            parked: refused.stopped,
++            text
++          })
++        )
+ 
+     if (accepted) {
+       env.onMessageAccepted?.()
+diff --git a/apps/desktop/src/components/assistant-ui/clarify/clarify-set-form.test.tsx b/apps/desktop/src/components/assistant-ui/clarify/clarify-set-form.test.tsx
+index f70174c0..804ce76c 100644
+--- a/apps/desktop/src/components/assistant-ui/clarify/clarify-set-form.test.tsx
++++ b/apps/desktop/src/components/assistant-ui/clarify/clarify-set-form.test.tsx
+@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
+ 
+ import { I18nProvider } from '@/i18n'
+ import { clearClarifyRequest, setClarifyRequest } from '@/store/clarify'
++import { enqueueQueuedPrompt, isQueueParked, parkQueuedPrompts } from '@/store/composer-queue'
+ import { $gateway } from '@/store/gateway'
+ import { rememberServerRequest, resetServerRequestsForTests } from '@/store/server-requests'
+ import { $activeSessionId } from '@/store/session'
+@@ -140,3 +141,18 @@ describe('a multi-question clarify set is one form', () => {
+     }
+   }
+ })
++
++it('a clicked answer releases a queue an earlier Stop paused, a failed one does not', async () => {
++  enqueueQueuedPrompt('session-1', { attachments: [], text: 'older queued' })
++  parkQueuedPrompts('session-1')
++  const request = renderSet(QUESTIONS.slice(0, 1))
++  request.mockRejectedValueOnce(new Error('gateway unreachable'))
++  fireEvent.click(screen.getByRole('button', { name: /staging/ }))
++  fireEvent.click(screen.getByRole('button', { name: /Confirm and continue/ }))
++  await waitFor(() => expect(locks(request)).toHaveLength(1))
++  await new Promise(resolve => setTimeout(resolve, 20))
++  expect(isQueueParked('session-1')).toBe(true)
++
++  fireEvent.click(screen.getByRole('button', { name: /Confirm and continue/ }))
++  await waitFor(() => expect(isQueueParked('session-1')).toBe(false))
++})
+diff --git a/apps/desktop/src/components/assistant-ui/clarify/pending.tsx b/apps/desktop/src/components/assistant-ui/clarify/pending.tsx
+index 4ca8c7d9..74a9eb34 100644
+--- a/apps/desktop/src/components/assistant-ui/clarify/pending.tsx
++++ b/apps/desktop/src/components/assistant-ui/clarify/pending.tsx
+@@ -3,6 +3,7 @@
+ import { useStore } from '@nanostores/react'
+ import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+ 
++import { releaseQueueOnAnswer } from '@/app/session/hooks/use-prompt-actions/queue-release'
+ import { Loader } from '@/components/ui/loader'
+ import { useI18n } from '@/i18n'
+ import { triggerHaptic } from '@/lib/haptics'
+@@ -206,6 +207,8 @@ export function ClarifyToolPending({
+     }
+ 
+     setSubmitting(true)
++    // Like a typed or spoken answer, it releases a queue an earlier Stop paused.
++    const releaseQueue = releaseQueueOnAnswer(null, request.sessionId, gateway)
+ 
+     try {
+       await finalizeClarify(
+@@ -214,6 +217,7 @@ export function ClarifyToolPending({
+         Object.fromEntries(questions.map(question => [question.qid, stagedAnswer(question)]))
+       )
+ 
++      releaseQueue?.()
+       triggerHaptic('submit')
+       onAnswered()
+       // tool.complete lands next → ClarifyToolSettled.
+diff --git a/apps/desktop/src/store/composer-queue-windows.test.ts b/apps/desktop/src/store/composer-queue-windows.test.ts
+new file mode 100644
+index 00000000..9a3f6d03
+--- /dev/null
++++ b/apps/desktop/src/store/composer-queue-windows.test.ts
+@@ -0,0 +1,198 @@
++// @vitest-environment jsdom
++// A Stop pauses a chat's queue in every window of the app, and whatever releases it does so in every
++// window. Two copies of the store share one localStorage here, as two windows do; jsdom fires no
++// `storage` event for a write of the same document, so `sync` plays the browser's part.
++import { afterEach, beforeEach, expect, it, vi } from 'vitest'
++
++import type * as QueueStore from './composer-queue'
++
++type Store = typeof QueueStore
++
++const KEY = 'chat-in-two-windows'
++const STORAGE_KEYS = ['hermes.desktop.composerQueueParks.v1', 'hermes.desktop.composerQueue.v1']
++const listeners: ((event: StorageEvent) => void)[] = []
++let here: Store
++let there: Store
++// What the second window listens with (other stores it loads listen too).
++let thereListeners: typeof listeners = []
++let seen: Record<string, null | string> = {}
++
++async function openWindow(): Promise<Store> {
++  vi.resetModules()
++  const add = vi.spyOn(window, 'addEventListener')
++  const store = await import('./composer-queue')
++  listeners.push(...add.mock.calls.filter(([type]) => type === 'storage').map(([, fn]) => fn as never))
++  add.mockRestore()
++
++  return store
++}
++
++function sync() {
++  for (const key of STORAGE_KEYS) {
++    const value = window.localStorage.getItem(key)
++
++    if (value !== (seen[key] ?? null)) {
++      seen[key] = value
++      listeners.forEach(fn => fn(new StorageEvent('storage', { key, newValue: value })))
++    }
++  }
++}
++
++beforeEach(async () => {
++  window.localStorage.clear()
++  listeners.length = 0
++  seen = {}
++  here = await openWindow()
++  const before = listeners.length
++  there = await openWindow()
++  thereListeners = listeners.slice(before)
++  here.enqueueQueuedPrompt(KEY, { attachments: [], text: 'queued' })
++  sync()
++})
++
++afterEach(() => window.localStorage.clear())
++
++it('a Stop in one window pauses the queue in the other, and in one opened later', async () => {
++  here.parkQueuedPrompts(KEY)
++  sync()
++
++  expect(there.isQueueParked(KEY)).toBe(true)
++  expect((await openWindow()).isQueueParked(KEY)).toBe(true)
++})
++
++it('a drain that already started in the other window still sees the Stop', () => {
++  here.parkQueuedPrompts(KEY)
++
++  // No storage event yet: the check inside the drain claim reads the shared state.
++  expect(there.isQueueParkedInAnyWindow(KEY)).toBe(true)
++})
++
++it.each(['resume', 'message', 'queueing'] as const)('a %s in the other window releases it in both', how => {
++  here.parkQueuedPrompts(KEY)
++  sync()
++
++  if (how === 'resume') {
++    there.unparkQueuedPrompts(KEY)
++  } else if (how === 'message') {
++    there.parkReleaser(KEY)()
++  } else {
++    there.enqueueQueuedPrompt(KEY, { attachments: [], text: 'next' })
++  }
++
++  sync()
++  expect(here.isQueueParked(KEY)).toBe(false)
++  expect(there.isQueueParked(KEY)).toBe(false)
++  expect(here.isQueueParkedInAnyWindow(KEY)).toBe(false)
++})
++
++it('a message on its way in one window does not lift a Stop pressed meanwhile in the other', () => {
++  here.parkQueuedPrompts(KEY)
++  sync()
++  const release = there.parkReleaser(KEY)
++  const stopped = there.stopWatcher(KEY)
++  // The same chat is stopped again while the message is unanswered.
++  here.parkQueuedPrompts(KEY)
++  sync()
++
++  release()
++  expect(stopped().stopped).toBe(true)
++  expect(there.isQueueParked(KEY)).toBe(true)
++  expect(here.isQueueParked(KEY)).toBe(true)
++})
++
++it('the pause ends in both windows with the last queued message', () => {
++  here.parkQueuedPrompts(KEY)
++  sync()
++  there.removeQueuedPrompt(KEY, there.getQueuedPrompts(KEY)[0]!.id)
++  sync()
++
++  expect(here.isQueueParked(KEY)).toBe(false)
++  here.enqueueQueuedPrompt(KEY, { attachments: [], text: 'later' })
++  sync()
++  expect(there.isQueueParked(KEY)).toBe(false)
++})
++
++it('follows the queue to a new key in every window', () => {
++  here.parkQueuedPrompts(KEY)
++  sync()
++  here.migrateQueuedPrompts(KEY, 'new-key')
++  sync()
++
++  expect(there.isQueueParked('new-key')).toBe(true)
++  expect(there.isQueueParked(KEY)).toBe(false)
++})
++
++it('does not share a hold the owner reports to each window itself', () => {
++  here.reconcileOwnerQueueHold(KEY, true)
++  sync()
++
++  expect(there.isQueueParked(KEY)).toBe(false)
++})
++
++it('keeps a Stop when the other window moves the chat to its new id first', () => {
++  const stopped = there.stopWatcher(KEY)
++  here.parkQueuedPrompts(KEY)
++  sync()
++
++  // The events of that move arrive one by one, each before the next write.
++  const write = window.localStorage.setItem.bind(window.localStorage)
++
++  const setItem = vi.spyOn(window.localStorage, 'setItem').mockImplementation((key, value) => {
++    write(key, value)
++    thereListeners.forEach(fn => fn(new StorageEvent('storage', { key, newValue: value })))
++  })
++
++  here.migrateQueuedPrompts(KEY, 'new-key')
++  expect(setItem).toHaveBeenCalledTimes(3)
++  setItem.mockRestore()
++  there.migrateQueuedPrompts(KEY, 'new-key')
++
++  expect(stopped()).toEqual({ key: 'new-key', stopped: true })
++  expect(there.isQueueParked('new-key')).toBe(true)
++})
++
++it('moves the park too when the other window has not heard of the Stop yet', () => {
++  here.parkQueuedPrompts(KEY)
++  there.migrateQueuedPrompts(KEY, 'new-key')
++  sync()
++
++  expect(there.isQueueParkedInAnyWindow('new-key')).toBe(true)
++  expect(here.isQueueParked('new-key')).toBe(true)
++  expect(here.isQueueParkedInAnyWindow(KEY)).toBe(false)
++})
++
++it('takes words refused after a Stop as part of that Stop, not as a newer one', () => {
++  here.parkQueuedPrompts(KEY)
++  sync()
++  const release = there.parkReleaser(KEY)
++  here.enqueueQueuedPrompt(KEY, { attachments: [], parked: true, text: 'refused' })
++  sync()
++
++  release()
++  sync()
++  expect(here.isQueueParkedInAnyWindow(KEY)).toBe(false)
++})
++
++it('a Stop on a queue the other window just emptied leaves no pause behind', () => {
++  there.removeQueuedPrompt(KEY, there.getQueuedPrompts(KEY)[0]!.id)
++  here.parkQueuedPrompts(KEY)
++  sync()
++
++  expect(there.isQueueParkedInAnyWindow(KEY)).toBe(false)
++})
++
++it('finds a row under the key another window moved it to', () => {
++  const { id } = there.getQueuedPrompts(KEY)[0]!
++  here.migrateQueuedPrompts(KEY, 'new-key')
++
++  expect(there.queueKeyOfRow(id)).toBe('new-key')
++})
++
++it('moves the park of a row and a Stop this window has not heard of yet', () => {
++  here.enqueueQueuedPrompt('fresh', { attachments: [], text: 'queued there' })
++  here.parkQueuedPrompts('fresh')
++  there.migrateQueuedPrompts('fresh', 'fresh-new')
++
++  expect(there.isQueueParkedInAnyWindow('fresh-new')).toBe(true)
++  expect(there.isQueueParkedInAnyWindow('fresh')).toBe(false)
++})
+diff --git a/apps/desktop/src/store/composer-queue.ts b/apps/desktop/src/store/composer-queue.ts
+index cb57c45e..8e7e5eae 100644
+--- a/apps/desktop/src/store/composer-queue.ts
++++ b/apps/desktop/src/store/composer-queue.ts
+@@ -395,11 +395,48 @@ export const simulateComposerQueueReloadForTests = (): void => {
+  * Sessions whose queue the user explicitly halted (Stop button / Esc). A parked
+  * queue is skipped by both auto-drain paths until the user acts on it again —
+  * resume, send-now, a manual drain, any message of their own in that chat, or
+- * emptying the queue all unpark. Deliberately in-memory only: a fresh app process starts
+- * unparked, so restored-entry semantics stay a separate concern.
++ * emptying the queue all unpark. Every window sends from the one shared queue, so
++ * the parks of its local entries are shared the same way (`PARKS_KEY`), and outlive a restart like them.
+  */
+ export const $parkedQueueSessions = atom<Record<string, true>>({})
+ 
++// Session -> id of the Stop that parked its local entries. A hold the owner keeps is not in here: the
++// owner reports it to every window itself.
++const PARKS_KEY = 'hermes.desktop.composerQueueParks.v1'
++
++const loadParks = (): Record<string, string> => {
++  try {
++    const parsed = JSON.parse(window.localStorage.getItem(PARKS_KEY) ?? 'null')
++
++    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
++  } catch {
++    return {}
++  }
++}
++
++const savePark = (sid: string, stop: null | string): boolean => {
++  const { [sid]: previous, ...parks } = loadParks()
++
++  if ((previous ?? null) === stop) {
++    return true
++  }
++
++  try {
++    window.localStorage.setItem(PARKS_KEY, JSON.stringify(stop ? { ...parks, [sid]: stop } : parks))
++
++    return true
++  } catch {
++    // Storage full or unavailable: the park holds in this window only, as its queue does.
++    return false
++  }
++}
++
++// Sessions whose owner reports `queue_held` in its pending snapshots: it holds its own FIFO on a
++// Stop (`session.interrupt` `hold_queue`), so a server row can be shown paused. Sessions it holds now
++// are also in `ownerHeld`, so the owner's release (Resume or new input from any window) unparks here.
++const ownerHoldsQueue = new Set<string>()
++const ownerHeld = new Set<string>()
++
+ // One clock orders what happens to a session's queue: the user's last Stop, the last time their own input
+ // (or Resume) released it, and where it moved. Words on their way compare against the time they left, so a
+ // Stop pressed meanwhile keeps its park, unless the user has written on since.
+@@ -412,6 +449,17 @@ const noteStop = (sid: string) => stoppedAt.set(sid, ++queueClock)
+ const noteRelease = (sid: string) => releasedAt.set(sid, ++queueClock)
+ const stopStands = (sid: string) => (stoppedAt.get(sid) ?? 0) > (releasedAt.get(sid) ?? 0)
+ 
++/** A queue, empty or not, goes on under a new key: its Stop and release times go with it, at their age. If
++ *  its park moves too, that Stop stands on the new key, whatever was released there before. */
++const noteMove = (from: string, to: string, parked = false) => {
++  const pick = parked ? Math.min : Math.max
++  stoppedAt.set(to, Math.max(stoppedAt.get(to) ?? 0, stoppedAt.get(from) ?? 0))
++  releasedAt.set(to, pick(releasedAt.get(to) ?? 0, releasedAt.get(from) ?? 0))
++  stoppedAt.delete(from)
++  releasedAt.delete(from)
++  movedTo.set(from, { at: ++queueClock, to })
++}
++
+ /** The key this queue has now, following the moves made since `since`. */
+ const currentKeyOf = (sid: string, since: number): string => {
+   let key = sid
+@@ -424,7 +472,22 @@ const currentKeyOf = (sid: string, since: number): string => {
+   return key
+ }
+ 
+-const setParked = (sid: string, parked: boolean) => {
++// The shared parks as this window last saw them.
++let knownParks: Record<string, string> = {}
++
++const omitPark = (sid: string) => {
++  const { [sid]: _released, ...rest } = knownParks
++
++  return rest
++}
++
++/** `stop`: the Stop a shared park belongs to, else the park is this window's alone. */
++const setParked = (sid: string, parked: boolean, stop: null | string = null) => {
++  if (stop || !parked) {
++    const saved = savePark(sid, stop)
++    knownParks = saved && stop ? { ...knownParks, [sid]: stop } : omitPark(sid)
++  }
++
+   const current = $parkedQueueSessions.get()
+ 
+   if (Boolean(current[sid]) === parked) {
+@@ -442,6 +505,29 @@ const setParked = (sid: string, parked: boolean) => {
+   $parkedQueueSessions.set(next)
+ }
+ 
++/** Take over what another window parked or released. */
++function adoptParks() {
++  const parks = loadParks()
++  const before = knownParks
++  knownParks = parks
++
++  for (const sid of new Set([...Object.keys(before), ...Object.keys(parks)])) {
++    if (parks[sid] && parks[sid] !== before[sid]) {
++      noteStop(sid)
++    } else if (!parks[sid]) {
++      noteRelease(sid)
++    }
++
++    // A park without entries (its queue's own event is still to come) waits for them.
++    const parked = ownerHeld.has(sid) || Boolean(parks[sid] && queueFor(sid).length > 0)
++
++    if (parked !== isQueueParked(sid)) {
++      const { [sid]: _dropped, ...rest } = $parkedQueueSessions.get()
++      $parkedQueueSessions.set(parked ? { ...rest, [sid]: true } : rest)
++    }
++  }
++}
++
+ const current = (): QueueState => (storageCurrent ? load() : $queuedPromptsBySession.get())
+ 
+ // Apply `op` to the LIVE persisted queue, not to one derived from the in-memory
+@@ -492,11 +578,15 @@ if (typeof window !== 'undefined') {
+   // ours) or resurrecting (our stale snapshot re-queued what they drained).
+   // `event.key === null` is the full-clear signal (localStorage.clear()).
+   window.addEventListener('storage', event => {
+-    if (event.key !== null && event.key !== STORAGE_KEY) {
++    if (event.key !== null && event.key !== STORAGE_KEY && event.key !== PARKS_KEY) {
+       return
+     }
+ 
+-    $queuedPromptsBySession.set(load())
++    if (event.key !== PARKS_KEY) {
++      $queuedPromptsBySession.set(load())
++    }
++
++    adoptParks()
+   })
+ }
+ 
+@@ -584,6 +674,11 @@ export const enqueueQueuedPrompt = (
+     setFrozenQueuedTransport(entry.id, payload.frozenTransport)
+   }
+ 
++  // Held words are parked before any window can see them queued.
++  if (payload.parked) {
++    setParked(sid, true, knownParks[sid] ?? nextId())
++  }
++
+   // Queueing a fresh prompt is fresh intent to keep the conversation
+   // moving — lift the persisted drain-failure budget off the entries
+   // already waiting there, exactly like the park (#98015). The op runs
+@@ -594,9 +689,7 @@ export const enqueueQueuedPrompt = (
+   // Queueing a new prompt is fresh intent to keep the conversation moving —
+   // a park from an earlier Stop must not hold this (or the entries ahead of
+   // it) back. A hidden note and a generated resume are nobody's intent and leave it.
+-  if (payload.parked) {
+-    setParked(sid, true)
+-  } else if (!payload.displayKind && !payload.goalResume) {
++  if (!payload.parked && !payload.displayKind && !payload.goalResume) {
+     noteRelease(sid)
+     setParked(sid, false)
+   }
+@@ -810,11 +903,14 @@ export const updateQueuedPrompt = (
+       // `/skill` invocation standing in for the expanded body) no longer
+       // describes it — unless the caller froze a new chip/display pair.
+       const { displayText: _dropped, goalResume: _resume, ...rest } = entry
++      const edited = editedSubmission(entry, update.text, attachments, previousTransport)
+ 
+       return {
+         ...rest,
+         ...(entry.goalResume && entry.text === update.text && { goalResume: entry.goalResume }),
+-        ...editedSubmission(entry, update.text, attachments, previousTransport),
++        ...edited,
++        // A rewritten retry is a new message.
++        ...('submissionId' in edited ? { retry: undefined } : {}),
+         text: update.text,
+         attachments,
+         ...(nextDisplay ? { displayText: nextDisplay } : {})
+@@ -859,12 +955,16 @@ export const migrateQueuedPrompts = (fromKey: string | null | undefined, toKey:
+     return false
+   }
+ 
++  adoptParks()
+   // Both queues come from the live persisted map (see mutateSession) so the
+   // migration can't clobber entries another window queued meanwhile.
+   const live = current()
+   const pending = live[from] ?? []
+ 
+   if (pending.length === 0) {
++    // Empty, or another window of this chat has moved it already, with its park.
++    noteMove(from, to, isQueueParked(to))
++
+     return false
+   }
+ 
+@@ -876,30 +976,28 @@ export const migrateQueuedPrompts = (fromKey: string | null | undefined, toKey:
+   delete next[from]
+   next[to] = [...target, ...pending.filter(entry => !onTarget.has(entry.id))]
+ 
+-  $queuedPromptsBySession.set(next)
+-  save(next)
+-
+   // The park is a property of the entries the user halted — it re-homes with
+   // them. Without this, a backend bounce right after Stop would shed the park
+   // and auto-send the exact prompts the user just held back.
+-  if ($parkedQueueSessions.get()[from]) {
+-    setParked(from, false)
+-    setParked(to, true)
+-    // The Stop moves with its age: a message that left after it still releases it.
+-    stoppedAt.set(to, Math.max(stoppedAt.get(to) ?? 0, stoppedAt.get(from) ?? 0))
++  const parked = isQueueParkedInAnyWindow(from)
++  noteMove(from, to, parked || isQueueParked(to))
++
++  // The new key is parked before the entries arrive there, the old one released after they left: no
++  // window sees them unparked in between.
++  if (parked) {
++    setParked(to, true, knownParks[from])
+   }
+ 
+-  movedTo.set(from, { at: ++queueClock, to })
++  $queuedPromptsBySession.set(next)
++  save(next)
++
++  if (parked) {
++    setParked(from, false)
++  }
+ 
+   return true
+ }
+ 
+-// Sessions whose owner reports `queue_held` in its pending snapshots: it holds its own FIFO on a
+-// Stop (`session.interrupt` `hold_queue`), so a server row can be shown paused. Sessions it holds now
+-// are also in `ownerHeld`, so the owner's release (Resume or new input from any window) unparks here.
+-const ownerHoldsQueue = new Set<string>()
+-const ownerHeld = new Set<string>()
+-
+ /** Whether the session's owner holds its queue on a Stop (it has said so in a pending snapshot). */
+ export const ownerHoldsQueueOf = (key: string | null | undefined): boolean => {
+   const sid = sidOf(key)
+@@ -917,7 +1015,8 @@ export const ownerHoldsQueueOf = (key: string | null | undefined): boolean => {
+  */
+ export const parkQueuedPrompts = (key: string | null | undefined): boolean => {
+   const sid = sidOf(key)
+-  const queue = sid ? queueFor(sid) : []
++  // The shared queue: another window may just have emptied it.
++  const queue = sid ? (current()[sid] ?? []) : []
+ 
+   if (sid) {
+     noteStop(sid)
+@@ -927,7 +1026,7 @@ export const parkQueuedPrompts = (key: string | null | undefined): boolean => {
+     return false
+   }
+ 
+-  setParked(sid, true)
++  setParked(sid, true, queue.some(entry => !entry.serverStatus) ? nextId() : null)
+ 
+   return true
+ }
+@@ -974,10 +1073,12 @@ export const unparkQueuedPrompts = (key: string | null | undefined): void => {
+  * is the owner's to lift: returns true then, and the panel follows its next snapshot.
+  */
+ export const parkReleaser = (key: string | null | undefined): (() => boolean) => {
++  adoptParks()
+   const sid = sidOf(key)
+   const left = queueClock
+ 
+   return () => {
++    adoptParks()
+     const target = sid && currentKeyOf(sid, left)
+ 
+     if (!target || (stoppedAt.get(target) ?? 0) > left) {
+@@ -996,16 +1097,21 @@ export const parkReleaser = (key: string | null | undefined): (() => boolean) =>
+   }
+ }
+ 
+-/** Call as words leave; the returned function tells whether a Stop pressed since then still stands (the
+- *  user has not written on after it). */
+-export const stopWatcher = (key: string | null | undefined): (() => boolean) => {
++/** Call as words leave. The returned function tells, when they come back refused, whether a Stop pressed
++ *  since then still stands (the user has not written on after it), and the key their queue has now. */
++export const stopWatcher = (key: string | null | undefined): (() => { key: null | string; stopped: boolean }) => {
++  adoptParks()
+   const sid = sidOf(key)
+   const left = queueClock
+ 
+   return () => {
++    adoptParks()
+     const target = sid && currentKeyOf(sid, left)
+ 
+-    return Boolean(target && (stoppedAt.get(target) ?? 0) > left && stopStands(target))
++    return {
++      key: target,
++      stopped: Boolean(target && (stoppedAt.get(target) ?? 0) > left && stopStands(target))
++    }
+   }
+ }
+ 
+@@ -1026,6 +1132,33 @@ export const isQueueParked = (key: string | null | undefined): boolean => {
+   return sid ? Boolean($parkedQueueSessions.get()[sid]) : false
+ }
+ 
++/** For an automatic drain, inside its claim: another window's Stop may be newer than its storage event. */
++export const isQueueParkedInAnyWindow = (key: string | null | undefined): boolean => {
++  const sid = sidOf(key)
++
++  return isQueueParked(key) || Boolean(sid && loadParks()[sid])
++}
++
++/** The key whose queue holds this row now; another window may have moved it, or not yet. */
++export const queueKeyOfRow = (id: string): null | string =>
++  Object.entries(current()).find(([, queue]) => queue.some(entry => entry.id === id))?.[0] ?? null
++
++// Rows on their way into the running turn. The steer itself releases a paused queue, before its row is
++// removed, and the user may have switched chats by then: no drain of this window may take such a row.
++export const $steeringRows = atom<ReadonlySet<string>>(new Set())
++
++export const setRowSteering = (id: string, steering: boolean): void => {
++  const rows = new Set($steeringRows.get())
++
++  if (steering) {
++    rows.add(id)
++  } else {
++    rows.delete(id)
++  }
++
++  $steeringRows.set(rows)
++}
++
+ /** Inputs to {@link shouldAutoDrain}. */
+ export interface AutoDrainInput {
+   isBusy: boolean
+@@ -1057,3 +1190,6 @@ export const shouldAutoDrain = ({ isBusy, parked, queueLength }: AutoDrainInput)
+ /** Auto-drain attempts for one entry before we stop retrying and toast. The
+  * entry stays queued for a manual send; a remount/reconnect resets the count. */
+ export const MAX_AUTO_DRAIN_ATTEMPTS = 4
++
++// A window opened after the Stop starts with its park.
++adoptParks()

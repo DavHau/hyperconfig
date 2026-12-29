@@ -1,0 +1,407 @@
+Subject: [PATCH] fix(chat): writing on after a Stop resumes the paused queue
+
+A Stop pauses this chat's queued messages. Only the explicit Resume released
+them, so a message sent directly afterwards overtook them and they stayed
+paused for as long as the user went on writing.
+
+Any message the user sends in that chat now resumes the queue. In an idle chat
+the new message queues behind the paused ones, oldest first; a spoken one goes
+out at once and the paused ones follow it. A Stop alone still sends nothing.
+
+A message queued behind one whose send or turn fails was deleted, or left
+waiting with no Resume. It now stays, paused, until Resume or the user's next
+message. One dropped because the chat's route changed no longer strands those
+behind it, and in a phone thread, where no turn follows, the queue goes out in
+one go.
+
+Not covered: a slash command, an edited and resent message and a correction
+that comes back refused release nothing; a turn the user started that fails
+while another chat is open counts as finished, so what waits behind it goes out
+on return; what waits behind a server-started turn stays waiting, with no
+Resume, if the chat is left before that turn ends; Retry on a failed message
+sends it like a new one, so behind what is queued; a message sent while the app
+is still looking for an answer lost with the connection goes out directly.
+
+diff --git a/app/src/main/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModel.kt b/app/src/main/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModel.kt
+index d78aef0..bfdc43d 100644
+--- a/app/src/main/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModel.kt
++++ b/app/src/main/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModel.kt
+@@ -3292,7 +3292,8 @@ class ChatViewModel : ViewModel() {
+                     handler.onStreamError(message)
+                     emitError(Exception(message), context = "send_message")
+                     settleBoundTurnState()
+-                    clearQueue()
++                    pauseQueueAfterFailure()
++                    clearTurnCheckpoint(preserveQueue = true)
+                     scheduleGatewayHistoryReconcile(
+                         storedSessionId = storedSessionId,
+                         baselineAssistantCount = baselineAssistantCount,
+@@ -6646,6 +6647,17 @@ class ChatViewModel : ViewModel() {
+         // slash.exec / command.dispatch instead of becoming a prompt.
+         if (activeStream == null && maybeHandleServerSlashCommand(text.trim())) return
+ 
++        // Writing on releases the queue an earlier Stop paused. In an idle chat
++        // this message goes behind it, oldest first, instead of overtaking it.
++        if (_queuePaused.value) {
++            if (activeStream == null) {
++                enqueueMessage(text.trim())
++                resumeQueue()
++                return
++            }
++            resumeQueue()
++        }
++
+         // Mid-turn: redirect on the gateway transport, queue everywhere else.
+         if (activeStream != null) {
+             if (
+@@ -6769,6 +6781,8 @@ class ChatViewModel : ViewModel() {
+             explicitOnTransportFailed = onTransportFailed,
+             isolateComposer = true,
+         )
++        // Spoken words go out at once; what a Stop paused follows this turn.
++        if (_queuePaused.value && activeStream != null) resumeQueue()
+         val userUiKey = messages.value.lastOrNull {
+             it.role == MessageRole.USER && it.uiKey !in existingUserKeys
+         }?.uiKey ?: return VoiceMessageSubmissionResult.Rejected(
+@@ -8513,7 +8527,8 @@ class ChatViewModel : ViewModel() {
+                     if (queuedSuccessorPending.get()) {
+                         AppAnalytics.onStreamError()
+                         handler.onStreamError(error)
+-                        clearTurnCheckpoint()
++                        pauseQueueAfterFailure()
++                        clearTurnCheckpoint(preserveQueue = true)
+                         activeStream = null
+                         _steerableTurn.value = false
+                         _steerNotice.value = null
+@@ -8642,12 +8657,12 @@ class ChatViewModel : ViewModel() {
+                             appContext?.getString(R.string.chat_profile_history_unavailable)
+                                 ?: "The active profile's conversation history could not be reached. Reconnect and try again."
+                     }
+-                    clearTurnCheckpoint()
++                    pauseQueuedMessagesForOwner(checkpoint.user.id)
++                    clearTurnCheckpoint(preserveQueue = true)
+                     AppAnalytics.onStreamError()
+                     handler.onStreamError(message)
+-                    clearTurnCheckpoint()
++                    clearTurnCheckpoint(preserveQueue = true)
+                     emitError(Exception(message), context = "send_message")
+-                    removeQueuedMessagesForOwner(checkpoint.user.id)
+                 }
+             },
+         )
+@@ -8700,7 +8715,8 @@ class ChatViewModel : ViewModel() {
+         handler.onStreamComplete(messageId)
+         handler.markError(messageId)
+         settleSessionActivity(handler.currentSessionId.value)
+-        clearTurnCheckpoint()
++        pauseQueueAfterFailure()
++        clearTurnCheckpoint(preserveQueue = true)
+         activeStream = null
+         _steerableTurn.value = false
+         _steerNotice.value = null
+@@ -8861,7 +8877,8 @@ class ChatViewModel : ViewModel() {
+                     AppAnalytics.onStreamError()
+                     handler.onStreamError(message)
+                     emitError(Exception(message), context = "send_message")
+-                    clearQueue()
++                    pauseQueueAfterFailure()
++                    clearTurnCheckpoint(preserveQueue = true)
+                 }
+             },
+         )
+@@ -8872,8 +8889,12 @@ class ChatViewModel : ViewModel() {
+         val contextKey = seed?.contextKey ?: activeProfileContextKey
+         val sessionId = seed?.sessionId?.takeIf { it.isNotBlank() }
+             ?: chatHandler?.currentSessionId?.value
+-        val activeOwnerRunId = activeQueueOwnerRunId
+-        if (contextKey == null || sessionId == null || activeOwnerRunId == null) {
++        // Behind a queue a Stop paused there is no active turn, only a predecessor.
++        val predecessorId = queuedMessageItems.lastOrNull {
++            it.contextKey == contextKey && it.sessionId == sessionId
++        }?.id
++        val ownerRunId = predecessorId ?: activeQueueOwnerRunId
++        if (contextKey == null || sessionId == null || ownerRunId == null) {
+             _transientNotice.tryEmit(
+                 "This message could not be queued because the active chat destination is not available.",
+             )
+@@ -8883,9 +8904,6 @@ class ChatViewModel : ViewModel() {
+         // active turn; each later item waits for the queued turn before it.
+         // sendMessageInternal reuses each item's stable id as that turn's user
+         // id, so this ownership also survives checkpoint persistence.
+-        val ownerRunId = queuedMessageItems.lastOrNull {
+-            it.contextKey == contextKey && it.sessionId == sessionId
+-        }?.id ?: activeOwnerRunId
+         val item = QueuedMessage(
+             id = UUID.randomUUID().toString(),
+             text = text,
+@@ -9027,6 +9045,8 @@ class ChatViewModel : ViewModel() {
+             .mapTo(mutableSetOf(), QueuedMessage::ownerRunId)
+         val before = queuedMessageItems.size
+         queuedMessageItems.removeAll { it.contextKey == contextKey && it.sessionId == sessionId }
++        // A saved queue brings its pause back with it.
++        pausedQueueDestinations -= contextKey to sessionId
+         removedOwners.forEach { owner ->
+             if (queuedMessageItems.none { it.ownerRunId == owner }) completedQueueOwnerRuns -= owner
+         }
+@@ -9034,9 +9054,24 @@ class ChatViewModel : ViewModel() {
+         return before - queuedMessageItems.size
+     }
+ 
+-    private fun removeQueuedMessagesForOwner(ownerRunId: String) {
+-        queuedMessageItems.removeAll { it.ownerRunId == ownerRunId }
+-        completedQueueOwnerRuns -= ownerRunId
++    /** The visible chat's turn failed: what waits behind it stays, paused, until Resume or the next message. */
++    private fun pauseQueueAfterFailure() {
++        val destination = currentQueueDestination() ?: return
++        if (queuedMessageItems.any { it.contextKey to it.sessionId == destination }) {
++            pausedQueueDestinations += destination
++        }
++        publishQueuedMessages()
++    }
++
++    /** The turn they wait for failed. They stay, paused, until Resume or the user's next message. */
++    private fun pauseQueuedMessagesForOwner(ownerRunId: String) {
++        val followers = queuedMessageItems.filter { it.ownerRunId == ownerRunId }
++        if (followers.isEmpty()) {
++            completedQueueOwnerRuns -= ownerRunId
++        } else {
++            completedQueueOwnerRuns += ownerRunId
++            followers.forEach { pausedQueueDestinations += it.contextKey to it.sessionId }
++        }
+         publishQueuedMessages()
+     }
+ 
+@@ -9092,11 +9127,11 @@ class ChatViewModel : ViewModel() {
+                 it.ownerRunId in completedQueueOwnerRuns
+         } ?: return
+         if (next.transport != streamingEndpoint) {
+-            queuedMessageItems.removeAll { it.id == next.id }
+-            publishQueuedMessages()
++            removeQueuedItem(next)
+             _transientNotice.tryEmit(
+                 "A queued message was not sent because this chat's route changed.",
+             )
++            drainQueue()
+             return
+         }
+         queuedMessageItems.removeAll { it.id == next.id }
+@@ -9200,6 +9235,13 @@ class ChatViewModel : ViewModel() {
+             } else {
+                 handler.updateDeliveryStatus(messageId, MessageDeliveryStatus.FAILED)
+             }
++            // No turn of ours follows here, so what is queued behind this row goes next.
++            // Its saved copy goes first, or the next restore would send it again.
++            if (queuedMessage != null) {
++                completedQueueOwnerRuns += queuedMessage.id
++                persistQueueChanges()
++                drainQueue()
++            }
+             return
+         }
+ 
+@@ -10615,10 +10657,10 @@ class ChatViewModel : ViewModel() {
+                 handler.messages.value.findLast { it.isStreaming }
+                     ?.let { handler.onStreamComplete(it.id) }
+                 activeStream = null
+-                removeQueuedMessagesForOwner(userMessageId)
++                pauseQueuedMessagesForOwner(userMessageId)
+                 _steerableTurn.value = false
+                 _steerNotice.value = null
+-                clearTurnCheckpoint()
++                clearTurnCheckpoint(preserveQueue = true)
+                 settleSessionActivity(errorSessionId)
+             } else if (
+                 dispatchedSseEndpoint == "sessions" &&
+@@ -10630,7 +10672,7 @@ class ChatViewModel : ViewModel() {
+                 // it and persists the final answer. Don't finalize as an
+                 // error; recover the answer by polling the transcript. The
+                 // send queue is deliberately KEPT: a successful recovery
+-                // drains it exactly like a normal completion; give-up flushes
++                // drains it exactly like a normal completion; give-up pauses
+                 // it in the error fallback.
+                 startAnswerRecovery(
+                     handler = handler,
+@@ -10668,7 +10710,8 @@ class ChatViewModel : ViewModel() {
+                             route = ChatFailureRoute.GATEWAY,
+                         ),
+                     )
+-                    clearTurnCheckpoint()
++                    pauseQueueAfterFailure()
++                    clearTurnCheckpoint(preserveQueue = true)
+                     settleSessionActivity(errorSessionId)
+                 }
+             } else {
+@@ -10710,10 +10753,10 @@ class ChatViewModel : ViewModel() {
+                     }
+                 }
+                 activeStream = null
+-                removeQueuedMessagesForOwner(userMessageId)
++                pauseQueuedMessagesForOwner(userMessageId)
+                 _steerableTurn.value = false
+                 _steerNotice.value = null
+-                clearTurnCheckpoint()
++                clearTurnCheckpoint(preserveQueue = true)
+                 settleSessionActivity(errorSessionId)
+             }
+         }
+@@ -10742,10 +10785,10 @@ class ChatViewModel : ViewModel() {
+                 ),
+             )
+             activeStream = null
+-            removeQueuedMessagesForOwner(userMessageId)
++            pauseQueuedMessagesForOwner(userMessageId)
+             _steerableTurn.value = false
+             _steerNotice.value = null
+-            clearTurnCheckpoint()
++            clearTurnCheckpoint(preserveQueue = true)
+             settleSessionActivity(handler.currentSessionId.value)
+         }
+ 
+diff --git a/app/src/test/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModelGatewayInboundTurnTest.kt b/app/src/test/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModelGatewayInboundTurnTest.kt
+index 7951694..6cee4fc 100644
+--- a/app/src/test/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModelGatewayInboundTurnTest.kt
++++ b/app/src/test/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModelGatewayInboundTurnTest.kt
+@@ -3854,6 +3854,143 @@ class ChatViewModelGatewayInboundTurnTest {
+         assertEquals(listOf("Second pending"), viewModel.queuedMessages.value)
+     }
+ 
++    @Test
++    fun writingOnAfterAStopSendsThePausedMessageFirst() {
++        startTurnForQueueTest()
++        viewModel.sendMessage("Older", com.hermesandroid.relay.data.BusyMessageAction.QueueNext)
++        viewModel.cancelStream()
++        shadowOf(Looper.getMainLooper()).idle()
++        assertTrue(viewModel.queuePaused.value)
++        assertFalse(gatewayHarness.rpcLog.any { it.first == "prompt.submit" })
++
++        viewModel.sendMessage("Newer")
++        awaitCondition { gatewayHarness.rpcLog.any { it.first == "prompt.submit" } }
++
++        assertEquals(
++            listOf(JsonPrimitive("Older")),
++            gatewayHarness.rpcLog.filter { it.first == "prompt.submit" }.map { it.second["text"] },
++        )
++        assertFalse(viewModel.queuePaused.value)
++        assertEquals(listOf("Newer"), viewModel.queuedMessages.value)
++    }
++
++    @Test
++    fun failedSendKeepsTheMessageBehindItPaused() {
++        startTurnForQueueTest()
++        viewModel.sendMessage("Older", com.hermesandroid.relay.data.BusyMessageAction.QueueNext)
++        viewModel.cancelStream()
++        shadowOf(Looper.getMainLooper()).idle()
++        gatewayHarness.rpcErrors["prompt.submit"] = 4001 to "refused"
++
++        viewModel.sendMessage("Newer")
++        gatewayHarness.awaitRpc("prompt.submit")
++        awaitCondition { viewModel.queuePaused.value }
++        assertEquals(listOf("Newer"), viewModel.queuedMessages.value)
++
++        gatewayHarness.rpcErrors.remove("prompt.submit")
++        viewModel.resumeQueue()
++        awaitCondition {
++            gatewayHarness.rpcLog.any { it.first == "prompt.submit" && it.second["text"] == JsonPrimitive("Newer") }
++        }
++    }
++
++    @Test
++    fun turnThatEndsInAnErrorKeepsTheMessageBehindItPaused() {
++        startTurnForQueueTest()
++        viewModel.sendMessage("Older", com.hermesandroid.relay.data.BusyMessageAction.QueueNext)
++        viewModel.cancelStream()
++        completeQueueTestTurn()
++        shadowOf(Looper.getMainLooper()).idle()
++
++        viewModel.sendMessage("Newer")
++        gatewayHarness.awaitRpc("prompt.submit")
++        serverWs.send(gatewayHarness.eventFrame("message.start", null, "live-resumed"))
++        serverWs.send(gatewayHarness.eventFrame("message.complete", buildJsonObject {
++            put("status", "error")
++            put("text", "")
++            put("error", "Synthetic failure")
++        }, "live-resumed"))
++        awaitCondition { handler.messages.value.any { "Error" in it.badges } && !handler.isStreaming.value }
++        shadowOf(Looper.getMainLooper()).idle()
++        assertTrue(viewModel.queuePaused.value)
++        assertEquals(listOf("Newer"), viewModel.queuedMessages.value)
++
++        viewModel.resumeQueue()
++        awaitCondition {
++            gatewayHarness.rpcLog.any { it.first == "prompt.submit" && it.second["text"] == JsonPrimitive("Newer") }
++        }
++    }
++
++    @Test
++    fun failedServerStartedTurnSavesTheMessageBehindItPaused() {
++        val store = MemoryCheckpointStore()
++        viewModel.setChatTurnCheckpointStore(store)
++        startTurnForQueueTest()
++        viewModel.sendMessage("Waiting", com.hermesandroid.relay.data.BusyMessageAction.QueueNext)
++
++        serverWs.send(
++            gatewayHarness.eventFrame("error", buildJsonObject { put("message", "Synthetic failure") }, "live-resumed"),
++        )
++
++        awaitCondition { viewModel.queuePaused.value }
++        assertEquals(listOf("Waiting"), viewModel.queuedMessages.value)
++        awaitCondition { store.checkpoint?.queueOnly == true }
++        assertEquals(true, store.checkpoint?.queuePaused)
++        assertEquals(listOf("Waiting"), store.checkpoint?.queuedMessages?.map { it.text })
++    }
++
++    @Test
++    fun queueReleasedInAPhoneThreadGoesOutOnceAndIsNotRestored() {
++        val store = MemoryCheckpointStore()
++        val sent = mutableListOf<String>()
++        viewModel.setChatTurnCheckpointStore(store)
++        viewModel.onProactiveReply = { text, _, _, _ -> sent += text }
++        startTurnForQueueTest()
++        handler.addSession(
++            com.hermesandroid.relay.data.ChatSession(
++                sessionId = STORED_SESSION_ID,
++                title = "Phone thread",
++                model = null,
++                updatedAt = System.currentTimeMillis(),
++                source = "phone",
++            ),
++        )
++        viewModel.sendMessage("First", com.hermesandroid.relay.data.BusyMessageAction.QueueNext)
++        viewModel.sendMessage("Second", com.hermesandroid.relay.data.BusyMessageAction.QueueNext)
++        viewModel.cancelStream()
++        awaitCondition { store.checkpoint?.queuedMessages?.size == 2 }
++
++        viewModel.sendMessage("Third")
++        assertEquals(listOf("First", "Second", "Third"), sent)
++        shadowOf(Looper.getMainLooper()).idle()
++
++        viewModel.prewarmGateway()
++        shadowOf(Looper.getMainLooper()).idle()
++        assertTrue(viewModel.queuedMessages.value.isEmpty())
++        assertEquals(null, store.checkpoint)
++    }
++
++    @Test
++    fun spokenMessageAfterAStopReleasesThePausedQueue() {
++        startTurnForQueueTest()
++        viewModel.sendMessage("Older", com.hermesandroid.relay.data.BusyMessageAction.QueueNext)
++        viewModel.cancelStream()
++        // The stopped turn's own terminal event; the client drops it.
++        completeQueueTestTurn()
++        shadowOf(Looper.getMainLooper()).idle()
++
++        viewModel.sendVoiceMessage("Spoken", "Respond for spoken playback")
++        gatewayHarness.awaitRpc("prompt.submit")
++        assertFalse(viewModel.queuePaused.value)
++        assertEquals(listOf("Older"), viewModel.queuedMessages.value)
++
++        serverWs.send(gatewayHarness.eventFrame("message.start", null, "live-resumed"))
++        completeQueueTestTurn()
++        awaitCondition {
++            gatewayHarness.rpcLog.any { it.first == "prompt.submit" && it.second["text"] == JsonPrimitive("Older") }
++        }
++    }
++
+     @Test
+     fun pausedQueueCheckpointRestoresWithoutRecoveringStoppedTurn() {
+         val store = MemoryCheckpointStore()

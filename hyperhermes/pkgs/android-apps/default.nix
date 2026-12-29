@@ -19,7 +19,9 @@ in
 {
   hermes-mobile = app {
     pname = "hermes-mobile";
-    version = "5.3.5";
+    # Upstream's version, then our patch level: Obtainium offers an update by
+    # the file name, so a changed patch needs a new one.
+    version = "5.3.5.1";
     src = fetchFromGitHub {
       owner = "Hy4ri";
       repo = "hermes-mobile";
@@ -28,11 +30,14 @@ in
     };
     # Release signing is ours (the module); since v4 upstream's release
     # build type signs with nothing (its CI signs outside Gradle).
-    patches = [ ./hermes-mobile-keep-socket-on-app-switch.patch ];
+    patches = [
+      ./hermes-mobile-keep-socket-on-app-switch.patch
+      ./hermes-mobile-queue-unpark-on-send.patch
+    ];
     jdks = [ jdk21_headless ];
     task = ":app:assembleRelease";
     extraGradleFlags = [
-      "-PversionName=5.3.5"
+      "-PversionName=5.3.5.1"
       "-PversionCode=50305"
     ];
     apkGlob = "app/build/outputs/apk/release/app-release-unsigned.apk";
@@ -41,7 +46,7 @@ in
 
   hermes-relay = app {
     pname = "hermes-relay";
-    version = "1.19.0";
+    version = "1.19.0.1"; # upstream's, then our patch level (above)
     src = fetchFromGitHub {
       owner = "Codename-11";
       repo = "hermes-relay";
@@ -51,6 +56,7 @@ in
     patches = [
       ./hermes-relay-keep-composer-on-resume.patch
       ./hermes-relay-unsigned-release.patch
+      ./hermes-relay-queue-unpark-on-send.patch
     ];
     jdks = [
       jdk17_headless

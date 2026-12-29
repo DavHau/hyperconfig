@@ -36,7 +36,8 @@
 #   - a queue the user's Stop paused goes on with their next message in the
 #     chat, oldest first, and an Esc that closes something else neither stops
 #     the turn nor pauses the queue
-#     (./patches/desktop-queue-unpark-on-send.patch);
+#     (./patches/desktop-queue-unpark-on-send.patch); that pause holds in every
+#     window of the app (./patches/desktop-queue-pause-all-windows.patch);
 #   - the wrapper symlinks the renderer instead of copying it (below);
 #   - no extraEnv/extraRun: nothing here sets them.
 #
@@ -141,7 +142,9 @@ let
       for t in store/composer-queue.test.ts app/chat/composer/queue-slot.test.tsx \
         app/chat/composer/queue-hold.test.ts \
         app/chat/composer/hooks/use-composer-queue.test.tsx \
-        app/chat/composer/hooks/use-composer-submit.test.tsx; do
+        app/chat/composer/hooks/use-composer-submit.test.tsx \
+        app/session/hooks/use-background-queue-drain.test.tsx \
+        components/assistant-ui/clarify/clarify-set-form.test.tsx; do
         install -m644 ${hermesSrc}/apps/desktop/src/$t apps/desktop/src/$t
       done
     '';
@@ -174,6 +177,8 @@ let
       ./patches/desktop-superseded-subagents.patch
       # Writing on in a chat releases the queue an earlier Stop paused.
       ./patches/desktop-queue-unpark-on-send.patch
+      # That pause holds, and is released, in every window.
+      ./patches/desktop-queue-pause-all-windows.patch
     ];
 
     buildPhase = ''
@@ -262,7 +267,10 @@ let
           src/app/chat/composer/queue-slot.test.tsx \
           src/app/chat/composer/queue-hold.test.ts \
           src/app/chat/composer/hooks/use-composer-queue.test.tsx \
-          src/app/chat/composer/hooks/use-composer-submit.test.tsx
+          src/app/chat/composer/hooks/use-composer-submit.test.tsx \
+          src/store/composer-queue-windows.test.ts \
+          src/app/session/hooks/use-background-queue-drain.test.tsx \
+          src/components/assistant-ui/clarify/clarify-set-form.test.tsx
         # ./patches/desktop-links-external.patch's guest-click rule. Setting
         # HERMES_PYTHON skips the project's interpreter lookup (unused here).
         HERMES_PYTHON=false node node_modules/vitest/vitest.mjs run --project electron \
