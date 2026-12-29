@@ -1,0 +1,167 @@
+Subject: [PATCH] fix(chat): keep a message queued behind a server-started turn
+
+On top of hermes-relay-queue-unpark-on-send.patch. A message queued behind a
+turn the server started (not a message of the user's) got stuck when the user
+left the chat before that turn ended: nothing recorded the turn, so nothing
+noticed its end. On return the message was shown as queued, without Resume, and
+never went out; an app kill lost it.
+
+Leaving the chat now pauses and saves what waits behind such a turn. On return
+it shows Resume, and Resume or the user's next message sends it. If the turn is
+still running then, the gateway takes it as the next one.
+
+diff --git a/app/src/main/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModel.kt b/app/src/main/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModel.kt
+index bfdc43d..c815fd1 100644
+--- a/app/src/main/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModel.kt
++++ b/app/src/main/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModel.kt
+@@ -8151,6 +8151,7 @@ class ChatViewModel : ViewModel() {
+         activeStreamDeltas?.flushNow()
+         activeStreamDeltas = null
+         val checkpoint = if (canBackground) buildTurnCheckpoint() else null
++        if (canBackground && checkpoint == null) pauseQueueBehindServerTurn()
+         if (canBackground && gateway.backgroundActiveTurn()) {
+             if (checkpoint != null) {
+                 val key = TurnCheckpointKey(checkpoint.contextKey, checkpoint.sessionId)
+@@ -8191,6 +8192,26 @@ class ChatViewModel : ViewModel() {
+         _steerNotice.value = null
+     }
+ 
++    /**
++     * The chat is left during a turn the server started. That turn has no checkpoint, so nobody here
++     * learns when it ends: what waits behind it is paused and saved, and shows Resume on return.
++     */
++    private fun pauseQueueBehindServerTurn() {
++        if (activeTurnCheckpointSeed != null) return // a turn of the user's own
++        val owner = activeQueueOwnerRunId ?: return
++        // By the rows: on a profile switch the binding already names the next chat.
++        val destination = queuedMessageItems.firstOrNull { it.ownerRunId == owner }
++            ?.let { it.contextKey to it.sessionId } ?: return
++        pausedQueueDestinations += destination
++        val snapshot = buildQueueOnlyCheckpoint(destination) ?: return
++        retainedQueueCheckpoints[destination] = snapshot
++        publishQueuedMessages()
++        val store = chatTurnCheckpointStore ?: return
++        viewModelScope.launch {
++            checkpointMutex.withLock { runCatching { store.write(snapshot) } }
++        }
++    }
++
+     /** Last-chance synchronous flush before the ViewModel scope is cancelled. */
+     private fun flushTurnCheckpointForTeardown() {
+         val store = chatTurnCheckpointStore ?: return
+@@ -8974,11 +8995,14 @@ class ChatViewModel : ViewModel() {
+         }
+     }
+ 
+-    private fun buildQueueOnlyCheckpoint(): ChatTurnCheckpoint? {
+-        val destination = currentQueueDestination() ?: return null
++    private fun buildQueueOnlyCheckpoint(
++        destination: Pair<String, String>? = currentQueueDestination(),
++    ): ChatTurnCheckpoint? {
++        if (destination == null) return null
+         val items = queuedMessageItems.filter { (it.contextKey to it.sessionId) == destination }
+         if (items.isEmpty()) return null
+-        buildTurnCheckpoint()?.let { return it.copy(queueOnly = true, pendingAsk = null) }
++        buildTurnCheckpoint()?.takeIf { it.contextKey to it.sessionId == destination }
++            ?.let { return it.copy(queueOnly = true, pendingAsk = null) }
+         // A server-initiated turn has no outgoing user checkpoint. Retain only
+         // queue ownership metadata; queueOnly restoration never renders these
+         // empty turn fields or attempts to reattach the cancelled runtime.
+diff --git a/app/src/test/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModelGatewayInboundTurnTest.kt b/app/src/test/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModelGatewayInboundTurnTest.kt
+index 6cee4fc..f2902bf 100644
+--- a/app/src/test/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModelGatewayInboundTurnTest.kt
++++ b/app/src/test/kotlin/com/hermesandroid/relay/viewmodel/ChatViewModelGatewayInboundTurnTest.kt
+@@ -4097,6 +4097,93 @@ class ChatViewModelGatewayInboundTurnTest {
+         assertTrue(viewModel.queuedMessages.value.isEmpty())
+     }
+ 
++    private fun leaveServerStartedTurnWithAQueuedMessage(store: MemoryCheckpointStore) {
++        gatewayHarness.resumeLiveSessionIds["stored-session-b"] = "live-b"
++        viewModel.setChatTurnCheckpointStore(store)
++        startTurnForQueueTest()
++        viewModel.sendMessage("Waiting", com.hermesandroid.relay.data.BusyMessageAction.QueueNext)
++        assertEquals(listOf("Waiting"), viewModel.queuedMessages.value)
++
++        viewModel.switchSession("stored-session-b")
++        awaitCondition { handler.currentSessionId.value == "stored-session-b" && !handler.isStreaming.value }
++        assertTrue(viewModel.queuedMessages.value.isEmpty())
++    }
++
++    private fun waitingMessageSubmits() = gatewayHarness.rpcLog.count {
++        it.first == "prompt.submit" && it.second["text"] == JsonPrimitive("Waiting")
++    }
++
++    @Test
++    fun messageBehindAServerStartedTurnIsPausedWhenTheChatIsLeftAndGoesOutOnResume() {
++        val store = MemoryCheckpointStore()
++        leaveServerStartedTurnWithAQueuedMessage(store)
++        awaitCondition { store.checkpoint?.queueOnly == true }
++        assertEquals(STORED_SESSION_ID, store.checkpoint?.sessionId)
++        assertEquals(listOf("Waiting"), store.checkpoint?.queuedMessages?.map { it.text })
++        completeQueueTestTurn()
++        shadowOf(Looper.getMainLooper()).idle()
++
++        viewModel.switchSession(STORED_SESSION_ID)
++        awaitCondition { viewModel.queuedMessages.value == listOf("Waiting") }
++        assertTrue(viewModel.queuePaused.value)
++        assertEquals(0, waitingMessageSubmits())
++
++        viewModel.resumeQueue()
++        awaitCondition { waitingMessageSubmits() == 1 }
++        assertTrue(viewModel.queuedMessages.value.isEmpty())
++    }
++
++    @Test
++    fun messageBehindAServerStartedTurnGoesOutBeforeTheNextOneAfterReturning() {
++        leaveServerStartedTurnWithAQueuedMessage(MemoryCheckpointStore())
++        completeQueueTestTurn()
++        shadowOf(Looper.getMainLooper()).idle()
++        viewModel.switchSession(STORED_SESSION_ID)
++        awaitCondition { viewModel.queuedMessages.value == listOf("Waiting") }
++
++        viewModel.sendMessage("Next")
++        awaitCondition { waitingMessageSubmits() == 1 }
++        assertEquals(listOf("Next"), viewModel.queuedMessages.value)
++    }
++
++    @Test
++    fun messageBehindAServerStartedTurnIsSentAsQueuedWhenResumedDuringThatTurn() {
++        leaveServerStartedTurnWithAQueuedMessage(MemoryCheckpointStore())
++        gatewayHarness.recoveryRunning = true
++        viewModel.switchSession(STORED_SESSION_ID)
++        awaitCondition { viewModel.queuePaused.value }
++
++        viewModel.resumeQueue()
++        awaitCondition { waitingMessageSubmits() == 1 }
++        // `queued`: the gateway runs it after the running turn, never into it.
++        assertTrue(
++            gatewayHarness.rpcLog.any {
++                it.first == "prompt.submit" && it.second["text"] == JsonPrimitive("Waiting") &&
++                    it.second["queued"] == JsonPrimitive(true)
++            },
++        )
++        assertFalse(gatewayHarness.rpcLog.any { it.first == "session.interrupt" })
++    }
++
++    @Test
++    fun messageBehindAServerStartedTurnStaysWithItsProfileWhenTheProfileIsSwitched() {
++        val store = MemoryCheckpointStore()
++        val otherContext = AgentDisplay.profileContextKey("connection-a", "profile-b")
++        viewModel.setChatTurnCheckpointStore(store)
++        startTurnForQueueTest()
++        viewModel.sendMessage("Waiting", com.hermesandroid.relay.data.BusyMessageAction.QueueNext)
++
++        viewModel.switchProfileContext(otherContext, STORED_SESSION_ID)
++        awaitCondition { viewModel.queuedMessages.value.isEmpty() }
++        assertFalse(viewModel.queuePaused.value)
++        awaitCondition { store.checkpoint?.queueOnly == true }
++        assertEquals(PROFILE_CONTEXT, store.checkpoint?.contextKey)
++
++        viewModel.switchProfileContext(PROFILE_CONTEXT, STORED_SESSION_ID)
++        awaitCondition { viewModel.queuedMessages.value == listOf("Waiting") }
++        assertTrue(viewModel.queuePaused.value)
++    }
++
+     @Test
+     fun queuedMessageVisibilityFollowsItsOriginProfile() {
+         val defaultContext = AgentDisplay.profileContextKey("connection-a", null)

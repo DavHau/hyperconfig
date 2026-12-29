@@ -65,6 +65,9 @@ history reload (1-3 MB of JSON, two or three times per return).
   paused while the user went on writing in the chat. Their next message now
   releases them, oldest first (as in the desktop app,
   `../hermes-desktop/patches/desktop-queue-unpark-on-send.patch`).
+- `hermes-relay-queue-server-turn.patch`: a message queued behind a turn the
+  server started was stuck, with no Resume, once the chat was left before that
+  turn ended. It is now paused and saved, and shows Resume on return.
 
 Upstream: not reported yet; ready-to-paste PR texts for the first two are in
 infra-space's `~/.local/share/reminders/hermes-app-prs/`.

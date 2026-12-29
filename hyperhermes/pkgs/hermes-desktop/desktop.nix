@@ -37,7 +37,9 @@
 #     chat, oldest first, and an Esc that closes something else neither stops
 #     the turn nor pauses the queue
 #     (./patches/desktop-queue-unpark-on-send.patch); that pause holds in every
-#     window of the app (./patches/desktop-queue-pause-all-windows.patch);
+#     window of the app (./patches/desktop-queue-pause-all-windows.patch), and
+#     no window sends a message again that another one is steering
+#     (./patches/desktop-queue-steer-all-windows.patch);
 #   - the wrapper symlinks the renderer instead of copying it (below);
 #   - no extraEnv/extraRun: nothing here sets them.
 #
@@ -179,6 +181,8 @@ let
       ./patches/desktop-queue-unpark-on-send.patch
       # That pause holds, and is released, in every window.
       ./patches/desktop-queue-pause-all-windows.patch
+      # A queued message being steered is not sent again by another window.
+      ./patches/desktop-queue-steer-all-windows.patch
     ];
 
     buildPhase = ''

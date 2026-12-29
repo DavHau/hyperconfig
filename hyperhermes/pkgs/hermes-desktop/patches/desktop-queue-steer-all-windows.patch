@@ -1,0 +1,457 @@
+On top of desktop-queue-pause-all-windows.patch; upstream lacks it (hermes-agent
+v1.1.0, apps/desktop). A queued message can be steered into the running turn. If
+that turn ended before the gateway answered, another idle window of the app sent
+the same message again as a turn of its own.
+
+The steer now runs under the claim (a Web Lock) that each automatic send of that
+queue already takes, so other windows wait for the answer and then find the
+message gone, or send it if the steer was refused. Steers of several rows share
+the claim. No mark is stored: the browser frees the claim when the window closes
+or crashes, and the request times out, so a message is never held for good.
+
+A steer that had to wait for the claim is dropped if the message was sent
+meanwhile, if the user pressed Stop (the message then stays, paused), opened the
+message for editing, or opened another chat (a steer goes to the chat on
+screen).
+
+Not covered: a browser without Web Locks (the web app over plain HTTP); a chat
+that gets a new internal id while the steer is unanswered; a steer the gateway
+took but whose answer was lost: the message stays queued and is sent again.
+
+Tests: cases added to src/app/chat/composer/hooks/paused-queue-order.test.tsx.
+
+diff --git a/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx b/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
+index 4237df58..506ca8bf 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
++++ b/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
+@@ -16,8 +16,10 @@ import {
+   parkQueuedPrompts,
+   parkReleaser,
+   reconcileOwnerQueueHold,
++  removeQueuedPrompt,
+   stopWatcher,
+-  updateQueuedPromptText
++  updateQueuedPromptText,
++  withQueueDrainClaim
+ } from '@/store/composer-queue'
+ import { setSessionsLoading } from '@/store/session'
+ 
+@@ -26,11 +28,17 @@ import { useComposerQueue } from './use-composer-queue'
+ const KEY = 'paused-queue-order'
+ const add = (text: string, key = KEY) => enqueueQueuedPrompt(key, { attachments: [], text })!
+ 
+-function mountQueue(sent: Pick<Parameters<typeof useComposerQueue>[0], 'onSteer' | 'onSubmit'>, onCancel = vi.fn()) {
++type QueueArgs = Parameters<typeof useComposerQueue>[0]
++
++function mountQueue(
++  sent: Pick<QueueArgs, 'onSteer' | 'onSubmit'>,
++  onCancel = vi.fn(),
++  queueEditRef: QueueArgs['queueEditRef'] = { current: null }
++) {
+   return renderHook(
+-    ({ busy }) =>
++    ({ busy, chat = KEY }: { busy: boolean; chat?: string }) =>
+       useComposerQueue({
+-        activeQueueSessionKey: KEY,
++        activeQueueSessionKey: chat,
+         attachments: [],
+         busy,
+         clearDraft: vi.fn(),
+@@ -38,12 +46,12 @@ function mountQueue(sent: Pick<Parameters<typeof useComposerQueue>[0], 'onSteer'
+         focusInput: vi.fn(),
+         loadIntoComposer: vi.fn(),
+         onCancel,
+-        queueEditRef: { current: null },
+-        queueSessionKey: KEY,
++        queueEditRef,
++        queueSessionKey: chat,
+         sessionId: 'rt-paused-queue-order',
+         ...sent
+       }),
+-    { initialProps: { busy: true } }
++    { initialProps: { busy: true } as { busy: boolean; chat?: string } }
+   )
+ }
+ 
+@@ -255,3 +263,263 @@ it('lets a rewritten retry be steered: it is a new message', () => {
+ 
+   expect(isSteerableEntry(getQueuedPrompts(KEY)[0]!)).toBe(true)
+ })
++
++// Web Locks as the browser arbitrates them across windows; jsdom has none. `crash` frees a holder's lock.
++function installLocks() {
++  type Held = { mode: string; free: () => void }
++  const held: Held[] = []
++  const waiting: { mode: string; grant: () => void }[] = []
++
++  const pump = () => {
++    while (waiting.length && (waiting[0]!.mode === 'shared' ? held.every(lock => lock.mode === 'shared') : !held.length)) {
++      waiting.shift()!.grant()
++    }
++  }
++
++  const request = (_name: string, options: unknown, callback?: () => Promise<unknown>) => {
++    const task = callback ?? (options as () => Promise<unknown>)
++    const mode = callback ? (options as { mode: string }).mode : 'exclusive'
++
++    return new Promise((resolve, reject) => {
++      const grant = () => {
++        const lock: Held = {
++          mode,
++          free: () => {
++            if (held.includes(lock)) {
++              held.splice(held.indexOf(lock), 1)
++              pump()
++            }
++          }
++        }
++
++        held.push(lock)
++        void task().then(resolve, reject).finally(lock.free)
++      }
++
++      waiting.push({ mode, grant })
++      pump()
++    })
++  }
++
++  Object.defineProperty(window.navigator, 'locks', { configurable: true, value: { request } })
++
++  return { crash: () => held[0]!.free(), remove: () => delete (window.navigator as { locks?: unknown }).locks }
++}
++
++// What another idle window's automatic drain does with the row; `$steeringRows` is not shared with it.
++const drainElsewhere = (id: string, submit: () => void) =>
++  withQueueDrainClaim(KEY, async queue => void (queue.some(entry => entry.id === id) && submit()))
++
++it('another window does not send a row whose steer is still unanswered', async () => {
++  const locks = installLocks()
++
++  try {
++    const row = add('row')
++    const submit = vi.fn()
++    let answer!: (accepted: boolean) => void
++    const hook = mountQueue({ onSteer: () => new Promise<boolean>(resolve => (answer = resolve)), onSubmit: vi.fn() })
++    let steered!: Promise<unknown>
++    await act(async () => void (steered = Promise.resolve(hook.result.current.steerQueuedNow(row.id))))
++    const drained = drainElsewhere(row.id, submit)
++    await settle()
++    expect(submit).not.toHaveBeenCalled()
++
++    await act(async () => {
++      answer(true)
++      await steered
++      await drained
++    })
++
++    expect(submit).not.toHaveBeenCalled()
++  } finally {
++    locks.remove()
++  }
++})
++
++it('another window sends the row once the steer is refused, or its window is gone', async () => {
++  const locks = installLocks()
++
++  try {
++    const row = add('row')
++    const submit = vi.fn()
++    let answer!: (accepted: boolean) => void
++    const hook = mountQueue({ onSteer: () => new Promise<boolean>(resolve => (answer = resolve)), onSubmit: vi.fn() })
++    await act(async () => void hook.result.current.steerQueuedNow(row.id))
++    let drained = drainElsewhere(row.id, submit)
++    await act(async () => {
++      answer(false)
++      await drained
++    })
++    expect(submit).toHaveBeenCalledTimes(1)
++
++    await act(async () => void hook.result.current.steerQueuedNow(row.id))
++    drained = drainElsewhere(row.id, submit)
++    await settle()
++    expect(submit).toHaveBeenCalledTimes(1)
++    locks.crash()
++    await drained
++    expect(submit).toHaveBeenCalledTimes(2)
++  } finally {
++    locks.remove()
++  }
++})
++
++it('does not steer a row another window sent while this one waited for the claim', async () => {
++  const locks = installLocks()
++
++  try {
++    const row = add('row')
++    const onSteer = vi.fn(async () => true)
++    const hook = mountQueue({ onSteer, onSubmit: vi.fn() })
++    let accept!: () => void
++
++    const sentElsewhere = withQueueDrainClaim(KEY, async () => {
++      await new Promise<void>(resolve => (accept = resolve))
++      removeQueuedPrompt(KEY, row.id)
++    })
++
++    let steered!: Promise<unknown>
++    await act(async () => void (steered = Promise.resolve(hook.result.current.steerQueuedNow(row.id))))
++    expect(onSteer).not.toHaveBeenCalled()
++    await act(async () => {
++      accept()
++      await sentElsewhere
++      await steered
++    })
++
++    expect(onSteer).not.toHaveBeenCalled()
++  } finally {
++    locks.remove()
++  }
++})
++
++it('does not steer into another chat the user opened while the row waited for the claim', async () => {
++  const locks = installLocks()
++
++  try {
++    const row = add('row')
++    const onSteer = vi.fn(async () => true)
++    const hook = mountQueue({ onSteer, onSubmit: vi.fn() })
++    let finish!: () => void
++    const busyElsewhere = withQueueDrainClaim(KEY, () => new Promise<void>(resolve => (finish = resolve)))
++    let steered!: Promise<unknown>
++    await act(async () => void (steered = Promise.resolve(hook.result.current.steerQueuedNow(row.id))))
++    hook.rerender({ busy: true, chat: 'another-chat' })
++    await act(async () => {
++      finish()
++      await busyElsewhere
++      await steered
++    })
++
++    expect(onSteer).not.toHaveBeenCalled()
++    expect(getQueuedPrompts(KEY)).toHaveLength(1)
++  } finally {
++    locks.remove()
++  }
++})
++
++it('a second Enter whose steer waited does not interrupt the chat the user opened meanwhile', async () => {
++  const locks = installLocks()
++
++  try {
++    const row = add('row')
++    const onCancel = vi.fn()
++    const hook = mountQueue({ onSteer: vi.fn(async () => true), onSubmit: vi.fn() }, onCancel)
++    let finish!: () => void
++    const busyElsewhere = withQueueDrainClaim(KEY, () => new Promise<void>(resolve => (finish = resolve)))
++    let delivered!: Promise<unknown>
++    await act(async () => void (delivered = Promise.resolve(hook.result.current.deliverQueuedNow(row.id))))
++    hook.rerender({ busy: true, chat: 'another-chat' })
++    await act(async () => {
++      finish()
++      await busyElsewhere
++      await delivered
++    })
++
++    expect(onCancel).not.toHaveBeenCalled()
++  } finally {
++    locks.remove()
++  }
++})
++
++// A steer that has to wait for a drain of this queue: `meanwhile` happens before it gets the claim.
++async function steerAfterWaiting(
++  start: 'deliverQueuedNow' | 'steerQueuedNow',
++  meanwhile: (id: string, edit: () => void) => void
++) {
++  const locks = installLocks()
++
++  try {
++    const row = add('row')
++    const onCancel = vi.fn()
++    const onSteer = vi.fn(async (_text: string) => true)
++    // One ref for all renders, as the composer keeps it.
++    const hook = mountQueue({ onSteer, onSubmit: vi.fn() }, onCancel, { current: null })
++    let finish!: () => void
++    const drain = withQueueDrainClaim(KEY, () => new Promise<void>(resolve => (finish = resolve)))
++    let done!: Promise<unknown>
++    await act(async () => void (done = Promise.resolve(hook.result.current[start](row.id))))
++    await act(async () => {
++      meanwhile(row.id, () => hook.result.current.beginQueuedEdit(row))
++    })
++    await act(async () => {
++      finish()
++      await drain
++      await done
++    })
++
++    return { onCancel, onSteer }
++  } finally {
++    locks.remove()
++  }
++}
++
++it('a Stop pressed while the steer waits for the claim keeps the row, paused', async () => {
++  const { onSteer } = await steerAfterWaiting('steerQueuedNow', () => void parkQueuedPrompts(KEY))
++
++  expect(onSteer).not.toHaveBeenCalled()
++  expect(getQueuedPrompts(KEY)).toHaveLength(1)
++  expect(isQueueParked(KEY)).toBe(true)
++})
++
++it('a second Enter does not interrupt the turn another window just started with the row', async () => {
++  // Only storage changes: the event that tells this window is still to come.
++  const { onCancel, onSteer } = await steerAfterWaiting('deliverQueuedNow', () =>
++    window.localStorage.removeItem('hermes.desktop.composerQueue.v1')
++  )
++
++  expect(onSteer).not.toHaveBeenCalled()
++  expect(onCancel).not.toHaveBeenCalled()
++})
++
++it('steers the words as they are once the claim is there', async () => {
++  const { onSteer } = await steerAfterWaiting('steerQueuedNow', id => void updateQueuedPromptText(KEY, id, 'edited'))
++
++  expect(onSteer.mock.calls.map(([text]) => text)).toEqual(['edited'])
++})
++
++it('steers two rows at once', async () => {
++  const locks = installLocks()
++
++  try {
++    const rows = [add('one'), add('two')]
++    const onSteer = vi.fn(() => new Promise<boolean>(() => {}))
++    const hook = mountQueue({ onSteer, onSubmit: vi.fn() })
++    await act(async () => rows.forEach(row => void hook.result.current.steerQueuedNow(row.id)))
++
++    expect(onSteer).toHaveBeenCalledTimes(2)
++  } finally {
++    locks.remove()
++  }
++})
++
++it.each(['steerQueuedNow', 'deliverQueuedNow'] as const)(
++  '%s leaves a row alone that was opened for editing while it waited',
++  async start => {
++    const { onCancel, onSteer } = await steerAfterWaiting(start, (_id, edit) => edit())
++
++    expect(onSteer).not.toHaveBeenCalled()
++    expect(onCancel).not.toHaveBeenCalled()
++    expect(getQueuedPrompts(KEY)).toHaveLength(1)
++  }
++)
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
+index df8d623b..3d0a7072 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
++++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
+@@ -36,7 +36,8 @@ import {
+   stopWatcher,
+   unparkQueuedPrompts,
+   updateQueuedPrompt,
+-  withQueueDrainClaim
++  withQueueDrainClaim,
++  withRowSteerClaim
+ } from '@/store/composer-queue'
+ import { activeGateway } from '@/store/gateway'
+ import { notify } from '@/store/notifications'
+@@ -757,7 +758,7 @@ export function useComposerQueue({
+   )
+ 
+   // Deliver a queued entry as a mid-turn redirect — the queue-panel sibling of
+-  // the composer's steer-on-Enter. No interrupt, no drain lock: a redirect
++  // the composer's steer-on-Enter. No interrupt, and the drain claim only shared: a redirect
+   // rides the live turn (the gateway either restarts the active request with
+   // its displayed context or waits for the current tool boundary), so the turn
+   // keeps flowing and the remaining queue is untouched. Only meaningful while
+@@ -796,22 +797,43 @@ export function useComposerQueue({
+ 
+       triggerHaptic('submit')
+       const releaseQueue = parkReleaser(activeQueueSessionKey)
++      const stoppedSince = stopWatcher(activeQueueSessionKey)
+ 
+       setRowSteering(id, true)
+ 
+       try {
+-        const accepted = await Promise.resolve(onSteer(resolved.transportText))
++        const steered = await withRowSteerClaim(activeQueueSessionKey, async queue => {
++          // While this waited for the claim the user can have pressed Stop, switched chats (a steer goes to
++          // the chat on screen) or edited the row, and another window can have sent it.
++          const live = queue.find(e => e.id === id)
++          const now = live && isSteerableEntry(live) ? resolveQueuedPromptTransport(live) : null
++
++          if (
++            !now?.ok ||
++            stoppedSince().stopped ||
++            currentQueueKeyRef.current !== activeQueueSessionKey ||
++            id === queueEditRef.current?.entryId
++          ) {
++            return false
++          }
++
++          // Rejected (turn already settling, gateway said no): leave the entry
++          // queued exactly where it was — the settle drain picks it up, so the
++          // words are never lost. Only a delivered redirect consumes the entry.
++          if (!(await onSteer(now.transportText))) {
++            return false
++          }
+ 
+-        // Rejected (turn already settling, gateway said no): leave the entry
+-        // queued exactly where it was — the settle drain picks it up, so the
+-        // words are never lost. Only a delivered redirect consumes the entry.
+-        if (!accepted) {
++          drainFailuresRef.current.delete(id)
++          // The chat can have got a new id, and its queue a new key, meanwhile.
++          removeQueuedPrompt(queueKeyOfRow(id), id)
++
++          return true
++        })
++
++        if (!steered) {
+           return false
+         }
+-
+-        drainFailuresRef.current.delete(id)
+-        // The chat can have got a new id, and its queue a new key, meanwhile.
+-        removeQueuedPrompt(queueKeyOfRow(id), id)
+       } finally {
+         setRowSteering(id, false)
+       }
+@@ -873,12 +895,15 @@ export function useComposerQueue({
+       return (
+         steered ||
+         (!stoppedSince().stopped &&
++          currentQueueKeyRef.current === activeQueueSessionKey &&
+           busyRef.current &&
+-          getQueuedPrompts(activeQueueSessionKey!).some(e => e.id === id) &&
++          // The shared queue, not this window's copy: another window may just have sent the row.
++          queueKeyOfRow(id) === activeQueueSessionKey &&
++          id !== queueEditRef.current?.entryId &&
+           sendQueuedUnlessPaused(id))
+       )
+     },
+-    [activeQueueSessionKey, busy, sendQueuedUnlessPaused, sessionLoading, steerQueuedUnlessPaused]
++    [activeQueueSessionKey, busy, queueEditRef, sendQueuedUnlessPaused, sessionLoading, steerQueuedUnlessPaused]
+   )
+ 
+   // Writing on after a Stop is fresh intent: entries that used up their attempts before it get new ones,
+diff --git a/apps/desktop/src/store/composer-queue.ts b/apps/desktop/src/store/composer-queue.ts
+index 8e7e5eae..0ab15323 100644
+--- a/apps/desktop/src/store/composer-queue.ts
++++ b/apps/desktop/src/store/composer-queue.ts
+@@ -647,6 +647,19 @@ export const withQueueDrainClaim = <T>(sid: string, task: (queue: QueuedPromptEn
+   return locks ? locks.request(`${STORAGE_KEY}.drain.${sid}`, run) : run()
+ }
+ 
++/**
++ * Run the steer of one queued row under the same claim, so no window drains that row while the steer is
++ * unanswered. Shared: steers of several rows need not wait for each other. The browser frees it when this
++ * window closes or crashes, and the request itself times out, so it never holds a row for good. `task`
++ * gets the queue as it is once the claim is there: a drain it waited for may have sent the row.
++ */
++export const withRowSteerClaim = <T>(sid: string, task: (queue: QueuedPromptEntry[]) => Promise<T>): Promise<T> => {
++  const run = () => task(current()[sid] ?? [])
++  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks
++
++  return locks ? locks.request(`${STORAGE_KEY}.drain.${sid}`, { mode: 'shared' }, run) : run()
++}
++
+ export const enqueueQueuedPrompt = (
+   key: string | null | undefined,
+   payload: EnqueueQueuedPromptPayload

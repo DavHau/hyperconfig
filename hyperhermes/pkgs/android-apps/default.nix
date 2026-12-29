@@ -46,7 +46,7 @@ in
 
   hermes-relay = app {
     pname = "hermes-relay";
-    version = "1.19.0.1"; # upstream's, then our patch level (above)
+    version = "1.19.0.2"; # upstream's, then our patch level (above)
     src = fetchFromGitHub {
       owner = "Codename-11";
       repo = "hermes-relay";
@@ -57,6 +57,7 @@ in
       ./hermes-relay-keep-composer-on-resume.patch
       ./hermes-relay-unsigned-release.patch
       ./hermes-relay-queue-unpark-on-send.patch
+      ./hermes-relay-queue-server-turn.patch
     ];
     jdks = [
       jdk17_headless
