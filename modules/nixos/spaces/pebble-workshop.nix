@@ -6,10 +6,8 @@
 
   What the guest gets:
     - `pebble-workshop` on PATH and its skill. In an Agave (./agave) the skill
-      is linked into the tenant's ~/.omp/agent/skills like upstream's own: an
-      update of this repository updates it, and nothing of the tenant's is
-      overwritten, because the project, his notes and his faces are his files
-      (~/fleet/pebble).
+      is linked for the tenant's agents (./linked-skill.nix); the project, his
+      notes and his faces are his files (~/fleet/pebble).
     - /var/lib/pebble-firmware: a ZFS dataset of its own for PebbleOS trees,
       compiler caches and images, with a hard quota, without snapshots and
       backup. In an Agave the agent's sandbox may write there.
@@ -50,45 +48,23 @@ let
     let
       agave = config.services.agave.enable or false;
       user = if agave then "t-infra" else config.space.user;
-      home = config.users.users.${user}.home;
-      skill = "/etc/pebble-workshop/skill";
     in
     {
+      imports = [
+        (import ./linked-skill.nix {
+          unit = "pebble-workshop";
+          name = "pebble-watch";
+          source = "${workshop}/share/pebble-workshop/skill";
+        })
+      ];
       config = lib.mkMerge [
         # The agent's transient units see the system read-only (upstream's
         # sandbox.go); this opens the one directory.
         (lib.optionalAttrs (options.space ? agave) { space.agave.agentWritePaths = [ mount ]; })
         {
           environment.systemPackages = [ workshop ];
-          environment.etc."pebble-workshop/skill".source = "${workshop}/share/pebble-workshop/skill";
           # The dataset's root belongs to the guest's root (idmapped).
           systemd.tmpfiles.rules = [ "d ${mount} 0700 ${user} ${config.users.users.${user}.group} -" ];
-
-          systemd.services.pebble-workshop-skill = {
-            description = "Link the watch skill for ${user}'s agents";
-            # with agave-setup: an import (./agave/import.sh) replaces the home
-            wantedBy = [ "multi-user.target" ] ++ lib.optional agave "agave-setup.service";
-            partOf = lib.optional agave "agave-setup.service";
-            after = lib.optional agave "agave-setup.service";
-            restartTriggers = [ workshop ];
-            unitConfig.ConditionPathIsDirectory = home;
-            serviceConfig = {
-              Type = "oneshot";
-              RemainAfterExit = true;
-              User = user;
-            };
-            # Only our own link is replaced: anything else there is the tenant's own version.
-            script = ''
-              d=${home}/${if agave then ".omp/agent/skills" else ".agents/skills"}
-              mkdir -p "$d"
-              l=$d/pebble-watch
-              if [ ! -e "$l" ] && [ ! -L "$l" ]; then
-                ln -s ${skill} "$l"
-              elif [ "$(readlink "$l")" != ${skill} ]; then
-                echo "$l is not our link, left alone"
-              fi
-            '';
-          };
         }
       ];
     };

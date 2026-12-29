@@ -329,6 +329,12 @@
             pkgs = checkPkgs;
             agentApk = self.packages.x86_64-linux.headwind-mdm-agent-apk;
           };
+          # Roman's Agave manages his phone there, and no other one.
+          headwind-mdm-phone-access = import ./modules/nixos/headwind-mdm/phone-access-test.nix {
+            pkgs = checkPkgs;
+            inherit inputs;
+            agentApk = self.packages.x86_64-linux.headwind-mdm-agent-apk;
+          };
           # som's public design editor: guest accounts without a login, save,
           # export, limits, quotas; desktop and phone browser.
           hycanvas = import ./modules/nixos/hycanvas/test.nix {

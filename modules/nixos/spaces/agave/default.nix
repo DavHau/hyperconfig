@@ -409,10 +409,18 @@ in
                   lib.hasInfix "/space-${name}-" flag
                   || (i.inference && lib.hasSuffix ":${vars.inference-api-key.files.token.path}" flag)
                 else if lib.hasPrefix "--bind-ro=/run/space-sockets/${name}:" flag then
-                  # only its own watch's (../../pebble-link); another service is added here on purpose
+                  # only its own watch's (../../pebble-link) and its own phone's
+                  # (../../headwind-mdm/phone-access.nix); another service is added here on purpose
                   lib.all (
                     s:
-                    lib.any (
+                    lib.any (number: s.user == "headwind-mdm" && s.socket == "/run/headwind-mdm-phone/${number}.sock") (
+                      lib.attrNames (
+                        lib.filterAttrs (_: d: (d.space or null).name or null == name) (
+                          config.hyper.headwindMdm.devices or { }
+                        )
+                      )
+                    )
+                    || lib.any (
                       w:
                       w.space != null
                       && w.space.name == name

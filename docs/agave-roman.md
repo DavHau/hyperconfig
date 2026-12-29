@@ -198,6 +198,12 @@ them on the real one, without a deploy here (`modules/nixos/spaces/README.md`,
 skill `pebble-watch` is a link in `~/.omp/agent/skills` and follows this
 repository; a directory of that name there is his and stays.
 
+## His phone
+
+`mdmctl` manages his phone, and no other, through the MDM on som
+(`docs/headwind-mdm.md`, "Who can manage papa-pixel10a"); skill
+`phone-management`, linked as `pebble-watch` is.
+
 ## Accepted limits
 
 - Both instances and Dave's other services share the site `davhau.com`. A

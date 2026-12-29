@@ -40,6 +40,9 @@
 #   - `reportApps` of a configuration: packages whose presence the phone
 #     reports, by name only; nothing is installed or removed. The agent
 #     never sends the list of all apps.
+#   - `ownConfiguration` of a device: a copy of its configuration for this
+#     phone alone, `phone-<number>`, for apps that only it gets
+#     (./phone-access.nix). There the person answers every permission.
 #   - `mdmctl` (./mdmctl.py, root here): status of a phone and the few
 #     messages a set-up needs. Nothing in it locks or wipes a phone.
 #   - Device auth: secure.enrollment=1 with hash.secret from clan vars:
@@ -282,8 +285,28 @@ let
         type = lib.types.str;
         default = "";
       };
+      ownConfiguration = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Put the phone on a copy of `configuration` of its own, `phone-<number>`: what it gets there, no other phone gets.";
+      };
     };
   };
+  own = lib.filterAttrs (_: d: d.ownConfiguration) cfg.devices;
+  configurationOf = number: d: if d.ownConfiguration then "phone-${number}" else d.configuration;
+  # Those of `configurations` and the phones' own.
+  configurations =
+    cfg.configurations
+    // lib.mapAttrs' (
+      number: d:
+      lib.nameValuePair (configurationOf number d) (
+        cfg.configurations.${d.configuration}
+        // {
+          description = "As ${d.configuration}, for ${number} alone";
+          askPermissions = true;
+        }
+      )
+    ) own;
   sqlStr = s: "'" + lib.replaceStrings [ "'" ] [ "''" ] s + "'";
   # An app at one version (SQL expressions) as its latest: adopts a
   # same-package app made in the UI.
@@ -305,10 +328,11 @@ let
   '';
   # Links it to a configuration (install, no icon), noting it when that
   # changed something.
-  linkTo = name: pkg: ''
+  linkTo = linkIf "";
+  linkIf = condition: name: pkg: ''
     WITH want AS (
       SELECT c.id AS cid, a.id AS aid, a.latestVersion AS vid FROM configurations c, applications a
-      WHERE c.name = ${sqlStr name} AND c.customerId = 1 AND a.pkg = ${sqlStr pkg} AND a.customerId = 1),
+      WHERE c.name = ${sqlStr name} AND c.customerId = 1 AND a.pkg = ${sqlStr pkg} AND a.customerId = 1 ${condition}),
     upd AS (
       UPDATE configurationApplications ca SET applicationVersionId = w.vid, action = 1, remove = false
       FROM want w WHERE ca.configurationId = w.cid AND ca.applicationId = w.aid
@@ -328,7 +352,7 @@ let
     lib.concatStrings (
       lib.mapAttrsToList (
         name: c: lib.optionalString (lib.elem pkg c.apps) (linkTo name pkg + grantSql name pkg c)
-      ) cfg.configurations
+      ) configurations
     );
   # `permissions` as the agent's setting `grant_permissions` of that app.
   grantSql =
@@ -387,8 +411,44 @@ let
           ''
           + linkTo name pkg
         ) c.reportApps
-      ) cfg.configurations
+      ) configurations
     )
+  );
+  # Signed apps the server has already, for the phones' own configurations: a phone
+  # that moves there below must not be told about one without them. Only a version
+  # that ./signed_apps.py checked and named: the latest one can also be what
+  # another phone's agent installed (./phone_access.py, own_*).
+  ownSignedSql = lib.concatStrings (
+    lib.mapAttrsToList (
+      number: d:
+      lib.concatMapStrings (
+        pkg:
+        linkIf ''
+          AND EXISTS (SELECT 1 FROM applicationVersions v WHERE v.id = a.latestVersion
+            AND starts_with(v.url, ${sqlStr "${baseUrl}/files/${pkg}_"}))'' (configurationOf number d) pkg
+      ) (lib.filter (pkg: cfg.signedApps ? ${pkg}) cfg.configurations.${d.configuration}.apps)
+    ) own
+  );
+  # A phone's own configuration outlives a change of the one it copies: links of
+  # ours that are not in the new one go. Those of the UI and of the phone's agent stay.
+  unlinkSql = lib.concatStrings (
+    lib.mapAttrsToList (
+      number: d:
+      let
+        c = cfg.configurations.${d.configuration};
+        gone = lib.subtractLists (c.apps ++ lib.attrNames c.reportApps) (
+          lib.attrNames (cfg.apps // cfg.signedApps // reported)
+        );
+      in
+      lib.optionalString (gone != [ ]) ''
+        WITH gone AS (
+          DELETE FROM configurationApplications ca USING configurations c, applications a
+            WHERE ca.configurationId = c.id AND c.name = ${sqlStr (configurationOf number d)} AND c.customerId = 1
+              AND ca.applicationId = a.id AND a.pkg IN (${lib.concatMapStringsSep ", " sqlStr gone})
+            RETURNING ca.configurationId)
+        INSERT INTO hw_changed SELECT configurationId FROM gone;
+      ''
+    ) own
   );
   setupSql = pkgs.writeText "headwind-mdm-setup.sql" ''
     SET log_min_error_statement = panic;
@@ -425,7 +485,7 @@ let
             eventreceivingcomponent = 'com.hmdm.launcher.AdminReceiver', kioskmode = false,
             pushoptions = 'polling', rundefaultlauncher = true, permissive = true
           WHERE name = ${sqlStr name} AND customerId = 1;
-        ${lib.optionalString (c.permissions != { }) ''
+        ${lib.optionalString (c.askPermissions or false || c.permissions != { }) ''
           -- The fallback for apps and agents without the setting: ask, not grant.
           UPDATE configurations SET apppermissions = 'ASKALL' WHERE name = ${sqlStr name} AND customerId = 1;
         ''}
@@ -434,7 +494,7 @@ let
           FROM configurations c, applications a
           WHERE c.name = ${sqlStr name} AND c.customerId = 1 AND a.pkg = 'com.hmdm.launcher' AND a.customerId = 1
             AND NOT EXISTS (SELECT 1 FROM configurationApplications ca WHERE ca.configurationId = c.id AND ca.applicationId = a.id);
-      '') cfg.configurations
+      '') configurations
     )}
     -- the pinned apps (`apps`): adopt a same-package app made in the UI,
     -- make the pinned version its latest, link it to the configurations
@@ -460,19 +520,21 @@ let
       lib.concatLists (
         lib.mapAttrsToList (
           name: c: map (pkg: grantSql name pkg c) (lib.filter (pkg: cfg.signedApps ? ${pkg}) c.apps)
-        ) cfg.configurations
+        ) configurations
       )
     )}
     ${reportSql}
+    ${ownSignedSql}
+    ${unlinkSql}
     ${lib.concatStrings (
       lib.mapAttrsToList (number: d: ''
         INSERT INTO devices (number, description, lastUpdate, configurationId, customerId)
           SELECT ${sqlStr number}, ${sqlStr d.description}, 0, c.id, 1 FROM configurations c
-          WHERE c.name = ${sqlStr d.configuration} AND c.customerId = 1
+          WHERE c.name = ${sqlStr (configurationOf number d)} AND c.customerId = 1
             AND NOT EXISTS (SELECT 1 FROM devices WHERE number = ${sqlStr number});
         WITH moved AS (
           UPDATE devices d SET configurationId = c.id FROM configurations c
-            WHERE c.name = ${sqlStr d.configuration} AND c.customerId = 1
+            WHERE c.name = ${sqlStr (configurationOf number d)} AND c.customerId = 1
               AND d.number = ${sqlStr number} AND d.configurationId IS DISTINCT FROM c.id
             RETURNING d.id)
         INSERT INTO hw_moved SELECT id FROM moved;
@@ -518,7 +580,7 @@ let
     }
   );
   signed = cfg.signedApps != { };
-  reported = lib.mergeAttrsList (lib.mapAttrsToList (_: c: c.reportApps) cfg.configurations);
+  reported = lib.mergeAttrsList (lib.mapAttrsToList (_: c: c.reportApps) configurations);
   # Runs whenever a signed APK changes, and on every switch and boot.
   signedWatch = import ../../../hyperhermes/lib/watched-path.nix { inherit lib; } {
     name = "headwind-mdm-signed-apps";
@@ -609,6 +671,13 @@ in
         description = "File name of the signed agent in work/files (the main app's URL).";
       };
     };
+    psql = lib.mkOption {
+      type = lib.types.str;
+      internal = true;
+      readOnly = true;
+      default = "${psql} -d hmdm";
+      description = "The command that opens the database, for uid ${user}.";
+    };
     configurations = lib.mkOption {
       type = lib.types.attrsOf configurationType;
       default = { };
@@ -645,6 +714,10 @@ in
         assertion = cfg.configurations ? ${d.configuration};
         message = "hyper.headwindMdm.devices.${n}.configuration: no configuration ${d.configuration}.";
       }) cfg.devices
+      ++ map (n: {
+        assertion = !lib.hasPrefix "phone-" n;
+        message = "hyper.headwindMdm.configurations.${n}: names with phone- are the phones' own.";
+      }) (lib.attrNames cfg.configurations)
       ++ lib.mapAttrsToList (n: d: {
         assertion =
           (cfg.configurations.${d.configuration} or { permissions = { }; }).permissions == { }

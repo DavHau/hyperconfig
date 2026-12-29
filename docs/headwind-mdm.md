@@ -121,6 +121,18 @@ updates itself, and can grant them everything. The configuration's app
 permissions become "ask all" with it, also for the agent's own location, and
 stay that when the option goes.
 
+## Who can manage papa-pixel10a
+
+Its owner's own Agave (the space `agave-roman`) has `mdmctl` for this phone
+only: status, sync, start, screen, install an APK, remove, uninstall
+(`devices.<number>.space`, `phone-access.nix` with the boundary;
+`journalctl -t headwind-mdm-phone` on som). The phone has a configuration of
+its own for that, `phone-papa-pixel10a`, a copy of the declared one. Dave's side
+keeps its access for now: root on som, and the admin UI. An app that the owner
+installed is his; Dave's side doesn't change it. Before you declare a new
+package for his phone, look for it in `installedFromHere` of his `mdmctl
+status`: the declared permissions go by name, not by signer.
+
 ## Pebble watch app
 
 Configuration `agent-mode-watch` installs `pebble-link-roman`; a phone gets it by

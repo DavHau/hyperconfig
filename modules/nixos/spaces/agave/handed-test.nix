@@ -12,6 +12,14 @@ let
     roman = watch "pebble-link-roman" { inherit name; };
     fleet = watch "pebble-link-fleet" { name = "agave-fleet"; };
   };
+  phone = space: {
+    inherit space;
+  };
+  devices = {
+    his = phone { inherit name; };
+    daves = phone null;
+    fleets = phone { name = "agave-fleet"; };
+  };
   socket = user: path: {
     hyper.spaces.${name}.hostSockets.x = {
       inherit user;
@@ -25,8 +33,14 @@ let
     nothing = { };
     own-watch = socket "pebble-link-roman" "/run/pebble-link-roman/control/control.sock";
     own-release = socket "pebble-link-roman" "/run/pebble-release-roman/release.sock";
+    own-phone = socket "headwind-mdm" "/run/headwind-mdm-phone/his.sock";
   };
   refused = {
+    phone-of-nobody = socket "headwind-mdm" "/run/headwind-mdm-phone/daves.sock";
+    phone-of-another-space = socket "headwind-mdm" "/run/headwind-mdm-phone/fleets.sock";
+    own-phone-as-another-user = socket "root" "/run/headwind-mdm-phone/his.sock";
+    apk-check = socket "headwind-mdm" "/run/headwind-mdm-phone/apk-check.sock";
+    mdm-database = socket "headwind-mdm" "/run/headwind-mdm-pg/.s.PGSQL.3343";
     daves-watch = socket "pebble-link" "/run/pebble-link/control/control.sock";
     daves-socket-as-himself = socket "pebble-link-roman" "/run/pebble-link/control/control.sock";
     watch-of-another-space = socket "pebble-link-fleet" "/run/pebble-link-fleet/control/control.sock";
@@ -48,6 +62,8 @@ let
             {
               options.hyper.pebbleLink.instances = lib.mkOption { type = lib.types.raw; };
               config.hyper.pebbleLink.instances = instances;
+              options.hyper.headwindMdm.devices = lib.mkOption { type = lib.types.raw; };
+              config.hyper.headwindMdm.devices = devices;
             }
             case
           ];
