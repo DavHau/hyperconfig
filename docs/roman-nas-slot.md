@@ -26,7 +26,7 @@ on any machine (header of `hyperhermes/modules/container-slots.nix`).
 | Hermes agent on som (`ssh nas`) | roman@nas zt-eu | roman@slot ULA, pinned slot key (`roman-slot-ssh-host` var), same key + `from=` | `hostKeyFile`, `managedFiles` |
 | Agave instance 18 | `ssh -F ~/.ssh/nas_config nas` | unchanged command (DNAT); known_hosts needs the slot key | |
 | Laptop / KDE sshfs | password | password in the slot (hash as credential) | `credentials` |
-| filebrowser (daten.roman.bruch-bu.de) | on nas as roman | in the slot as roman, port 8501 only for uid nginx on nas (output reject for others, forward reject incl. bridged frames: br_netfilter + pinned sysctls) | `hostOnlyPorts` |
+| filebrowser (daten.roman.bruch-bu.de) | on nas as roman | in the slot as roman, behind the slot's own nginx with its login; port 8501 rejected for everybody on nas and the LAN (output and forward reject incl. bridged frames: br_netfilter + pinned sysctls) | `hostOnlyPorts` with no users |
 | roman's nas account | login | locked: no password/keys, nologin, `DenyUsers roman`, linger off | (nas glue) |
 
 Why these choices:
@@ -99,12 +99,10 @@ Why these choices:
 |---|---|---|
 | Name | `roman.bruch-bu.de`: A = casa's public v4, AAAA = router-waldkirch's WAN v6; porkbun-records on nas every 5 min from what nas sees as its public v4/v6, so a new Telekom prefix is in DNS within minutes | `machines/nas/slot-web.nix` |
 | v6 from the internet | casa's LAN is NAT6'd ULA behind router-waldkirch, and the FRITZ!Box 7530 in front (192.168.178.1, no credentials of ours, UPnP pinholes off) passes inbound v6 only to the router's own WAN address. The router DNATs tcp 22/80/443 of that address (matched by interface id, any prefix) to the slot's ULA `fd99:a769:4eae::5107:1`; nothing else of the LAN is reachable | `home-networks/sites.nix` `ipv6Forwards`, `nix run .#site-routers-apply -- router-waldkirch` |
-| `daten.roman.bruch-bu.de` | CNAME nas.bruch-bu.de, declared next to `roman.bruch-bu.de`. Lesson (outage 2026-12-07..09): a record for a name kills the zone wildcard for every name below it (RFC 4592), so `daten.roman` was NXDOMAIN once `roman` had records; any name under a newly created name needs a record of its own | `slot-web.nix` |
-| `*.roman.bruch-bu.de` (2026-12-09) | any `<x>.roman.bruch-bu.de` reaches the slot like `roman.bruch-bu.de`: DNS `*.roman` CNAME `roman.bruch-bu.de` (A/AAAA follow it), so v6 goes straight to the slot; on v4 nas's nginx serves the wildcard vhost with the same cert (DNS-01, `extraDomainNames = [ "*.roman..." ]`) and proxies http to the slot's :80 with the Host header kept, so name-based vhosts in the slot work. `daten.roman` is exempt: its own record wins over the DNS wildcard, its exact `server_name` over nginx's wildcard | `slot-web.nix` |
-| Certificate for `daten.roman` in the slot (2026-12-29) | the name still ends at nas, but a challenge on port 80 that nas has no token for goes on to the slot's :80 (`acmeFallbackHost`), so an HTTP-01 client there gets its own certificate; nas's own renewal goes on. All other names below `roman` reach the slot's :80 anyway | `slot-web.nix` |
-| v4 https (2026-12-29) | an SNI router owns nas's 443 and hands every connection to nas's own vhosts with the client's address (PROXY header on a unix socket); it is what can pass names on to the slot unopened. Is the slot ready for that? `machines/nas/slot-web-ready.py`, from outside | `hyperhermes/lib/sni-router.nix`, `slot-web.nix` |
+| `*.roman.bruch-bu.de` | every `<x>.roman.bruch-bu.de`, `daten` included, is the slot: DNS `*.roman` CNAME `roman.bruch-bu.de` (A/AAAA follow it). Never declare a record for one name below `roman`: it takes that name and all below it out of the wildcard (RFC 4592; `daten.roman` was NXDOMAIN 2026-12-07..09 for the same reason one level up) | `slot-web.nix` |
+| v4 https (2026-12-29) | an SNI router owns nas's 443. `roman.bruch-bu.de` and `*.roman.bruch-bu.de` go to the slot's 443 unopened: Roman holds all of their certificates, nas none. Everything else goes to nas's own vhosts with the client's address (PROXY header on a unix socket) | `hyperhermes/lib/sni-router.nix`, `slot-web.nix` |
+| v4 http | the same names on port 80 go on to the slot's :80 with the Host header, so HTTP-01 works there over both families. A name nas doesn't know gets 404 (no certificate on 443): the zone's wildcard sends every unused name to nas, and the slot must not be able to get certificates for those | `slot-web.nix` |
 | v4 ssh | FRITZ!Box -> router -> nas:22 -> DNAT into the slot (unchanged) | `forwardPorts` |
-| v4 web | nas's nginx terminates `roman.bruch-bu.de` (own cert, DNS-01) and proxies http to the slot's :80 | `slot-web.nix` |
 | LAN | the slot's own 192.168.20.12 / ULA; the public name hairpins on the router (v6, masqueraded) | |
 
 The slot's own static v6 is the ULA (`::5107:1`); a public v6 of its own
@@ -113,8 +111,44 @@ prefix past router-waldkirch (GL nat6 mode). A static public address would
 need the FRITZ!Box's IPv6 settings (its admin login) or the GL in relay
 mode, both a change of casa's whole network.
 
-The slot's web server must listen on 80 (and 443 for v6 TLS) and open
-those ports in its own firewall; nas reaches it over the LAN.
+The slot's web server must listen on 80 and 443, hold a certificate for
+each of its names and open both ports in its own firewall; nas reaches it
+over the LAN. Whether it does, seen from outside (any machine with python3):
+`machines/nas/slot-web-ready.py -4 --login daten.roman.bruch-bu.de
+roman.bruch-bu.de daten.roman.bruch-bu.de <more names>`, and again with `-6`.
+
+### Client addresses
+
+IPv6 visitors reach the slot with their own address. For IPv4 the slot sees
+nas (192.168.20.2) as the peer; until 2026-12-29 nas also sent the address
+in `X-Forwarded-For`, which it can't add to traffic it doesn't open. So a
+limit or a ban per address in the slot must not count 192.168.20.2, or one
+visitor locks out all IPv4 visitors.
+
+Not built, because nothing in the slot needs the address today:
+
+- **Transparent** (no change in the slot): nginx on nas connects to the slot
+  from the visitor's address (`proxy_bind $proxy_protocol_addr transparent`,
+  on the router's second hop), and a policy route on nas takes the replies back in. Possible because the slot's
+  IPv4 default route is nas. It costs nginx CAP_NET_RAW, only works for
+  public addresses (the slot sends private ones to the router), and IPv4 https
+  breaks when the slot's default route changes, which is Roman's to change.
+  The way to go if he needs the addresses.
+- **PROXY protocol** towards the slot: breaks his server until he turns it on
+  there (nginx: `listen ... proxy_protocol`, on a port of its own, as IPv6
+  visitors come without the header). Only on his request, off by default.
+
+### A wildcard certificate (not set up)
+
+One certificate for `*.roman.bruch-bu.de` needs DNS-01, and the zone's API
+key can change all of `bruch-bu.de`, so it never goes into the slot. The
+smallest delegation is one fixed record on our side,
+`_acme-challenge.roman.bruch-bu.de CNAME <a name in a zone of Roman's>`
+(`hyper.porkbunRecords` in `slot-web.nix`): Let's Encrypt follows it, his
+ACME client writes the TXT record in his own zone (or in an acme-dns service
+of his), and he can prove `roman.bruch-bu.de` and the wildcard, nothing else.
+He needs a zone with an API for that. One certificate per name by HTTP-01
+needs nothing from us.
 
 Review notes (accepted): his content now lives under `bruch-bu.de`, so
 code in the slot can set cookies for every `*.bruch-bu.de` service;
@@ -168,7 +202,7 @@ Dave: the slot is a computer `roman` of Roman's hosted Agave (instance
   before the first Agave deploy), Roman's agent keys
   (`managedFiles`), his password hash (`credentials`), the root keys of
   nas's admins and the host key (both read-only files in the slot), the
-  port forward and nginx for `daten.` / `roman.bruch-bu.de`.
+  port forward and the passing on of `roman.bruch-bu.de` and names below it.
 - **DNS in the slot**: nas hands in a resolv.conf at every start
   (container-slots `dns`); the guest must keep
   `networking.useHostResolvConf = true` so stage 2 feeds it to
@@ -190,11 +224,12 @@ Dave: the slot is a computer `roman` of Roman's hosted Agave (instance
 - The slot's system is now managed by his Agave (computer `roman`): he
   asks Agave for changes. A `nixos-rebuild` inside the slot still works
   but the next Agave update replaces it.
-- His domain: `roman.bruch-bu.de`. To publish a web service: listen on
-  port 80 (and 443 with his own certificate for v6), open the port in
-  `networking.firewall.allowedTCPPorts` (in the fleet's
-  `machines/roman/configuration.nix`), deploy. v6 visitors reach the
-  slot directly, v4 visitors through nas's nginx (https there).
+- His domain: `roman.bruch-bu.de` and every `<x>.roman.bruch-bu.de`. His
+  Agave adds a name with its certificate by itself (skill `web-names` in his
+  fleet); nothing on nas or in DNS changes for it. The certificates are his:
+  one per name, renewed in the slot.
+- What still needs us: names outside `*.roman.bruch-bu.de`, a DNS record of
+  its own, ports other than 22/80/443.
 
 ## His devices on zt-eu (2026-12-11)
 

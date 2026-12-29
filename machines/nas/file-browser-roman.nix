@@ -1,6 +1,8 @@
+# Web file browsers on nas, one per user, behind nginx's login. Roman's
+# runs in his slot, with its login and certificate (./slot-web.nix).
 {config, lib, pkgs, ...}:
 let
-  users = ["manu" "roman"];
+  users = ["manu"];
   portFor = lib.listToAttrs (
     lib.imap0
       (idx: user: {name = user; value = 8500 + idx;})

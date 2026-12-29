@@ -9,8 +9,8 @@
 # live = true (booted, never switched live: enp7s0 becomes a port of br0):
 # slot `roman` (lan, id 1) on casa's LAN, its root the encrypted dataset
 # pool11/enc/slots/roman with his home imported (`slot-storage-import
-# roman`), public tcp/22 of nas forwarded to it, his file browser inside
-# it behind nas's nginx, his nas account locked.
+# roman`), public tcp/22 of nas forwarded to it, his web names passed on to
+# it (./slot-web.nix), his nas account locked.
 {
   config,
   lib,
@@ -137,11 +137,12 @@ in
           credentials.ha-playa-token = gen.ha-playa-agave-token.files.token.path;
           # the casa router forwards tcp/22 of nas.bruch-bu.de to nas
           forwardPorts = [ { port = 22; } ];
-          # his file browser, no login of its own: nginx below only
+          # his file browser has no login of its own; the slot's own nginx puts
+          # one in front. Nobody comes in past it, nas's users included.
           hostOnlyPorts = [
             {
               port = 8501;
-              users = [ "nginx" ];
+              users = [ ];
             }
           ];
         };
@@ -172,16 +173,6 @@ in
         openssh.authorizedKeys.keys = lib.mkForce [ ];
       };
       services.openssh.settings.DenyUsers = [ "roman" ];
-
-      # His file browser runs in the slot; nginx keeps the name, TLS and the
-      # basic auth, and his password stays off the LAN.
-      systemd.services.filebrowser-roman.enable = false;
-      services.nginx.virtualHosts."daten.roman.bruch-bu.de".locations."/" = {
-        proxyPass = lib.mkForce "http://${d.ipv4}:8501";
-        extraConfig = lib.mkAfter ''
-          proxy_set_header Authorization "";
-        '';
-      };
     })
   ];
 }

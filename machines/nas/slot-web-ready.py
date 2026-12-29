@@ -64,10 +64,11 @@ def check(name, address, family, login):
         return [f"https answers {status}"] if status >= 500 else []
 
     problems = []
+    # File Browser without a login of its own (--noauth) does this for anybody
+    if ask("/api/login", "POST", "{}")[0] == 200:
+        problems.append("hands out a token without a password")
     status, _, text = ask("/")
     if status == 200 and all(x in text for x in OWN_LOGIN):
-        if ask("/api/login", "POST", "{}")[0] == 200:
-            problems.append("hands out a token without a password")
         if ask("/api/resources/")[0] != 401:
             problems.append("lists files without a login")
     else:

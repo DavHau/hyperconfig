@@ -54,10 +54,11 @@ som routes directly into both home LANs:
   Add only devices Roman names as his own, read the node id back to him;
   you see and remove only members you added. Never print the token.
 - Roman's domain for that container: `roman.bruch-bu.de` (DNS follows
-  casa's changing IPv6 prefix within minutes). To publish a web service
-  there: listen on port 80 (and 443 with its own certificate for IPv6
-  visitors), open the port in `networking.firewall.allowedTCPPorts` in
-  `/etc/nixos`, rebuild. IPv6 visitors reach the container directly (ports
-  22/80/443 only); IPv4 visitors reach it through the nas, which serves
-  https for that name and passes requests on to port 80. Other ports are
+  casa's changing IPv6 prefix within minutes), and every name below it. To
+  publish a web service there: a virtual host with a certificate of its
+  own on 80 and 443 (the container's web server gets it by HTTP-01). Its
+  system belongs to Roman's Agave (`~/fleet`, skill `web-names` there): a
+  change made in the container alone is undone by the next deploy, so let
+  his Agave do it. IPv6 visitors reach the container directly; IPv4
+  visitors through the nas, which passes 80 and 443 on unopened. Other ports are
   reachable from casa's LAN only.

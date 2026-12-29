@@ -4,10 +4,12 @@ let
   # Users whose login password lives in a clan var (nas-user-password-<u>):
   # `user-password-hash` (crypt hash, /etc/shadow via hashedPasswordFile) and
   # `htpasswd` (`<u>:<hash>` for their filebrowser vhost,
-  # ./file-browser-roman.nix). The hashes were moved over from literals in
+  # ./file-browser-roman.nix; roman's is unused since his slot has the login,
+  # which takes user-password-hash). The hashes were moved over from literals in
   # this file byte for byte with `clan vars set`, so the passwords did not
   # change. A new password: `clan vars generate nas --generator
-  # nas-user-password-<u> --regenerate` (prompts for the plaintext).
+  # nas-user-password-<u> --regenerate` (prompts for the plaintext); roman's
+  # reaches his slot (ssh, daten.roman) when container@roman restarts.
   passwordUsers = [ "manu" "roman" ];
   passwordFiles = lib.genAttrs passwordUsers (u: {
     hashedPasswordFile =

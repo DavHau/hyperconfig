@@ -3,13 +3,16 @@
 # slot at the slot's address, a test CA (pebble) that validates every name
 # at nas's port 80, as the public IPv4 does, and a client that plays the
 # internet. Covered:
-#   - an ACME client in the slot gets a certificate for its names, daten
-#     included, while nas goes on renewing its own; only that path of daten
-#     reaches the slot;
+#   - the slot's names, daten included, show the slot's own certificate, for
+#     v4 and v6, whatever their case; its ACME client gets them through nas;
+#     the file browser is reached through the slot's login only, its port by
+#     nobody, nas's nginx included;
 #   - nas's own sites: certificate, HTTP/2, a large upload, a websocket, the
 #     login, and the client's address in the log for v4 and v6 (never one the
 #     client claims in a PROXY header of its own);
-#   - every name of the slot still ends at nas;
+#   - a name nas does not know gets nothing, on 80 (no ACME challenge of the
+#     slot's for it either) and on 443;
+#   - a stopped slot takes none of nas's own sites with it;
 #   - nginx comes back after a reload and after a crash, and the config of
 #     the real nas passes `nginx -t`.
 {
@@ -167,24 +170,16 @@ pkgs.testers.runNixOSTest {
 
       clan.core.vars.generators = {
         nas-user-password-manu.files.htpasswd.path = "${htpasswd "manu"}";
-        nas-user-password-roman.files.htpasswd.path = "${htpasswd "roman"}";
         porkbun-api.files = {
           apikey.path = "/dev/null";
           secretkey.path = "/dev/null";
         };
       };
       hyper.porkbunRecords.records = lib.mkForce { };
-      # DNS-01: stays at its self-signed placeholder here
-      systemd.services."acme-order-renew-roman.bruch-bu.de".enable = false;
 
       users.users.manu.isNormalUser = true;
-      users.users.roman.isNormalUser = true;
       systemd.services.filebrowser-manu.enable = lib.mkForce false;
-      systemd.services.filebrowser-roman.enable = lib.mkForce false;
       systemd.services.backend = backendUnit "127.0.0.1" 8500 "manu";
-      services.nginx.virtualHosts."daten.roman.bruch-bu.de".locations."/".proxyPass =
-        lib.mkForce
-          nas.services.nginx.virtualHosts."daten.roman.bruch-bu.de".locations."/".proxyPass;
 
       # the slot's port rules, as nas has them; the slot itself is a machine
       # of its own here
@@ -348,51 +343,54 @@ pkgs.testers.runNixOSTest {
       client.wait_until_succeeds("curl -sS --cacert ${caCert} https://acme.test:15000/roots/0 > /tmp/ca.pem && grep -q BEGIN /tmp/ca.pem", timeout=60)
 
       with subtest("nas gets and renews its own certificates"):
-          for name in NAS_NAMES + ["daten.roman.bruch-bu.de"]:
+          for name in NAS_NAMES:
               issued(nas, name)
-          before = fingerprint(nas, "daten.roman.bruch-bu.de")
-          nas.succeed("rm -r /var/lib/acme/.lego/daten.roman.bruch-bu.de")
-          nas.succeed("systemctl start acme-order-renew-daten.roman.bruch-bu.de.service")
-          assert fingerprint(nas, "daten.roman.bruch-bu.de") != before
+          before = fingerprint(nas, "daten.manu.bruch-bu.de")
+          nas.succeed("rm -r /var/lib/acme/.lego/daten.manu.bruch-bu.de")
+          nas.succeed("systemctl start acme-order-renew-daten.manu.bruch-bu.de.service")
+          assert fingerprint(nas, "daten.manu.bruch-bu.de") != before
+          nas.succeed("! ls /var/lib/acme | grep roman")
 
       with subtest("the slot gets certificates for all of its names"):
           for name in SLOT_NAMES:
               slot.succeed(f"systemctl start acme-order-renew-{name}.service")
               issued(slot, name)
 
-      with subtest("only the challenge path of daten goes on to the slot"):
+      def slot_sites():
+          for to in (V4, V6):
+              for name in SLOT_NAMES:
+                  assert shown(name, to) == fingerprint(slot, name), (name, to)
+              assert shown("DATEN.Roman.bruch-bu.de", to) == fingerprint(slot, "daten.roman.bruch-bu.de")
+              assert client.succeed(curl("roman.bruch-bu.de", to=to)) == "slot front"
+              assert client.succeed(curl("app.roman.bruch-bu.de", to=to)) == "slot app"
+              for path in ["/", "/files/", "/api/resources/"]:
+                  out = client.succeed(curl("daten.roman.bruch-bu.de", path, "-o /dev/null -w '%{http_code}'", to=to))
+                  assert out == "401", (path, out)
+              assert client.succeed(curl("daten.roman.bruch-bu.de", opts="-u roman:${password}", to=to)) == "files of roman\n"
+
+      with subtest("the slot's names show its own certificates, daten behind its login"):
+          slot_sites()
+
+      with subtest("port 80 of the slot's names is the slot's"):
+          assert client.succeed(curl("roman.bruch-bu.de", scheme="http")) == "slot front"
+          assert client.succeed(curl("app.roman.bruch-bu.de", scheme="http")) == "slot app"
+          out = client.succeed(curl("daten.roman.bruch-bu.de", opts="-o /dev/null -w '%{http_code} %{redirect_url}'", scheme="http"))
+          assert out == "301 https://daten.roman.bruch-bu.de/", out
+
+      with subtest("a name nas does not know gets nothing"):
           slot.succeed("mkdir -p /var/lib/acme/acme-challenge/.well-known/acme-challenge",
                        "echo from-the-slot > /var/lib/acme/acme-challenge/.well-known/acme-challenge/probe",
                        "chmod -R a+rX /var/lib/acme/acme-challenge")
-          out = client.succeed(curl("daten.roman.bruch-bu.de", "/.well-known/acme-challenge/probe", scheme="http"))
-          assert out == "from-the-slot\n", out
-          # nas's own token wins
-          nas.succeed("mkdir -p /var/lib/acme/acme-challenge/.well-known/acme-challenge",
-                      "echo from-nas > /var/lib/acme/acme-challenge/.well-known/acme-challenge/probe",
-                      "chmod -R a+rX /var/lib/acme/acme-challenge")
-          out = client.succeed(curl("daten.roman.bruch-bu.de", "/.well-known/acme-challenge/probe", scheme="http"))
-          assert out == "from-nas\n", out
-          nas.succeed("rm /var/lib/acme/acme-challenge/.well-known/acme-challenge/probe")
-          for path in ["/", "/.well-known/", "/.well-known/acme-challenge/../../x"]:
-              out = client.succeed(curl("daten.roman.bruch-bu.de", path, "--path-as-is -o /dev/null -w '%{http_code} %{redirect_url}'", scheme="http"))
-              assert out.startswith("301 https://daten.roman.bruch-bu.de/"), (path, out)
-              out = client.succeed(curl("daten.roman.bruch-bu.de", path, "--path-as-is -o /dev/null -w '%{http_code}'"))
-              assert out == "401", (path, out)
+          path = "/.well-known/acme-challenge/probe"
+          assert client.succeed(curl("app.roman.bruch-bu.de", path, scheme="http")) == "from-the-slot\n"
+          for name in ["nas.bruch-bu.de", "roman.bruch-bu.de.example.org", "xroman.bruch-bu.de"]:
+              out = client.succeed(curl(name, path, "-o /dev/null -w '%{http_code}'", scheme="http"))
+              assert out == "404", (name, out)
+              client.fail(curl(name, opts="-k"))
 
-      with subtest("the slot's names end at nas"):
-          for name in SLOT_NAMES:
-              assert shown(name) != fingerprint(slot, name), name
-          assert shown("daten.roman.bruch-bu.de") == fingerprint(nas, "daten.roman.bruch-bu.de")
-          assert client.succeed(curl("roman.bruch-bu.de", opts="-k")) == "slot front"
-          assert client.succeed(curl("app.roman.bruch-bu.de", opts="-k")) == "slot app"
-          assert client.succeed(curl("daten.roman.bruch-bu.de", opts="-u roman:${password}")) == "files of roman\n"
-
-      with subtest("the slot's port 80 answers for its names"):
-          assert client.succeed(curl("roman.bruch-bu.de", scheme="http")) == "slot front"
-          assert client.succeed(curl("app.roman.bruch-bu.de", scheme="http")) == "slot app"
-
-      with subtest("the file browser's port: nas's nginx only"):
-          nas.succeed("runuser -u nginx -- curl -sS -m 5 http://${d.ipv4}:8501/")
+      with subtest("the file browser's port: nobody"):
+          slot.succeed("curl -sS -m 5 http://${d.ipv4}:8501/")
+          nas.fail("runuser -u nginx -- curl -sS -m 5 http://${d.ipv4}:8501/")
           nas.fail("curl -sS -m 5 http://${d.ipv4}:8501/")
           client.fail("curl -sS -m 5 http://${d.ipv4}:8501/")
 
@@ -434,8 +432,15 @@ pkgs.testers.runNixOSTest {
           nas.succeed("${nas.systemd.services.nginx.serviceConfig.ExecStart} -t")
           nas.succeed("systemctl reload nginx.service")
           own_sites()
+          slot_sites()
           nas.succeed("systemctl kill -s KILL nginx.service")
           nas.wait_until_succeeds("systemctl is-active nginx.service", timeout=60)
+          own_sites()
+          slot_sites()
+
+      with subtest("a slot that is down takes nothing with it"):
+          slot.shutdown()
+          client.fail(curl("roman.bruch-bu.de", opts="-m 20"))
           own_sites()
     '';
 }

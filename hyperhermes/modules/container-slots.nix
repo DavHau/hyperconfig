@@ -255,7 +255,7 @@
 #     meshes) still reach this host. The slot must route its v4 replies
 #     through this host (its default gateway), so they are translated back.
 #   - `hostOnlyPorts`: ports of the slot only the named users of this host
-#     may connect to (e.g. a reverse proxy in front of a service without a
+#     (or none) may connect to (e.g. a reverse proxy in front of a service without a
 #     login of its own): this host's other users are rejected (output), and
 #     so is every forwarded or bridged connection (br_netfilter is loaded
 #     and the bridge-nf-call sysctls pinned to 1, so bridged LAN frames pass
@@ -450,11 +450,12 @@ let
           lib.concatMapStrings (
             p:
             let
-              users = lib.concatMapStringsSep ", " uidOf p.users;
+              # no users: nobody of this host either
+              others = lib.optionalString (p.users != [ ]) "meta skuid != { ${lib.concatMapStringsSep ", " uidOf p.users} } ";
             in
             ''
-              ip daddr ${slot.ipv4Address} tcp dport ${toString p.port} meta skuid != { ${users} } reject with tcp reset
-              ip6 daddr ${ipv6Of slot} tcp dport ${toString p.port} meta skuid != { ${users} } reject with tcp reset
+              ip daddr ${slot.ipv4Address} tcp dport ${toString p.port} ${others}reject with tcp reset
+              ip6 daddr ${ipv6Of slot} tcp dport ${toString p.port} ${others}reject with tcp reset
             ''
           ) slot.hostOnlyPorts
         ) hostOnlySlots
@@ -1044,8 +1045,8 @@ let
                 description = "TCP port of the slot.";
               };
               users = mkOption {
-                type = types.nonEmptyListOf types.str;
-                description = "This host's users allowed to connect (each with a fixed uid).";
+                type = types.listOf types.str;
+                description = "This host's users allowed to connect (each with a fixed uid); `[ ]`: nobody, the port is the slot's own.";
               };
             };
           }

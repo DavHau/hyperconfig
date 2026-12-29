@@ -98,7 +98,6 @@ in
     # dave-backup) are gated by enc-guard.nix itself.
     services = {
       filebrowser-manu = [ config.users.users.manu.home ];
-      filebrowser-roman = [ config.users.users.roman.home ];
     };
   };
 
