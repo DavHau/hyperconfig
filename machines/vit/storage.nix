@@ -108,4 +108,11 @@
     freeTarget = 115 * 1000 * 1000 * 1000;
     pressureKeepRecent = "1h";
   };
+
+  # Trim every night after the store GC, not weekly, as on som
+  # (../som/storage.nix): the agents' checks write and delete tens of GB a
+  # day, which the SSD counts as in use until a trim. A precaution, its effect
+  # is not proven: on 2026-12-30 an fsync of 4 KiB took 0.8 to 1 s before a
+  # trim and 0.2 ms after it, but the disk also had less to do by then.
+  services.fstrim.interval = "02:00";
 }
