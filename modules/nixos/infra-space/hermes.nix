@@ -61,8 +61,8 @@
       and codebase-inspection: the rest of what the package ships is
       disabled, read from its source at eval time (hermes has no
       allowlist), but for hermes' essential hermes-agent,
-      which stays on (under OAuth the prompt calls it claude-code; the
-      bundled claude-code skill is another one, disabled).
+      which stays on (the bundled claude-code skill is another one,
+      disabled).
     - the nightly nixpkgs bump (./nixpkgs-bump.nix): a timer that starts
       the agent with ./nixpkgs-bump/SKILL.md; here only, so on som only.
     - the weekly inputs bump (./inputs-bump.nix): every other flake input
@@ -243,9 +243,9 @@ let
       )
     ) (dirs root);
   # hermes' ESSENTIAL_SKILLS (agent/skill_utils.py): the system prompt
-  # tells the agent to skill_view it (agent/prompt_builder.py), under OAuth
-  # as claude-code (the anthropic adapter's renaming, agent/
-  # anthropic_adapter.py). Listed even when disabled
+  # tells the agent to skill_view it (agent/prompt_builder.py). Listed under
+  # that name under OAuth too (hyperhermes' hermes-oauth-skill-wire-name.patch;
+  # agent/anthropic_adapter.py renames it in prose only). Listed even when disabled
   # (get_disabled_skill_names drops it), but skill_view checks the raw
   # skills.disabled and would refuse it, so it stays off the list.
   essentialSkills = [ "hermes-agent" ];

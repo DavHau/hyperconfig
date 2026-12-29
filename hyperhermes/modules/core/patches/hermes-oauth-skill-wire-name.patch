@@ -1,0 +1,132 @@
+The skill names an Anthropic OAuth prompt lists are names skill_view can load.
+
+On the OAuth route the adapter renames the word hermes-agent to claude-code in
+the system prompt's prose. The skills index lists the skill of that name
+unquoted, so it was renamed too: the model read "- claude-code: ..." and
+skill_view refused it as disabled, or opened the other, bundled claude-code
+skill where that one is enabled (then listed twice).
+
+Index rows (with or without a description), "[names only]" lines, a category
+header and the name/related_skills lines of a preloaded skill now keep the
+name. Other prose is renamed as before, except the word right before a colon
+or next to a backslash, and any line that starts with name: or related_skills:.
+
+Backport for v1.1.0 of the skill-name part of upstream #134744 (dd1e779549,
+ca9c1b23e7, c220a26f37, dc351c70f2); those commits' protection of file paths
+with the spaced names (Hermes Agent, Nous Research) is not taken. Drop this
+patch with the first release that has them, keep the test.
+
+diff --git a/agent/anthropic_adapter.py b/agent/anthropic_adapter.py
+index 43d400d..4d7691a 100644
+--- a/agent/anthropic_adapter.py
++++ b/agent/anthropic_adapter.py
+@@ -716,12 +716,31 @@ def _oauth_wire_namer(anthropic_tools: list[dict[str, Any]]):
+ _OAUTH_SYSTEM_REPLACEMENTS = (
+     ("Hermes Agent", "Claude Code"), ("Hermes agent", "Claude Code"), ("Nous Research", "Anthropic"),
+ )
+-# The slug is rewritten only as a standalone prose word. Joined to a host, path, repo, mailbox
+-# or quoted as an identifier (``hermes-agent.nousresearch.com``, ``~/.hermes/hermes-agent/venv``,
+-# ``NousResearch/hermes-agent``, ``skill_view(name='hermes-agent')``) it is an address the model
+-# dereferences, and the rewritten form does not exist (#48860). The OPENING quote marks an
+-# identifier; a sentence-final ``.`` or a possessive ``'s`` is prose.
+-_OAUTH_SLUG_PATTERN = re.compile(r"""(?<![\w./:@'"`-])hermes-agent(?![\w/@-]|\.\w)""")
++# The slug is rewritten only as a standalone prose word. Joined to a host, path, repo, mailbox,
++# quoted as an identifier, or naming an index row (``hermes-agent.nousresearch.com``,
++# ``~/.hermes/hermes-agent/venv``, ``NousResearch/hermes-agent``, ``skill_view(name='hermes-agent')``,
++# the skills-index line ``- hermes-agent: ...``) it is an address or key the model dereferences,
++# and the rewritten form does not exist or collides with another skill (#48860, #134744). The
++# OPENING quote and a TRAILING colon mark identifiers; a sentence-final ``.`` or a possessive
++# ``'s`` is prose.
++_OAUTH_SLUG_PATTERN = re.compile(r"""(?<![\w./\\:@'"`-])hermes-agent(?![\w/\\@:-]|\.\w)""")
++# A collapsed skills-index category lists bare skill names (``cat [names only]: a, hermes-agent``)
++# and a skill without a description is a bare ``- hermes-agent`` row; each is a ``skill_view`` key
++# like the ``- name:`` rows above, so the whole line is kept verbatim. So are the name keys in the
++# frontmatter of a preloaded skill.
++_OAUTH_SKILL_NAME_LIST_PATTERN = re.compile(
++    r"(?m)^[^\n]*\[names only\]:[^\n]*$|^[ \t]*- hermes-agent[ \t]*$|^[ \t]*(?:name|related_skills):[^\n]*$"
++)
++
++
++def _rewrite_outside(protected: re.Pattern, text: str, rewrite) -> str:
++    """``rewrite`` applied to every span of ``text`` that ``protected`` does not match."""
++    parts, start = [], 0
++    for match in protected.finditer(text):
++        parts += [rewrite(text[start:match.start()]), match.group()]
++        start = match.end()
++    parts.append(rewrite(text[start:]))
++    return "".join(parts)
+ 
+ 
+ def _apply_claude_code_identity(system, anthropic_tools, anthropic_messages, to_wire):
+@@ -738,7 +757,8 @@ def _apply_claude_code_identity(system, anthropic_tools, anthropic_messages, to_
+             text = block.get("text", "")
+             for old, new in _OAUTH_SYSTEM_REPLACEMENTS:
+                 text = text.replace(old, new)
+-            text = _OAUTH_SLUG_PATTERN.sub("claude-code", text)
++            text = _rewrite_outside(_OAUTH_SKILL_NAME_LIST_PATTERN, text,
++                                    lambda prose: _OAUTH_SLUG_PATTERN.sub("claude-code", prose))
+             block["text"] = _apply_oauth_prose_aliases(text)
+     for tool in anthropic_tools or []:
+         if "name" in tool:
+diff --git a/tests/agent/test_oauth_skill_wire_names.py b/tests/agent/test_oauth_skill_wire_names.py
+new file mode 100644
+index 0000000..d4a6ebd
+--- /dev/null
++++ b/tests/agent/test_oauth_skill_wire_names.py
+@@ -0,0 +1,56 @@
++"""The skill names an Anthropic OAuth prompt lists are the names ``skill_view`` loads.
++
++The OAuth route renames the word ``hermes-agent`` to ``claude-code`` in prose. The skills index lists the skill
++of that name unquoted, so the model read ``claude-code``: a disabled skill, or a different one.
++"""
++
++import pytest
++
++from agent.anthropic_adapter import build_anthropic_kwargs
++from agent.prompt_builder import _render_skills_index
++from agent.skills_index_delta import index_entries
++
++HERMES = ("hermes-agent", "Core hermes-agent workflows.")
++CLAUDE = ("claude-code", "Delegate coding to the CLI.")
++PROSE = "\nHermes Agent uses hermes-agent for general work. Load it with skill_view(name='hermes-agent')."
++PROSE_ON_THE_WIRE = "\nClaude Code uses claude-code for general work. Load it with skill_view(name='hermes-agent')."
++
++
++def _wire(content: str) -> str:
++    kwargs = build_anthropic_kwargs(
++        model="claude-sonnet-4-20250514",
++        messages=[{"role": "system", "content": content}, {"role": "user", "content": "Hi"}],
++        tools=None, max_tokens=4096, reasoning_config=None, is_oauth=True,
++    )
++    return kwargs["system"][-1]["text"]
++
++
++@pytest.mark.parametrize("neighbours", [[], [CLAUDE]], ids=["alone", "beside-claude-code"])
++@pytest.mark.parametrize("described", [True, False], ids=["described", "bare-row"])
++@pytest.mark.parametrize("collapsed", [False, True], ids=["rows", "names-only"])
++def test_index_names_survive(neighbours, described, collapsed):
++    skill = HERMES if described else (HERMES[0], "")
++    index = _render_skills_index({"agents": [skill, ("notes", "Notes."), *neighbours]},
++                                 frozenset({"agents"} if collapsed else ()), None)
++    names = sorted(["hermes-agent", "notes", *(name for name, _ in neighbours)])
++    assert sorted(index_entries(index)) == names, "precondition: the index as built"
++
++    text = _wire(index + PROSE)
++
++    assert sorted(index_entries(text)) == names
++    assert text.count("- claude-code:") == (len(neighbours) if not collapsed else 0)
++    assert text.endswith(PROSE_ON_THE_WIRE)  # prose is renamed, a quoted name is not
++    if described and not collapsed:
++        assert "- hermes-agent: Core claude-code workflows." in text  # a description is prose
++    assert _wire(index + PROSE) == text  # same prompt, same bytes: the prompt cache holds
++
++
++def test_a_category_of_that_name_survives():
++    index = _render_skills_index({"hermes-agent": [("a", "A."), ("b", "B.")]}, None, None)
++    assert "\n  hermes-agent:\n" in _wire(index)
++
++
++def test_names_in_a_preloaded_skills_frontmatter_survive():
++    text = _wire("---\nname: hermes-agent\nmetadata:\n  hermes:\n    related_skills: [codex, hermes-agent]\n---" + PROSE)
++    assert "\nname: hermes-agent\n" in text and "related_skills: [codex, hermes-agent]\n" in text
++    assert text.endswith(PROSE_ON_THE_WIRE)

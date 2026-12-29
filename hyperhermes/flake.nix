@@ -308,7 +308,7 @@
         # for 1 hour; every other session keeps its tier.
         continued-subagent-cache = import ./checks/continued-subagent-cache { inherit pkgs hermesPackage hermes-agent; };
         # Offline: tool_describe and tool_call take the tool names an
-        # Anthropic OAuth prompt shows.
+        # Anthropic OAuth prompt shows, skill_view the skill names.
         bridge-oauth-names = import ./checks/bridge-oauth-names { inherit pkgs hermesPackage hermes-agent; };
         # A full storage limit names ~/scratch.
         quota-hint = import ./checks/quota-hint { inherit pkgs hermesPackage hermes-agent; };

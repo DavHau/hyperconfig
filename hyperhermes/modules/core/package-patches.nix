@@ -233,5 +233,9 @@
     # After dashboard-disk-reads (recent_page.py): an active chat with many
     # workers no longer makes each roster poll rank every session.
     ./patches/hermes-roster-poll-reads.patch
+    # The skill names an Anthropic OAuth prompt lists are names skill_view can
+    # load (hermes-agent was listed as claude-code). Upstream's fix, in no
+    # release yet. Order-free: only agent/anthropic_adapter.py.
+    ./patches/hermes-oauth-skill-wire-name.patch
   ];
 }
