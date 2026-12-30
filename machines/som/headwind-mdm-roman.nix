@@ -1,6 +1,6 @@
-# The MDM server of Roman's own, in his Agave's space: stage 3 of the move
-# (../../modules/nixos/headwind-mdm/own-server.nix). His phone reports there and
-# his `mdmctl` uses it. This host's server still knows the phone and sends it there.
+# The MDM server of Roman's own, in his Agave's space
+# (../../modules/nixos/headwind-mdm/own-server.nix): it manages his phone, and
+# his `mdmctl` uses it. This host's server refuses the phone.
 {
   imports = [ ../../modules/nixos/headwind-mdm/own-server.nix ];
 
@@ -10,8 +10,5 @@
     host = "mdm-roman.davhau.com";
     active = true;
   };
-  hyper.headwindMdm.devices.papa-pixel10a = {
-    ownConfiguration = true;
-    moveTo = "https://mdm-roman.davhau.com";
-  };
+  hyper.headwindMdm.removedDevices = [ "papa-pixel10a" ];
 }

@@ -23,7 +23,7 @@ package `modules/flake-parts/headwind-mdm.nix`
 | agent | hmdm-android v6.42 from source with our changes (`agent/package.nix`; gradle via mitm-cache lock), BASE_URL `https://mdm.davhau.com`, project path empty, no server prompt; secrets (hash secret, library key) added at signing on som, never in the store; signed on som with the `headwind-mdm-agent` keystore |
 | APK download | `/files/<apk>` (Headwind's main-app URL, for later updates) only with the agent's request signature; first install: `/enroll/<random>.apk` while `headwind-mdm-enroll-window.service` runs (max 2 h, fresh name per window in `/run/headwind-mdm-enroll.url`, each request logged, `journalctl -t headwind_enroll`) |
 | hashes | `https://mdm.davhau.com/agent.json` and `/var/lib/headwind-mdm/agent/agent.json`: package, device-admin component, version, APK SHA-256, signing-cert SHA-256 (hex + base64url) |
-| config | configuration `agent-mode`: our agent as main app, not the launcher (GrapheneOS's launcher stays home), no kiosk, permissive, polling push; `agent-mode-watch`: the same plus one app; device `papa-pixel10a` on it |
+| config | configuration `agent-mode`: our agent as main app, not the launcher (GrapheneOS's launcher stays home), no kiosk, permissive, polling push; no phone is on it at the moment |
 
 Device owner component: `com.hmdm.launcher/.AdminReceiver`
 (`adb shell dpm set-device-owner com.hmdm.launcher/.AdminReceiver`).
@@ -50,7 +50,7 @@ App label on the phone: "MDM Agent".
 | independent security review | three rounds; findings fixed (see commit body) |
 | deploy som; `mdm.davhau.com` resolves publicly, cert issued | parent |
 | end-to-end enrollment against the live server (Android 17 emulator, test number, our signed APK from the enroll window) | done: owner set, label "MDM Agent", config fetched, AOSP launcher stays home, push `configUpdated` via `POST /rest/private/push` reached the agent in ~1 s (long polling) |
-| enroll `papa-pixel10a` (GrapheneOS, adb on a laptop) | `docs/grapheneos-phone-setup/` |
+| enroll `papa-pixel10a` (GrapheneOS, adb on a laptop) | done, `docs/grapheneos-phone-setup/`; moved to its owner's own server since ("His own server") |
 
 ## Enrolling a phone
 
@@ -82,7 +82,7 @@ the app's latest version, links it to the configuration as "install" and
 queues a `configUpdated` push for its phones when a link changed. Bump =
 new versionCode/url/sha256 from F-Droid's signed index, deploy. On som:
 F-Droid (`org.fdroid.fdroid`) and Aurora Store (`com.aurora.store`, F-Droid's
-build) on `agent-mode` and `agent-mode-watch`, installed silently on `papa-pixel10a`.
+build) on `agent-mode`, installed silently.
 
 Who updates them afterwards (Android 14+ update ownership): the agent
 installs as device owner without claiming update ownership, so F-Droid and
@@ -170,13 +170,18 @@ The move, one deploy each, no factory reset. Go on only when the check is good:
 4. Take `devices.<number>` away and put the number into `removedDevices`: this
    server refuses the phone.
 
+papa-pixel10a is past step 4. If it is ever reset, enroll it with
+`MDM_BASE_URL` = his host; the APK and its hashes still come from som.
+
 Way back before step 4: `devices.<number>.moveTo = null` and
 `ownServers.<number>.moveTo = "https://mdm.davhau.com"`; the deploy tells
 the phone by itself. Then restart the phone. After step 3 also, once the phone reports here: `active =
 false` and `space` as before, or his `mdmctl` talks to the server without the
 phone. `space` needs `phone-access.nix`, whose import went from som with step 3:
-revert that commit and set the two `moveTo` as above. After step 4 first declare the device here again and take
-its number out of `removedDevices`.
+revert that commit and set the two `moveTo` as above. After step 4 first declare
+the device here again and take its number out of `removedDevices` (for
+papa-pixel10a: revert the commit that did step 4, it also took away his
+configuration `agent-mode-watch`).
 
 The watch app stays installed with its permissions, but nobody updates it by
 itself any more: his server doesn't know it, and the app may not install its own
@@ -198,9 +203,12 @@ the phone stays managed; lost are his apps' entries there.
 
 ## Pebble watch app
 
-Configuration `agent-mode-watch` installs `pebble-link-roman`; a phone gets it by
-`devices.<number>.configuration` and a deploy. As root on som,
-with `P=com.davhau.pebblelink` and `N=<device number>`:
+For a phone on som's server; none has the app at the moment, and the one phone
+that got it this way has moved (updates there: "His own server"). It needs a
+configuration with `signedApps."com.davhau.pebblelink"`, `permissions` and
+`reportApps`, last seen as `agent-mode-watch` in the history of
+`machines/som/headwind-mdm.nix`, `devices.<number>.configuration` and a deploy.
+As root on som, with `P=com.davhau.pebblelink` and `N=<device number>`:
 
 1. `mdmctl sync $N`, then `mdmctl status $N` until its last report is newer
    than that: only then `present` says whether another Pebble app is there.
@@ -233,7 +241,8 @@ check that `connected` in `pebblectl-roman devices` fills; if it stays empty
 while the app is open, it was the wrong key: `pebblectl-roman revoke <key>`.
 
 Test: `modules/nixos/headwind-mdm/e2e/watch.py` (emulated Android 17 phone and
-watch, by hand, not in the flake checks).
+watch, by hand, not in the flake checks). It and `move.py` need the units of a
+som that declares such a configuration.
 
 Ad hoc, in the admin UI (pocket-id, then `mdm-admin`): upload an APK under
 Applications, add it to configuration `agent-mode` (or a new one), the
