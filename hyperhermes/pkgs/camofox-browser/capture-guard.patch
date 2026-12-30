@@ -21,7 +21,7 @@ unguarded data.
   height, scrollX, scrollY) for a coordinate click on what it shows;
 - plugins get registerCaptureGuard, captureScreenshot and CaptureRefusedError.
 
-Page-controlled text in camofox-browser's answers (1.19 + these patches).
+Page-controlled text in camofox-browser's answers (1.20 + these patches).
 CHECKLIST for every bump: grep server.js and plugins/ for res.json / res.send /
 res.set and add each new page-derived field here (source mask where the route
 builds it; the backstop covers JSON in any case, headers and binary it does not).
@@ -79,11 +79,50 @@ can hand out a value in pieces too small to mask (4 digits per evaluate).
 
 Not upstream.
 
+diff --git a/lib/log.js b/lib/log.js
+index 6c94fce..1a94aea 100644
+--- a/lib/log.js
++++ b/lib/log.js
+@@ -4,8 +4,25 @@
+  * Errors go to stderr, everything else to stdout, one JSON object per line.
+  */
+ 
++// hyperhermes (capture-guard.patch): the server's log lines carry page text too (urls with a
++// page-set fragment, download names, Playwright errors quoting the page) and land in the journal of
++// the agent's own uid. The guards need a page and are async; the log is neither: any card number
++// (13-19 digits, Luhn-valid, grouped by spaces, dashes, %20 or +) becomes the mask instead.
++function luhnValid(digits) {
++  let sum = 0;
++  for (let i = 0; i < digits.length; i++) {
++    let d = digits.charCodeAt(digits.length - 1 - i) - 48;
++    if (i % 2) { d *= 2; if (d > 9) d -= 9; }
++    sum += d;
++  }
++  return sum % 10 === 0;
++}
++function scrubCardNumbers(line) {
++  return line.replace(/\d(?:(?:[ -]|%20|\+)?\d){12,18}/g, (m) => (luhnValid(m.replace(/%20/g, '').replace(/\D/g, '')) ? '••••' : m));
++}
++
+ export function formatLogLine(level, msg, fields = {}) {
+-  return JSON.stringify({ ...fields, ts: new Date().toISOString(), level, msg });
++  return scrubCardNumbers(JSON.stringify({ ...fields, ts: new Date().toISOString(), level, msg }));
+ }
+ 
+ export function log(level, msg, fields = {}) {
 diff --git a/server.js b/server.js
-index ce51d73..f457527 100644
+index fa88cac..2cf471d 100644
 --- a/server.js
 +++ b/server.js
-@@ -116,6 +116,51 @@ reporter.startWatchdog(30_000, () => {
+@@ -34,6 +34,7 @@ import {
+   getDownloadsList,
+   openDownloadContent,
+   sendDownloadContent,
++  sanitizeFilename,
+ } from './lib/downloads.js';
+ import { extractPageImages } from './lib/images.js';
+ import { extractDeterministic, validateSchema as validateExtractSchema } from './lib/extract.js';
+@@ -125,6 +126,51 @@ reporter.startWatchdog(30_000, () => {
  // --- Plugin event bus ---
  const pluginEvents = createPluginEvents();
  
@@ -135,39 +174,7 @@ index ce51d73..f457527 100644
  // --- Shared auth middleware ---
  const authMiddleware = () => requireAuth(CONFIG);
  
-@@ -128,6 +173,22 @@ const {
- } = await initMetrics({ enabled: CONFIG.prometheusEnabled });
- 
- // --- Structured logging ---
-+// hyperhermes (capture-guard.patch): the server's log lines carry page text too (urls with a
-+// page-set fragment, download names, Playwright errors quoting the page) and land in the journal of
-+// the agent's own uid. The guards need a page and are async; the log is neither: any card number
-+// (13-19 digits, Luhn-valid, grouped by spaces, dashes, %20 or +) becomes the mask instead.
-+function luhnValid(digits) {
-+  let sum = 0;
-+  for (let i = 0; i < digits.length; i++) {
-+    let d = digits.charCodeAt(digits.length - 1 - i) - 48;
-+    if (i % 2) { d *= 2; if (d > 9) d -= 9; }
-+    sum += d;
-+  }
-+  return sum % 10 === 0;
-+}
-+function scrubCardNumbers(line) {
-+  return line.replace(/\d(?:(?:[ -]|%20|\+)?\d){12,18}/g, (m) => (luhnValid(m.replace(/%20/g, '').replace(/\D/g, '')) ? '••••' : m));
-+}
- function log(level, msg, fields = {}) {
-   const entry = {
-     ts: new Date().toISOString(),
-@@ -135,7 +196,7 @@ function log(level, msg, fields = {}) {
-     msg,
-     ...fields,
-   };
--  const line = JSON.stringify(entry);
-+  const line = scrubCardNumbers(JSON.stringify(entry));
-   if (level === 'error') {
-     process.stderr.write(line + '\n');
-   } else {
-@@ -197,6 +258,129 @@ app.use('/tabs/:tabId', fly.replayMiddleware(log));
+@@ -192,6 +238,129 @@ app.use('/tabs/:tabId', fly.replayMiddleware(log));
  // so each key gates a distinct surface. When unset, behavior is unchanged.
  app.use(accessKeyMiddleware(CONFIG));
  
@@ -297,7 +304,7 @@ index ce51d73..f457527 100644
  const ALLOWED_URL_SCHEMES = ['http:', 'https:'];
  
  // Accessible control roles are defined in lib/interactive-roles.js.
-@@ -1790,6 +1974,10 @@ function handleRouteError(err, req, res, extraFields = {}) {
+@@ -1809,6 +1978,10 @@ function handleRouteError(err, req, res, extraFields = {}) {
    if (tabId) {
      pluginEvents.emit('tab:error', { userId, tabId, error: err, ...sentryContext });
    }
@@ -308,7 +315,7 @@ index ce51d73..f457527 100644
    if (isPageCrashedError(err)) {
      if (foundForContext) destroyTab(sessions.get(normalizeUserId(userId)), tabId, 'page_crashed', userId);
      return res.status(410).json({ error: 'Page crashed. Open a new tab.', code: 'page_crashed', retryable: true, recovery: 'create_new_tab', ...extraFields });
-@@ -3069,7 +3257,8 @@ async function getAriaSnapshot(page) {
+@@ -3090,7 +3263,8 @@ async function getAriaSnapshot(page) {
  // Returns null when the target still matches (proceed), or a structured
  // mismatch result (with a fresh annotated snapshot) when it no longer does.
  async function semanticTargetMismatchResult(tabState, ref, expectedRole, expectedAccessibleName) {
@@ -318,7 +325,7 @@ index ce51d73..f457527 100644
    tabState.refs = await refreshTabRefs(tabState, { reason: 'semantic_precondition' });
    const current = tabState.refs.get(ref);
    const roleMatches = !expectedRole || current?.role === expectedRole;
-@@ -3090,7 +3279,8 @@ async function semanticTargetMismatchResult(tabState, ref, expectedRole, expecte
+@@ -3111,7 +3285,8 @@ async function semanticTargetMismatchResult(tabState, ref, expectedRole, expecte
        ...(expectedRole ? { role: expectedRole } : {}),
        ...(expectedAccessibleName !== undefined ? { accessibleName: expectedAccessibleName } : {}),
      },
@@ -328,7 +335,7 @@ index ce51d73..f457527 100644
      url: tabState.page.url(),
      snapshot,
      refsCount: tabState.refs.size,
-@@ -3163,7 +3353,9 @@ async function getRefAnnotations(page, refs) {
+@@ -3184,7 +3359,9 @@ async function getRefAnnotations(page, refs) {
        // Element may have disappeared — skip silently
      }
    }
@@ -339,7 +346,7 @@ index ce51d73..f457527 100644
  }
  
  function actionableName(value) {
-@@ -4464,7 +4656,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
+@@ -4530,7 +4707,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
        const win = windowSnapshot(tabState.lastSnapshot, offset);
        const response = { url: tabState.page.url(), snapshot: win.text, structure: tabState.lastStructure, refsCount: tabState.refs.size, truncated: win.truncated, totalChars: win.totalChars, hasMore: win.hasMore, nextOffset: win.nextOffset };
        if (req.query.includeScreenshot === 'true') {
@@ -348,7 +355,7 @@ index ce51d73..f457527 100644
          response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
        }
        if (req.query.annotateScreenshot === 'true') {
-@@ -4498,7 +4690,8 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
+@@ -4564,7 +4741,8 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
        
        // Google SERP fast path -- DOM extraction instead of ariaSnapshot
        if (isGoogleSerp(pageUrl)) {
@@ -358,7 +365,7 @@ index ce51d73..f457527 100644
          tabState.refs = googleRefs;
          tabState.lastSnapshot = googleSnapshot;
          snapshotBytes.labels('google_serp').observe(Buffer.byteLength(googleSnapshot, 'utf8'));
-@@ -4514,7 +4707,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
+@@ -4580,7 +4758,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
            nextOffset: win.nextOffset,
          };
          if (req.query.includeScreenshot === 'true') {
@@ -367,7 +374,7 @@ index ce51d73..f457527 100644
            response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
          }
          if (req.query.annotateScreenshot === 'true') {
-@@ -4524,8 +4717,8 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
+@@ -4590,8 +4768,8 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
        }
        
        tabState.refs = await refreshTabRefs(tabState, { reason: 'snapshot' });
@@ -378,7 +385,7 @@ index ce51d73..f457527 100644
        let annotatedYaml = annotateAriaSnapshotRefs(ariaYaml || '', tabState.refs);
        
        tabState.lastSnapshot = annotatedYaml;
-@@ -4545,7 +4738,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
+@@ -4611,7 +4789,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
        };
  
        if (req.query.includeScreenshot === 'true') {
@@ -387,7 +394,7 @@ index ce51d73..f457527 100644
          response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
        }
        if (req.query.annotateScreenshot === 'true') {
-@@ -4618,8 +4811,10 @@ app.get('/tabs/:tabId/ax', async (req, res) => {
+@@ -4684,8 +4862,10 @@ app.get('/tabs/:tabId/ax', async (req, res) => {
      // manufacture site-specific candidates.
      const result = await withUserLimit(userId, () => withTimeout((async () => {
        const url = tabState.page.url();
@@ -400,7 +407,7 @@ index ce51d73..f457527 100644
      })(), requestTimeoutMs(), 'ax'));
      log('info', 'ax', { reqId: req.reqId, tabId: req.params.tabId, url: result.url, snapshotLen: result.snapshot?.length });
      res.json(result);
-@@ -4689,10 +4884,13 @@ app.get('/tabs/:tabId/actionables', async (req, res) => {
+@@ -4755,10 +4935,13 @@ app.get('/tabs/:tabId/actionables', async (req, res) => {
      const result = await withUserLimit(userId, () => withTabLock(req.params.tabId, async () => {
        const { tabState } = found;
        tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
@@ -416,7 +423,7 @@ index ce51d73..f457527 100644
        };
      }, HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, req.params.tabId, 'operation_timeout', userId)));
      res.json(result);
-@@ -4765,11 +4963,12 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
+@@ -4831,11 +5014,12 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
      if (!found) return tabNotFoundResponse(res, req.params.tabId);
      session.lastAccess = Date.now();
  
@@ -431,7 +438,7 @@ index ce51d73..f457527 100644
      if (!table) return res.status(404).json({ error: 'Rendered table not found or unavailable' });
      res.json({ url: found.tabState.page.url(), ...table });
    } catch (err) {
-@@ -6814,10 +7013,9 @@ app.get('/tabs/:tabId/downloads', async (req, res) => {
+@@ -6923,10 +7107,9 @@ app.get('/tabs/:tabId/downloads', async (req, res) => {
        downloadUrl: (downloadId) => `/tabs/${encodeURIComponent(req.params.tabId)}/downloads/${encodeURIComponent(downloadId)}/content?userId=${encodeURIComponent(userId)}`,
      });
  
@@ -445,27 +452,29 @@ index ce51d73..f457527 100644
      res.json({ tabId: req.params.tabId, downloads });
    } catch (err) {
      failuresTotal.labels(classifyError(err), 'downloads').inc();
-@@ -6865,11 +7063,16 @@ app.get('/tabs/:tabId/downloads/:downloadId/content', async (req, res) => {
+@@ -7031,7 +7214,20 @@ async function downloadContentHandler(req, res) {
      if (!found) return tabNotFoundResponse(res, req.params.tabId);
-     const result = await readDownloadContent(found.tabState, req.params.downloadId, userId);
+     const result = await openDownloadContent(found.tabState, req.params.downloadId, userId);
      if (!result) return res.status(404).json({ error: 'Download not found' });
--    const filename = sanitizeFilename(result.record.filename || result.record.suggestedFilename);
+-    return await sendDownloadContent(req, res, result);
 +    // hyperhermes (capture-guard.patch): the page chose the name (a download attribute, a blob's
-+    // name): through the capture guards of the user's pages, like the listing's JSON.
-+    const filename = sanitizeFilename(await captureTextAll(sessionPagesFor(userId), sanitizeFilename(result.record.filename || result.record.suggestedFilename)));
-     res.set({
--      'Content-Type': result.record.mimeType || 'application/octet-stream',
-+      // (the type is page-chosen too, a blob's: only a plain type/subtype without digit runs)
-+      'Content-Type': /^[\w.+-]{1,64}\/[\w.+-]{1,64}$/.test(result.record.mimeType || '') && !/\d{4}/.test(result.record.mimeType)
-+        ? result.record.mimeType : 'application/octet-stream',
-       'Content-Length': String(result.data.length),
--      'Content-Disposition': `attachment; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
-+      // (the plain form ASCII only: a header must be latin1, and the mask is not)
-+      'Content-Disposition': `attachment; filename="${filename.replace(/[^\x20-\x7e]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
-       'Cache-Control': 'no-store',
-     });
-     return res.send(result.data);
-@@ -7010,9 +7213,12 @@ app.get('/tabs/:tabId/screenshot', async (req, res) => {
++    // name): through the capture guards of the user's pages, like the listing's JSON. The type is
++    // page-chosen too, a blob's: only a plain type/subtype without digit runs.
++    const { record } = result;
++    let filename;
++    try {
++      filename = sanitizeFilename(await captureTextAll(sessionPagesFor(userId), sanitizeFilename(record.filename || record.suggestedFilename)));
++    } catch (err) {
++      await result.fileHandle.close().catch(() => {});
++      throw err;
++    }
++    const mimeType = /^[\w.+-]{1,64}\/[\w.+-]{1,64}$/.test(record.mimeType || '') && !/\d{4}/.test(record.mimeType)
++      ? record.mimeType : 'application/octet-stream';
++    return await sendDownloadContent(req, res, { ...result, record: { ...record, filename, mimeType } });
+   } catch (err) {
+     failuresTotal.labels(classifyError(err), 'download_content').inc();
+     log('error', 'download content failed', { reqId: req.reqId, error: err.message });
+@@ -7176,9 +7372,12 @@ app.get('/tabs/:tabId/screenshot', async (req, res) => {
      session.lastAccess = Date.now();
      
      const { tabState } = found;
@@ -479,7 +488,7 @@ index ce51d73..f457527 100644
      res.send(buffer);
    } catch (err) {
      log('error', 'screenshot failed', { reqId: req.reqId, error: err.message });
-@@ -8229,8 +8435,10 @@ app.post('/tabs/open', async (req, res) => {
+@@ -8501,8 +8700,10 @@ app.post('/tabs/open', async (req, res) => {
        ok: true,
        targetId: tabId,
        tabId,
@@ -492,7 +501,7 @@ index ce51d73..f457527 100644
      });
    } catch (err) {
      log('error', 'openclaw tab open failed', { reqId: req.reqId, error: err.message });
-@@ -8486,7 +8694,7 @@ app.get('/snapshot', async (req, res) => {
+@@ -8758,7 +8959,7 @@ app.get('/snapshot', async (req, res) => {
        const win = windowSnapshot(tabState.lastSnapshot, offset);
        const response = { ok: true, format: 'aria', targetId, url: tabState.page.url(), snapshot: win.text, structure: tabState.lastStructure, refsCount: tabState.refs.size, truncated: win.truncated, totalChars: win.totalChars, hasMore: win.hasMore, nextOffset: win.nextOffset };
        if (req.query.includeScreenshot === 'true') {
@@ -501,7 +510,7 @@ index ce51d73..f457527 100644
          response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
        }
        return res.json(response);
-@@ -8496,7 +8704,8 @@ app.get('/snapshot', async (req, res) => {
+@@ -8768,7 +8969,8 @@ app.get('/snapshot', async (req, res) => {
      
      // Google SERP fast path
      if (isGoogleSerp(pageUrl)) {
@@ -511,7 +520,7 @@ index ce51d73..f457527 100644
        tabState.refs = googleRefs;
        tabState.lastSnapshot = googleSnapshot;
        tabState.lastStructure = null;
-@@ -8510,7 +8719,7 @@ app.get('/snapshot', async (req, res) => {
+@@ -8782,7 +8984,7 @@ app.get('/snapshot', async (req, res) => {
          hasMore: win.hasMore, nextOffset: win.nextOffset,
        };
        if (req.query.includeScreenshot === 'true') {
@@ -520,7 +529,7 @@ index ce51d73..f457527 100644
          response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
        }
        return res.json(response);
-@@ -8518,8 +8727,8 @@ app.get('/snapshot', async (req, res) => {
+@@ -8790,8 +8992,8 @@ app.get('/snapshot', async (req, res) => {
      
      tabState.refs = await buildRefs(tabState.page);
      
@@ -530,8 +539,8 @@ index ce51d73..f457527 100644
 +    const structure = attachStructureRefs(await captureStructure(tabState.page, await extractPageStructure(tabState.page)), tabState.refs);
      let annotatedYaml = ariaYaml || '';
      if (annotatedYaml && tabState.refs.size > 0) {
-       const refsByKey = new Map();
-@@ -8563,7 +8772,7 @@ app.get('/snapshot', async (req, res) => {
+       annotatedYaml = annotateLegacySnapshotRefs(annotatedYaml, tabState.refs);
+@@ -8817,7 +9019,7 @@ app.get('/snapshot', async (req, res) => {
      };
  
      if (req.query.includeScreenshot === 'true') {
@@ -540,7 +549,7 @@ index ce51d73..f457527 100644
        response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
      }
  
-@@ -8937,6 +9146,13 @@ const pluginCtx = {
+@@ -9191,6 +9393,13 @@ const pluginCtx = {
    destroyTimedOutTab,
    tabNotFoundResponse,
    handleRouteError,

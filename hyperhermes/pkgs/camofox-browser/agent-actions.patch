@@ -19,10 +19,10 @@ What the agent-action tools need from the server (hermes' camofox plugin,
 Not upstream.
 
 diff --git a/server.js b/server.js
-index f457527..af97edf 100644
+index 2cf471d..a7a9de5 100644
 --- a/server.js
 +++ b/server.js
-@@ -475,6 +475,14 @@ async function fillLocator(locator, text) {
+@@ -455,6 +455,14 @@ async function fillLocator(locator, text) {
  function safeError(err) {
    if (CONFIG.nodeEnv === 'production') {
      log('error', 'internal error', { error: err.message, stack: err.stack });
@@ -37,7 +37,7 @@ index f457527..af97edf 100644
      return 'Internal server error';
    }
    return err.message;
-@@ -3287,6 +3295,49 @@ async function semanticTargetMismatchResult(tabState, ref, expectedRole, expecte
+@@ -3293,6 +3301,49 @@ async function semanticTargetMismatchResult(tabState, ref, expectedRole, expecte
    };
  }
  
@@ -87,19 +87,20 @@ index f457527..af97edf 100644
  function refToLocator(page, ref, refs) {
    const info = refs.get(ref);
    if (!info) return null;
-@@ -5024,13 +5075,30 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
-  */
+@@ -5108,7 +5159,7 @@ const WAIT_SELECTOR_STATES = new Set(['visible', 'attached', 'hidden', 'detached
+ 
  app.post('/tabs/:tabId/wait', async (req, res) => {
    try {
--    const { userId, timeout = 10000, waitForNetwork = true, dismissConsent = false } = req.body;
-+    const { userId, timeout = 10000, waitForNetwork = true, dismissConsent = false, text } = req.body;
-     const session = sessions.get(normalizeUserId(userId));
-     const found = session && findTab(session, req.params.tabId);
-     if (!found) return tabNotFoundResponse(res, req.params.tabId || req.body?.tabId);
+-    const { userId, waitForNetwork = true, dismissConsent = false, state = 'visible' } = req.body;
++    const { userId, waitForNetwork = true, dismissConsent = false, state = 'visible', text } = req.body;
+     const timeout = req.body.timeout ?? 10000;
+     // An empty or null selector means "no selector", as it did before selectors were honoured.
+     const selector = req.body.selector == null || req.body.selector === '' ? undefined : req.body.selector;
+@@ -5130,6 +5181,23 @@ app.post('/tabs/:tabId/wait', async (req, res) => {
      session.lastAccess = Date.now();
      
      const { tabState } = found;
-+    if (typeof text === 'string' && text.trim()) {
++    if (selector === undefined && typeof text === 'string' && text.trim()) {
 +      // hyperhermes (agent-actions.patch): until the text shows in the page or a frame (or the
 +      // timeout, at most 60 s), instead of the caller sleeping and re-reading the page.
 +      const started = Date.now();
@@ -116,10 +117,10 @@ index f457527..af97edf 100644
 +      }
 +      return res.json({ ok: true, ready: seen, found: seen, waitedMs: Date.now() - started, url: safePageUrl(tabState.page) });
 +    }
-     const ready = await waitForPageReady(tabState.page, { timeout, waitForNetwork, dismissConsent });
-     
-     res.json({ ok: true, ready });
-@@ -5116,7 +5184,7 @@ app.post('/tabs/:tabId/click', async (req, res) => {
+     if (selector === undefined) {
+       const ready = await waitForPageReady(tabState.page, { timeout, waitForNetwork, dismissConsent });
+       return res.json({ ok: true, ready });
+@@ -5239,7 +5307,7 @@ app.post('/tabs/:tabId/click', async (req, res) => {
    const tabId = req.params.tabId;
    
    try {
@@ -128,7 +129,7 @@ index f457527..af97edf 100644
      const expectedRole = typeof expectedRoleInput === 'string' && expectedRoleInput.trim()
        ? expectedRoleInput.trim().toLowerCase()
        : undefined;
-@@ -5133,8 +5201,9 @@ app.post('/tabs/:tabId/click', async (req, res) => {
+@@ -5256,8 +5324,9 @@ app.post('/tabs/:tabId/click', async (req, res) => {
      tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
      
      const hasCoordinates = coordinates && Number.isFinite(Number(coordinates.x)) && Number.isFinite(Number(coordinates.y));
@@ -140,7 +141,7 @@ index f457527..af97edf 100644
      }
      const selectorErr = selectorValidationError(selector);
      if (selectorErr) throw invalidSelectorError(selectorErr);
-@@ -5302,6 +5371,9 @@ app.post('/tabs/:tabId/click', async (req, res) => {
+@@ -5388,6 +5457,9 @@ app.post('/tabs/:tabId/click', async (req, res) => {
            if (!locator) throw new StaleRefsError(ref, 'none', tabState.refs.size);
          }
          await doClick(locator, true);
@@ -150,7 +151,7 @@ index f457527..af97edf 100644
        } else {
          await doClick(selector, false);
        }
-@@ -7424,6 +7496,17 @@ app.post('/tabs/:tabId/evaluate', express.json({ limit: CONFIG.evaluateMaxBodySi
+@@ -7595,6 +7667,17 @@ app.post('/tabs/:tabId/evaluate', express.json({ limit: CONFIG.evaluateMaxBodySi
          code: 'evaluate_timeout', retryable: false, tabKept: true,
        });
      }

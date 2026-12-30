@@ -26,12 +26,10 @@
 # ./popups.patch: windows a page opens are allowed (Firefox's popup blocker
 # off) and listed with their opener; a network failure says so (for hermes'
 # browser_tabs, ../hermes-camofox-plugin/popups.patch).
-# ./downloads.patch: script-built (blob:) downloads are saved by the browser,
-# and one over the 50 MiB limit is listed with its size (for hermes'
-# browser_downloads, ../hermes-camofox-plugin/camofox_extras.py).
-# ./external-cache.patch: the camoufox-js cache made for CAMOUFOX_EXECUTABLE
-# (symlinks into the bundle, its version.json) is re-pointed when the bundle
-# changes; 1.19 refused every launch after a Camoufox upgrade instead.
+# ./downloads.patch: a download over the 50 MiB limit is listed with its size
+# (for hermes' browser_downloads, ../hermes-camofox-plugin/camofox_extras.py).
+# ./isolated-world.patch: scripts stay in Camoufox's isolated world; 1.20
+# turned main-world evaluation on, which the vault plugin refuses to run with.
 # ./launch-failure.patch: a browser that cannot start says why (/health 503
 # launch_failed, routes 503 browser_launch_failed with the error), and with
 # CAMOFOX_LAUNCH_FAILURE_EXIT_MS the server exits 3 once it kept failing.
@@ -42,22 +40,50 @@
   buildNpmPackage,
   callPackage,
   fetchFromGitHub,
+  fetchurl,
   nodejs,
+  runCommand,
+  unzip,
+  zstd,
 }:
 let
   captchakraken = callPackage ../captchakraken/js.nix { };
+
+  # The fingerprint model fpgen-js (of the camoufox npm package, the launcher
+  # since 1.20) pins in dist/pin.js; it would download it at the first launch.
+  # Laid out as its installArchive leaves it, values.dat unpacked, so nothing
+  # is written either. Another pin in a later fpgen-js fails postInstall.
+  fpgenModelSha256 = "6530b8322cdaa4ec042921c8d9a0369a0e6e0269ba636c01a7203e4a2f109936";
+  fpgenModel =
+    runCommand "fpgen-js-model"
+      {
+        src = fetchurl {
+          url = "https://github.com/scrapfly/fingerprint-generator/releases/download/model-2/2026/model-release.zip";
+          sha256 = fpgenModelSha256;
+        };
+        nativeBuildInputs = [
+          unzip
+          zstd
+        ];
+      }
+      ''
+        mkdir $out
+        unzip -d $out $src
+        zstd -d $out/values.dat.zst -o $out/values.dat
+        echo ${fpgenModelSha256} > $out/.pinned-model
+      '';
 in
 buildNpmPackage (finalAttrs: {
   pname = "camofox-browser";
-  version = "1.19.0";
+  version = "1.20.0";
 
   src = fetchFromGitHub {
     owner = "jo-inc";
     repo = "camofox-browser";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-pTfAcYBgXGCvZfxXTduqOHjx3+w0jB/zv3sPs26476E=";
+    hash = "sha256-bfr2BH5zT9IvasDwwm20GQtSG0mldtFiVxLVfSRaO+U=";
   };
-  npmDepsHash = "sha256-p0kdCqBthG8pWHCBwNhCd0l7GHmRZ8Hf8img16X+lXU=";
+  npmDepsHash = "sha256-WV4Si6rMRonqmRE9ezikaHSguJW2tVoZaets6fcltxc=";
 
   patches = [
     ./challenge-wait.patch
@@ -67,9 +93,9 @@ buildNpmPackage (finalAttrs: {
     ./agent-actions.patch
     ./popups.patch
     ./downloads.patch
-    ./external-cache.patch
     ./launch-failure.patch
     ./no-answer.patch
+    ./isolated-world.patch
   ];
 
   # Crash reports go to a public relay unless opted out: off unless opted
@@ -77,10 +103,12 @@ buildNpmPackage (finalAttrs: {
   #
   # Xvfb runs with -ac; its abstract socket would let any local uid onto
   # the display, so only the filesystem socket (in the caller's /tmp)
-  # stays. Orphan cleanup matches Xvfb wherever it is installed.
+  # stays. Orphan cleanup matches Xvfb wherever it is installed, and our
+  # Camoufox, which 1.20 launches in place (lib/camoufox/camoufox) and no
+  # longer through a link named camoufox-bin.
   #
   # Nothing here needs the dev tree, so it goes from package.json and the
-  # lockfile. The `overrides` stay: 1.19's lockfile resolves the runtime
+  # lockfile. The `overrides` stay: 1.20's lockfile resolves the runtime
   # tree (glob, minimatch, ...) through them, and npm ci without them would
   # ask the registry.
   postPatch = ''
@@ -98,7 +126,7 @@ buildNpmPackage (finalAttrs: {
     cp ${./vault-frames-plugin/png.js} plugins/vault-frames/png.js
     cp ${./residential-plugin/index.js} plugins/residential/index.js
     cp ${./task-contexts-plugin/index.js} plugins/task-contexts/index.js
-    # 1.19's storage-state export (every cookie, HttpOnly session cookies
+    # The storage-state export (every cookie, HttpOnly session cookies
     # included), localStorage writes for any origin and per-tab init scripts
     # are refused over the API: the agent holds the access key, and a login a
     # vault fill made must not be handed out as a cookie jar, nor a script
@@ -117,10 +145,10 @@ buildNpmPackage (finalAttrs: {
         "app.use(accessKeyMiddleware(CONFIG));
     const refusedRoute = (req, res) => res.status(403).json({ error: 'This route is turned off here.', code: 'route_disabled' });"
     substituteInPlace server.js --replace-fail \
-      "const args = super.xvfb_args;" \
-      "const args = [...super.xvfb_args, '-nolisten', 'local'];"
+      "const args = super.xvfbArgs;" \
+      "const args = [...super.xvfbArgs, '-nolisten', 'local'];"
     substituteInPlace lib/process-ownership.js --replace-fail \
-      '\/usr\/bin\/Xvfb\b' '\/bin\/Xvfb\b'
+      'camoufox-bin|\/usr\/bin\/Xvfb\b' 'camoufox-bin|\/lib\/camoufox\/\.?camoufox|\/bin\/Xvfb\b'
     ${lib.getExe nodejs} -e '
       const fs = require("fs");
       const p = JSON.parse(fs.readFileSync("package.json"));
@@ -141,7 +169,20 @@ buildNpmPackage (finalAttrs: {
   dontBuild = true;
 
   # The driver is a package of its own, beside the server's dependencies.
+  # The launcher's model comes from the store, and its downloads (browser,
+  # addons, GeoIP; fpgen-js' model) refuse instead of reaching out.
   postInstall = ''
+    modules=$out/lib/node_modules/@askjo/camofox-browser/node_modules
+    grep -q ${fpgenModelSha256} $modules/fpgen-js/dist/pin.js
+    substituteInPlace $modules/camoufox/dist/paths.js --replace-fail \
+      'setModelDir(process.env.CAMOUFOX_FPGEN_DATA || path.join(INSTALL_DIR, "fpgen"));' \
+      'setModelDir("${fpgenModel}");'
+    substituteInPlace $modules/fpgen-js/dist/model.js --replace-fail \
+      'response = await fetchImpl(pin.url, {' \
+      'throw new Error("no downloads in this build"); response = await fetchImpl(pin.url, {'
+    substituteInPlace $modules/camoufox/dist/pkgman.js --replace-fail \
+      'return await fetch(url, init);' \
+      'throw new Error("no downloads in this build: " + url);'
     ln -s ${captchakraken}/lib/node_modules/captchakraken \
       $out/lib/node_modules/@askjo/camofox-browser/node_modules/captchakraken
   '';

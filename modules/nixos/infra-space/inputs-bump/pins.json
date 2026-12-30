@@ -288,7 +288,7 @@
     { "id": "myuri", "file": "hyperhermes/pkgs/captchakraken/python.nix", "follow": false,
       "reason": "moves with camoucat-python: camoucore requires exactly this release (captchakraken takes any)" },
     { "id": "camofox-browser-camoufox", "file": "hyperhermes/pkgs/camofox-browser/camoufox.nix", "follow": false,
-      "reason": "camofox-browser's browser stays at 158: from 159 the browser no longer humanizes input and camoufox-js does not do it either (header says when to move)" },
+      "reason": "camofox-browser's browser stays at 158: from 159 the browser no longer humanizes input and the camoufox npm package 1.20.0 launches with does not do it either (header says when to move)" },
     { "id": "hermes-camofox-plugin", "file": "hyperhermes/pkgs/hermes-camofox-plugin/default.nix", "follow": false,
       "reason": "moves with hermes-agent: the official catalog's reviewed pin of the hermes release (header)" },
     { "id": "rea-kuna", "file": "hyperhermes/pkgs/rea-agents/kuna.nix", "follow": false,

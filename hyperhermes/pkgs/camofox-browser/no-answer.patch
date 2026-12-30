@@ -3,10 +3,10 @@ handshake that hangs: some sites silently drop the VPN exit) is told apart
 from a slow one: a 502 network_error "the connection failed (no_answer)", which
 hermes' browser_navigate treats like a reset (residential proxy, the plugin's
 ../hermes-camofox-plugin/camofox_extras.py). It was the opaque 500 of any
-timeout, which hermes took for a cold start and repeated.
+timeout (a new tab's first page: 504 tab_create_timeout), which hermes took for
+a cold start and repeated.
 
-For the last 10 s of a navigation's timeout (NAVIGATE_TIMEOUT_MS; 30 s for a
-new tab's first page) the server dials the same host itself (each address). Only a
+For the last 10 s of a navigation's timeout (NAVIGATE_TIMEOUT_MS) the server dials the same host itself (each address). Only a
 navigation that timed out AND whose dial got no answer is no_answer: nothing
 ends earlier than before, a page that is slow after connecting stays a
 timeout. Not for a context behind a proxy, whose sites are not dialled from
@@ -23,7 +23,7 @@ contexts too.
 Not upstream.
 --- a/server.js
 +++ b/server.js
-@@ -78,6 +78,9 @@
+@@ -88,6 +88,9 @@
  
  // --- Crash reporter (opt-in, anonymized GitHub issues) ---
  import { readFileSync } from 'fs';
@@ -36,7 +36,7 @@ Not upstream.
 @@ -1908,6 +1911,7 @@
        }
        await pluginEvents.emitAsync('session:creating', { userId: key, contextOptions });
-       const context = await b.newContext(contextOptions);
+       const context = await newContextRestoringStorage(b, contextOptions, { userId: key, log });
 +      if (contextOptions.proxy) proxiedContexts.add(context); // hyperhermes (no-answer.patch)
  
        let tracePath = null;
@@ -57,8 +57,8 @@ Not upstream.
    const m = /NS_ERROR_(UNKNOWN_HOST|CONNECTION_REFUSED|NET_RESET|NET_TIMEOUT|NET_INTERRUPT|PROXY_[A-Z_]+|UNKNOWN_PROXY_HOST|OFFLINE)/.exec(err?.message || '');
    if (!m) return false;
    const what = m[1] === 'UNKNOWN_HOST' ? 'its host name did not resolve (DNS)'
-@@ -2774,8 +2787,72 @@
-   }
+@@ -2781,10 +2794,74 @@
+   return /\bDownload is starting\b/.test(String(err?.message || ''));
  }
  
 +// hyperhermes (no-answer.patch): dials the URL's host as the browser does (every address; TCP, for https
@@ -126,13 +126,15 @@ Not upstream.
 +}
 +
  async function navigatePage(page, url, { timeout = 30000 } = {}) {
--  const response = await page.goto(url, { waitUntil: 'commit', timeout });
-+  const response = await gotoOrNoAnswer(page, url, timeout);
-   const contentType = response?.headers()?.['content-type']?.toLowerCase() || '';
-   if (!contentType.startsWith('image/')) {
-     await page.waitForLoadState('domcontentloaded', { timeout });
-@@ -4206,7 +4283,7 @@
-             tabState.lastNavigationHttpStatus = typeof navigationResponse?.status === 'function' ? navigationResponse.status() : null;
+   let response;
+   try {
+-    response = await page.goto(url, { waitUntil: 'commit', timeout });
++    response = await gotoOrNoAnswer(page, url, timeout);
+   } catch (err) {
+     if (isDownloadStartingError(err)) return DOWNLOAD_STARTED;
+     throw err;
+@@ -4234,7 +4311,7 @@
+             tabState.lastNavigationDownload = navigationResponse === DOWNLOAD_STARTED;
              recordNavSuccess(userId);
            } else {
 -            if (recordNavFailure(userId)) {
@@ -140,7 +142,17 @@ Not upstream.
                await recoverUserSession(userId, 'tab_create_nav_failure');
              }
              throw navErr;
-@@ -4657,7 +4734,7 @@
+@@ -4305,7 +4382,8 @@
+     if (mem?.nearCap) return memoryCapResponse(res, mem);
+     // The browser is up and the requested page did not load in time (the route
+     // deadline or the navigation's own timeout): a slow site, not a cold start.
+-    if (phase === 'navigate' && isTimeoutError(err) && err.code !== 'new_page_timeout') {
++    // hyperhermes (no-answer.patch): a silent site is netErrorResponse's, below.
++    if (phase === 'navigate' && isTimeoutError(err) && err.code !== 'new_page_timeout' && !err.noAnswer) {
+       res.set('Retry-After', '5');
+       return res.status(504).json({
+         error: 'The page took too long to load, retry shortly',
+@@ -4703,7 +4781,7 @@
              // The Google request failed upstream; a successful fallback is the
              // existing search behavior and is the only success reported here.
            } else {
@@ -149,7 +161,7 @@ Not upstream.
                await recoverUserSession(userId, 'navigate_failure');
              }
              throw navErr;
-@@ -8658,7 +8735,7 @@
+@@ -8919,7 +8997,7 @@
          await withPageLoadDuration('open_url', () => navigatePage(page, url));
          recordNavSuccess(userId);
        } else {

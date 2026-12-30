@@ -40,11 +40,10 @@
 #     browser and kills with it (5 idle minutes), so the display costs
 #     memory only while the agent browses. Its socket lives only in the
 #     unit's private /tmp; the abstract socket is off (pkgs/camofox-browser),
-#   - camoufox-js's cache ($HOME/.cache/camoufox: version.json plus links
-#     into the Camoufox store path) follows a Camoufox bump by itself
-#     (pkgs/camofox-browser/external-cache.patch); a browser that still
-#     cannot start is reported by /health and the routes and, after 5
-#     minutes, fails the unit (launch-failure.patch).
+#   - Camoufox is launched from its store path; the launcher keeps only
+#     fontconfig files, in a cache directory of its own (XDG_CACHE_HOME); a
+#     browser that cannot start is reported by /health and the routes and,
+#     after 5 minutes, fails the unit (launch-failure.patch).
 {
   config,
   lib,
@@ -57,11 +56,7 @@ let
   lim = cfg.browser.limits;
 
   # Its own build, older than web-extract's (the file says why).
-  # camofox-browser 1.19.0 downloads 152.0.4-beta.30 for itself
-  # (lib/camoufox-download.js), but its camoufox-js 0.11.5 runs 156 as
-  # well, and 152 can drop a humanized mouse event on the content's top
-  # row and then hold every later mouse event of the browser behind it
-  # (Camoufox #751/#752, fixed in 156.0.1-beta.36).
+  # The same one camofox-browser 1.20.0 would download for itself.
   camoufox = pkgs.callPackage ../../pkgs/camofox-browser/camoufox.nix { };
   camofox = pkgs.callPackage ../../pkgs/camofox-browser { };
   plugin = pkgs.callPackage ../../pkgs/hermes-camofox-plugin { };
@@ -136,6 +131,10 @@ let
       unitConfig.RequiresMountsFor = [ (hlib.stateDir user) ];
       environment = {
         HOME = dir;
+        # The launcher's own files (fontconfig), not in ~/.cache/camoufox:
+        # camofox-browser up to 1.19 keeps links into its Camoufox there and
+        # refuses anything else, so a rollback still finds what it left.
+        XDG_CACHE_HOME = "${dir}/.cache/launcher";
         NODE_ENV = "production";
         CAMOFOX_BIND_HOST = "127.0.0.1";
         CAMOUFOX_EXECUTABLE = "${camoufox}/lib/camoufox/camoufox";
@@ -182,9 +181,11 @@ let
       // lib.optionalAttrs (cfg.browser.residentialProxy.url != null && browserAgents ? ${user}) {
         RESIDENTIAL_PROXY_URL = cfg.browser.residentialProxy.url;
       };
-      # Xvfb for the headful browser; camoufox-js finds it with `which`.
+      # Xvfb for the headful browser and setpriv, which ends it with the
+      # server; the camoufox npm package finds both with `which`.
       path = [
         pkgs.xvfb
+        pkgs.util-linux
         pkgs.which
       ];
       serviceConfig = {

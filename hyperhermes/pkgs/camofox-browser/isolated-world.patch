@@ -1,0 +1,66 @@
+Scripts keep running in Camoufox's isolated world, as before 1.20. Upstream
+1.20 (43cf190, 7e01f21) launches with main_world_eval and prefixes every
+/evaluate with "mw:", so page code could replace the built-ins an agent's
+script calls, and ./vault-frames-plugin refuses every fill in a browser
+launched with that escape. Here the option is off, /evaluate runs isolated
+whatever `world` defaults to, and an explicit world "main" or an "mw:" script
+is a 400 that says so. Not upstream.
+
+diff --git a/lib/evaluate-world.js b/lib/evaluate-world.js
+index b56a6e2..7a7d320 100644
+--- a/lib/evaluate-world.js
++++ b/lib/evaluate-world.js
+@@ -6,12 +6,16 @@
+ export const MAIN_WORLD_PREFIX = 'mw:';
+ export const EVALUATE_WORLDS = Object.freeze(['main', 'isolated']);
+ 
+-export function evaluateWorldError(world) {
++// hyperhermes (isolated-world.patch): the browser is launched without main-world evaluation, so every
++// script runs in the isolated world, as before 1.20, and a request for the main one is refused.
++export function evaluateWorldError(world, source) {
++  if (world === 'main' || String(source ?? '').trimStart().startsWith(MAIN_WORLD_PREFIX)) {
++    return 'main-world evaluation is turned off here: scripts run in the isolated world, which shares the page\'s DOM but not its JavaScript globals';
++  }
+   if (world === undefined || EVALUATE_WORLDS.includes(world)) return null;
+   return `world must be one of: ${EVALUATE_WORLDS.join(', ')}`;
+ }
+ 
+-export function sourceForWorld(source, world = 'main') {
+-  if (world !== 'main' || source.startsWith(MAIN_WORLD_PREFIX)) return source;
+-  return MAIN_WORLD_PREFIX + source;
++export function sourceForWorld(source) {
++  return source;
+ }
+diff --git a/server.js b/server.js
+index 1971634..506e1fe 100644
+--- a/server.js
++++ b/server.js
+@@ -1582,7 +1582,9 @@ async function launchBrowserInstance() {
+         geoip: !!launchProxy,
+         locale: launchLocale({ hasProxy: !!proxyPool, directIdentity: CONFIG.directIdentity }),
+         virtual_display: vdDisplay,
+-        main_world_eval: true,
++        // hyperhermes (isolated-world.patch): upstream sets main_world_eval, which puts a main-world
++        // escape into the browser; the vault scripts need a browser without one (plugins/vault-frames).
++        main_world_eval: false,
+         screen: localVirtualDisplay ? virtualDisplayScreen(localVirtualDisplay) : undefined,
+         exclude_addons: CONFIG.disableDefaultAddons ? ['UBO'] : undefined,
+         // hyperhermes (popups.patch): upstream turns the blocker off too since 1.20; here
+@@ -6742,7 +6744,7 @@ app.post('/tabs/:tabId/init-script', authMiddleware(), express.json({ limit: '25
+     const { userId, script } = req.body;
+     if (!userId) return res.status(400).json({ error: 'userId required' });
+     if (typeof script !== 'string' || !script.trim()) return res.status(400).json({ error: 'script (string) required' });
+-    const worldError = evaluateWorldError(req.body.world);
++    const worldError = evaluateWorldError(req.body.world, req.body.expression ?? req.body.script);
+     if (worldError) return res.status(400).json({ error: worldError });
+ 
+     const session = sessions.get(normalizeUserId(userId));
+@@ -7767,7 +7769,7 @@ app.post('/tabs/:tabId/evaluate', express.json({ limit: CONFIG.evaluateMaxBodySi
+     const { userId, expression } = req.body;
+     if (!userId) return res.status(400).json({ error: 'userId is required' });
+     if (!expression) return res.status(400).json({ error: 'expression is required' });
+-    const worldError = evaluateWorldError(req.body.world);
++    const worldError = evaluateWorldError(req.body.world, req.body.expression ?? req.body.script);
+     if (worldError) return res.status(400).json({ error: worldError });
+     const source = sourceForWorld(expression, req.body.world);
+     const timeoutMs = req.body.timeoutMs ?? requestTimeoutMs();

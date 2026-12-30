@@ -1,10 +1,10 @@
 diff --git a/server.js b/server.js
-index cc235fe..1c01d6b 100644
+index bee03d9..c96044e 100644
 --- a/server.js
 +++ b/server.js
-@@ -680,6 +680,9 @@ const PAGE_FORCE_CLOSE_TIMEOUT_MS = 1000;
- // every future request for that user. 10s comfortably exceeds a healthy close.
+@@ -683,6 +683,9 @@ const PAGE_FORCE_CLOSE_TIMEOUT_MS = 1000;
  const CONTEXT_CLOSE_TIMEOUT_MS = 10000;
+ const SESSION_DESTROYING_TIMEOUT_MS = 35000;
  const NAVIGATE_TIMEOUT_MS = CONFIG.navigateTimeoutMs;
 +// A navigation that lands on a self-clearing anti-bot interstitial waits up
 +// to this long for it to reload into the page; 0 returns the interstitial.
@@ -12,7 +12,7 @@ index cc235fe..1c01d6b 100644
  const BUILDREFS_TIMEOUT_MS = CONFIG.buildrefsTimeoutMs;
  const NATIVE_MEM_RESTART_THRESHOLD_MB = CONFIG.nativeMemRestartThresholdMb;
  let _nativeMemBaseline = null; // RSS - heapUsed at first idle measurement
-@@ -789,15 +792,19 @@ function requestTimeoutMs(baseMs = HANDLER_TIMEOUT_MS) {
+@@ -796,17 +799,20 @@ function requestTimeoutMs(baseMs = HANDLER_TIMEOUT_MS) {
    return proxyPool?.canRotateSessions ? Math.max(baseMs, 180000) : baseMs;
  }
  
@@ -26,16 +26,18 @@ index cc235fe..1c01d6b 100644
  
  // A tab creation can make one bounded new-page attempt, rebuild the browser
  // session, then make one more. Keep the route deadline outside that recovery
--// budget so a healthy replacement session can return its tab.
-+// budget so a healthy replacement session can return its tab, and outside
-+// the challenge wait of its first navigation.
+ // budget so a healthy replacement session can return its tab, and outside the
+-// initial navigation's own NAVIGATE_TIMEOUT_MS so heavy pages can be given more
+-// time with that one setting.
++// initial navigation's own NAVIGATE_TIMEOUT_MS (heavy pages can be given more
++// time with that one setting) and its challenge wait.
  function tabCreateRequestTimeoutMs() {
--  return Math.max(requestTimeoutMs(), (NEW_PAGE_TIMEOUT_MS * 2) + 5000);
-+  return Math.max(requestTimeoutMs(), (NEW_PAGE_TIMEOUT_MS * 2) + 5000) + CHALLENGE_WAIT_MS;
+-  return Math.max(requestTimeoutMs(), (NEW_PAGE_TIMEOUT_MS * 2) + 5000, NAVIGATE_TIMEOUT_MS + 5000);
++  return Math.max(requestTimeoutMs(), (NEW_PAGE_TIMEOUT_MS * 2) + 5000, NAVIGATE_TIMEOUT_MS + 5000) + CHALLENGE_WAIT_MS;
  }
  
  // One-time extra budget granted to the first POST /tabs after an idle shutdown
-@@ -1385,6 +1392,9 @@ async function launchBrowserInstance() {
+@@ -1382,6 +1388,9 @@ async function launchBrowserInstance() {
          headless: useVirtualDisplay ? false : !useDesktopWindow,
          os: hostOS,
          humanize: true,
@@ -45,7 +47,7 @@ index cc235fe..1c01d6b 100644
          enable_cache: true,
          proxy: launchProxy,
          geoip: !!launchProxy,
-@@ -2439,7 +2449,126 @@ async function navigatePage(page, url, { timeout = 30000 } = {}) {
+@@ -2473,7 +2482,126 @@ async function navigatePage(page, url, { timeout = 30000 } = {}) {
    if (!contentType.startsWith('image/')) {
      await page.waitForLoadState('domcontentloaded', { timeout });
    }

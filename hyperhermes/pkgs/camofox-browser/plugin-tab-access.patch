@@ -4,10 +4,14 @@ with the core's own actions on that tab, and closes the tab when it overruns,
 the way the core routes do.
 
 diff --git a/server.js b/server.js
-index 1c01d6b..8f4122f 100644
+index c96044e..1864503 100644
 --- a/server.js
 +++ b/server.js
-@@ -8926,6 +8926,13 @@ const pluginCtx = {
+@@ -9177,10 +9177,16 @@ const pluginCtx = {
+   auth: authMiddleware,
+   ensureBrowser,
+   getSession,
+-  findTab,
    destroySession,
    closeSession,
    withUserLimit,

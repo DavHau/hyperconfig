@@ -18,7 +18,7 @@ Windows a page opens, for hermes' browser_tabs and its new-window following
   "Target closed" 500s; a request on a page that closed itself (a Confirm
   click's window.close()) is a 410 page_closed for that tab, not a dead
   context that destroyed the whole session with the opener's tab in it.
-  The closed window's downloads are cleared (1.19's own page-close
+  The closed window's downloads are cleared (since 1.19 the core's own page-close
   deregistration, deregisterClosedTab, removes it and emits tab:destroyed).
   GET /tabs waits at most 500 ms for a page's title; its title and url pass
   the capture guards (./capture-guard.patch).
@@ -28,10 +28,10 @@ Windows a page opens, for hermes' browser_tabs and its new-window following
   core's proxy rotation runs instead, as before.
 Not upstream.
 diff --git a/server.js b/server.js
-index af97edf..e47157d 100644
+index a7a9de5..c4d8dc9 100644
 --- a/server.js
 +++ b/server.js
-@@ -1511,6 +1511,13 @@ function _countActiveHandles() {
+@@ -1488,6 +1488,13 @@ function _countActiveHandles() {
  }
  
  const GEOIP_SETUP_TIMEOUT_MS = 10000;
@@ -45,19 +45,24 @@ index af97edf..e47157d 100644
  
  function isCamoufoxGeoipError(err) {
    return /Invalid locale:|GeoLite|MaxMind|geolocation|public proxy IP address|GeoIP setup timed out/i.test(err?.message || String(err || ''));
-@@ -1593,6 +1600,11 @@ async function launchBrowserInstance() {
-         locale: launchLocale({ hasProxy: !!proxyPool, directIdentity: CONFIG.directIdentity }),
-         virtual_display: vdDisplay,
+@@ -1576,11 +1583,11 @@ async function launchBrowserInstance() {
+         main_world_eval: true,
+         screen: localVirtualDisplay ? virtualDisplayScreen(localVirtualDisplay) : undefined,
          exclude_addons: CONFIG.disableDefaultAddons ? ['UBO'] : undefined,
-+        // hyperhermes (popups.patch): a page's own windows open (a 3-D Secure step, a payment or login
-+        // provider's window opened after an async call, when the click's user activation has run
-+        // out). Camoufox ships Firefox's popup blocker on; a blocked window was simply never there,
-+        // and the checkout hung. Every window becomes a managed tab of the opener's task.
+-        // Popups become managed tabs (see the page 'popup' handler), so a
+-        // scripted target=_blank click must open one. Camoufox builds up to
+-        // 152 shipped this pref off; 158 restores Firefox's default (on),
+-        // which silently drops those popups.
+-        firefox_user_prefs: { 'dom.disable_open_during_load': false },
++        // hyperhermes (popups.patch): upstream turns the blocker off too since 1.20; here
++        // CAMOFOX_ALLOW_POPUPS=0 keeps it. Every window (a 3-D Secure step, a payment or login
++        // provider's, opened after an async call when the click's user activation has run out)
++        // becomes a managed tab of the opener's task.
 +        firefox_user_prefs: POPUPS_ALLOWED ? { 'dom.disable_open_during_load': false } : undefined,
        }, {
          attempt,
          proxyServer: launchProxy?.server || null,
-@@ -1990,6 +2002,17 @@ function handleRouteError(err, req, res, extraFields = {}) {
+@@ -1994,6 +2001,17 @@ function handleRouteError(err, req, res, extraFields = {}) {
      if (foundForContext) destroyTab(sessions.get(normalizeUserId(userId)), tabId, 'page_crashed', userId);
      return res.status(410).json({ error: 'Page crashed. Open a new tab.', code: 'page_crashed', retryable: true, recovery: 'create_new_tab', ...extraFields });
    }
@@ -75,7 +80,7 @@ index af97edf..e47157d 100644
    if (userId && isDeadContextError(err)) {
      // "Target page, context or browser has been closed" is raised both when the
      // whole BrowserContext dies AND when a single page closed itself (an OAuth
-@@ -2299,6 +2322,14 @@ function deregisterClosedTab(tabState, page) {
+@@ -2303,6 +2321,14 @@ function deregisterClosedTab(tabState, page) {
        for (const [tabId, entry] of group) {
          if (entry !== tabState) continue;
          if (entry.page !== page) return; // replaced by a live page under same id
@@ -90,7 +95,7 @@ index af97edf..e47157d 100644
          group.delete(tabId);
          dropEmptyTabGroup(session, listItemId, group);
          const lock = tabLocks.get(tabId);
-@@ -2389,20 +2420,78 @@ async function maybeResizeSmallPopup(popupPage) {
+@@ -2393,20 +2419,78 @@ async function maybeResizeSmallPopup(popupPage) {
   * The handler registers the popup in the same session's '__popups__' tab group
   * and recursively attaches itself to the new page.
   */
@@ -171,7 +176,7 @@ index af97edf..e47157d 100644
      pluginEvents.emit('tab:created', { userId: key, tabId: popupTabId, page: popupPage, url: safePageUrl(popupPage) });
      // Best-effort, post-registration: nudge an implausibly-small headed popup to
      // a usable size so Google ux_mode=popup OAuth is operable. Fire-and-forget so
-@@ -4162,6 +4251,8 @@ app.post('/tabs', async (req, res) => {
+@@ -4207,6 +4291,8 @@ app.post('/tabs', async (req, res) => {
          recoverable: false,
        });
      }
@@ -180,7 +185,7 @@ index af97edf..e47157d 100644
      // Memory pressure / max sessions → bounce through LB to another machine.
      // A responsive new-page timeout must stay on this machine with its live session.
      if (FLY_MACHINE_ID && err.statusCode === 503 && err.code !== 'new_page_timeout') {
-@@ -4611,6 +4702,8 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
+@@ -4662,6 +4748,8 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
          recoverable: false,
        });
      }
@@ -189,7 +194,7 @@ index af97edf..e47157d 100644
      handleRouteError(err, req, res);
    }
  });
-@@ -8393,9 +8486,16 @@ app.get('/tabs', async (req, res) => {
+@@ -8658,9 +8746,16 @@ app.get('/tabs', async (req, res) => {
          tabs.push({
            targetId: tabId,
            tabId,

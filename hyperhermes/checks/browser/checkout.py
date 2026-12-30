@@ -141,7 +141,7 @@ def processor_frame(page, processor):
 
 
 def server_routes_masked(page, fid):
-    """camofox-browser 1.19's server routes no hermes tool calls yet, straight with alice's key: the card
+    """camofox-browser's server routes no hermes tool calls yet, straight with alice's key: the card
     frame echoes the filled number into a button's name (page text), and neither a snapshot's
     annotateScreenshot boxes nor a click refused as semantic_target_mismatch (its snapshot, cached as
     the tab's lastSnapshot, and the ref's actual name), nor the raw AX route's page title, hand it out

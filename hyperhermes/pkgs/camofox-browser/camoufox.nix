@@ -1,8 +1,8 @@
 # The browser build camofox-browser drives: the last one before the
 # Camoucat rename, not ../camoufox/browser.nix's default. From 159 on the
 # browser no longer humanizes input (it left for the Python and TypeScript
-# drivers), and camoufox-js, camofox-browser's launcher, still only sets the
-# browser's `humanize` config, which 159 ignores (0.14.0 as well): every
+# drivers), and the camoufox npm package, camofox-browser's launcher (0.5.9 in
+# 1.20.0), still only sets the browser's `humanize` config, which 159 ignores: every
 # click of the agents, the Turnstile tick included, would arrive as one
 # straight jump. Move it once camofox-browser humanizes in the driver.
 { callPackage }:

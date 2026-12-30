@@ -5,10 +5,10 @@ CAMOFOX_LAUNCH_FAILURE_EXIT_MS set the server exits 3 once launches have
 failed that long, so its unit fails visibly. Not upstream.
 
 diff --git a/server.js b/server.js
-index 1d8d983..48377f8 100644
+index c4d8dc9..1971634 100644
 --- a/server.js
 +++ b/server.js
-@@ -334,6 +334,8 @@ async function fillLocator(locator, text) {
+@@ -453,6 +453,8 @@ async function fillLocator(locator, text) {
  }
  
  function safeError(err) {
@@ -17,7 +17,7 @@ index 1d8d983..48377f8 100644
    if (CONFIG.nodeEnv === 'production') {
      log('error', 'internal error', { error: err.message, stack: err.stack });
      // hyperhermes (agent-actions.patch): a caller error (4xx: a stale ref, an element that cannot be
-@@ -351,7 +353,7 @@ function safeError(err) {
+@@ -470,7 +472,7 @@ function safeError(err) {
  
  function sendError(res, err, extraFields = {}) {
    const status = browserErrorStatus(err) || 500;
@@ -26,7 +26,7 @@ index 1d8d983..48377f8 100644
    const recovery = browserErrorRecovery(err);
    const body = {
      error: safeError(err),
-@@ -1504,6 +1506,7 @@ async function launchBrowserInstance() {
+@@ -1626,6 +1628,7 @@ async function launchBrowserInstance() {
        // should be nudged to a usable size.
        browserLaunchedHeaded = useVirtualDisplay || useDesktopWindow;
        _lastBrowserStopReason = null; // clear — browser is healthy
@@ -34,7 +34,7 @@ index 1d8d983..48377f8 100644
        _lastBrowserRestartAt = Date.now();
        attachBrowserCleanup(browser, localVirtualDisplay);
        pluginEvents.emit('browser:launched', { browser, display: vdDisplay });
-@@ -1553,10 +1556,48 @@ async function ensureBrowser() {
+@@ -1675,10 +1678,48 @@ async function ensureBrowser() {
    browserLaunchPromise = Promise.race([
      launchBrowserInstance(),
      new Promise((_, reject) => setTimeout(() => reject(new Error(`Browser launch timeout (${Math.round(launchTimeoutMs / 1000)}s)`)), launchTimeoutMs)),
@@ -84,7 +84,7 @@ index 1d8d983..48377f8 100644
  // Helper to normalize userId to string (JSON body may parse as number)
  function normalizeUserId(userId) {
    return String(userId);
-@@ -3649,6 +3690,17 @@ app.get('/health', (req, res) => {
+@@ -3795,6 +3836,17 @@ app.get('/health', (req, res) => {
    const heapUsedMb = Math.round(mem.heapUsed / 1048576);
    const nativeMemMb = rssMb - heapUsedMb;
  

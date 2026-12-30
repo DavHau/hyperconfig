@@ -276,7 +276,7 @@ pkgs.testers.runNixOSTest {
         listed = json.loads(machine.succeed(f"runuser -u alice -- curl -sf -H 'Authorization: Bearer {key}' 'http://127.0.0.1:${port}/tabs?userId=a'"))
         assert len(listed["tabs"]) == 1, listed
 
-    with subtest("1.19's cookie-jar export, localStorage writes and init scripts are off, even with the key"):
+    with subtest("the cookie-jar export, localStorage writes, init scripts and main-world scripts are off, even with the key"):
         auth = f"-H 'Authorization: Bearer {key}' -H 'Content-Type: application/json' "
         tab = listed["tabs"][0]["tabId"]
         for args in ["'http://127.0.0.1:${port}/sessions/a/storage_state?userId=a'",
@@ -285,6 +285,20 @@ pkgs.testers.runNixOSTest {
             out = machine.succeed(f"runuser -u alice -- curl -s -w '\\n%{{http_code}}' {auth}{args}").strip()
             body, code = out.rsplit("\n", 1)
             assert code == "403" and json.loads(body).get("code") == "route_disabled", (args, out)
+        # 1.20 evaluates in the page's main world by default; here only the isolated one exists.
+        def evaluate(route, expression, **extra):
+            data = json.dumps({"userId": "a", "expression": expression, **extra})
+            out = machine.succeed(f"runuser -u alice -- curl -s -w '\\n%{{http_code}}' -X POST {auth}-d '{data}' http://127.0.0.1:${port}/tabs/{tab}/{route}").strip()
+            body, code = out.rsplit("\n", 1)
+            return code, body
+        code, body = evaluate("evaluate", "typeof document.wrappedJSObject")
+        assert code == "200" and json.loads(body)["result"] == "object", (code, body)
+        for expression, extra in [("1", {"world": "main"}), ("mw:1", {})]:
+            code, body = evaluate("evaluate", expression, **extra)
+            assert code == "400" and "main-world" in body, (code, body)
+        # The evaluate-jobs plugin (scripts that outlive their request) stays off.
+        code, body = evaluate("evaluate-async", "1")
+        assert code == "404", (code, body)
 
     with subtest("browser_downloads saves alice's downloads, and only into her workspace"):
         machine.wait_for_unit("download-site.service")
@@ -307,7 +321,7 @@ pkgs.testers.runNixOSTest {
         assert "ALL PASSED" in out
 
     with subtest("closing a session deletes the server's copies of its downloads"):
-        # camofox-browser 1.19 keeps them as camofox-downloads/<id>.bin; the
+        # camofox-browser keeps them as camofox-downloads/<id>.bin; the
         # 60 MiB one (over its 50 MiB limit) is listed but keeps no copy.
         copies = "ls ${privateTmp}/camofox-downloads | grep -c '\\.bin$' || true"
         assert machine.succeed(copies).strip() == str(len(ids) - 1), machine.succeed("ls -R ${privateTmp}")
@@ -412,48 +426,49 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds("runuser -u alice -- curl -sf http://127.0.0.1:${port}/health", timeout=120)
 
     health = "runuser -u alice -- curl -s http://127.0.0.1:${port}/health"
-    cache = "${dir}/.cache/camoufox"
+    cache = "${dir}/.cache/launcher/camoufox"
+    cache119 = "${dir}/.cache/camoufox"
     # This start's log only.
     run_log = "journalctl -o cat _SYSTEMD_INVOCATION_ID=$(systemctl show -P InvocationID hermes-camofox-alice.service)"
-    with subtest("a cache left by an older Camoufox (a bump) is re-pointed and the browser launches"):
-        # What a Camoufox bump leaves: version.json of the old build and
-        # links into its store path (here a stand-in that is still there,
-        # and links whose target is gone).
+    with subtest("the browser launches in place and leaves the cache of 1.19 alone (a rollback needs it)"):
+        # What camofox-browser up to 1.19 left: version.json of the old
+        # build and links into its store path (here a stand-in that is
+        # still there, and links whose target is gone).
         machine.succeed("systemctl stop hermes-camofox-alice.service")
         machine.succeed("mkdir -p /var/lib/old-camoufox/fontconfig && echo '{}' > /var/lib/old-camoufox/properties.json"
                         " && printf '#!/bin/sh\\nexit 1\\n' > /var/lib/old-camoufox/camoufox && chmod -R a+rX,+x /var/lib/old-camoufox")
         for dangling in [False, True]:
-            machine.succeed(f"rm -rf {cache} && runuser -u alice -- mkdir -p {cache}")
-            machine.succeed(f"runuser -u alice -- sh -c 'echo old-152.0.4-beta.30 > {cache}/version.json'")
+            machine.succeed(f"rm -rf {cache} {cache119} && runuser -u alice -- mkdir -p {cache119}")
+            machine.succeed(f"runuser -u alice -- sh -c 'echo old-152.0.4-beta.30 > {cache119}/version.json'")
             old = "/var/lib/old-camoufox-gone" if dangling else "/var/lib/old-camoufox"
             for f, t in [("camoufox-bin", "camoufox"), ("fontconfig", "fontconfig"), ("properties.json", "properties.json")]:
-                machine.succeed(f"runuser -u alice -- ln -s {old}/{t} {cache}/{f}")
+                machine.succeed(f"runuser -u alice -- ln -s {old}/{t} {cache119}/{f}")
             machine.succeed("systemctl start hermes-camofox-alice.service")
             machine.wait_until_succeeds(run_log + " | grep 'browser pre-warmed' >/dev/null", timeout=120)
             h = json.loads(machine.succeed(health))
             assert h.get("ok") and h.get("browserRunning"), h
             assert machine.succeed(tabs + f"-H 'Authorization: Bearer {key}' http://127.0.0.1:${port}/tabs").strip() == "200"
-            exe = machine.succeed("systemctl show -P Environment hermes-camofox-alice.service | tr ' ' '\\n' | sed -n 's/^CAMOUFOX_EXECUTABLE=//p'").strip()
-            bundle = exe.rsplit("/", 1)[0]
-            machine.succeed(f"cmp {cache}/version.json {bundle}/version.json")
-            for f in ["camoufox-bin", "fontconfig", "properties.json"]:
-                machine.succeed(f"test -L {cache}/{f} && readlink {cache}/{f} | grep -q '^{bundle.split('/lib/')[0]}/'")
-            assert "Existing cache" not in machine.succeed(run_log)
+            for f, t in [("camoufox-bin", "camoufox"), ("fontconfig", "fontconfig"), ("properties.json", "properties.json")]:
+                assert machine.succeed(f"readlink {cache119}/{f}").strip() == f"{old}/{t}"
+            machine.succeed(f"grep -qx old-152.0.4-beta.30 {cache119}/version.json")
+            machine.succeed(f"test -d {cache}/fontconfig && ! test -L {cache}/fontconfig")
+            # Neither a browser nor the fingerprint model was downloaded.
+            machine.fail(f"test -e {cache}/browsers || test -e {cache}/fpgen")
             machine.succeed("systemctl stop hermes-camofox-alice.service")
 
     with subtest("a browser that cannot start says why, and its unit fails instead of staying active"):
-        # A cache that is no external-bundle cache (a real download's
-        # regular camoufox-bin) is never overwritten: launches fail.
+        # A plain file where the launcher keeps its fontconfig files:
+        # launches fail.
         machine.succeed(f"rm -rf {cache} && runuser -u alice -- mkdir -p {cache}")
-        machine.succeed(f"runuser -u alice -- sh -c 'echo {{}} > {cache}/version.json && echo bin > {cache}/camoufox-bin'")
+        machine.succeed(f"runuser -u alice -- sh -c 'echo stray > {cache}/fontconfig'")
         machine.succeed("systemctl start hermes-camofox-alice.service")
         machine.wait_until_succeeds(health + " | grep -q launch_failed", timeout=120)
         h = json.loads(machine.succeed(health))
-        assert h["ok"] is False and "Existing cache version does not match" in h["error"], h
+        assert h["ok"] is False and "fontconfig" in h["error"], h
         out = machine.succeed(f"runuser -u alice -- curl -s -w '\\n%{{http_code}}' -X POST -H 'Content-Type: application/json' -H 'Authorization: Bearer {key}' -d '{{\"userId\":\"a\",\"sessionKey\":\"s\"}}' http://127.0.0.1:${port}/tabs").strip()
         body, code = out.rsplit("\n", 1)
         body = json.loads(body)
-        assert code == "503" and body.get("code") == "browser_launch_failed" and "Existing cache version" in body["error"], out
+        assert code == "503" and body.get("code") == "browser_launch_failed" and "fontconfig" in body["error"], out
         # Past CAMOFOX_LAUNCH_FAILURE_EXIT_MS (here 1 ms) the server exits 3
         # and stays down (RestartPreventExitStatus): the unit is failed.
         machine.succeed("systemctl stop hermes-camofox-alice.service")
@@ -466,7 +481,7 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(health + " | grep -q launch_failed", timeout=120)
         machine.succeed("systemctl is-active hermes-camofox-alice.service")
         machine.succeed("systemctl stop hermes-camofox-alice.service")
-        # Without the stray file the server repairs the cache and launches.
+        # Without the stray file the server launches.
         machine.succeed(f"rm -rf {cache}")
         machine.succeed("systemctl start hermes-camofox-alice.service")
         machine.wait_until_succeeds(health + " | grep -q '\"browserRunning\":true'", timeout=120)

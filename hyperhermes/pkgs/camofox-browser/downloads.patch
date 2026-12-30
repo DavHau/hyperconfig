@@ -1,50 +1,43 @@
-Downloads as 1.18 recorded them. Not upstream.
+A download over the 50 MiB artifact limit is listed with its size (no file
+kept) instead of as a failure without one, so the agent's plugin refuses it
+by size and points at its URL. Not upstream.
 
-- blob: downloads are saved by the browser (download.saveAs) like any other.
-  1.19 decodes them with page.evaluate(fetch(blobUrl)), which Camoufox
-  refuses ("Permission denied to access property \"constructor\""), so a
-  script-built download was recorded as failed.
-- a download over the 50 MiB artifact limit is listed with its size (no file
-  kept) instead of as a failure without one, so the agent's plugin refuses
-  it by size and points at its URL.
+(The other half of this patch up to 1.19, blob: downloads saved with
+download.saveAs, is upstream since 1.20: 55ce0ef, #16821.)
 
+diff --git a/lib/downloads.js b/lib/downloads.js
+index c68dff0..7857141 100644
 --- a/lib/downloads.js
 +++ b/lib/downloads.js
-@@ -128,22 +128,22 @@
+@@ -111,6 +111,9 @@ async function saveDownloadToBuffer(download, downloadId) {
+   await fs.mkdir(DOWNLOAD_ROOT, { recursive: true, mode: 0o700 });
+   try {
+     await download.saveAs(stagingPath);
++    // hyperhermes (downloads.patch): one over the artifact limit is not read; its size is kept.
++    const { size } = await fs.stat(stagingPath);
++    if (size > MAX_DOWNLOAD_ARTIFACT_BYTES) return { oversizeBytes: size };
+     return await fs.readFile(stagingPath);
+   } finally {
+     await fs.unlink(stagingPath).catch(() => {});
+@@ -141,6 +144,7 @@ function attachDownloadListener(tabState, tabId, log, pluginEvents, userId) {
  
      let failure = null;
      let persisted = null;
 +    let oversizeBytes = null;
      let detectedMimeType = guessMimeTypeFromName(suggestedFilename);
      try {
--      let raw;
--      if (url.startsWith('blob:')) {
--        const page = download.page?.() || tabState.page;
--        const result = await decodeBlobInPage(page, url, MAX_DOWNLOAD_ARTIFACT_BYTES);
--        detectedMimeType = result.mimeType || detectedMimeType;
--        raw = Buffer.from(result.dataBase64, 'base64');
--      } else {
--        const stagingPath = path.join(DOWNLOAD_ROOT, `${downloadId}.staging`);
--        await fs.mkdir(DOWNLOAD_ROOT, { recursive: true, mode: 0o700 });
-+      // hyperhermes (downloads.patch): a blob: download is saved by the
-+      // browser like any other (decodeBlobInPage's page.evaluate fails under
-+      // Camoufox), and one over the artifact limit keeps its size, not a file.
-+      const stagingPath = path.join(DOWNLOAD_ROOT, `${downloadId}.staging`);
-+      await fs.mkdir(DOWNLOAD_ROOT, { recursive: true, mode: 0o700 });
-+      try {
-         await download.saveAs(stagingPath);
--        raw = await fs.readFile(stagingPath);
-+        const { size } = await fs.stat(stagingPath);
-+        if (size > MAX_DOWNLOAD_ARTIFACT_BYTES) oversizeBytes = size;
-+        else persisted = await persistArtifact(downloadId, await fs.readFile(stagingPath));
-+      } finally {
-         await fs.unlink(stagingPath).catch(() => {});
+       let raw;
+@@ -153,7 +157,8 @@ function attachDownloadListener(tabState, tabId, log, pluginEvents, userId) {
+         detectedMimeType = result.mimeType || detectedMimeType;
+         raw = Buffer.from(result.dataBase64, 'base64');
        }
 -      persisted = await persistArtifact(downloadId, raw);
++      if (raw.oversizeBytes) oversizeBytes = raw.oversizeBytes;
++      else persisted = await persistArtifact(downloadId, raw);
      } catch (err) {
        failure = String(err?.message || err || 'download_save_failed');
      }
-@@ -156,7 +156,7 @@
+@@ -166,7 +171,7 @@ function attachDownloadListener(tabState, tabId, log, pluginEvents, userId) {
      const record = {
        id: downloadId, downloadId, tabId, owner, url, filename: suggestedFilename,
        suggestedFilename, mimeType: detectedMimeType,
