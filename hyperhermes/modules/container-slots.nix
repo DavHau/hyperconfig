@@ -176,8 +176,12 @@
 # there afterwards (ordered after the slot). /run is a shared mount
 # (systemd's default), and the slot's bind of a directory inside it is a
 # slave of that peer group, so every later (re)mount there propagates into
-# the running slot. A share retries forever; a hung NFS source only stalls
-# I/O until its server is back.
+# the running slot. A share retries forever, also when the mount its source
+# is on failed (upheldBy: Restart= does not cover a unit that never started
+# for a failed dependency); a hung NFS source only stalls I/O until its
+# server is back. Mount such a source directly below a local directory: an
+# NFS mount inside another one keeps every sandboxed unit of the host from
+# starting while the server is down.
 #
 # Credentials: `credentials.<id> = "<host path>"` hands a host secret file
 # to the slot as a systemd system credential (nspawn's
@@ -1576,6 +1580,13 @@ in
             # Started with the slot, after it (its bind of the empty mount
             # point must predate this mount), restarted and stopped with it.
             wantedBy = [ "container@${name}.service" ];
+            # and again whenever it is down while the slot runs (a mount that
+            # fails at once is retried at systemd's own pace)
+            upheldBy = [ "container@${name}.service" ];
+            # A switch must restart a changed share, not stop it first: the
+            # running slot would start it again from the old unit before the
+            # reload, and the new one would never run.
+            stopIfChanged = false;
             partOf = [ "container@${name}.service" ];
             after = [ "container@${name}.service" ];
             unitConfig = {
@@ -1661,9 +1672,11 @@ in
       lib.mapAttrsToList (name: slot: (binsWatch name slot).timers) publishingSlots
     );
 
-    programs.fuse.userAllowOther = lib.mkIf (lib.any (s: s.shares != { }) (
-      lib.attrValues cfg.slots
-    )) true;
+    # enable: fusermount3's setuid wrapper, which the shares mount with
+    programs.fuse = lib.mkIf (lib.any (s: s.shares != { }) (lib.attrValues cfg.slots)) {
+      enable = true;
+      userAllowOther = true;
+    };
 
     # --- forwardPorts / hostOnlyPorts --------------------------------------
     networking.nftables.tables.container-slots-ports = lib.mkIf (portSlots != { } && config.networking.nftables.enable) {

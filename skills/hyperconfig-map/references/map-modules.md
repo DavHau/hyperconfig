@@ -181,8 +181,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/unlock-target.nix — Where and how clan-unlock (../../tools/clan-unlock) reaches this machine's initrd, so `clan-unlock <machine>` needs not… <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/user-dave.nix — Home-manager profile and nix trust for the `dave` user on Dave's desktops (amy, som, vit via ./dave.nix); <- amy, som, vit
 - modules/nixos/user-grmpf.nix — The `grmpf` user: Dave's desktop account on amy (uid 1000 there; dave is 1001), with dave's password and home-manager p… <- amy
-- modules/nixos/vault-ids.nix — Principals of the vault NFS export, pinned to the same numeric ids on the server (bam) and every wg-vault client. <- m/hermes-agents-gpu-host.nix, m/pebble-link/default.nix, m/vault-nfs-client.nix, m/vault-nfs-server.nix
-- modules/nixos/vault-nfs-client.nix — Mount bam's vault pool at /vault over NFSv4.2, via the wg-vault kernel WireGuard star (bam.wg-vault comes from the inst… <- amy, som, vit
+- modules/nixos/vault-ids.nix — Principals of the vault NFS export, pinned to the same numeric ids on the server (bam) and every wg-vault client. <- m/hermes-agents-gpu-host.nix, m/pebble-link/default.nix, m/vault-nfs-client-test/default.nix, m/vault-nfs-client.nix, m/vault-nfs-server.nix
+- modules/nixos/vault-nfs-client.nix — Mount bam's vault pool below /vault over NFSv4.2, via the wg-vault kernel WireGuard star (bam.wg-vault comes from the i… <- amy, som, vit, m/vault-nfs-client-test/default.nix
 - modules/nixos/vault-nfs-server.nix — NFSv4.2 export of bam's `vault` pool to amy/vit/som over the wg-vault WireGuard star (instance in modules/flake-parts/n… <- bam
 - modules/nixos/virtualisation.nix — Containers and VMs on Dave's desktops: <- m/dave.nix
 - modules/nixos/voxtype-archive.nix — Keeps every dictation take on Dave's desktops for replay: <- m/dave-desktop/default.nix
@@ -778,6 +778,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/users/stefan.nix — User account `stefan`; ssh keys in ./stefan-keys.nix. <- machines/nas/users.nix, m/users/stefan-vault.nix
 - modules/nixos/v6-fallback/default.nix — Global IPv6 for a roaming client (amy) on IPv4-only networks, through a gateway with native IPv6 (som), carried over yg… <- amy, machines/som/v6-fallback.nix, m/cloudflare-warp/default.nix, m/v6-fallback/test.nix, m/yggdrasil/test.nix
 - modules/nixos/v6-fallback/test.nix — ./default.nix in a VM: `client` (v4-only, like amy on a hotel Wi-Fi) gets global IPv6 through `gw` (som's role) over yg… <- flake.nix
+- modules/nixos/vault-nfs-client-test/default.nix — checks.x86_64-linux.vault-nfs-client: <- flake.nix
 - modules/nixos/voice-gateway/cm-pi.nix — cm-pi's part of ./default.nix: <- cm-pi, m/voice-gateway/default.nix
 - modules/nixos/voice-gateway/default.nix — voice-gateway (som): Home Assistant's Voice PE talks to hermes. <- som, m/infra-space/agent-tools.nix, m/infra-space/default.nix, m/infra-space/voice-api.nix, m/voice-gateway/desk.nix, m/voice-gateway/test-desk.nix, m/voice-sophon/default.nix
 - modules/nixos/voice-gateway/desk-token.nix — The clan var voice-desk-token: <- m/voice-gateway/default.nix, m/voice-gateway/desk.nix
@@ -841,7 +842,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/webtor/transcode-env.nix — content-transcoder's 4K and GPU settings, for both variants (./default.nix's container, ./native.nix's unit): <- m/webtor/default.nix, m/webtor/native.nix
 - modules/nixos/webtor/vault-gc.nix — Removes films from Webtor's vault that nobody has played for `hyper.webtor.vaultUnwatchedDays` days (Dave, 2026-12-27: <- m/webtor/default.nix
 - modules/nixos/webtor/vault-remote-test.nix — The vault's object storage on an NFS share (checks.x86_64-linux.webtor-vault-remote): <- flake.nix
-- modules/nixos/webtor/vault-remote.nix — The vault's object storage on another host (bam's `vault` pool, Dave 2026-12-14: <- m/webtor/default.nix, m/webtor/vault-remote-test.nix
+- modules/nixos/webtor/vault-remote.nix — The vault's object storage on another host (bam's `vault` pool, Dave 2026-12-14: <- m/vault-nfs-client-test/default.nix, m/webtor/default.nix, m/webtor/vault-remote-test.nix
 - modules/nixos/webtor/vault-server.nix — The vault's object storage for som's Webtor (./vault-remote.nix), the server's side: <- bam, m/webtor/vault-remote-test.nix, m/webtor/vault-remote.nix
 - modules/nixos/webtor/web-ui.nix — Webtor's web-ui (the Go server inside ghcr.io/webtor-io/self-hosted), built from the commit the pinned image carries, w… <- m/webtor/default.nix, m/webtor/native-test.nix, m/webtor/test.nix
 - modules/nixos/webtor/skill/SKILL.md — Stream or download files of a torrent/magnet (e.g. one found with bitmagnet or Tribler) through this host's Webtor, whic <- m/webtor/default.nix

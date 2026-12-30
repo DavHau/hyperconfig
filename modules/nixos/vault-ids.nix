@@ -53,7 +53,9 @@
 #   setfacl -m u:<uid>:--- /vault
 #
 # Applied by hand, like the ACLs above (/vault's datasets are nofail
-# mounts); `getfacl /vault` on bam shows what is applied.
+# mounts); `getfacl /vault` on bam shows what is applied. The clients mount
+# the datasets one by one, past that directory, so ./vault-nfs-client.nix
+# puts the same denies on their own /vault, by itself.
 #
 # Pinned ids: 1002 stefan, 1004 egg, 1005 dave-hermes, 1100 momentum,
 # 1101 vault (gid), 1102 hsjobeki, 1103 vault-ro (gid), 1104 pinpox,
@@ -140,8 +142,8 @@
     type = lib.types.attrsOf lib.types.int;
     readOnly = true;
     description = ''
-      uids with a named-user deny ACL on bam's /vault (name -> uid), set
-      by hand (see the header). Data for checks only: nothing applies it.
+      uids with a named-user deny ACL on /vault (name -> uid): on bam set
+      by hand (see the header), on the clients by ./vault-nfs-client.nix.
     '';
   };
 

@@ -294,6 +294,12 @@
           webtor-vault-remote = import ./modules/nixos/webtor/vault-remote-test.nix {
             pkgs = checkPkgs;
           };
+          # bam (the vault's NFS server) down: som's sandboxed units still
+          # start, a container slot's share comes back by itself.
+          vault-nfs-client = import ./modules/nixos/vault-nfs-client-test {
+            pkgs = checkPkgs;
+            inherit (inputs) hyperhermes;
+          };
           # The native Webtor (hyper.webtor.native) in a VM: every service
           # from source, provision, API/add-on through the front, loopback gate.
           webtor-native = import ./modules/nixos/webtor/native-test.nix {

@@ -28,7 +28,9 @@ in
   services.nfs.server = {
     enable = true;
     # /vault itself is a plain dir on the XFS root; crossmnt makes the zfs
-    # dataset mounts beneath it (parquet, photos, media, misc) traversable.
+    # dataset mounts beneath it (parquet, photos, media, misc) reachable. The
+    # clients mount each by name: a new one goes into
+    # hyper.vaultNfsClient.datasets (./vault-nfs-client.nix) too.
     exports = "/vault ${wgVaultSubnet}(rw,crossmnt,no_subtree_check,no_root_squash)";
   };
 

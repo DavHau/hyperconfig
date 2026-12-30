@@ -142,6 +142,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.unlockTarget: modules/nixos/unlock-target.nix
 - hyper.v6Fallback: modules/nixos/v6-fallback/default.nix
 - hyper.vaultIds.deniedUsers: modules/nixos/vault-ids.nix
+- hyper.vaultNfsClient: modules/nixos/vault-nfs-client.nix
 - hyper.voiceGateway: modules/nixos/voice-gateway/default.nix
 - hyper.voiceSophon: modules/nixos/voice-sophon/default.nix
 - hyper.voiceSophon.watch: modules/nixos/voice-sophon/default.nix

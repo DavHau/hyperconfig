@@ -512,7 +512,7 @@ in
         message = ''
           machines/som: hermes agents without vault access need a deny ACL on
           bam's /vault: add them with their uid to hyper.vaultIds.deniedUsers
-          (modules/nixos/vault-ids.nix) and run its setfacl on bam: ${
+          (modules/nixos/vault-ids.nix; the clients apply it) and run its setfacl on bam: ${
             lib.concatMapStringsSep ", " (n: "${n} (uid ${toString offVault.${n}.uid})") undenied
           }'';
       }

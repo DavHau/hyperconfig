@@ -134,7 +134,7 @@ let
     StateDirectory = user;
     StateDirectoryMode = "0700";
     UMask = "0077";
-    # an empty root, not a deny list: /vault is an automount, which a list
+    # an empty root, not a deny list: /vault/* are automounts, which a list
     # would have to mount to hide. No ProtectSystem: "strict" brings the
     # host's whole tree back over it (systemd 262; ./native-test.nix looks)
     TemporaryFileSystem = "/:ro";

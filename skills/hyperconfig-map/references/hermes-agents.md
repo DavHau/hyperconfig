@@ -28,7 +28,7 @@ it, open only the one entry you copy from.
 4. `nixosConfigurations.nix`: pocket-id user (only for a new person).
 5. `container-slots.nix`: `slotIds.<name>` (every agent, also slot-less ones).
 6. `vault-ids.nix`: ladder comment; no-vault agent (guest, untrusted)
-   into `deniedUsers` (som asserts it) + by hand on bam:
+   into `deniedUsers` (som asserts it; the clients apply it) + by hand on bam:
    `setfacl -m u:<uid>:--- /vault`.
 
 If som's eval fails with "the dashboard port of <n> ... collides", the
