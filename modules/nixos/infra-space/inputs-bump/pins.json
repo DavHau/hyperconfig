@@ -283,8 +283,6 @@
       "reason": "moves with camoucat-python, which requires exactly this release; newer ones on PyPI belong to camoucat betas" },
     { "id": "camoucat-playwright", "file": "hyperhermes/pkgs/camoufox/python.nix", "follow": false,
       "reason": "moves with camoucat-python: the newest release in camoucore's `playwright<` range; newer ones break it (comment beside it)" },
-    { "id": "camoufox-shim", "file": "hyperhermes/pkgs/camoufox/python.nix", "follow": false,
-      "reason": "camoucat under its old import name, no code of its own; unused here, may be deleted (comment beside it)" },
     { "id": "myuri", "file": "hyperhermes/pkgs/captchakraken/python.nix", "follow": false,
       "reason": "moves with camoucat-python: camoucore requires exactly this release (captchakraken takes any)" },
     { "id": "camofox-browser-camoufox", "file": "hyperhermes/pkgs/camofox-browser/camoufox.nix", "follow": false,

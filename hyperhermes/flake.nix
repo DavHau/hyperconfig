@@ -128,7 +128,6 @@
         camoufox = pkgs.callPackage ./pkgs/camofox-browser/camoufox.nix { };
         camofox-browser = pkgs.callPackage ./pkgs/camofox-browser { };
         camoucat-python = pkgs.python3Packages.callPackage ./pkgs/camoufox/python.nix { };
-        camoufox-python = self.packages.${system}.camoucat-python.camoufox; # the old import name
         captchakraken-python = pkgs.python3Packages.callPackage ./pkgs/captchakraken/python.nix { };
         hermes-desktop = import ./pkgs/hermes-desktop { inherit pkgs hermes-agent; };
         # REA, the CLI and MCP server of nixosModules.rea (which calls it

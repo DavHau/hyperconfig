@@ -1,9 +1,8 @@
 # The camoucat Python library (fingerprint generation + launch options;
 # camoufox until its 2026-12 rename) with every runtime download and its
-# telemetry removed. Three PyPI packages: `camoucat`, a wrapper that pins one
-# `camoucore` and the browser build tested with it; `camoucore`, the code
-# (`import camoucat` is camoucore.camoucat); and `camoufox`, the old import
-# name (passthru.camoufox).
+# telemetry removed. Two PyPI packages: `camoucat`, a wrapper that pins one
+# `camoucore` and the browser build tested with it, and `camoucore`, the code
+# (`import camoucat` is camoucore.camoucat).
 #
 # Nothing in it uses the network (./offline.py, proven at build time by
 # ./offline_check.py): the browser comes from ./browser.nix via
@@ -188,37 +187,12 @@ let
       inherit
         browserforge
         camoucore
-        camoufox
         playwright
         ;
     };
 
     meta = {
       description = "Launch-option and fingerprint library for the Camoucat browser";
-      homepage = "https://github.com/daijro/camoucat";
-      license = lib.licenses.mit;
-    };
-  };
-
-  # Upstream's shim for code that still says `import camoufox` (it warns);
-  # flake output camoufox-python. Nothing in this repository imports it. It
-  # also keeps `inputs-bump-pins guard` checkable for the bump that brought
-  # the rename: the guard reads main's registry, whose camoufox-python pin
-  # names this package in this file. Free to go after that.
-  camoufox = buildPythonPackage rec {
-    pname = "camoufox";
-    version = "0.5.11";
-    pyproject = true;
-    src = fetchPypi {
-      inherit pname version;
-      hash = "sha256-4EHp/ZUooDUj7RpR9jkg6avtCrPpJBtzRWfZjenpNEk=";
-    };
-    build-system = [ poetry-core ];
-    dependencies = [ camoucat ];
-    pythonImportsCheck = [ "camoufox.sync_api" ];
-
-    meta = {
-      description = "The camoucat library under its former name";
       homepage = "https://github.com/daijro/camoucat";
       license = lib.licenses.mit;
     };
