@@ -1,6 +1,6 @@
 # Hermes Desktop (Electron) app build + wrapper.
 #
-# Vendored from hermes-agent nix/desktop.nix, last diffed at v1.1.0;
+# Vendored from hermes-agent nix/desktop.nix, last diffed at v1.1.2;
 # diff against upstream when bumping the input. Upstream now takes the
 # node-pty headers from `electron.headers` itself, which is what lets this
 # copy build against the caller's electron. What differs:

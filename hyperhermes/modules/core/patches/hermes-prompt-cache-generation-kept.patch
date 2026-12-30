@@ -10,12 +10,13 @@ that becomes archived, stops being so, changes its session or is deleted,
 whoever writes. So the result is the count's at any time. A chat from before the
 table is counted once more and then kept. Without the table or the number
 (read-only or older stores) it is counted as before.
+v1.1.2 port: rebased: context only.
 
 diff --git a/persistence/sqlite/_schema.py b/persistence/sqlite/_schema.py
-index 19f90735..16bb335e 100644
+index dc043bc30e..0f97170390 100644
 --- a/persistence/sqlite/_schema.py
 +++ b/persistence/sqlite/_schema.py
-@@ -1110,6 +1110,8 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
+@@ -1083,6 +1083,8 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
      except sqlite3.OperationalError as exc:
          logger.debug("idx_messages_platform_msg_id create skipped: %s", exc)
      _execute_ddl_skipping_settled_triggers(cursor, DEFERRED_INDEX_SQL)  # same ordering constraint (``active``)
@@ -26,7 +27,7 @@ index 19f90735..16bb335e 100644
      _execute_ddl_skipping_settled_triggers(cursor, SESSIONS_LIST_REVISION_SQL)
 diff --git a/persistence/sqlite/conversation/_store/archived_rows.py b/persistence/sqlite/conversation/_store/archived_rows.py
 new file mode 100644
-index 00000000..d7b5aa72
+index 0000000000..d7b5aa7289
 --- /dev/null
 +++ b/persistence/sqlite/conversation/_store/archived_rows.py
 @@ -0,0 +1,160 @@
@@ -191,7 +192,7 @@ index 00000000..d7b5aa72
 +        return True
 +    return False
 diff --git a/persistence/sqlite/conversation/_store/usage.py b/persistence/sqlite/conversation/_store/usage.py
-index 929d3b0e..b7adac24 100644
+index 670fd45b84..f19bc72763 100644
 --- a/persistence/sqlite/conversation/_store/usage.py
 +++ b/persistence/sqlite/conversation/_store/usage.py
 @@ -5,6 +5,7 @@ from __future__ import annotations
@@ -199,7 +200,7 @@ index 929d3b0e..b7adac24 100644
  from typing import Any, Optional
  from persistence.sqlite._holder import StoreHolder
 +from persistence.sqlite.conversation._store.archived_rows import counted_archived_rows, read_with_archived_rows
- from persistence.sqlite.conversation._store.sessions import _insert_session_row, _is_explicit_branch_session, _own_profile_name, _session_lineage_root_to_tip
+ from persistence.sqlite.conversation._store.sessions import _is_explicit_branch_session, _own_profile_name, _session_lineage_root_to_tip
  
  
 @@ -44,11 +45,6 @@ _TOKEN_UPDATE_ABSOLUTE_SQL = _token_update_sql(delta=False)
@@ -214,7 +215,7 @@ index 929d3b0e..b7adac24 100644
  
  
  _MODEL_USAGE_UPSERT_SQL = """INSERT INTO session_model_usage (
-@@ -190,11 +186,11 @@ def get_prompt_cache_clock(holder: StoreHolder, session_id: str) -> dict[str, An
+@@ -195,11 +191,11 @@ def get_prompt_cache_clock(holder: StoreHolder, session_id: str) -> dict[str, An
      sessions stored before the clock existed, and only for sessions whose counters show the cache
      was ever read or written."""
      holder.flush_for_read()
@@ -230,8 +231,8 @@ index 929d3b0e..b7adac24 100644
  
  
  def prompt_cache_generation(holder: StoreHolder, session_id: str) -> int:
-@@ -202,9 +198,9 @@ def prompt_cache_generation(holder: StoreHolder, session_id: str) -> int:
-     compaction, micro-compaction or tool-result prune archived (``active = 0, compacted = 1``).
+@@ -207,9 +203,9 @@ def prompt_cache_generation(holder: StoreHolder, session_id: str) -> int:
+     compaction or tool-result prune archived (``active = 0, compacted = 1``).
      Every committed in-place rewrite of what the model sees archives at least one row and none
      is ever un-archived, so it only grows and survives restarts, unlike a compressor's
 -    in-process ``compression_count``. A rotating compaction moves to a new session id instead."""
@@ -244,10 +245,10 @@ index 929d3b0e..b7adac24 100644
  
  def _record_model_usage(
 diff --git a/persistence/sqlite/workers/_context.py b/persistence/sqlite/workers/_context.py
-index 9780bbaa..62d30f48 100644
+index b3b5f181a2..4ccf24f858 100644
 --- a/persistence/sqlite/workers/_context.py
 +++ b/persistence/sqlite/workers/_context.py
-@@ -101,12 +101,12 @@ def stamp_cache_generation(conn, session_id, clock):
+@@ -98,12 +98,12 @@ def stamp_cache_generation(conn, session_id, clock):
      usage receipt that carries it. The worker cannot read that count without an extra RPC through
      its write journal (whose failure is sticky), and the worker holds the turn, so the count at
      commit is the count its request saw. A column this build cannot parse is stored as sent."""
@@ -263,7 +264,7 @@ index 9780bbaa..62d30f48 100644
 +    event['generation'] = archived_rows(conn, session_id)
      return json.dumps(event, separators=(',', ':'))
 diff --git a/tests/persistence_sqlite/conversation/test_lineage_latest_page_cost.py b/tests/persistence_sqlite/conversation/test_lineage_latest_page_cost.py
-index 37f9566b..2f21ca3a 100644
+index 37f9566b27..2f21ca3acb 100644
 --- a/tests/persistence_sqlite/conversation/test_lineage_latest_page_cost.py
 +++ b/tests/persistence_sqlite/conversation/test_lineage_latest_page_cost.py
 @@ -15,7 +15,7 @@ import pytest
@@ -286,7 +287,7 @@ index 37f9566b..2f21ca3a 100644
      finally:
 diff --git a/tests/persistence_sqlite/conversation/test_prompt_cache_generation_cost.py b/tests/persistence_sqlite/conversation/test_prompt_cache_generation_cost.py
 new file mode 100644
-index 00000000..07e7a21b
+index 0000000000..07e7a21be9
 --- /dev/null
 +++ b/tests/persistence_sqlite/conversation/test_prompt_cache_generation_cost.py
 @@ -0,0 +1,218 @@

@@ -15,13 +15,15 @@ read, so the state is taken under the write lock, which is not waited for), and
 anything while a hand-back is queued. The memory is the process's own: after a
 restart the first tick reads every store.
 
-The health probe that came with each tick is left out for an unmoved store, too.
+v1.1.2 port: store_exists only looks for the file now (upstream), so a tick no longer probes the
+store's health; our test_a_store_that_gets_damaged_is_still_recorded (dashboard-start-reads) went.
+v1.1.2 port: rebased beside upstream's gateway/run_idle_gates.py, which covers auto-resume switched off; ours still skips a pass with nothing due when it is on. hand_backs_pending is upstream's now.
 
 diff --git a/agent/subagents/auto_resume.py b/agent/subagents/auto_resume.py
-index bc01fbc3..74c55797 100644
+index c55642b5b1..0d82becad9 100644
 --- a/agent/subagents/auto_resume.py
 +++ b/agent/subagents/auto_resume.py
-@@ -302,18 +302,72 @@ def _settle_disabled(now: float) -> None:
+@@ -313,18 +313,71 @@ def _settle_disabled(now: float) -> None:
          _give_up(record, EXPIRED if record["expired"] else TURNED_OFF)
  
  
@@ -59,8 +61,7 @@ index bc01fbc3..74c55797 100644
 +    """Whether a tick for *home* can be left out without opening its store: this process read it before, found no record
 +    to act on, and it has not been written since. Time alone brings up no record: one that waits for its time is a
 +    record to act on. A hand-back that failed is not in the store yet, and the next tick has to retry it.
-+    The health probe of ``store_exists`` is left out with the tick: an unmoved store was probed before."""
-+    from agent.subagents.resumable import hand_backs_pending
++    ``store_exists`` is left out with the tick: it only looks for the file, which ``_store_state`` stats."""
 +    from persistence_assembly import profile_scope
 +    scope = profile_scope(home=home)
 +    known = _nothing_due.get(scope.hermes_home_key)
@@ -97,42 +98,30 @@ index bc01fbc3..74c55797 100644
  
  
  def _unit_row(unit_id: Any) -> Optional[dict[str, Any]]:
-diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
-index 3b16e1ad..5a379198 100644
---- a/agent/subagents/resumable.py
-+++ b/agent/subagents/resumable.py
-@@ -1097,6 +1097,12 @@ def hand_back_or_queue(commit: Callable[[], bool]) -> bool:
-     return False
- 
- 
-+def hand_backs_pending() -> bool:
-+    """Whether a hand-back still waits for the next scheduler tick."""
-+    with _PENDING_HAND_BACKS_LOCK:
-+        return bool(_PENDING_HAND_BACKS)
-+
-+
- def retry_hand_backs() -> None:
-     """Scheduler tick: retry each queued hand-back once, keeping only the ones that still failed."""
-     with _PENDING_HAND_BACKS_LOCK:
 diff --git a/gateway/run_auto_resume.py b/gateway/run_auto_resume.py
-index 2f9f3aee..9b9891ac 100644
+index 2fe0bf655c..63c92fa56f 100644
 --- a/gateway/run_auto_resume.py
 +++ b/gateway/run_auto_resume.py
-@@ -144,9 +144,11 @@ def tick_profiles(runner: Any) -> list[str]:
+@@ -167,13 +167,16 @@ def _profile_pass(runner: Any, home: Path, resumed: list[str]) -> bool:
+ 
+ def tick_profiles(runner: Any) -> list[str]:
      """One scheduler pass over every served profile, each under its own scope (blocking: run off the loop)."""
-     from gateway.run import _profile_runtime_scope
-     from persistence_assembly import profile_scope, store_exists
--    from agent.subagents.auto_resume import tick
-+    from agent.subagents.auto_resume import nothing_due, tick
+-    from agent.subagents.auto_resume import hand_backs_pending
++    from agent.subagents.auto_resume import hand_backs_pending, nothing_due
+     from gateway.run_idle_gates import store_files
+     from hermes_cli.config_backend import supports_file_tooling
      resumed: list[str] = []
+     # A hand-back is retried from any profile, and a remote config changes without moving a local file.
+     always = hand_backs_pending() or not supports_file_tooling()
      for name, home in _profile_homes(runner):
-+        if nothing_due(home):
++        if nothing_due(home):  # hyperhermes: auto-resume on, but no record to act on and no write since
 +            continue
-         if not store_exists(profile_scope(home=home)):
-             continue
++
+         def run_pass(home: Path = home) -> bool:
+             return _profile_pass(runner, home, resumed)
          try:
 diff --git a/persistence/authority/subagents.py b/persistence/authority/subagents.py
-index 1b1967b5..1610417c 100644
+index 1b1967b5f1..1610417c12 100644
 --- a/persistence/authority/subagents.py
 +++ b/persistence/authority/subagents.py
 @@ -11,13 +11,15 @@ Every write is for an existing profile store: a write whose profile was removed
@@ -165,10 +154,10 @@ index 1b1967b5..1610417c 100644
          """Whether a ``resumable`` or ``expired`` row is owed its report. A read only: a missing store answers False and is not created."""
          ...
 diff --git a/persistence/sqlite/authority/subagents.py b/persistence/sqlite/authority/subagents.py
-index a005387d..0f392248 100644
+index 9c30a88953..860cde9e62 100644
 --- a/persistence/sqlite/authority/subagents.py
 +++ b/persistence/sqlite/authority/subagents.py
-@@ -278,6 +278,30 @@ class SubagentLedgerVerbs:
+@@ -305,6 +305,30 @@ class SubagentLedgerVerbs:
                    f"(state='resumable' OR (state='expired' AND {OWED_SQL}))" + (f" AND {OWED_SQL}" if owed_only else "")
                    + " ORDER BY updated_at"), ())
  
@@ -200,7 +189,7 @@ index a005387d..0f392248 100644
          self._store.require_open()
          db = self._store.store_path
 diff --git a/tests/contracts/_reference/authority/coordination_subagents.py b/tests/contracts/_reference/authority/coordination_subagents.py
-index dc644374..6215f3c4 100644
+index dc64437492..6215f3c48b 100644
 --- a/tests/contracts/_reference/authority/coordination_subagents.py
 +++ b/tests/contracts/_reference/authority/coordination_subagents.py
 @@ -124,6 +124,9 @@ class SubagentRecords:
@@ -214,7 +203,7 @@ index dc644374..6215f3c4 100644
          return any(row["state"] in (S.RESUMABLE, S.EXPIRED) and _owed(row) for row in self._peek_subagents().values())
  
 diff --git a/tests/contracts/authority/test_subagent_ledger_contract.py b/tests/contracts/authority/test_subagent_ledger_contract.py
-index 930effb4..bb40ea3e 100644
+index 930effb4cd..bb40ea3ec3 100644
 --- a/tests/contracts/authority/test_subagent_ledger_contract.py
 +++ b/tests/contracts/authority/test_subagent_ledger_contract.py
 @@ -126,6 +126,14 @@ def test_owed_reads(coord):
@@ -234,7 +223,7 @@ index 930effb4..bb40ea3e 100644
      assert store.coordination.list_pinned_subagents(max_resumable=5) == ()
 diff --git a/tests/tools/test_auto_resume_idle_reads.py b/tests/tools/test_auto_resume_idle_reads.py
 new file mode 100644
-index 00000000..b9759a8f
+index 0000000000..b9759a8f9e
 --- /dev/null
 +++ b/tests/tools/test_auto_resume_idle_reads.py
 @@ -0,0 +1,243 @@
@@ -482,7 +471,7 @@ index 00000000..b9759a8f
 +    os.replace(tmp_path / "copy", db)
 +    assert not ar.nothing_due(_home())
 diff --git a/tui_gateway/subagent_auto_resume.py b/tui_gateway/subagent_auto_resume.py
-index 9b671ded..7303d89d 100644
+index 9b671ded3a..7303d89dbe 100644
 --- a/tui_gateway/subagent_auto_resume.py
 +++ b/tui_gateway/subagent_auto_resume.py
 @@ -136,11 +136,13 @@ def _start_continue(profile: Optional[str], home: Path, record: dict[str, Any],

@@ -14,12 +14,13 @@ process counts a chat once per generation and answers from the numbers until a
 compaction, a rewind or the like. The answer is the full count's at any time,
 whoever writes. Readers write nothing, an existing store needs no backfill, and
 an older build opens the store and keeps the numbers moving.
+v1.1.2 port: rebased: context only.
 
 diff --git a/persistence/sqlite/_schema.py b/persistence/sqlite/_schema.py
-index 16bb335e..be5ce7c9 100644
+index 0f97170390..37536da871 100644
 --- a/persistence/sqlite/_schema.py
 +++ b/persistence/sqlite/_schema.py
-@@ -1112,6 +1112,8 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
+@@ -1085,6 +1085,8 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
      _execute_ddl_skipping_settled_triggers(cursor, DEFERRED_INDEX_SQL)  # same ordering constraint (``active``)
      from persistence.sqlite.conversation._store.archived_rows import create_archived_rows
      create_archived_rows(cursor)
@@ -29,18 +30,18 @@ index 16bb335e..be5ce7c9 100644
      # session_projection_revision() returns with the revision, so no stamp read before the gap matches.
      _execute_ddl_skipping_settled_triggers(cursor, SESSIONS_LIST_REVISION_SQL)
 diff --git a/persistence/sqlite/conversation/_store/messages.py b/persistence/sqlite/conversation/_store/messages.py
-index 1139582a..d9689524 100644
+index 4e960ddffb..4d6202fde1 100644
 --- a/persistence/sqlite/conversation/_store/messages.py
 +++ b/persistence/sqlite/conversation/_store/messages.py
-@@ -27,6 +27,7 @@ from persistence.sqlite.conversation._store.compaction_display import (
-     carried_text, display_copy_order_sql, durable_copy, later_copy_ids, not_a_later_copy_sql,
+@@ -29,6 +29,7 @@ from persistence.sqlite.conversation._store.compaction_display import (
  )
+ from persistence.sqlite.conversation._store.display_reconcile import DisplayCheck, check_display_keys, reconcile_display_orders
  from persistence.sqlite.conversation._store.removed_copies import DigestCopies
 +from persistence.sqlite.conversation._store.shown_rows import shown_rows
- from persistence.sqlite.conversation._store.uid_projection import UidGroups, resolve_uid_rows, slot_sql, uid_admit_sql
+ from persistence.sqlite.conversation._store.uid_projection import UidGroups, recall_visible_sql, resolve_uid_rows, slot_sql, uid_admit_sql
  from persistence.sqlite.conversation._store.uid_carry import (
      _carry_uid_timestamps, _new_occurrence_slot, recover_legacy_carry_uids, legacy_display_copies,
-@@ -1372,15 +1373,15 @@ def _display_rows_from_conn(conn, session_id: str, *, limit: Optional[int] = Non
+@@ -1333,15 +1334,15 @@ def _display_rows_from_conn(conn, session_id: str, *, limit: Optional[int] = Non
  def display_message_count(holder: StoreHolder, session_id: str) -> int:
      """Rows a display read of this segment paints: one per ``display_order`` group of
      ``_display_rows_from_conn``'s set. Unindexed legacy rows count as one group (the read
@@ -66,7 +67,7 @@ index 1139582a..d9689524 100644
  def _display_messages_from_conn(holder: StoreHolder, conn, session_id: str) -> Optional[list[dict[str, Any]]]:
 diff --git a/persistence/sqlite/conversation/_store/shown_rows.py b/persistence/sqlite/conversation/_store/shown_rows.py
 new file mode 100644
-index 00000000..b794af97
+index 0000000000..b794af979f
 --- /dev/null
 +++ b/persistence/sqlite/conversation/_store/shown_rows.py
 @@ -0,0 +1,169 @@
@@ -240,10 +241,10 @@ index 00000000..b794af97
 +def _number(row: Any) -> int:
 +    return int(row[0]) if row is not None else 0
 diff --git a/persistence/sqlite/conversation/_store/uid_projection.py b/persistence/sqlite/conversation/_store/uid_projection.py
-index 11f07324..ae0b5991 100644
+index 017129bcd8..f239280108 100644
 --- a/persistence/sqlite/conversation/_store/uid_projection.py
 +++ b/persistence/sqlite/conversation/_store/uid_projection.py
-@@ -197,13 +197,19 @@ def ensure_uid_index(holder: Any) -> bool:
+@@ -198,13 +198,19 @@ def ensure_uid_index(holder: Any) -> bool:
      try:
          if holder._read_retrying_ioerr(has_uid_index):
              return False
@@ -266,7 +267,7 @@ index 11f07324..ae0b5991 100644
  
 diff --git a/tests/persistence_sqlite/conversation/test_display_count_cost.py b/tests/persistence_sqlite/conversation/test_display_count_cost.py
 new file mode 100644
-index 00000000..99f40392
+index 0000000000..99f403924d
 --- /dev/null
 +++ b/tests/persistence_sqlite/conversation/test_display_count_cost.py
 @@ -0,0 +1,365 @@
@@ -636,7 +637,7 @@ index 00000000..99f40392
 +            assert time.monotonic() - started < 5
 +        other.execute("ROLLBACK")
 diff --git a/tests/persistence_sqlite/conversation_store/test_get_messages_include_compacted.py b/tests/persistence_sqlite/conversation_store/test_get_messages_include_compacted.py
-index 6516ab9d..d258cbd7 100644
+index 6516ab9df9..d258cbd7cf 100644
 --- a/tests/persistence_sqlite/conversation_store/test_get_messages_include_compacted.py
 +++ b/tests/persistence_sqlite/conversation_store/test_get_messages_include_compacted.py
 @@ -484,6 +484,8 @@ class TestDisplayDedupe:

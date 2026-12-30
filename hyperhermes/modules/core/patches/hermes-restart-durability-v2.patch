@@ -57,12 +57,13 @@ v1.1.0 port: merged with upstream's effect fence (agent/subagents/effect_fence.p
 The effect fence and the notice of an unanswered call agree: a resumed child told to run a read-only call again (browser_snapshot, browser_get_images, read_terminal, read_window_below, kanban reads) is no longer refused it; browser_console, which can run page JavaScript, stays fenced and is announced as UNKNOWN.
 
 2026-12-27, titles: a resumed child is titled by its original goal everywhere (Desktop panel, action='list', live transcript, completion message), not "[continuing the run a Hermes restart interrupted]"; a parent's action='continue' keeps it too, with the follow-up as detail. The run's next user turn travels on the child (_delegate_continue_message), apart from its goal, so the goal is never sent again. That the run was continued is one "continue" line in its transcript. A unit stored with the old title is reported with the goal of its subagent's record (resumable.with_original_goal). Tests: tests/tools/test_resumed_subagent_titles.py.
+v1.1.2 port: rebased: finished delegations are listed by v1.1.2's list_finished_delegations; the original goal is put on its rows.
 
 diff --git a/agent/subagents/auto_resume.py b/agent/subagents/auto_resume.py
-index 61096e69..737cd848 100644
+index de24618762..2591127dec 100644
 --- a/agent/subagents/auto_resume.py
 +++ b/agent/subagents/auto_resume.py
-@@ -471,7 +471,8 @@ def _gave_up_completion(record: dict[str, Any], reason: str, row: dict[str, Any]
+@@ -482,7 +482,8 @@ def _gave_up_completion(record: dict[str, Any], reason: str, row: dict[str, Any]
      from agent.subagents.background import _ROUTING_KEYS, completion_event
      from agent.subagents.recovery_hints import transcript_tails
      sid = record["subagent_id"]
@@ -72,7 +73,7 @@ index 61096e69..737cd848 100644
      last = next((r for r in (prior.get("results") or [prior]) if r.get("subagent_id") == sid), {})
      index = last.get("task_index", record.get("task_index"))
      if not isinstance(index, int):
-@@ -587,7 +588,7 @@ def _live_resumed(parent_agent: Any) -> list[tuple[str, str]]:
+@@ -598,7 +599,7 @@ def _live_resumed(parent_agent: Any) -> list[tuple[str, str]]:
      from agent.subagents.registry import _active_subagents, _active_subagents_lock, _owns_subagent_record
      with _active_subagents_lock:
          records = list(_active_subagents.values())
@@ -82,10 +83,18 @@ index 61096e69..737cd848 100644
                                              or r.get("goal") or "").strip()) for r in records
              if getattr(r.get("agent"), "_delegate_run_origin", None) == "auto" and _owns_subagent_record(r, parent_agent)]
 diff --git a/agent/subagents/background.py b/agent/subagents/background.py
-index 7359ba9a..411fdc7d 100644
+index 78574d1187..2db421fe47 100644
 --- a/agent/subagents/background.py
 +++ b/agent/subagents/background.py
-@@ -298,7 +298,7 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str,
+@@ -19,6 +19,7 @@ import time
+ import uuid
+ from concurrent.futures import ThreadPoolExecutor
+ from contextlib import contextmanager
++from dataclasses import replace
+ from functools import partial
+ from pathlib import Path
+ from collections.abc import Collection
+@@ -320,7 +321,7 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str,
      is gone, and the subagents among *recovered* the scheduler will report on (``boot_notice``)."""
      from persistence import DelegationId
      from persistence.authority.coordination import DelegationRecovery
@@ -94,7 +103,7 @@ index 7359ba9a..411fdc7d 100644
      now = time.time()
      recoveries, promised_ids = [], set()
      # Expiry ends manual continuation, not the scheduler's obligation to report once.
-@@ -332,6 +332,7 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str,
+@@ -354,6 +355,7 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str,
          silent = False
          promised = {}
          if records := continuable_of(ledger, delegation_id, recovered):
@@ -102,7 +111,7 @@ index 7359ba9a..411fdc7d 100644
              continuable = list(records)
              diagnostics["resumable_subagent_ids"] = continuable
              from agent.subagents.auto_resume import boot_notice
-@@ -405,10 +406,11 @@ def restore_undelivered_completions(target_queue) -> int:
+@@ -427,10 +429,11 @@ def restore_undelivered_completions(target_queue) -> int:
          if not reader.coordination.has_replayable_completions():
              return 0
      with _DB_LOCK, _ledger() as store:
@@ -116,7 +125,7 @@ index 7359ba9a..411fdc7d 100644
      """Put each pending completion's event on ``target_queue`` stamped ``restored``.
  
      Records the offer so the orphan sweep skips the row until the copy is handed back (``return_completion_offer``).
-@@ -423,7 +425,8 @@ def _offer_pending(completions, target_queue, *, startup: bool = False) -> int:
+@@ -445,7 +448,8 @@ def _offer_pending(completions, target_queue, *, startup: bool = False) -> int:
                  continue
          evt = completion.event
          if isinstance(evt, dict):
@@ -126,7 +135,7 @@ index 7359ba9a..411fdc7d 100644
          with _orphan_lock:
              if startup:
                  _startup_replayed.add(delegation_id)
-@@ -560,7 +563,7 @@ def sweep_orphaned_completions(target_queue, *, now: Optional[float] = None) ->
+@@ -631,7 +635,7 @@ def sweep_orphaned_completions(target_queue, *, now: Optional[float] = None) ->
          reoffered = [item.delegation_id for item in orphans if item.delegation_id in lost]
          if reoffered:
              _note_reoffers(home, reoffered, now)
@@ -135,7 +144,7 @@ index 7359ba9a..411fdc7d 100644
          store.coordination.sweep_orphaned_completions(**sweep)
          return restored
  
-@@ -659,7 +662,7 @@ def requeue_admitted_completion(delegation_id: str, target_queue) -> bool:
+@@ -730,7 +734,7 @@ def requeue_admitted_completion(delegation_id: str, target_queue) -> bool:
          if admitted is not None:
              with _orphan_lock:  # an admitted copy already had its consumer: requeue keeps live routing
                  _startup_replayed.discard(delegation_id)
@@ -144,26 +153,25 @@ index 7359ba9a..411fdc7d 100644
          reopened = store.coordination.reopen_admitted_completion(delegation_id=delegation_id)
          return reopened is not None and offered == 1
  
-@@ -726,10 +729,13 @@ def failed_delegations_for_session(
+@@ -878,9 +882,12 @@ def _finished_rows(origin_ui_session_id: str, parent_session_id: str, limit: int
+     if not (origin_ui_session_id or parent_session_id or any(parent_session_ids)):
+         return ()
      with _DB_LOCK, _ledger() as store:
-         rows = store.coordination.list_finished_delegations(
-             origin_ui_session_id=origin_ui_session_id, parent_session_id=parent_session_id, limit=limit, now=now)
+-        return store.coordination.list_finished_delegations(
 +        from agent.subagents.resumable import with_original_goal
-+        tasks_of = {row.delegation_id: with_original_goal(row.task, ledger=store.coordination, result=row.result)
-+                    for row in rows}  # hyperhermes
-     failed: list[dict[str, Any]] = []
-     for row in rows:
-         delegation_id, state, dispatched_at, completed_at = row.delegation_id, row.state, row.dispatched_at, row.completed_at
--        task, result = row.task, redact_child_result(row.result)
-+        task, result = tasks_of[delegation_id], redact_child_result(row.result)
-         goals = task.get("goals") if isinstance(task.get("goals"), list) and task["goals"] else [task.get("goal") or ""]
-         tasks = result["results"] if isinstance(result.get("results"), list) else [] if task.get("is_batch") else [result]
-         if waiting_on_resume(result):  # every child waits on its automatic resume (or its one give-up failure)
++        rows = store.coordination.list_finished_delegations(
+             origin_ui_session_id=origin_ui_session_id, parent_session_id=parent_session_id, limit=limit, now=now,
+             parent_session_ids=tuple(parent_session_ids))
++        titled = [(row, with_original_goal(row.task, ledger=store.coordination, result=row.result)) for row in rows]
++        return tuple(row if task is row.task else replace(row, task=task) for row, task in titled)  # hyperhermes
+ 
+ 
+ def _finished_tasks(row) -> list[tuple[int, str, dict[str, Any], dict[str, Any]]]:
 diff --git a/agent/subagents/child_run.py b/agent/subagents/child_run.py
-index acceae5f..070a3c29 100644
+index e8228f37b2..4a35f81f43 100644
 --- a/agent/subagents/child_run.py
 +++ b/agent/subagents/child_run.py
-@@ -1064,7 +1064,10 @@ class _ChildRun:
+@@ -1081,7 +1081,10 @@ class _ChildRun:
              # The child's context is already built; carry the isolation contract on
              # the goal message instead (same turn, no system-prompt mutation).
              from agent.subagents.worktree import build_worktree_context_note
@@ -175,7 +183,7 @@ index acceae5f..070a3c29 100644
          self.wall_start = time.time()
          self.parent_reads_snapshot = list(file_state.known_reads(self.parent_task_id)) if self.parent_task_id else []
          with _quiet("Durable subagent record failed: %s"):
-@@ -1152,15 +1155,21 @@ class _ChildRun:
+@@ -1169,15 +1172,21 @@ class _ChildRun:
          worker_thread_holder: dict[str, Optional[threading.Thread]] = {"t": None}
          # Resolved after seed_workspace so a multimodal goal's text part carries the worktree note too.
          _images = list(getattr(child, "_delegate_images", None) or [])
@@ -201,7 +209,7 @@ index acceae5f..070a3c29 100644
          def _run_with_thread_capture():
              worker_thread_holder["t"] = threading.current_thread()
 diff --git a/agent/subagents/continuation.py b/agent/subagents/continuation.py
-index 391ca5ea..7b0549ee 100644
+index ac7f1ebb80..67984329d0 100644
 --- a/agent/subagents/continuation.py
 +++ b/agent/subagents/continuation.py
 @@ -201,20 +201,39 @@ def _start(
@@ -248,10 +256,10 @@ index 391ca5ea..7b0549ee 100644
          origin = _capture_origin()  # before the build: child construction clobbers the session-id binding
          children, err = _build_children(
              [{"goal": spec["goal"], "context": spec.get("context")}], [None], [route], top_role="leaf",
-@@ -240,6 +259,14 @@ def _start(
-         if delegated_from := db.sessions.get(session_id).model_config.get("_delegate_from"):
-             children[0][2]._session_init_model_config["_delegate_from"] = delegated_from
-         children[0][2]._delegate_continue_history = history
+@@ -247,6 +266,14 @@ def _start(
+                 owed.get("outcome") == "completed" and owed.get("resume_mode") is None):
+             children[0][2]._delegate_output_schema = owed["output_schema"]
+             children[0][2]._delegate_resume["output_schema"] = owed["output_schema"]
 +        children[0][2]._delegate_continue_message = message
 +        if in_place is not None:
 +            from agent.subagents import resume_in_place
@@ -263,7 +271,7 @@ index 391ca5ea..7b0549ee 100644
          children[0][2]._delegate_run_origin = run_origin  # a parent's own continue ends automatic resumes of it
          children[0][2]._delegate_continue_workspace = workspace
          if record is not None:  # a run that fails before it records itself hands the claim back
-@@ -254,7 +281,8 @@ def _start(
+@@ -261,7 +288,8 @@ def _start(
                  _close_child(children[0][2], "Failed to close a cancelled continue's child")
                  return None, cancelled
      batch = _Batch(
@@ -274,7 +282,7 @@ index 391ca5ea..7b0549ee 100644
          detached_only=run_origin == "auto",
      )
 diff --git a/agent/subagents/effect_fence.py b/agent/subagents/effect_fence.py
-index c61f47da..dae7d606 100644
+index c61f47da56..dae7d6069d 100644
 --- a/agent/subagents/effect_fence.py
 +++ b/agent/subagents/effect_fence.py
 @@ -28,7 +28,17 @@ logger = logging.getLogger(__name__)
@@ -317,10 +325,10 @@ index c61f47da..dae7d606 100644
      return out
  
 diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
-index a53e7455..75f081af 100644
+index bb4778bd6c..8234c03f4e 100644
 --- a/agent/subagents/resumable.py
 +++ b/agent/subagents/resumable.py
-@@ -716,6 +716,34 @@ def subagent_recoveries(recovered: dict[str, tuple[dict[str, Any], Any]], promis
+@@ -717,6 +717,34 @@ def subagent_recoveries(recovered: dict[str, tuple[dict[str, Any], Any]], promis
      return out
  
  
@@ -357,7 +365,7 @@ index a53e7455..75f081af 100644
      finishes (*recovered*), and the ones that recorded their own resumable stop before the owner exited (a gateway
 diff --git a/agent/subagents/resume_in_place.py b/agent/subagents/resume_in_place.py
 new file mode 100644
-index 00000000..619c0486
+index 0000000000..619c04864f
 --- /dev/null
 +++ b/agent/subagents/resume_in_place.py
 @@ -0,0 +1,168 @@
@@ -530,10 +538,10 @@ index 00000000..619c0486
 +        child._gateway_turn_context_notes = f"{prior}\n\n{resume['note']}" if prior else resume["note"]
 +    return {"conversation_history": resume["history"]}, resume["user"].get("content")
 diff --git a/agent/turn_context.py b/agent/turn_context.py
-index 2135fcab..1a3d4c1c 100644
+index 6070ef457e..86860e2612 100644
 --- a/agent/turn_context.py
 +++ b/agent/turn_context.py
-@@ -1607,10 +1607,18 @@ def build_turn_context(
+@@ -1657,10 +1657,18 @@ def build_turn_context(
      _hydrate_from_history(agent, conversation_history)
      # Every estimator this turn prices images at the cost learned from this model's real usage.
      bind_image_token_cost(agent)
@@ -553,10 +561,10 @@ index 2135fcab..1a3d4c1c 100644
      agent._user_turn_count += 1
      # cache_ttl auto: a person's chat moves from 5m to 1h once this message finds its 5m entry expired.
 diff --git a/gateway/run_startup.py b/gateway/run_startup.py
-index 8f9adb44..717aa2be 100644
+index d6dd51782f..9df8872b0a 100644
 --- a/gateway/run_startup.py
 +++ b/gateway/run_startup.py
-@@ -1200,8 +1200,16 @@ class GatewayStartupMixin:
+@@ -1203,8 +1203,16 @@ class GatewayStartupMixin:
              logger.log(level, fail_fmt, *fail_args, exc_info=True)
  
      def _recover_process_checkpoints(self, process_registry) -> int:
@@ -574,7 +582,7 @@ index 8f9adb44..717aa2be 100644
  
      def _recover_secondary_process_checkpoints(self, process_registry) -> int:
          """Replay every SERVED secondary profile's ``processes.json`` under its own scope.
-@@ -1218,6 +1226,9 @@ class GatewayStartupMixin:
+@@ -1221,6 +1229,9 @@ class GatewayStartupMixin:
              try:
                  with _profile_runtime_scope(Path(profile_home)):
                      recovered += process_registry.recover_from_checkpoint()
@@ -585,10 +593,10 @@ index 8f9adb44..717aa2be 100644
                  logger.warning("Process checkpoint recovery for profile %r failed", profile_name, exc_info=True)
          return recovered
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index 30ec8c99..361711f2 100644
+index e27f3e7e37..372ee340b8 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
-@@ -1350,6 +1350,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
+@@ -1328,6 +1328,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
          # suppressed. auto_resume: opt-in (spends tokens unattended), gives up with one failure after the deadline.
          "surface_child_process_notifications": False,
          "resumable_ttl_hours": 48, "max_resumable": 32, "auto_resume": False, "auto_resume_deadline_minutes": 360,
@@ -598,7 +606,7 @@ index 30ec8c99..361711f2 100644
      # Ephemeral prefill messages file — JSON list of {role, content} dicts injected at the start of
      # every API call for few-shot priming. Never saved to sessions/logs/trajectories.
 diff --git a/process_identity.py b/process_identity.py
-index 8acb7e90..ecb12837 100644
+index 8acb7e903c..ecb1283756 100644
 --- a/process_identity.py
 +++ b/process_identity.py
 @@ -92,13 +92,43 @@ def pid_namespace_id() -> Optional[str]:
@@ -658,7 +666,7 @@ index 8acb7e90..ecb12837 100644
          return False
      if not holder_pid_checkable(holder):
 diff --git a/terminal_backends/environment.py b/terminal_backends/environment.py
-index dc04a242..91c68e4c 100644
+index 516f896e4a..234627a776 100644
 --- a/terminal_backends/environment.py
 +++ b/terminal_backends/environment.py
 @@ -565,6 +565,18 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
@@ -681,7 +689,7 @@ index dc04a242..91c68e4c 100644
                      return {**self._finalize_wait_result(output, output.render(suffix="\n[Command interrupted]"), 130),
                              "hermes_interrupted": True}
 diff --git a/terminal_backends/environment_foreground.py b/terminal_backends/environment_foreground.py
-index 6da4c1ba..e870a820 100644
+index 6da4c1ba42..e870a820b3 100644
 --- a/terminal_backends/environment_foreground.py
 +++ b/terminal_backends/environment_foreground.py
 @@ -155,9 +155,18 @@ def kill_live_foreground_processes(*, now: bool = False) -> int:
@@ -704,10 +712,10 @@ index 6da4c1ba..e870a820 100644
              if not now:
                  token = _quiet_start_graceful(env, proc)
 diff --git a/terminal_backends/local.py b/terminal_backends/local.py
-index de291ad2..52fa5522 100644
+index e3a8939d24..20c0ad0171 100644
 --- a/terminal_backends/local.py
 +++ b/terminal_backends/local.py
-@@ -1693,13 +1693,25 @@ class LocalEnvironment(HostEnvShell):
+@@ -1700,13 +1700,25 @@ class LocalEnvironment(HostEnvShell):
                  command_file, cmd_string = _stage_bash_command(cmd_string, self.get_temp_dir())
              spawn_cwd = self._spawn_cwd()
              launch = HostLaunch(spawn_cwd, "login" if login else "command", secret_fd >= 0)
@@ -735,7 +743,7 @@ index de291ad2..52fa5522 100644
              proc = subprocess.Popen(
                  scoped_args, text=True, env=run_env, encoding="utf-8", errors="replace",
                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-@@ -1719,13 +1731,19 @@ class LocalEnvironment(HostEnvShell):
+@@ -1726,13 +1738,19 @@ class LocalEnvironment(HostEnvShell):
                      os.close(fd)  # the child holds its copy; the reader sees EOF once it is gone
          proc._hermes_command_file = command_file
          proc._hermes_secret_reader = secret_reader
@@ -757,7 +765,7 @@ index de291ad2..52fa5522 100644
              # Record the group leader's start-time fingerprint so _kill_process can
              # detect PID/PGID recycling before signalling the group (#43044). The
              # psutil fallback in get_process_start_time captures a baseline on every
-@@ -1757,6 +1775,11 @@ class LocalEnvironment(HostEnvShell):
+@@ -1764,6 +1782,11 @@ class LocalEnvironment(HostEnvShell):
              if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
                  proc._hermes_owned_pgid = None
                  release_process_groups([owned_pgid])
@@ -770,7 +778,7 @@ index de291ad2..52fa5522 100644
      def _spawn_long_lived(self, argv: list[str], child_env: dict | None) -> subprocess.Popen:
          """A long-lived process on this host: the same run environment as a command, owned so it and
 diff --git a/terminal_backends/process_registry_output_log.py b/terminal_backends/process_registry_output_log.py
-index 9b6ce233..fe18387f 100644
+index 9b6ce233c3..fe18387fb5 100644
 --- a/terminal_backends/process_registry_output_log.py
 +++ b/terminal_backends/process_registry_output_log.py
 @@ -49,6 +49,8 @@ def prepare_output_log(session_id: str) -> Path:
@@ -802,7 +810,7 @@ index 9b6ce233..fe18387f 100644
  
  def recorded_exit_code(log) -> Optional[int]:
 diff --git a/terminal_backends/process_registry_restart.py b/terminal_backends/process_registry_restart.py
-index 967a8952..a90c4a72 100644
+index 967a8952f6..a90c4a72f7 100644
 --- a/terminal_backends/process_registry_restart.py
 +++ b/terminal_backends/process_registry_restart.py
 @@ -116,6 +116,8 @@ def recover_dashboard_jobs(registry: Any) -> int:
@@ -1100,7 +1108,7 @@ index 967a8952..a90c4a72 100644
 +    return session
 diff --git a/tests/tools/test_restart_durability_v2.py b/tests/tools/test_restart_durability_v2.py
 new file mode 100644
-index 00000000..2af4b305
+index 0000000000..2af4b30578
 --- /dev/null
 +++ b/tests/tools/test_restart_durability_v2.py
 @@ -0,0 +1,348 @@
@@ -1454,7 +1462,7 @@ index 00000000..2af4b305
 +    assert info["id"]
 diff --git a/tests/tools/test_resumed_subagent_titles.py b/tests/tools/test_resumed_subagent_titles.py
 new file mode 100644
-index 00000000..86bbb258
+index 0000000000..86bbb25847
 --- /dev/null
 +++ b/tests/tools/test_resumed_subagent_titles.py
 @@ -0,0 +1,252 @@
@@ -1711,7 +1719,7 @@ index 00000000..86bbb258
 +    assert _offer_pending([pending("deleg_t1", OLD_TITLE), pending("deleg_t2", GOALS[1])], offered, ledger=Broken()) == 2
 +    assert [offered.get_nowait()["goal"] for _ in range(2)] == [OLD_TITLE, GOALS[1]]
 diff --git a/tools/terminal_tool.py b/tools/terminal_tool.py
-index f242cbb0..3d09e6bd 100644
+index f242cbb0f7..3d09e6bde9 100644
 --- a/tools/terminal_tool.py
 +++ b/tools/terminal_tool.py
 @@ -1593,12 +1593,16 @@ def _run_foreground(
@@ -1753,10 +1761,10 @@ index f242cbb0..3d09e6bd 100644
          }, ensure_ascii=False)
      if metered:
 diff --git a/tools/terminal_tool_background.py b/tools/terminal_tool_background.py
-index 26e987e5..f8e5179e 100644
+index 0a345d19de..dfead10235 100644
 --- a/tools/terminal_tool_background.py
 +++ b/tools/terminal_tool_background.py
-@@ -315,6 +315,15 @@ def yield_to_background_handler(
+@@ -319,6 +319,15 @@ def yield_to_background_handler(
  
      def _handler(proc, output_so_far: str, held_back: str) -> dict:
          from terminal_backends.process_registry import process_registry
@@ -1773,7 +1781,7 @@ index 26e987e5..f8e5179e 100644
              proc, command=command, cwd=cwd, task_id=effective_task_id,
              owner_task_id=task_id or effective_task_id, session_key=session_key,
 diff --git a/tui_gateway/methods_session.py b/tui_gateway/methods_session.py
-index fae5dcc2..79327dfb 100644
+index e9fbe19f50..77ec5f92c1 100644
 --- a/tui_gateway/methods_session.py
 +++ b/tui_gateway/methods_session.py
 @@ -840,7 +840,9 @@ def _resume_deferred(ctx: _Resume) -> dict:
@@ -1788,7 +1796,7 @@ index fae5dcc2..79327dfb 100644
      if (reused := ctx.claim(sid, record)) is not None:
          return reused
 diff --git a/tui_gateway/session_auto_continue.py b/tui_gateway/session_auto_continue.py
-index d78a3fc5..66487f50 100644
+index d3b0cc110d..ba6b06bb0e 100644
 --- a/tui_gateway/session_auto_continue.py
 +++ b/tui_gateway/session_auto_continue.py
 @@ -107,9 +107,18 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) ->
@@ -1820,10 +1828,10 @@ index d78a3fc5..66487f50 100644
      logger.info("auto-continue scheduled for session %s (attempt %d, interrupted %.0fs ago, writer pid %s: %s, "
                  "reader pid %s)", session_key, attempt, age, marker.get("writer_pid"), writer_state, os.getpid())
 diff --git a/tui_gateway/session_notifications.py b/tui_gateway/session_notifications.py
-index ff90e8f3..f77db11c 100644
+index 212dbfaea4..b17d5ac268 100644
 --- a/tui_gateway/session_notifications.py
 +++ b/tui_gateway/session_notifications.py
-@@ -182,6 +182,11 @@ def _notif_claim_turn(session: dict) -> bool:
+@@ -350,6 +350,11 @@ def _notif_claim_turn(session: dict) -> bool:
      with _session_turn_admission(session) as admitted:
          if not admitted or session.get("running") or session.get("_turn_cancel_requested"):
              return False
@@ -1836,7 +1844,7 @@ index ff90e8f3..f77db11c 100644
          session["_notif_turn_claim"] = object()  # this claim's identity; every release of it pops the token
          return True
 diff --git a/tui_gateway/session_reaper.py b/tui_gateway/session_reaper.py
-index 2a5aa0ba..70f92a09 100644
+index 60a2c3ae48..34ce99115a 100644
 --- a/tui_gateway/session_reaper.py
 +++ b/tui_gateway/session_reaper.py
 @@ -128,19 +128,20 @@ def _stop_turns_before_exit(budget_s: float | None = None) -> None:
@@ -1868,7 +1876,7 @@ index 2a5aa0ba..70f92a09 100644
          running = [(sid, s) for sid, s in _sessions.items() if s.get("running")]
      threads = []
 diff --git a/tui_gateway/session_registry.py b/tui_gateway/session_registry.py
-index 63da749d..ec7a7e4d 100644
+index 716408cae7..5bb1413bfd 100644
 --- a/tui_gateway/session_registry.py
 +++ b/tui_gateway/session_registry.py
 @@ -642,7 +642,8 @@ def _schedule_resume_hydration(sid: str, stored_id: str, db, *, close_db: bool =

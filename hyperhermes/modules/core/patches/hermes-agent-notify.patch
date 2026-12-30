@@ -32,12 +32,13 @@ reachable only over the dashboard's /api/ws with an owner login.
 
 v1.0.8 port: rebased (not upstream): prompt_builder.py already imports re.
 v1.1.0 port: rebased: agent/system_prompt.py's import list gained the cron guidance names.
+v1.1.2 port: rebased: AGENT_NOTICE_NOTE stands before v1.1.2's "Following through" block, which replaced the two enforcement blocks.
 
 diff --git a/agent/prompt_builder.py b/agent/prompt_builder.py
-index a2d885f1bf..14ebca2c89 100644
+index 49df6aeeff..85d1a85a29 100644
 --- a/agent/prompt_builder.py
 +++ b/agent/prompt_builder.py
-@@ -615,11 +615,55 @@ GOOGLE_MODEL_OPERATIONAL_GUIDANCE = (
+@@ -478,11 +478,55 @@ GOOGLE_MODEL_OPERATIONAL_GUIDANCE = (
  CONTROL_FRAME_OPENERS = (
      "/?OUT-OF-BAND USER MESSAGE", "CONTEXT COMPACTION", "CONTEXT SUMMARY]", "PRIOR CONTEXT", "Runtime note:",
      "System note:", "System:", "SYSTEM]", "IMPORTANT:", "Planning state preserved", "ASYNC DELEGATION",
@@ -95,31 +96,31 @@ index a2d885f1bf..14ebca2c89 100644
  
  
 diff --git a/agent/system_prompt.py b/agent/system_prompt.py
-index c57dd4b047..e8be95fdc6 100644
+index 4152665385..25d671de38 100644
 --- a/agent/system_prompt.py
 +++ b/agent/system_prompt.py
-@@ -24,7 +24,7 @@ from agent.prompt_builder import (
-     DEFAULT_AGENT_IDENTITY, EXECUTION_GUIDANCE_MODELS, GOOGLE_MODEL_OPERATIONAL_GUIDANCE,
+@@ -27,7 +27,7 @@ from agent.prompt_builder import (
+     DEFAULT_AGENT_IDENTITY, GOOGLE_MODEL_OPERATIONAL_GUIDANCE,
      HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS, KANBAN_GUIDANCE, CRON_PROACTIVE_GUIDANCE, CRON_PROACTIVE_GUIDANCE_GRANTED,
      PARALLEL_TOOL_CALL_GUIDANCE, PLATFORM_HINTS, SESSION_SEARCH_GUIDANCE,
 -    SKILLS_GUIDANCE, STEER_CHANNEL_NOTE, TASK_COMPLETION_GUIDANCE, TELEGRAM_RICH_MESSAGES_HINT,
 +    SKILLS_GUIDANCE, STEER_CHANNEL_NOTE, AGENT_NOTICE_NOTE, TASK_COMPLETION_GUIDANCE, TELEGRAM_RICH_MESSAGES_HINT,
-     TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, drain_truncation_warnings,
+     drain_truncation_warnings,
  )
  from agent import prompt_builder as _pb
-@@ -677,6 +677,7 @@ def _guidance_parts(agent: Any) -> list[str]:
+@@ -693,6 +693,7 @@ def _guidance_parts(agent: Any) -> list[str]:
      from agent.oneshot_footprint import agent_is_oneshot
      if getattr(agent, "platform", None) != "cron" and not agent_is_oneshot(agent):
          parts.append(STEER_CHANNEL_NOTE)
 +        parts.append(AGENT_NOTICE_NOTE)
-     # agent.tool_use_enforcement / agent.execution_guidance: "auto" (default)
-     # matches the hardcoded model lists; true/false force; a list gives custom
-     # model-name substrings.  Execution guidance is an independent gate so
+     follow_through = _follow_through_block(agent)
+     if follow_through:
+         parts.append(follow_through)
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index de82fbea73..026c435765 100644
+index f107c1bafe..6fc3d19a27 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
-@@ -1522,6 +1522,15 @@ def _on_server_started(
+@@ -1542,6 +1542,15 @@ def _on_server_started(
  
      _best_effort("startup auto-continue", _startup_resume)
  

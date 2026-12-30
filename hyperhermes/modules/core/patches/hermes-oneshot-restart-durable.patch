@@ -73,12 +73,13 @@ Apply after hermes-restart-durability-v1.patch (uses its restart_drop.py;
 its config default sits next to agent.restart_auto_continue); otherwise
 order-free.
 v1.1.0 port: rebased: refusals go through upstream's _unadmitted; _result no longer passes the stored interrupt_message on, so it derives failure_reason gateway_restart from the stored result too (a receipt read after a re-attach has no warning frame).
+v1.1.2 port: rebased: a followed turn flushes its streamed reply at the end, as v1.1.2 does for every turn.
 
 diff --git a/gateway/session_controls.py b/gateway/session_controls.py
-index a0e2edf551..5582e917d0 100644
+index 03531491b2..4f7e18c871 100644
 --- a/gateway/session_controls.py
 +++ b/gateway/session_controls.py
-@@ -1457,6 +1457,15 @@ class AuthorityConnection:
+@@ -1519,6 +1519,15 @@ class AuthorityConnection:
              if live is None or set(live.subscribers) != {subscription}:
                  return
              handle = self.authority._handle(ref)
@@ -95,7 +96,7 @@ index a0e2edf551..5582e917d0 100644
                  await self.interrupt(ref, {'execution_generation': handle.execution_generation})
                  logger.info('client_gone session=%s source=oneshot action=interrupt', ref.session_id)
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index 67030a67e5..30ec8c99fb 100644
+index 811082bc03..e27f3e7e37 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
 @@ -111,6 +111,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
@@ -111,7 +112,7 @@ index 67030a67e5..30ec8c99fb 100644
          # metadata, skills scan) before failing visibly. The prompt is delivered as soon as the
          # build completes (progress notice past 30s), so this only fires on a hung build. Raise for
 diff --git a/hermes_cli/gateway_agent.py b/hermes_cli/gateway_agent.py
-index 6c739bbb1b..e8fcc02762 100644
+index b36de7c24d..6370d3e15e 100644
 --- a/hermes_cli/gateway_agent.py
 +++ b/hermes_cli/gateway_agent.py
 @@ -175,6 +175,11 @@ class _Turn:
@@ -126,7 +127,7 @@ index 6c739bbb1b..e8fcc02762 100644
  class GatewayAgent:
      """Gateway-backed stand-in for ``run_agent.AIAgent`` (constructed at the same call site)."""
  
-@@ -976,6 +981,7 @@ class GatewayAgent:
+@@ -980,6 +985,7 @@ class GatewayAgent:
              self._drain_stale()
              self._taken_turn_route = None
              self._taken_observation = False
@@ -134,7 +135,7 @@ index 6c739bbb1b..e8fcc02762 100644
              try:
                  # Inside the try: staging an image is a gateway call, and its failure is a failed turn.
                  # Building the params consumes a ``/model --once`` pick (``_take_turn_route``).
-@@ -989,21 +995,43 @@ class GatewayAgent:
+@@ -993,21 +999,43 @@ class GatewayAgent:
                  if self._stop(turn)():
                      raise CallStopped("prompt.submit")
                  self._state().mark_own(params["submission_id"])
@@ -155,7 +156,7 @@ index 6c739bbb1b..e8fcc02762 100644
 +                follower = self._restart_follower(turn, history, user_message, params, stream_callback) \
 +                    if str(exc) in ("runtime_draining", "runtime_retired") and params is not None else None
 +                if follower is not None:  # hyperhermes: the owner is restarting; resend to the next one
-+                    return follower.run(pending_submit=params)
++                    return self._follow(follower, params)
                  # The owner answered and refused: not a lost connection. Only its own site code
                  # (session_busy: send again) is a verdict; any other refusal stays unclassified.
 +                if str(exc) in _orw_storage_refusals() and getattr(self, "_finite", False):
@@ -170,23 +171,24 @@ index 6c739bbb1b..e8fcc02762 100644
 +                    follower = self._restart_follower(turn, history, user_message, params, stream_callback) \
 +                        if params is not None else None
 +                    if follower is not None:  # hyperhermes: the gateway is restarting; nothing was sent yet
-+                        return follower.run(pending_submit=params)
++                        return self._follow(follower, params)
                      return self._unadmitted(history, user_message, str(exc))
 +                follower = self._restart_follower(turn, history, user_message, params, stream_callback) \
 +                    if params is not None else None
 +                if follower is not None:  # hyperhermes: maybe admitted; the resend is the same admission
-+                    return follower.run(pending_submit=params)
++                    return self._follow(follower, params)
                  return self._failed(history, user_message, str(exc), failure_reason="gateway_connection")
              if (receipt or {}).get("voice_stopped") is True:
                  return self._voice_stopped(history)
-@@ -1019,15 +1047,37 @@ class GatewayAgent:
+@@ -1023,10 +1051,20 @@ class GatewayAgent:
              if self._owns(turn):
                  self._generation_done()
          if isinstance(outcome, Exception) and self._owns(turn):
 +            follower = self._restart_follower(turn, history, user_message, params if adopted is None else None,
 +                                              stream_callback)
 +            if follower is not None:  # hyperhermes: wait for the gateway, then follow or continue the turn
-+                return follower.run()
++                return self._follow(follower)
+             self._flush_streamed_reply()
              return self._failed(history, user_message, str(outcome) or DISCONNECTED,
                                  failure_reason="gateway_connection")
          result = self._result(history, user_message, outcome, turn) if self._owns(turn) else None
@@ -195,12 +197,13 @@ index 6c739bbb1b..e8fcc02762 100644
 +            follower = self._restart_follower(turn, history, user_message, params if adopted is None else None,
 +                                              stream_callback) if restart_interrupted(self, result, outcome) else None
 +            if follower is not None:  # hyperhermes: the gateway's stop interrupted it: continue it there
-+                return follower.run()
++                return self._follow(follower)
          if not self._owns(turn):  # a later turn or a session switch took over: it reads and paints nothing
              return self._failed(history, user_message, "A later turn took over this terminal.")
          if turn.gapped:
-             self._paint_owed(turn, result, outcome, stream_callback)
-         return result
+@@ -1043,6 +1081,24 @@ class GatewayAgent:
+         except Exception:
+             logger.debug("reply flush at turn end failed", exc_info=True)
  
 +    def _restart_follower(self, turn, history, user_message, params, stream_callback):
 +        """hyperhermes: the follower of a finite turn across a gateway restart, or None (an interactive
@@ -214,10 +217,16 @@ index 6c739bbb1b..e8fcc02762 100644
 +        return orw.RestartFollower(self, turn, history, user_message, base_params=params or {}, wait=wait,
 +                                   stream_callback=stream_callback)
 +
++    def _follow(self, follower, pending_submit=None):
++        """hyperhermes: run ``follower`` to the turn's result; like any turn's end, it flushes a streamed reply."""
++        result = follower.run(pending_submit=pending_submit)
++        self._flush_streamed_reply()
++        return result
++
      def _drain_stale(self):
          """Frames left from an earlier turn of this viewer (a late settlement) are not this turn's. A
          ``/queue`` admission's start among them is remembered: that turn is painted after this one."""
-@@ -1625,7 +1675,10 @@ class GatewayAgent:
+@@ -1660,7 +1716,10 @@ class GatewayAgent:
              from agent.turn_liveness import steer_evidence_notice
              out["steer_notice"] = steer_evidence_notice(receipt.get("steer_evidence"))
              from hermes_cli.restart_drop import interrupted_by_gateway_stop

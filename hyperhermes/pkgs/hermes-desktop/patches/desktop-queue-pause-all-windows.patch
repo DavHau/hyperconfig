@@ -25,9 +25,10 @@ queue.
 
 Tests: src/store/composer-queue-windows.test.ts, and cases added to
 hooks/paused-queue-order, use-background-queue-drain and clarify-set-form.
+v1.1.2 port: rebased on the same.
 
 diff --git a/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx b/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
-index 8102463f..4237df58 100644
+index 8102463f71..4237df5820 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
 +++ b/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
 @@ -16,7 +16,8 @@ import {
@@ -116,10 +117,10 @@ index 8102463f..4237df58 100644
 +  expect(isSteerableEntry(getQueuedPrompts(KEY)[0]!)).toBe(true)
 +})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
-index 5865b212..df8d623b 100644
+index 60e3e754fa..af97f43217 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
-@@ -13,10 +13,12 @@ import { resetBrowseState } from '@/store/composer-input-history'
+@@ -14,10 +14,12 @@ import { resetBrowseState } from '@/store/composer-input-history'
  import {
    $parkedQueueSessions,
    $queuedPromptsBySession,
@@ -132,7 +133,7 @@ index 5865b212..df8d623b 100644
    isSteerableEntry,
    MAX_AUTO_DRAIN_ATTEMPTS,
    migrateQueuedPrompts,
-@@ -24,10 +26,12 @@ import {
+@@ -25,10 +27,12 @@ import {
    pinQueuedDrainBatch,
    promoteQueuedPrompt,
    type QueuedPromptEntry,
@@ -145,7 +146,7 @@ index 5865b212..df8d623b 100644
    shouldAutoDrain,
    stopWatcher,
    unparkQueuedPrompts,
-@@ -245,9 +249,7 @@ export function useComposerQueue({
+@@ -250,9 +254,7 @@ export function useComposerQueue({
    currentQueueKeyRef.current = activeQueueSessionKey
    const prevQueueKeyRef = useRef(activeQueueSessionKey)
    const drainingQueueRef = useRef(false)
@@ -156,16 +157,16 @@ index 5865b212..df8d623b 100644
    // The row a send-now promoted while busy: the settle drain sends it alone, as the per-row send it is.
    const sendNowIdRef = useRef<null | string>(null)
    const drainFailuresRef = useRef(new Map<string, number>())
-@@ -795,7 +797,7 @@ export function useComposerQueue({
-       triggerHaptic('submit')
-       const releaseQueue = parkReleaser(activeQueueSessionKey)
+@@ -802,7 +804,7 @@ export function useComposerQueue({
  
+       // Only `interrupt` may cut the reply being written; under the other modes it joins the turn.
+       const mode = busyInputMode === 'steer' || busyInputMode === 'queue' ? 'steer' : 'interrupt'
 -      steeringRowsRef.current.add(id)
 +      setRowSteering(id, true)
  
        try {
-         const accepted = await Promise.resolve(onSteer(resolved.transportText))
-@@ -808,11 +810,10 @@ export function useComposerQueue({
+         const accepted = await Promise.resolve(onSteer(resolved.transportText, mode))
+@@ -815,11 +817,10 @@ export function useComposerQueue({
          }
  
          drainFailuresRef.current.delete(id)
@@ -180,7 +181,7 @@ index 5865b212..df8d623b 100644
        }
  
        // A steer is the same "keep it moving" intent as a manual send — a park
-@@ -871,7 +872,7 @@ export function useComposerQueue({
+@@ -895,7 +896,7 @@ export function useComposerQueue({
        // stays, paused.
        return (
          steered ||
@@ -189,7 +190,7 @@ index 5865b212..df8d623b 100644
            busyRef.current &&
            getQueuedPrompts(activeQueueSessionKey!).some(e => e.id === id) &&
            sendQueuedUnlessPaused(id))
-@@ -900,7 +901,7 @@ export function useComposerQueue({
+@@ -924,7 +925,7 @@ export function useComposerQueue({
        busy ||
        queueParked ||
        drainingQueueRef.current ||
@@ -198,7 +199,7 @@ index 5865b212..df8d623b 100644
        !activeQueueSessionKey
      ) {
        return
-@@ -936,8 +937,11 @@ export function useComposerQueue({
+@@ -960,8 +961,11 @@ export function useComposerQueue({
      }
  
      // By id: inside the claim the head may already be gone — sent by another
@@ -212,7 +213,7 @@ index 5865b212..df8d623b 100644
        .then(sent => {
          if (sent === false) {
            onFail()
-@@ -951,7 +955,7 @@ export function useComposerQueue({
+@@ -975,7 +979,7 @@ export function useComposerQueue({
        cancelled = true
        clearTimeout(retryTimer)
      }
@@ -222,10 +223,10 @@ index 5865b212..df8d623b 100644
    // Re-key on a runtime session-id change. A stable stored id (queueSessionKey)
    // never churns, so a change there is a real session switch and must NOT
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts
-index 06a3c036..d5f2c3ac 100644
+index 8b94f6b541..ec9dda263f 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts
-@@ -392,14 +392,17 @@ export function useComposerSubmit({
+@@ -396,14 +396,17 @@ export function useComposerSubmit({
            // Refused after a Stop pressed meanwhile, it waits behind that Stop.
            const stoppedSince = stopWatcher(queueKey)
  
@@ -246,7 +247,7 @@ index 06a3c036..d5f2c3ac 100644
  
            // The chat's reply is paused for its automatic continuation (store/paused-replies.ts), which may
            // already be running as a turn of its own. Like a typed message the request waits in the chat's
-@@ -429,7 +432,7 @@ export function useComposerSubmit({
+@@ -433,7 +436,7 @@ export function useComposerSubmit({
                [],
                displayKind,
                undefined,
@@ -255,7 +256,7 @@ index 06a3c036..d5f2c3ac 100644
              )
  
              return
-@@ -960,7 +963,7 @@ export function useComposerSubmit({
+@@ -972,7 +975,7 @@ export function useComposerSubmit({
      const stoppedSince = stopWatcher(activeQueueSessionKey)
  
      const keep = () => {
@@ -264,7 +265,7 @@ index 06a3c036..d5f2c3ac 100644
  
        if (!activeQueueSessionKey) {
          loadIntoComposer(frozen.displayText, [])
-@@ -975,7 +978,7 @@ export function useComposerSubmit({
+@@ -987,7 +990,7 @@ export function useComposerSubmit({
          })
        } else {
          // After a Stop pressed meanwhile the words wait here, paused: a submit would release the owner's hold.
@@ -274,7 +275,7 @@ index 06a3c036..d5f2c3ac 100644
            attachments: [],
            parked,
 diff --git a/apps/desktop/src/app/session/hooks/use-background-queue-drain.test.tsx b/apps/desktop/src/app/session/hooks/use-background-queue-drain.test.tsx
-index 2846d9ce..84aafcfe 100644
+index 2846d9ce9a..84aafcfe93 100644
 --- a/apps/desktop/src/app/session/hooks/use-background-queue-drain.test.tsx
 +++ b/apps/desktop/src/app/session/hooks/use-background-queue-drain.test.tsx
 @@ -12,7 +12,8 @@ import {
@@ -332,7 +333,7 @@ index 2846d9ce..84aafcfe 100644
      const runtimeMap = { current: new Map([['stored-session-a', 'rt-session-a']]) }
      const submitText = vi.fn(async () => true)
 diff --git a/apps/desktop/src/app/session/hooks/use-background-queue-drain.ts b/apps/desktop/src/app/session/hooks/use-background-queue-drain.ts
-index 88ca6d68..12aa328e 100644
+index 88ca6d68cc..12aa328ece 100644
 --- a/apps/desktop/src/app/session/hooks/use-background-queue-drain.ts
 +++ b/apps/desktop/src/app/session/hooks/use-background-queue-drain.ts
 @@ -8,7 +8,9 @@ import { resetBrowseState } from '@/store/composer-input-history'
@@ -381,7 +382,7 @@ index 88ca6d68..12aa328e 100644
    ])
  }
 diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.ts
-index e4474491..cef7c3b2 100644
+index e4474491c4..cef7c3b21c 100644
 --- a/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.ts
 +++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.ts
 @@ -1,4 +1,5 @@
@@ -403,7 +404,7 @@ index e4474491..cef7c3b2 100644
    return runtimeId && gateway ? releaseQueueOnCorrection(queueKey, runtimeId, gateway.request.bind(gateway)) : undefined
  }
 diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts
-index a3709bbb..f12bf1f1 100644
+index a3709bbbf1..f12bf1f15f 100644
 --- a/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts
 +++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts
 @@ -292,12 +292,16 @@ export function sessionCommandHandlers<C extends { arg: string }>(env: SessionCo
@@ -443,7 +444,7 @@ index a3709bbb..f12bf1f1 100644
      if (accepted) {
        env.onMessageAccepted?.()
 diff --git a/apps/desktop/src/components/assistant-ui/clarify/clarify-set-form.test.tsx b/apps/desktop/src/components/assistant-ui/clarify/clarify-set-form.test.tsx
-index f70174c0..804ce76c 100644
+index f70174c021..804ce76cd1 100644
 --- a/apps/desktop/src/components/assistant-ui/clarify/clarify-set-form.test.tsx
 +++ b/apps/desktop/src/components/assistant-ui/clarify/clarify-set-form.test.tsx
 @@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -474,7 +475,7 @@ index f70174c0..804ce76c 100644
 +  await waitFor(() => expect(isQueueParked('session-1')).toBe(false))
 +})
 diff --git a/apps/desktop/src/components/assistant-ui/clarify/pending.tsx b/apps/desktop/src/components/assistant-ui/clarify/pending.tsx
-index 4ca8c7d9..74a9eb34 100644
+index 4ca8c7d952..74a9eb34eb 100644
 --- a/apps/desktop/src/components/assistant-ui/clarify/pending.tsx
 +++ b/apps/desktop/src/components/assistant-ui/clarify/pending.tsx
 @@ -3,6 +3,7 @@
@@ -504,7 +505,7 @@ index 4ca8c7d9..74a9eb34 100644
        // tool.complete lands next → ClarifyToolSettled.
 diff --git a/apps/desktop/src/store/composer-queue-windows.test.ts b/apps/desktop/src/store/composer-queue-windows.test.ts
 new file mode 100644
-index 00000000..9a3f6d03
+index 0000000000..9a3f6d0352
 --- /dev/null
 +++ b/apps/desktop/src/store/composer-queue-windows.test.ts
 @@ -0,0 +1,198 @@
@@ -707,7 +708,7 @@ index 00000000..9a3f6d03
 +  expect(there.isQueueParkedInAnyWindow('fresh')).toBe(false)
 +})
 diff --git a/apps/desktop/src/store/composer-queue.ts b/apps/desktop/src/store/composer-queue.ts
-index cb57c45e..8e7e5eae 100644
+index cb57c45e1f..8e7e5eaebb 100644
 --- a/apps/desktop/src/store/composer-queue.ts
 +++ b/apps/desktop/src/store/composer-queue.ts
 @@ -395,11 +395,48 @@ export const simulateComposerQueueReloadForTests = (): void => {

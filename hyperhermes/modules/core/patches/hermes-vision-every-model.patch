@@ -43,9 +43,10 @@ for text.
 
 v1.0.2 port: rebased (not upstream: #158499 only fixes the Nous capability lookup; v1.0.2 still forces text on an explicit auxiliary.vision): tool-list key moved model_tools.py -> tools/schemas.py, main-model element also added to the new shared in-flight check_fn probe key; upstream tests asserting the old aux-forces-text rule updated, regression tests added.
 v1.1.0 port: rebased: tests only (upstream pruned the image-routing tests around ours).
+v1.1.2 port: rebased onto v1.1.2's per_home check caches; their keys stay ours.
 
 diff --git a/agent/image_routing.py b/agent/image_routing.py
-index 6516601841..57f89cccf7 100644
+index 16b1d792ad..d9959a1dfb 100644
 --- a/agent/image_routing.py
 +++ b/agent/image_routing.py
 @@ -513,11 +513,14 @@ def decide_image_input_mode(
@@ -144,25 +145,27 @@ index 0041f04d66..c92caa15f4 100644
 +    finally:
 +        aux._RUNTIME_MAIN_CONTEXT.reset(token)
 diff --git a/tools/registry.py b/tools/registry.py
-index 47a8358be5..e525dd9f9a 100644
+index a19f6a811d..c16a1ad791 100644
 --- a/tools/registry.py
 +++ b/tools/registry.py
-@@ -218,10 +218,10 @@ _CHECK_FN_FAILURE_GRACE_SECONDS = 60.0
- # catalog read or tool_call, which a probe that fails by timing out would block for its full duration.
+@@ -220,12 +220,12 @@ _CHECK_FN_FAILURE_GRACE_SECONDS = 60.0
  _CHECK_FN_GRACE_REUSE_SECONDS = 5.0
  _CHECK_FN_CACHE_MAX = 512
--_check_fn_cache: dict[tuple[Callable, Optional[str]], tuple[float, bool]] = {}
--_check_fn_last_good: dict[tuple[Callable, Optional[str]], float] = {}
--_check_fn_ever_good: set[tuple[Callable, Optional[str]]] = set()  # probes that admitted tools this process
--_check_fn_core_drop_warned: set[tuple[Callable, Optional[str]]] = set()  # once-per-process WARNING gate
-+_check_fn_cache: dict[tuple, tuple[float, bool]] = {}
-+_check_fn_last_good: dict[tuple, float] = {}
-+_check_fn_ever_good: set[tuple] = set()  # probes that admitted tools this process
-+_check_fn_core_drop_warned: set[tuple] = set()  # once-per-process WARNING gate
  _check_fn_cache_lock = threading.Lock()
+-_check_fn_cache: dict[tuple[Callable, Optional[str]], tuple[float, bool]] = per_home({}, _check_fn_cache_lock)
+-_check_fn_last_good: dict[tuple[Callable, Optional[str]], float] = per_home({}, _check_fn_cache_lock)
++_check_fn_cache: dict[tuple, tuple[float, bool]] = per_home({}, _check_fn_cache_lock)
++_check_fn_last_good: dict[tuple, float] = per_home({}, _check_fn_cache_lock)
+ # probes that admitted tools this process
+-_check_fn_ever_good: set[tuple[Callable, Optional[str]]] = per_home(set(), _check_fn_cache_lock)
++_check_fn_ever_good: set[tuple] = per_home(set(), _check_fn_cache_lock)
+ # once-per-process WARNING gate
+-_check_fn_core_drop_warned: set[tuple[Callable, Optional[str]]] = per_home(set(), _check_fn_cache_lock)
++_check_fn_core_drop_warned: set[tuple] = per_home(set(), _check_fn_cache_lock)
  CHECK_FN_CACHE_BYPASS = ""
  _NO_CACHE_CHECK_FNS: set[Callable] = set()
-@@ -319,7 +319,7 @@ class _Probe:
+ # Bumped by invalidate_check_fn_cache(): anything derived from the dropped verdicts is void.
+@@ -322,7 +322,7 @@ class _Probe:
          self.before = dict(self.ctx.items())
  
  
@@ -171,7 +174,7 @@ index 47a8358be5..e525dd9f9a 100644
  _check_fn_inflight_lock = threading.Lock()
  _UNSET = object()
  
-@@ -335,7 +335,9 @@ def _call_check_fn(fn: Callable, *, shared: bool = True) -> bool:
+@@ -338,7 +338,9 @@ def _call_check_fn(fn: Callable, *, shared: bool = True) -> bool:
      contract) join a single worker, reserved under the lock before it starts; an unshared probe
      (``no_cache_check_fn`` or an unresolved cache scope) answers for its own caller's context only,
      and is recorded only once it times out. Raises what the probe raised, or ``CheckFnTimeout``."""
@@ -182,7 +185,7 @@ index 47a8358be5..e525dd9f9a 100644
      with _check_fn_inflight_lock:
          current = _check_fn_inflight.get(key)
          if current is not None and current.timed_out:
-@@ -387,6 +389,20 @@ def _call_check_fn(fn: Callable, *, shared: bool = True) -> bool:
+@@ -390,6 +392,20 @@ def _call_check_fn(fn: Callable, *, shared: bool = True) -> bool:
      return probe.outcome["value"]
  
  
@@ -203,7 +206,7 @@ index 47a8358be5..e525dd9f9a 100644
  def _run_check_fn_uncached(fn: Callable) -> bool:
      """Run an availability check without cache/grace handling."""
      from agent.secret_scope import UnscopedSecretError, current_secret_scope
-@@ -428,7 +444,7 @@ def _check_fn_cached(fn: Callable) -> bool:
+@@ -431,7 +447,7 @@ def _check_fn_cached(fn: Callable) -> bool:
      scope = check_fn_cache_scope()
      if scope == CHECK_FN_CACHE_BYPASS:
          return _run_check_fn_uncached(fn)
@@ -212,7 +215,7 @@ index 47a8358be5..e525dd9f9a 100644
      with _check_fn_cache_lock:
          _prune_check_fn_caches(now)  # leaves only entries within TTL
          cached = _check_fn_cache.get(cache_key)
-@@ -527,7 +543,7 @@ def get_cached_check_fn_result(fn: Callable) -> Optional[bool]:
+@@ -539,7 +555,7 @@ def get_cached_check_fn_result(fn: Callable) -> Optional[bool]:
          # Unresolved profile identity bypasses the cache; nothing trustworthy to report.
          return None
      with _check_fn_cache_lock:
@@ -222,10 +225,10 @@ index 47a8358be5..e525dd9f9a 100644
  
  
 diff --git a/tools/schemas.py b/tools/schemas.py
-index be80dc03b7..b152dbf7b9 100644
+index 1c0d5bb7cf..7acdac3a02 100644
 --- a/tools/schemas.py
 +++ b/tools/schemas.py
-@@ -20,6 +20,7 @@ from typing import Any, Optional
+@@ -21,6 +21,7 @@ from home_retirement import per_home
  from tools import context as tool_context, schema_sanitizer
  from tools.registry import (
      CHECK_FN_CACHE_BYPASS, check_fn_cache_epoch, check_fn_cache_scope, check_fn_verdict_window, discover_builtin_tools,
@@ -233,7 +236,7 @@ index be80dc03b7..b152dbf7b9 100644
      registry)
  from tools.toolsets import _is_delegated_child_context, _is_dispatcher_owned_worker, _select_tool_names
  
-@@ -171,6 +172,7 @@ def _tool_defs_cache_key(
+@@ -172,6 +173,7 @@ def _tool_defs_cache_key(
          bool(os.environ.get("HERMES_KANBAN_TASK")), bool(skip_tool_search_assembly),
          _is_delegated_child_context(), _is_dispatcher_owned_worker(), profile_scope, check_fn_cache_epoch(),
          hosted_scope() is not None,
@@ -242,10 +245,10 @@ index be80dc03b7..b152dbf7b9 100644
  
  
 diff --git a/tools/vision_tools.py b/tools/vision_tools.py
-index 5f22b076a4..06878e5703 100644
+index 206782be65..f669b5ffc2 100644
 --- a/tools/vision_tools.py
 +++ b/tools/vision_tools.py
-@@ -579,7 +579,8 @@ def _accepts_tool_result_images(provider: str, model: str, cfg: Optional[dict[st
+@@ -580,7 +580,8 @@ def _accepts_tool_result_images(provider: str, model: str, cfg: Optional[dict[st
  def _native_tool_result_images(provider: str, model: str, cfg: Optional[dict[str, Any]]) -> bool:
      """THE gate for every tool that can hand the main model pixels (``vision_analyze``, browser and
      ``computer_use`` screenshots, MCP ``ImageContent``): image routing resolves to ``native``

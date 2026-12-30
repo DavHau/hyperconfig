@@ -18,9 +18,10 @@ Index, schema and maintenance commits past _execute_write are noticed when the
 writer mutex is released, and synced the same way.
 Checkpoints run on their own connection and thread, and the writer has a 32 MB
 page cache. A configured database.synchronous stays as it is.
+v1.1.2 port: rebased: context only.
 
 diff --git a/agent/session_persistence.py b/agent/session_persistence.py
-index 21336cd..335a60b 100644
+index 3b47f70188..15127c8c5e 100644
 --- a/agent/session_persistence.py
 +++ b/agent/session_persistence.py
 @@ -1,6 +1,7 @@
@@ -50,7 +51,7 @@ index 21336cd..335a60b 100644
              # Only new rows, never the cached history prefix. Keep evidence/model
              # context intact while transcript pollers omit unsolicited presentation.
              msg["display_kind"] = "hidden"
-@@ -514,6 +516,8 @@ def _settle_unacknowledged_input(agent) -> bool:
+@@ -512,6 +514,8 @@ def _settle_unacknowledged_input(agent) -> bool:
                  _db_flush_write(agent, [_db_flush_row(agent, msg, True)], [msg], [msg])
                  msg.pop(_DB_PERSISTED_MARKER, None)  # the flush compares it with the row and carries what changed
          except Exception as exc:  # health: allow BLE001 -- unknown stays unknown; the next flush asks again
@@ -59,7 +60,7 @@ index 21336cd..335a60b 100644
              logger.warning("outcome of the input write is still unknown for session=%s: %s", session_id, exc)
              return False
      agent._unsettled_input = None
-@@ -600,6 +604,8 @@ def _db_flush_failed(agent, e: Exception, batch_rows: list[dict[str, Any]], adop
+@@ -605,6 +609,8 @@ def _db_flush_failed(agent, e: Exception, batch_rows: list[dict[str, Any]], adop
              finally:
                  agent._parent_session_id = parent_id
          if not agent._session_db_created:
@@ -68,7 +69,7 @@ index 21336cd..335a60b 100644
              # Row creation failed too (transient store trouble): don't append into a guaranteed
              # rollback — keep the batch unmarked so the next flush retries the whole thing. That flush
              # recreates the row up front (no FK error, no heal); the pending replay covers the history prefix.
-@@ -667,6 +673,16 @@ class SessionPersistenceMixin:
+@@ -672,6 +678,16 @@ class SessionPersistenceMixin:
          ``_flush_messages_to_session_db`` and written only to the DB row, never mutating the live message
          list used by the API call (#48677 is thus closed for every persist caller, not just this one).
          """
@@ -85,7 +86,7 @@ index 21336cd..335a60b 100644
          from agent.agent_init_session import agent_interface
          from agent.agent_runtime_helpers import note_turn_persisted
          with _persist_lock(self):
-@@ -675,7 +691,11 @@ class SessionPersistenceMixin:
+@@ -680,7 +696,11 @@ class SessionPersistenceMixin:
              # the reason to record.
              self._drop_trailing_empty_response_scaffolding(messages)
              self._session_messages = messages
@@ -98,7 +99,7 @@ index 21336cd..335a60b 100644
              # Drain async token-accounting deltas at every persist point; cheap no-op when nothing queued.
              if (store := agent_interface(self)) is not None:
                  store.usage.flush_usage()
-@@ -698,9 +718,17 @@ class SessionPersistenceMixin:
+@@ -703,9 +723,17 @@ class SessionPersistenceMixin:
      _repair_message_sequence = _forward("session_rules.turns", "repair_message_sequence")
  
      def _flush_messages_to_session_db(self, messages: list[dict], conversation_history: Optional[list[dict]] = None):
@@ -119,7 +120,7 @@ index 21336cd..335a60b 100644
  
      def _flush_messages_to_session_db_unlocked(
          self, messages: list[dict], conversation_history: Optional[list[dict]] = None, _adoption_budget: int = 1,
-@@ -725,6 +753,10 @@ class SessionPersistenceMixin:
+@@ -730,6 +758,10 @@ class SessionPersistenceMixin:
          try:
              if not self._session_db_created:  # retry row creation if the earlier attempt failed transiently
                  self._ensure_db_session()
@@ -130,7 +131,7 @@ index 21336cd..335a60b 100644
              if not _settle_unacknowledged_input(self):
                  return False
              # getattr: object.__new__ test agents flush without running AIAgent init.
-@@ -736,6 +768,7 @@ class SessionPersistenceMixin:
+@@ -741,6 +773,7 @@ class SessionPersistenceMixin:
              # Markers are now the sole truth; reset the one-shot seed so no id() outlives this flush.
              self._flushed_db_message_ids = set()
              self._last_flushed_db_idx = len(messages)
@@ -140,7 +141,7 @@ index 21336cd..335a60b 100644
              return True
 diff --git a/agent/storage_wait.py b/agent/storage_wait.py
 new file mode 100644
-index 0000000..cc318ae
+index 0000000000..cc318aecdc
 --- /dev/null
 +++ b/agent/storage_wait.py
 @@ -0,0 +1,448 @@
@@ -593,10 +594,10 @@ index 0000000..cc318ae
 +                    touch_at = now + _TOUCH_EVERY_S
 +                time.sleep(_SLICE_S)
 diff --git a/agent/subagents/background.py b/agent/subagents/background.py
-index 411fdc7..7b034e1 100644
+index 2db421fe47..5344a7c3cd 100644
 --- a/agent/subagents/background.py
 +++ b/agent/subagents/background.py
-@@ -219,10 +219,16 @@ def _persist_completion(event: dict[str, Any], result: dict[str, Any], *, delive
+@@ -236,10 +236,16 @@ def _persist_completion(event: dict[str, Any], result: dict[str, Any], *, delive
      event, result = redact_completion_event(event), redact_child_result(result)
      if remote := worker_ledger():
          return remote.complete(event, result, delivery)
@@ -617,7 +618,7 @@ index 411fdc7..7b034e1 100644
  
  
  def record_unit_child(delegation_id: str, entry: dict[str, Any]) -> Optional[str]:
-@@ -379,9 +385,36 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str,
+@@ -402,9 +408,36 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str,
              delegation_id=DelegationId(delegation_id), expected_state=last_state, expected_updated_at=row.updated_at,
              completed_at=now, event=event, result=result, delivery="delivered" if silent else "pending",
              cancelled_error=cancelled_error))
@@ -655,7 +656,7 @@ index 411fdc7..7b034e1 100644
      """Enqueue durable pending completions as fresh turns after process start.
  
 diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
-index 6a5ad55..f033edc 100644
+index 4c17b6a027..5c38b59796 100644
 --- a/agent/subagents/resumable.py
 +++ b/agent/subagents/resumable.py
 @@ -14,6 +14,7 @@ resumption is ``auto_resume`` (gated on ``delegation.auto_resume``), which reads
@@ -696,7 +697,7 @@ index 6a5ad55..f033edc 100644
      except FileNotFoundError:  # its profile was removed: a late write must not recreate it
          logger.debug("resumable subagent record skipped: %s is gone", scope.profile_dir)
          return None
-@@ -309,7 +319,7 @@ def record_start(run: Any) -> None:
+@@ -310,7 +320,7 @@ def record_start(run: Any) -> None:
              "auto_refunds": int(earlier.get("auto_refunds") or 0)}
      durable: dict[str, Any] = {"db": path, "cwd": cwd, "start_main": start_trees[0] if start_trees else None,
                                 "baselines": dict(earlier.get("repo_baselines") or {}), "lock": threading.RLock(),
@@ -705,7 +706,7 @@ index 6a5ad55..f033edc 100644
      _note_repo(durable["baselines"], durable["start_main"], cwd)
  
      def _do(ledger):
-@@ -335,7 +345,7 @@ def record_start(run: Any) -> None:
+@@ -336,7 +346,7 @@ def record_start(run: Any) -> None:
                        # Kept across continues: a tree the child made in an earlier run is still its own.
                        "worktrees_at_start": prev.get("worktrees_at_start") or start_trees,
                        # A promise belongs to one stop: this run's own stop (or boot recovery) makes it afresh.
@@ -714,7 +715,7 @@ index 6a5ad55..f033edc 100644
                        # hyperhermes: which scheduler may resume it (auto_resume.scheduler_kind; None: the gateway).
                        "scheduler": _scheduler_kind()}
              record.pop("steers", None)  # hyperhermes: stored steers ride on the resume message only, once
-@@ -366,7 +376,12 @@ def record_start(run: Any) -> None:
+@@ -367,7 +377,12 @@ def record_start(run: Any) -> None:
                  return True
          return None
  
@@ -728,7 +729,7 @@ index 6a5ad55..f033edc 100644
      if isinstance(outcome, str):  # cancelled by the parent before it ran: no run record, the child does not start
          child._delegate_auto_cancelled = outcome
          if origin == "auto":
-@@ -399,12 +414,13 @@ def refused_start(child: Any) -> Optional[tuple[str, str]]:
+@@ -400,12 +415,13 @@ def refused_start(child: Any) -> Optional[tuple[str, str]]:
      return None
  
  
@@ -744,7 +745,7 @@ index 6a5ad55..f033edc 100644
              durable["pending"] = pending = None
          return pending is None
  
-@@ -465,21 +481,49 @@ def note_stop(child: Any) -> None:
+@@ -466,21 +482,49 @@ def note_stop(child: Any) -> None:
      sid = getattr(child, "_subagent_id", None)
      if not isinstance(durable, dict) or not isinstance(sid, str):
          return  # never started: release_unstarted settles it
@@ -798,7 +799,7 @@ index 6a5ad55..f033edc 100644
  
  
  def keeps_worktree(run: Any, entry: dict[str, Any]) -> bool:
-@@ -662,10 +706,18 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
+@@ -663,10 +707,18 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
          return None
  
      with durable["lock"]:
@@ -820,7 +821,7 @@ index 6a5ad55..f033edc 100644
  
  def _finish(ledger, sid: str, record: dict[str, Any], entry: dict[str, Any], cause: Optional[str], *,
 diff --git a/agent/terminal_approval_batch.py b/agent/terminal_approval_batch.py
-index 04956ad..ebc2313 100644
+index 04956adc69..ebc231363e 100644
 --- a/agent/terminal_approval_batch.py
 +++ b/agent/terminal_approval_batch.py
 @@ -119,7 +119,7 @@ class _TerminalBatch:
@@ -833,7 +834,7 @@ index 04956ad..ebc2313 100644
          self.slots = [_TerminalSlot(self, pc, i) for i, pc in enumerate(parsed)]
          # Set once ANY slot in the batch has published a failed result (or a
 diff --git a/agent/tool_attempts.py b/agent/tool_attempts.py
-index bcc9f0d..913864f 100644
+index bcc9f0d7b8..913864ff18 100644
 --- a/agent/tool_attempts.py
 +++ b/agent/tool_attempts.py
 @@ -51,13 +51,43 @@ def record_tool_attempts(agent, request):
@@ -883,7 +884,7 @@ index bcc9f0d..913864f 100644
              from storage_errors import classify_persistence_error
              # Stop later segments now, but never publish a timed-out worker's error to a new turn.
 diff --git a/agent/tool_executor.py b/agent/tool_executor.py
-index 75493a1..ceb0544 100644
+index baa422b3f9..550933e5a0 100644
 --- a/agent/tool_executor.py
 +++ b/agent/tool_executor.py
 @@ -224,6 +224,12 @@ def _flush_session_db_after_tool_progress(agent, messages: list, *, stage: str,
@@ -960,10 +961,10 @@ index 75493a1..ceb0544 100644
          self.started_indices: set[int] = set()
          self.deadline: float | None = None  # monotonic; human approval waits extend it
 diff --git a/agent/turn_context.py b/agent/turn_context.py
-index 1a3d4c1..d7626ed 100644
+index 86860e2612..4d7faa4dc1 100644
 --- a/agent/turn_context.py
 +++ b/agent/turn_context.py
-@@ -683,14 +683,14 @@ class TurnContext:
+@@ -687,14 +687,14 @@ class TurnContext:
      spoken_reply_note: str = ""  # this turn's spoken-reply note (also merged into plugin_user_context)
  
  
@@ -980,7 +981,7 @@ index 1a3d4c1..d7626ed 100644
              fn()
          else:
              with lock:
-@@ -1493,12 +1493,15 @@ def _persist_turn_start(
+@@ -1541,12 +1541,15 @@ def _persist_turn_start(
      before the first LLM call. Same critical section as CLI close persistence; retries
      the row create if the pre-compression attempt failed transiently."""
      def _ensure_and_persist() -> None:
@@ -999,7 +1000,7 @@ index 1a3d4c1..d7626ed 100644
  
  
 diff --git a/agent/turn_facade_lease.py b/agent/turn_facade_lease.py
-index 3a0a6b0..388e710 100644
+index 9ff5e095a4..bf42e19dd3 100644
 --- a/agent/turn_facade_lease.py
 +++ b/agent/turn_facade_lease.py
 @@ -31,8 +31,6 @@ LEASE_WAIT_SECONDS = 1800.0
@@ -1050,7 +1051,7 @@ index 3a0a6b0..388e710 100644
          logger.info("Released session turn lease after a refused release: %s", self.session_id)
          return False
  
-@@ -223,22 +230,18 @@ class DurableTurnLease:
+@@ -228,22 +235,18 @@ class DurableTurnLease:
              if agent._execution_thread_id is not None:
                  _set_interrupt(False, agent._execution_thread_id)
  
@@ -1080,7 +1081,7 @@ index 3a0a6b0..388e710 100644
  
          The holder-qualified UPDATE fences a late refresher from a successor lease. The façade's
          finally sets ``stop`` before releasing, so a holder-fenced miss observed after stop is not
-@@ -246,13 +249,7 @@ class DurableTurnLease:
+@@ -251,13 +254,7 @@ class DurableTurnLease:
          if self.stop.is_set():
              return False
          started = time.time()
@@ -1095,7 +1096,7 @@ index 3a0a6b0..388e710 100644
          try:
              if (
                  self.persistence.coordination.refresh_turn_lease(
-@@ -278,12 +275,9 @@ class DurableTurnLease:
+@@ -283,12 +280,9 @@ class DurableTurnLease:
              from storage_errors import is_lock_contention
  
              if is_lock_contention(exc):
@@ -1110,7 +1111,7 @@ index 3a0a6b0..388e710 100644
                      self._current_session_id(),
                  )
                  return None
-@@ -395,18 +389,22 @@ def _refresh_resolved_tail_orphans(history: Any, reloaded: Any) -> Any:
+@@ -400,18 +394,22 @@ def _refresh_resolved_tail_orphans(history: Any, reloaded: Any) -> Any:
      return [*history[:h_start - 1], *reconciled]
  
  
@@ -1140,7 +1141,7 @@ index 3a0a6b0..388e710 100644
              admission.conversation_history = reloaded
      elif stale_orphan_ids and reloaded and conversation_history is not None:
          if refreshed := _refresh_resolved_tail_orphans(conversation_history, reloaded):
-@@ -449,20 +447,28 @@ def admit_durable_turn_lease(
+@@ -454,20 +452,28 @@ def admit_durable_turn_lease(
              agent._pending_cli_user_message = None
          else:
              adoption = None
@@ -1175,7 +1176,7 @@ index 3a0a6b0..388e710 100644
          agent._emit_status(
              "⏳ Another Hermes process is using this session; "
              "waiting for it to finish before starting your turn..."
-@@ -474,12 +480,18 @@ def admit_durable_turn_lease(
+@@ -479,12 +485,18 @@ def admit_durable_turn_lease(
      wait = dict(
          ttl_seconds=LEASE_TTL_SECONDS, wait_seconds=LEASE_WAIT_SECONDS,
          on_wait=_on_wait, on_contended=_on_contended,
@@ -1196,7 +1197,7 @@ index 3a0a6b0..388e710 100644
      else:
          acquired = db.acquire_session_turn_lease(session_id, holder, **wait)
      if not acquired:
-@@ -515,7 +527,7 @@ def admit_durable_turn_lease(
+@@ -520,7 +532,7 @@ def admit_durable_turn_lease(
          # row is written, and reloading an absent row would erase that seed. An unknown row still
          # reads the transcript after a wait and adopts it only if it returns rows; that read
          # raising ends the turn.
@@ -1205,7 +1206,7 @@ index 3a0a6b0..388e710 100644
          if (reload_needed or stale_orphan_ids) and durable is not False:
              if reload_needed and announced:
                  agent._emit_status("Session is free; loading the latest transcript...")
-@@ -533,7 +545,11 @@ def admit_durable_turn_lease(
+@@ -538,7 +550,11 @@ def admit_durable_turn_lease(
              # can reorder parallel results or erase a newly parked call before validation;
              # uncontended tail-orphan refresh also reads raw so pruned read-only siblings
              # remain visible for cross-call receipt ambiguity checks.
@@ -1218,7 +1219,7 @@ index 3a0a6b0..388e710 100644
              target_sid = agent.session_id if reload_needed else session_id
              if store is not None:
                  from persistence.conversation.messages import ConversationRequest
-@@ -566,7 +582,9 @@ def admit_durable_turn_lease(
+@@ -571,7 +587,9 @@ def admit_durable_turn_lease(
          _apply_reloaded_history(
              admission, conversation_history, reloaded,
              reload_needed=reload_needed, durable=durable, adoption=adoption, stale_orphan_ids=stale_orphan_ids,
@@ -1229,10 +1230,10 @@ index 3a0a6b0..388e710 100644
      except BaseException:
          # The façade never saw this lease; release here so an admitted row is not leaked.
 diff --git a/agent/turn_tool_round.py b/agent/turn_tool_round.py
-index b58af82..3d6e84e 100644
+index 6bd241308d..a68b7b839c 100644
 --- a/agent/turn_tool_round.py
 +++ b/agent/turn_tool_round.py
-@@ -146,7 +146,10 @@ def run_tool_round(
+@@ -155,7 +155,10 @@ def run_tool_round(
              exc,
          )
  
@@ -1244,10 +1245,10 @@ index b58af82..3d6e84e 100644
          # Canonical append failed: never project the row or run tools from process-only
          # state; break rather than retry. No recorded cause means genuinely unknown.
          if getattr(agent, "_last_persistence_error_cause", None) is None:
-@@ -178,11 +181,14 @@ def run_tool_round(
-     from agent.tool_attempts import record_tool_attempts
-     with record_tool_attempts(agent, assistant_msg):
+@@ -193,11 +196,14 @@ def run_tool_round(
          agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
+     # The in-turn compaction guard's progress test reads what this round returned (#163542).
+     turn_compaction_guard.observe_tool_rows(messages[_first_result:])
 +    if interrupted_wait(agent):
 +        from agent.storage_wait import close_stopped_round
 +        close_stopped_round(agent, messages, assistant_msg, assistant_message.tool_calls, effective_task_id)
@@ -1261,7 +1262,7 @@ index b58af82..3d6e84e 100644
          # result to the model or project later events from this turn. Explain here: an empty reply over
          # the tool-row tail would be relabelled pending_tool_result, whose copy invites a resend.
 diff --git a/persistence/core/artifacts.py b/persistence/core/artifacts.py
-index 76fa104..a4da324 100644
+index 76fa104f33..a4da3247b4 100644
 --- a/persistence/core/artifacts.py
 +++ b/persistence/core/artifacts.py
 @@ -2,7 +2,7 @@
@@ -1297,20 +1298,20 @@ index 76fa104..a4da324 100644
      def paths_for(self, session_id: SessionId) -> tuple[Path, ...]:
          """Existing request dumps plus the three transcript and snapshot paths whether or not they exist."""
 diff --git a/persistence/sqlite/_holder.py b/persistence/sqlite/_holder.py
-index c6dfcd7..c933fbc 100644
+index 861431ace9..8df2f2a867 100644
 --- a/persistence/sqlite/_holder.py
 +++ b/persistence/sqlite/_holder.py
-@@ -55,6 +55,9 @@ from persistence.sqlite._state.readpool import (
- from persistence.sqlite._state import holders as _state_holders
+@@ -56,6 +56,9 @@ from persistence.sqlite._state import holders as _state_holders
  from persistence.sqlite._state import lockguard as _lockguard
  from persistence.sqlite._state.lockowners import log_write_lock_holders
+ from persistence.sqlite._state.packed_rows import fetch_rows
 +from persistence.sqlite._state.walsync import (
 +    Thread as _StoreThread, WalSyncer, WriterLock, supported as _walsync_supported,
 +)
  from persistence.sqlite._state.write import WriterMutexTimeout, read_site, write_site, writer_mutex_until
  from persistence.sqlite._state.dbfile import (
      _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
-@@ -66,7 +69,9 @@ from persistence.sqlite._state.dbfile import (
+@@ -67,7 +70,9 @@ from persistence.sqlite._state.dbfile import (
  from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db_writability, repair_state_db_schema
  from persistence.conversation.messages import ReadCheck
  from persistence.core.errors import CompressionInProgress, DeclarativeDrift, StoreContention
@@ -1321,7 +1322,7 @@ index c6dfcd7..c933fbc 100644
  from storage_errors import is_malformed_db_error, is_sqlite_lock_error
  from storage_user_copy import set_last_init_error
  
-@@ -318,6 +323,14 @@ class StoreHolder:
+@@ -319,6 +324,14 @@ class StoreHolder:
      # Bounded FTS ``'merge'`` (ms of lock each) instead of ``'optimize'`` (9-18s per index on a 10GB
      # DB, longer than a writer's patience); up to _COMMANDS_PER_PASS per index, stopping on no-progress.
      _FTS_MERGE_EVERY_N_WRITES, _FTS_MERGE_MAX_PAGES_PER_INDEX, _FTS_MERGE_COMMANDS_PER_PASS = 1000, 500, 4
@@ -1335,8 +1336,8 @@ index c6dfcd7..c933fbc 100644
 +    _WRITER_CACHE_KIB = 32 * 1024
      # Accounting workers retire when idle so a bound-method target can't keep an abandoned holder alive.
      _TOKEN_WRITER_IDLE_SECONDS = 30.0
-     # Set by the backend on the holder that replaces one the shutdown sweep closed under a live handle.
-@@ -377,7 +390,7 @@ class StoreHolder:
+     # Queued deltas one write transaction applies: a long backlog must not hold the writer mutex throughout.
+@@ -380,7 +393,7 @@ class StoreHolder:
              pass  # Diagnostic metadata must not prevent opening the database.
          finally:
              del caller
@@ -1345,10 +1346,10 @@ index c6dfcd7..c933fbc 100644
          # Read-path split (WAL only): reads borrow from a BOUNDED read-only pool so they
          # never queue behind writer flushes on self._lock (see _read_ctx); unbounded
          # per-thread connections pinned fds for the process lifetime and hit EMFILE.
-@@ -401,6 +414,11 @@ class StoreHolder:
-         # is transient EMFILE, and a permanent flag would demote every reader forever.
-         self._read_open_failed_at = 0.0
+@@ -406,6 +419,11 @@ class StoreHolder:
          self._wal_active, self._write_count = False, 0
+         # Session id -> (highest id checked, ids still held, repairs counted); see reply_delivery.pending_reply_holds.
+         self.checked_reply_holds: dict[str, tuple[int, tuple[int, ...], Optional[str]]] = {}
 +        self._wal_sync: Optional[WalSyncer] = None  # set while the writer commits without its own fsync
 +        self._background_checkpoints = False
 +        self._checkpoint_thread: Optional[threading.Thread] = None
@@ -1357,7 +1358,7 @@ index c6dfcd7..c933fbc 100644
          # File identity of the opened state.db, compared on every write so an out-of-band
          # replace cannot limp through in-place surgery (inode: mv/new-file; application_id: cp).
          self._db_file_identity: Optional[tuple] = None
-@@ -633,11 +651,32 @@ class StoreHolder:
+@@ -640,11 +658,32 @@ class StoreHolder:
              _secure_state_db_files(self.db_path)
              apply_database_pragmas(conn, db_label="state.db")
              conn.execute("PRAGMA foreign_keys=ON")
@@ -1390,7 +1391,7 @@ index c6dfcd7..c933fbc 100644
      def _connect_and_init(self) -> None:
          # Refuse before sqlite3.connect (under the startup lock) so we cannot mint
          # a replacement WAL while a live writer still holds a deleted sidecar inode.
-@@ -647,6 +686,8 @@ class StoreHolder:
+@@ -654,6 +693,8 @@ class StoreHolder:
          _secure_state_db_files(self.db_path, create_main=True)
          self._conn = self._open_writer_conn()
          _init_schema(self)
@@ -1399,16 +1400,16 @@ index c6dfcd7..c933fbc 100644
  
      def _connect_and_init_with_lock_patience(self) -> None:
          """Open + init, waiting out a sibling's write lock with jittered patience:
-@@ -1061,6 +1102,8 @@ class StoreHolder:
+@@ -1079,6 +1120,8 @@ class StoreHolder:
                          fn_started = True
                          result = fn(conn)
                          conn.commit()
 +                        if (wal_sync := self._wal_sync) is not None:
 +                            wal_sync.committed()
                      except BaseException:
-                         try:
-                             conn.rollback()
-@@ -1070,7 +1113,10 @@ class StoreHolder:
+                         # A COMMIT that ended the transaction itself may have landed; one that left it open did not.
+                         still_open = on_rolled_back is not None and conn.in_transaction
+@@ -1092,7 +1135,10 @@ class StoreHolder:
                  # Success — periodic best-effort checkpoint + FTS merge.
                  self._write_count += 1
                  if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
@@ -1420,7 +1421,7 @@ index c6dfcd7..c933fbc 100644
                  if self._write_count % self._FTS_MERGE_EVERY_N_WRITES == 0:
                      _try_incremental_merge_fts(self)
                  return result
-@@ -1302,11 +1348,13 @@ class StoreHolder:
+@@ -1325,11 +1371,13 @@ class StoreHolder:
          # through stale WAL/shm assumptions (#89332). Refuse instead.
          if self._db_replaced or self._db_file_was_replaced():
              self._db_replaced = True
@@ -1434,7 +1435,7 @@ index c6dfcd7..c933fbc 100644
              self._disable_close_time_checkpoint()
              try:
                  self._capture_retired_generation("halt")
-@@ -1369,6 +1417,7 @@ class StoreHolder:
+@@ -1392,6 +1440,7 @@ class StoreHolder:
          # Publish the profile-level state first: readiness, /api/status and the session list
          # endpoints read it, and every other handle in this process refuses writes on it.
          mark_storage_corrupt(self.db_path, exc)
@@ -1442,7 +1443,7 @@ index c6dfcd7..c933fbc 100644
          self._disable_close_time_checkpoint()
          logger.error(
              "state.db %s reported structural corruption outside the FTS "
-@@ -1500,6 +1549,103 @@ class StoreHolder:
+@@ -1523,6 +1572,103 @@ class StoreHolder:
              return "a deleted WAL generation (split-brain)"
          return None
  
@@ -1546,7 +1547,7 @@ index c6dfcd7..c933fbc 100644
      def _try_wal_checkpoint(self) -> None:
          """Best-effort PASSIVE WAL checkpoint; never raises. PASSIVE never blocks writers;
          TRUNCATE corrupted B-trees on 65K+ page databases under exclusive-lock I/O pressure.
-@@ -1516,8 +1662,8 @@ class StoreHolder:
+@@ -1539,8 +1685,8 @@ class StoreHolder:
              logger.debug("WAL checkpoint (PASSIVE) skipped: the writer mutex stayed busy")
              return
          try:
@@ -1557,7 +1558,7 @@ index c6dfcd7..c933fbc 100644
              if self._wal_lock_guard:
                  _lockguard.hold(self.db_path, self._wal_lock_guard)  # a -shm minted after open
              damage = _wal_header_damage(self.db_path)
-@@ -1576,6 +1722,9 @@ class StoreHolder:
+@@ -1599,6 +1745,9 @@ class StoreHolder:
          self._read_budget.notify_slot_returned()
          while self._evict_one_idle_read_conn():
              pass
@@ -1568,10 +1569,10 @@ index c6dfcd7..c933fbc 100644
              if self._conn:
                  generation_lost = not self.read_only and (
 diff --git a/persistence/sqlite/_state/dbfile.py b/persistence/sqlite/_state/dbfile.py
-index fe92cac..c5afe8d 100644
+index d48e9e3c91..bdf3c183a9 100644
 --- a/persistence/sqlite/_state/dbfile.py
 +++ b/persistence/sqlite/_state/dbfile.py
-@@ -437,6 +437,27 @@ def _own_descriptor_for_identity(identity) -> Optional[int]:
+@@ -495,6 +495,27 @@ def _own_descriptor_for_identity(identity) -> Optional[int]:
      return next((fd for fd, ident in own_descriptors() or () if ident == wanted), None)
  
  
@@ -1599,7 +1600,7 @@ index fe92cac..c5afe8d 100644
  def _copy_range(read: Callable[[int, int], Optional[bytes]], dest: Path, *, size: int) -> dict[str, Any]:
      """Stream ``size`` bytes via ``read(offset, length)`` into ``dest`` (temp file, fsync, rename).
  
-@@ -500,17 +521,26 @@ def capture_retired_wal_generation(
+@@ -558,17 +579,26 @@ def capture_retired_wal_generation(
      cap) and ``manifest.json`` with identities, sizes, digests and the sidecar generation found at the
      path at capture time. Nothing is merged: whether those frames belong on top of the main file is
      the operator's decision. Raises :class:`RetiredGenerationCaptureError` when the exact generation
@@ -1630,7 +1631,7 @@ index fe92cac..c5afe8d 100644
      except OSError as exc:
 diff --git a/persistence/sqlite/_state/walsync.py b/persistence/sqlite/_state/walsync.py
 new file mode 100644
-index 0000000..010fd51
+index 0000000000..010fd51918
 --- /dev/null
 +++ b/persistence/sqlite/_state/walsync.py
 @@ -0,0 +1,155 @@
@@ -1790,10 +1791,10 @@ index 0000000..010fd51
 +    def __exit__(self, *_exc: object) -> None:
 +        self.release()
 diff --git a/run_agent.py b/run_agent.py
-index a8a6f4d..913f5bf 100644
+index 105a1f2547..f4b00af393 100644
 --- a/run_agent.py
 +++ b/run_agent.py
-@@ -326,6 +326,7 @@ class AIAgent(
+@@ -336,6 +336,7 @@ class AIAgent(
          if getattr(self, "_persist_disabled", False) or self._session_db_created or not self._session_db:
              return
          source = session_source_for(self.platform)
@@ -1801,8 +1802,8 @@ index a8a6f4d..913f5bf 100644
          try:
              # Persist the profile name explicitly, including "default": profile-keyed consumers treat NULL
              # as unowned.
-@@ -375,6 +376,8 @@ class AIAgent(
-             self._session_db_created = True
+@@ -387,6 +388,8 @@ class AIAgent(
+             reset_session_activity_persist_window(self)
          except Exception as e:
              # Transient failure (e.g. SQLite lock): _session_db_created stays False so the next turn retries.
 +            from storage_errors import is_lock_contention
@@ -1810,7 +1811,7 @@ index a8a6f4d..913f5bf 100644
              logger.warning("Session DB creation failed (will retry next turn): %s", e)
  
      def _transition_context_engine_session(
-@@ -1100,13 +1103,19 @@ class AIAgent(
+@@ -1122,13 +1125,19 @@ class AIAgent(
              self._owns_session_db = False
              # A registry-lent store's close() releases one reference, so the registry closes on the last caller.
              # See #90837.
@@ -1838,7 +1839,7 @@ index a8a6f4d..913f5bf 100644
      def _hydrate_todo_store(self, history: list[dict[str, Any]]) -> None:
          """Replay the most recent todo tool response (the gateway builds a fresh AIAgent per message). Only
 diff --git a/sqlite_support.py b/sqlite_support.py
-index f77a424..70a161c 100644
+index f77a4246db..70a161c6b6 100644
 --- a/sqlite_support.py
 +++ b/sqlite_support.py
 @@ -791,6 +791,15 @@ def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.d
@@ -1859,7 +1860,7 @@ index f77a424..70a161c 100644
      values.extend([0] * (3 - len(values)))
 diff --git a/tests/agent/test_storage_contention.py b/tests/agent/test_storage_contention.py
 new file mode 100644
-index 0000000..dfa933c
+index 0000000000..dfa933ce55
 --- /dev/null
 +++ b/tests/agent/test_storage_contention.py
 @@ -0,0 +1,1005 @@
@@ -2869,7 +2870,7 @@ index 0000000..dfa933c
 +    elif how not in ("corrupt", "wal-damaged"):
 +        assert "ok 40" in done.stdout, done.stdout
 diff --git a/tests/agent/test_tool_call_incremental_persistence.py b/tests/agent/test_tool_call_incremental_persistence.py
-index e0d7a17..b9d4453 100644
+index 40963a92de..cc6b581a20 100644
 --- a/tests/agent/test_tool_call_incremental_persistence.py
 +++ b/tests/agent/test_tool_call_incremental_persistence.py
 @@ -256,7 +256,8 @@ def test_registry_dispatch_requires_a_durable_attempt(tmp_path, monkeypatch, cap
@@ -2897,7 +2898,7 @@ index e0d7a17..b9d4453 100644
  
  def test_interim_assistant_is_durable_before_ui_projection_on_abnormal_exit(tmp_path):
 diff --git a/tests/agent/test_turn_facade_lease.py b/tests/agent/test_turn_facade_lease.py
-index 7c9bbc0..219a267 100644
+index 7c9bbc0117..219a267fe9 100644
 --- a/tests/agent/test_turn_facade_lease.py
 +++ b/tests/agent/test_turn_facade_lease.py
 @@ -256,9 +256,9 @@ class _MovingClock:
@@ -2948,7 +2949,7 @@ index 7c9bbc0..219a267 100644
  
  
 diff --git a/tests/persistence_sqlite/core/test_database_pragmas.py b/tests/persistence_sqlite/core/test_database_pragmas.py
-index 2ae6e63..7bed5d3 100644
+index 2ae6e63bfa..7bed5d36c3 100644
 --- a/tests/persistence_sqlite/core/test_database_pragmas.py
 +++ b/tests/persistence_sqlite/core/test_database_pragmas.py
 @@ -262,7 +262,8 @@ class TestPerformancePragmasEndToEnd:
@@ -2962,7 +2963,7 @@ index 2ae6e63..7bed5d3 100644
              if rconn is not None:
                  assert self._read(rconn) == defaults
 diff --git a/tests/persistence_sqlite/core/test_retired_wal_generation_capture.py b/tests/persistence_sqlite/core/test_retired_wal_generation_capture.py
-index c57007d..97647fd 100644
+index c57007d5bd..97647fdd1b 100644
 --- a/tests/persistence_sqlite/core/test_retired_wal_generation_capture.py
 +++ b/tests/persistence_sqlite/core/test_retired_wal_generation_capture.py
 @@ -26,6 +26,7 @@ from persistence.sqlite._holder import StoreHolder
@@ -3009,7 +3010,7 @@ index c57007d..97647fd 100644
 +    finally:
 +        db.close()
 diff --git a/tests/persistence_sqlite/core/test_state_db_corrupt_quarantine.py b/tests/persistence_sqlite/core/test_state_db_corrupt_quarantine.py
-index 56dfe5a..9789adc 100644
+index 56dfe5a4d5..9789adca9a 100644
 --- a/tests/persistence_sqlite/core/test_state_db_corrupt_quarantine.py
 +++ b/tests/persistence_sqlite/core/test_state_db_corrupt_quarantine.py
 @@ -368,6 +368,11 @@ def _intact_main_with_damaged_wal(tmp_path):
@@ -3025,7 +3026,7 @@ index 56dfe5a..9789adc 100644
      lossy = wal.read_text(encoding="utf-8-sig", errors="ignore")
      wal.write_text(lossy, encoding="utf-8")
 diff --git a/tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py b/tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py
-index 1f11d47..1643951 100644
+index 1f11d47631..16439517d6 100644
 --- a/tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py
 +++ b/tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py
 @@ -205,15 +205,16 @@ class TestCheckpointFrequency:
@@ -3050,7 +3051,7 @@ index 1f11d47..1643951 100644
          n = db._CHECKPOINT_EVERY_N_WRITES
 diff --git a/tests/tools/test_busy_store_restart.py b/tests/tools/test_busy_store_restart.py
 new file mode 100644
-index 0000000..11b32d4
+index 0000000000..11b32d4549
 --- /dev/null
 +++ b/tests/tools/test_busy_store_restart.py
 @@ -0,0 +1,239 @@

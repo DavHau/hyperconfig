@@ -23,9 +23,10 @@ Gateway side: hermes-rewind-guard.patch (wheel).
 Test: src/app/session/hooks/use-prompt-actions/restore-target.test.tsx.
 v1.0.8 port: rebased: v1.0.8 added an attachmentRefs argument to runRewindSubmit and its callers; every call passes it in the slot the patch left undefined, before guard/onRewindReceipt; restore/edit still never pre-confirm (false).
 v1.1.0 port: rebased: isVisibleUserMessage is imported again (upstream's rewind.ts no longer uses it); upstream's confirmIfDeepCut now also counts delivered results as turns.
+v1.1.2 port: rebased: the callers pass v1.1.2's submissionId in its slot, before guard.
 
 diff --git a/apps/desktop/src/api/canonical-protocol.ts b/apps/desktop/src/api/canonical-protocol.ts
-index 629f95af69..b341a1240a 100644
+index 6e6218b62c..bffbecdec9 100644
 --- a/apps/desktop/src/api/canonical-protocol.ts
 +++ b/apps/desktop/src/api/canonical-protocol.ts
 @@ -165,8 +165,11 @@ function canonicalBotDelivery(params: Record<string, unknown>): Record<string, u
@@ -42,10 +43,10 @@ index 629f95af69..b341a1240a 100644
  export function splitRewindSubmit(params: Record<string, unknown>): { rewind: Record<string, unknown> | null; submit: Record<string, unknown> } | null {
    if (!TRUNCATE_KEYS.some(key => key in params)) { return null }
 diff --git a/apps/desktop/src/app/chat/session-tile-actions.test.ts b/apps/desktop/src/app/chat/session-tile-actions.test.ts
-index b428a7eb6a..9b4c437ed3 100644
+index 5e1a444310..e4de768c9d 100644
 --- a/apps/desktop/src/app/chat/session-tile-actions.test.ts
 +++ b/apps/desktop/src/app/chat/session-tile-actions.test.ts
-@@ -392,9 +392,10 @@ describe('useSessionTileActions reloadFromMessage failed-submit rollback (#95745
+@@ -401,9 +401,10 @@ describe('useSessionTileActions reloadFromMessage failed-submit rollback (#95745
      expect(resumeTile).toHaveBeenCalledWith(STORED_SESSION_ID, { refreshTranscript: true })
      expect(submitAttempts).toBe(2)
      expect(submitCalls[1]?.params).toMatchObject({
@@ -58,7 +59,7 @@ index b428a7eb6a..9b4c437ed3 100644
  
    it('drops a deep regenerate whose transcript changed while the confirm was open', async () => {
 diff --git a/apps/desktop/src/app/chat/session-tile-actions.ts b/apps/desktop/src/app/chat/session-tile-actions.ts
-index f7c330810a..aee93a4ed3 100644
+index 2c02b1e5db..de2e7caa67 100644
 --- a/apps/desktop/src/app/chat/session-tile-actions.ts
 +++ b/apps/desktop/src/app/chat/session-tile-actions.ts
 @@ -54,12 +54,15 @@ import {
@@ -74,10 +75,10 @@ index f7c330810a..aee93a4ed3 100644
    rebindSurvivorRowIds,
    revalidateEditPlan,
 +  type RewindGuard,
+   type RewindInterrupt,
    runRewindSubmit,
    sealAcceptedCorrection,
-   type SurvivorUserRowIds
-@@ -587,9 +590,12 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -606,9 +609,12 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
        rebindRowIds?: readonly number[],
        confirmDeepTruncate?: boolean,
        submissionId?: string,
@@ -93,7 +94,7 @@ index f7c330810a..aee93a4ed3 100644
          requestSessionGateway,
          runtimeIdRef.current,
          text,
-@@ -605,9 +611,15 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -624,9 +630,15 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
          rebindRowIds,
          confirmDeepTruncate,
          submissionId,
@@ -112,7 +113,7 @@ index f7c330810a..aee93a4ed3 100644
    )
  
    // After a durable rewind the surviving bubbles' cached rowIds are stale (the
-@@ -668,7 +680,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -687,7 +699,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
              durableRowIdsForRebind(messages),
              plan.confirmDeepTruncate,
              plan.submissionId,
@@ -122,7 +123,7 @@ index f7c330810a..aee93a4ed3 100644
            )
          )
        } catch (err) {
-@@ -683,7 +696,9 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -702,7 +715,9 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
            messages
          }))
  
@@ -133,7 +134,7 @@ index f7c330810a..aee93a4ed3 100644
            notifyError(err, copy.regenerateFailed)
          } else if ((await confirmDeep()) && runtimeIdRef.current === runtimeId) {
            // Re-run from the top: the session is re-read and re-validated after this wait. The answer
-@@ -700,7 +715,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -719,7 +734,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
    const reloadFromMessage = useCallback((parentId: string | null) => runReload(parentId), [runReload])
  
    const restoreToMessage = useCallback(
@@ -142,20 +143,20 @@ index f7c330810a..aee93a4ed3 100644
        const sessionId = runtimeIdRef.current
        const messages = readMessages()
        const plan = planRestore(messages, messageId, target)
-@@ -726,9 +741,10 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -745,9 +760,10 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
              plan.truncateRowId,
              plan.sourceText,
              durableRowIdsForRebind(messages),
 -            true,
 +            false,
-             undefined,
+             plan.submissionId,
 -            plan.attachmentRefs
 +            plan.attachmentRefs,
 +            plan.guard
            )
          )
        } catch (err) {
-@@ -749,10 +765,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -768,10 +784,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
  
              const freshMessages = readMessages()
  
@@ -168,20 +169,20 @@ index f7c330810a..aee93a4ed3 100644
  
              if (retryPlan.truncateMessageId || retryPlan.truncateRowId !== undefined) {
                applySurvivorRowIds(
-@@ -764,9 +778,10 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -783,9 +797,10 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
                    retryPlan.truncateRowId,
                    retryPlan.sourceText,
                    durableRowIdsForRebind(freshMessages),
 -                  true,
 +                  false,
-                   undefined,
+                   retryPlan.submissionId,
 -                  retryPlan.attachmentRefs
 +                  retryPlan.attachmentRefs,
 +                  retryPlan.guard
                  )
                )
  
-@@ -786,6 +801,11 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -805,6 +820,11 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
            turnStartedAt: null,
            messages
          }))
@@ -193,17 +194,17 @@ index f7c330810a..aee93a4ed3 100644
          throw err
        }
      },
-@@ -842,7 +862,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -861,7 +881,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
              durableRowIdsForRebind(messages),
              plan.confirmDeepTruncate,
-             undefined,
+             plan.submissionId,
 -            plan.attachmentRefs
 +            plan.attachmentRefs,
 +            plan.truncateRowId === undefined ? undefined : { targetRowId: plan.truncateRowId }
            )
          )
        } catch (err) {
-@@ -855,7 +876,9 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -874,7 +895,9 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
            messages
          }))
  
@@ -215,10 +216,10 @@ index f7c330810a..aee93a4ed3 100644
          } else if ((await confirmDeep()) && runtimeIdRef.current === sessionId) {
            // Re-run from the top: the session is re-read and re-validated after this wait. The answer
 diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx
-index c45e31c59d..28fdc54331 100644
+index cf7300a460..52bd6977e5 100644
 --- a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx
 +++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx
-@@ -3126,8 +3126,8 @@ describe('usePromptActions restoreToMessage', () => {
+@@ -3125,8 +3125,8 @@ describe('usePromptActions restoreToMessage', () => {
          text: 'first prompt',
          confirm_truncate: true,
          truncate_before_message_id: 'u1',
@@ -229,7 +230,7 @@ index c45e31c59d..28fdc54331 100644
        },
        1_800_000
      )
-@@ -3196,8 +3196,8 @@ describe('usePromptActions restoreToMessage', () => {
+@@ -3195,8 +3195,8 @@ describe('usePromptActions restoreToMessage', () => {
          text: 'first prompt',
          confirm_truncate: true,
          truncate_before_message_id: 'u1',
@@ -240,7 +241,7 @@ index c45e31c59d..28fdc54331 100644
        },
        1_800_000
      )
-@@ -3217,7 +3217,10 @@ describe('usePromptActions restoreToMessage', () => {
+@@ -3216,7 +3216,10 @@ describe('usePromptActions restoreToMessage', () => {
      expect(requestGateway).not.toHaveBeenCalled()
    })
  
@@ -252,7 +253,7 @@ index c45e31c59d..28fdc54331 100644
      const requestGateway = vi.fn(async () => ({}) as never)
  
      let lastState: Record<string, unknown> = {}
-@@ -3234,7 +3237,7 @@ describe('usePromptActions restoreToMessage', () => {
+@@ -3233,7 +3236,7 @@ describe('usePromptActions restoreToMessage', () => {
  
      await handle!.restoreToMessage('runtime-user-id-not-in-store', {
        text: 'first prompt',
@@ -261,7 +262,7 @@ index c45e31c59d..28fdc54331 100644
      })
  
      expect(requestGateway).toHaveBeenCalledWith(
-@@ -3244,12 +3247,17 @@ describe('usePromptActions restoreToMessage', () => {
+@@ -3243,12 +3246,17 @@ describe('usePromptActions restoreToMessage', () => {
          text: 'first prompt',
          confirm_truncate: true,
          truncate_before_message_id: 'u1',
@@ -282,10 +283,10 @@ index c45e31c59d..28fdc54331 100644
  
    it('resumes and retries once when restore hits a stale durable target', async () => {
 diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
-index 426e69ae91..9130275931 100644
+index 7dcccdfcd7..8006fbd0a5 100644
 --- a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
 +++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
-@@ -70,15 +70,19 @@ import {
+@@ -71,16 +71,20 @@ import {
    applyReloadOptimistic,
    applyRewindOptimistic,
    deepCutConfirmRequest,
@@ -301,11 +302,12 @@ index 426e69ae91..9130275931 100644
    rebindSurvivorRowIds,
    retryKeepsDeepConfirm,
 +  type RewindGuard,
+   type RewindInterrupt,
 +  type RewindReceipt,
    runRewindSubmit,
    sealAcceptedCorrection,
    type SurvivorUserRowIds
-@@ -369,6 +373,7 @@ interface PromptActionsOptions {
+@@ -371,6 +375,7 @@ interface PromptActionsOptions {
  interface RestoreMessageTarget {
    text?: string
    userOrdinal?: number | null
@@ -313,7 +315,7 @@ index 426e69ae91..9130275931 100644
  }
  
  const currentMessages = (sessionId: string) => $sessionStates.get()[sessionId]?.messages ?? $messages.get()
-@@ -1202,7 +1207,9 @@ export function usePromptActions({
+@@ -1214,7 +1219,9 @@ export function usePromptActions({
        rebindRowIds?: readonly number[],
        confirmDeepTruncate?: boolean,
        submissionId?: string,
@@ -324,7 +326,7 @@ index 426e69ae91..9130275931 100644
      ) => {
        noteDesktopChatSession(sessionId)
  
-@@ -1226,10 +1233,45 @@ export function usePromptActions({
+@@ -1238,10 +1245,45 @@ export function usePromptActions({
          rebindRowIds,
          confirmDeepTruncate,
          submissionId,
@@ -372,7 +374,7 @@ index 426e69ae91..9130275931 100644
    )
  
    // answeredFor is internal (the 4033 re-run); assistant-ui calls onReload(parentId, config).
-@@ -1285,7 +1327,8 @@ export function usePromptActions({
+@@ -1297,7 +1339,8 @@ export function usePromptActions({
            durableRowIdsForRebind(messages),
            plan.confirmDeepTruncate,
            plan.submissionId,
@@ -382,7 +384,7 @@ index 426e69ae91..9130275931 100644
          )
  
          applySurvivorRowIds(sessionId, survivorRowIds)
-@@ -1302,7 +1345,9 @@ export function usePromptActions({
+@@ -1314,7 +1357,9 @@ export function usePromptActions({
            messages
          }))
  
@@ -393,14 +395,14 @@ index 426e69ae91..9130275931 100644
            notifyError(err, copy.regenerateFailed)
          } else if ((await confirmDeep()) && activeSessionIdRef.current === sessionId) {
            // Re-run from the top: the session is re-read and re-validated after this wait. The answer
-@@ -1380,9 +1425,12 @@ export function usePromptActions({
+@@ -1392,9 +1437,12 @@ export function usePromptActions({
            plan.truncateRowId,
            plan.sourceText,
            durableRowIdsForRebind(messages),
 -          true,
 +          // Never pre-confirmed: a cut deeper than this turn is asked with the server's numbers.
 +          false,
-           undefined,
+           plan.submissionId,
 -          plan.attachmentRefs
 +          plan.attachmentRefs,
 +          plan.guard,
@@ -408,7 +410,7 @@ index 426e69ae91..9130275931 100644
          )
  
          applySurvivorRowIds(sessionId, survivorRowIds)
-@@ -1404,10 +1452,9 @@ export function usePromptActions({
+@@ -1416,10 +1464,9 @@ export function usePromptActions({
  
              const refreshed = $messages.get()
  
@@ -422,13 +424,13 @@ index 426e69ae91..9130275931 100644
  
              if (retryPlan.truncateMessageId || retryPlan.truncateRowId !== undefined) {
                const survivorRowIds = await submitRewindPrompt(
-@@ -1419,9 +1466,11 @@ export function usePromptActions({
+@@ -1431,9 +1478,11 @@ export function usePromptActions({
                  retryPlan.truncateRowId,
                  retryPlan.sourceText,
                  durableRowIdsForRebind(refreshed),
 -                true,
 +                false,
-                 undefined,
+                 retryPlan.submissionId,
 -                retryPlan.attachmentRefs
 +                retryPlan.attachmentRefs,
 +                retryPlan.guard,
@@ -436,7 +438,7 @@ index 426e69ae91..9130275931 100644
                )
  
                applySurvivorRowIds(sessionId, survivorRowIds)
-@@ -1448,6 +1497,11 @@ export function usePromptActions({
+@@ -1460,6 +1509,11 @@ export function usePromptActions({
            turnStartedAt: null,
            messages
          }))
@@ -448,7 +450,7 @@ index 426e69ae91..9130275931 100644
          throw surfaced
        }
      },
-@@ -1455,6 +1509,7 @@ export function usePromptActions({
+@@ -1467,6 +1521,7 @@ export function usePromptActions({
        activeSessionIdRef,
        applySurvivorRowIds,
        busyRef,
@@ -456,27 +458,27 @@ index 426e69ae91..9130275931 100644
        resumeStoredSession,
        selectedStoredSessionIdRef,
        submitRewindPrompt,
-@@ -1565,7 +1620,8 @@ export function usePromptActions({
+@@ -1577,7 +1632,8 @@ export function usePromptActions({
            durableRowIdsForRebind(target),
            surfacedConfirmed,
-           undefined,
+           retryPlan.submissionId,
 -          retryPlan.attachmentRefs
 +          retryPlan.attachmentRefs,
 +          retryPlan.truncateRowId === undefined ? undefined : { targetRowId: retryPlan.truncateRowId }
          )
  
          applySurvivorRowIds(sessionId, survivorRowIds)
-@@ -1658,7 +1714,8 @@ export function usePromptActions({
+@@ -1670,7 +1726,8 @@ export function usePromptActions({
            durableRowIdsForRebind(messages),
            plan.confirmDeepTruncate,
-           undefined,
+           plan.submissionId,
 -          plan.attachmentRefs
 +          plan.attachmentRefs,
 +          plan.truncateRowId === undefined ? undefined : { targetRowId: plan.truncateRowId }
          )
  
          applySurvivorRowIds(sessionId, survivorRowIds)
-@@ -1689,7 +1746,9 @@ export function usePromptActions({
+@@ -1701,7 +1758,9 @@ export function usePromptActions({
  
          rollBackEdit(sessionId, messages)
  
@@ -831,7 +833,7 @@ index 0000000000..e3e6c21e2c
 +  })
 +})
 diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/rewind.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/rewind.ts
-index 31d4cd2e7b..81a628e984 100644
+index 07b780427b..0fd66be440 100644
 --- a/apps/desktop/src/app/session/hooks/use-prompt-actions/rewind.ts
 +++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/rewind.ts
 @@ -40,9 +40,9 @@ import {
@@ -909,7 +911,7 @@ index 31d4cd2e7b..81a628e984 100644
    return null
  }
  
-@@ -443,7 +469,12 @@ export async function runRewindSubmit(
+@@ -449,7 +475,12 @@ export async function runRewindSubmit(
    // confirmed deep regenerate pass true; tail regenerate passes false (#133716).
    confirmDeepTruncate?: boolean,
    submissionId?: string,
@@ -923,7 +925,7 @@ index 31d4cd2e7b..81a628e984 100644
  ): Promise<SurvivorUserRowIds | undefined> {
    // Recovery may rebind the live id mid-flight; interrupt/submit must both
    // follow it rather than pinning the dead one.
-@@ -538,6 +569,21 @@ export async function runRewindSubmit(
+@@ -544,6 +575,21 @@ export async function runRewindSubmit(
      resolvedMessageId = undefined
    }
  
@@ -945,7 +947,7 @@ index 31d4cd2e7b..81a628e984 100644
    const interrupt = async () => {
      try {
        await requestGateway('session.interrupt', { session_id: liveSessionId })
-@@ -549,6 +595,11 @@ export async function runRewindSubmit(
+@@ -555,6 +601,11 @@ export async function runRewindSubmit(
    // Set once a backend rejected confirm_deep_truncate: the later sends of this submit (busy retries,
    // a resumed runtime) leave it out instead of paying a rejected round trip each.
    let deepConfirmUnsupported = false
@@ -957,7 +959,7 @@ index 31d4cd2e7b..81a628e984 100644
    // A legacy peer refuses `submission_id` at contract admission (4000, handler
    // never ran). The retry drops it — and the canonical image fields with it.
    let submissionIdUnsupported = false
-@@ -574,7 +625,8 @@ export async function runRewindSubmit(
+@@ -580,7 +631,8 @@ export async function runRewindSubmit(
            resolvedOrdinal,
            resolvedMessageId,
            resolvedRowId,
@@ -967,7 +969,7 @@ index 31d4cd2e7b..81a628e984 100644
          ),
          // A first-turn rewind resolves to an empty transcript, which the
          // gateway additionally gates behind confirm_empty_truncate. In
-@@ -614,6 +666,26 @@ export async function runRewindSubmit(
+@@ -620,6 +672,26 @@ export async function runRewindSubmit(
            continue
          }
  
@@ -994,7 +996,7 @@ index 31d4cd2e7b..81a628e984 100644
          throw error
        }
      }
-@@ -634,6 +706,11 @@ export async function runRewindSubmit(
+@@ -640,6 +712,11 @@ export async function runRewindSubmit(
      )
  
      liveSessionId = usedId
@@ -1006,7 +1008,7 @@ index 31d4cd2e7b..81a628e984 100644
  
      return survivorRowIdsFrom(result)
    }
-@@ -890,6 +967,111 @@ export const deepCutConfirmRequest = (copy: {
+@@ -909,6 +986,111 @@ export const deepCutConfirmRequest = (copy: {
    title: copy.restoreTitle
  })
  
@@ -1118,7 +1120,7 @@ index 31d4cd2e7b..81a628e984 100644
  /**
   * Regenerate's target comes from the bound message scope, which can go stale
   * and name a turn hours back — the planner trusted it and the submit silently
-@@ -972,6 +1154,8 @@ export function applyReloadOptimistic(state: ClientSessionState, plan: ReloadPla
+@@ -994,6 +1176,8 @@ export function applyReloadOptimistic(state: ClientSessionState, plan: ReloadPla
  export interface RestoreTarget {
    text?: string
    userOrdinal?: null | number
@@ -1127,7 +1129,7 @@ index 31d4cd2e7b..81a628e984 100644
  }
  
  export interface RestorePlan {
-@@ -984,22 +1168,37 @@ export interface RestorePlan {
+@@ -1008,22 +1192,37 @@ export interface RestorePlan {
    truncateOrdinal: number | undefined
    truncateMessageId?: string
    truncateRowId?: number
@@ -1171,7 +1173,7 @@ index 31d4cd2e7b..81a628e984 100644
    const source = messages[sourceIndex]
  
    if (!source || source.role !== 'user') {
-@@ -1018,10 +1217,9 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
+@@ -1042,10 +1241,9 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
    // truncation address would mis-aim (#86573/#86623) — resubmit plainly.
    const isFailedTurn = isFailedUserTurn(messages, sourceIndex)
  
@@ -1183,9 +1185,9 @@ index 31d4cd2e7b..81a628e984 100644
 +  const truncateOrdinal = visibleUserOrdinal(messages, sourceIndex)
 +  const targetRowId = clickedRowId ?? source.rowId
  
-   return {
-     ...sourceAttachmentRefs(source),
-@@ -1030,7 +1228,12 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
+   const submissionId = source.rowId === undefined && source.submissionId ? randomUuid() : undefined
+ 
+@@ -1059,7 +1257,12 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
      text,
      truncateOrdinal: isFailedTurn ? undefined : truncateOrdinal,
      truncateMessageId: isFailedTurn ? undefined : source.id,

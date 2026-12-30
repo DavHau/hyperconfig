@@ -44,7 +44,7 @@
       hardening.nix). clan, nix (through the host's daemon), git, jj and
       ssh still work.
     - toolsets: terminal, file, todo, skills on every platform hermes
-      knows (v1.1.0 hermes_cli/platforms.py, plus acp; the dashboard's
+      knows (v1.1.2 hermes_cli/platforms.py, plus acp; the dashboard's
       chat runs `hermes --tui`, which resolves as `cli`), and
       agent.disabled_toolsets as the hard cap on every other toolset
       (hermes_cli/tools_config.py _get_platform_tools applies it last, on
@@ -123,7 +123,7 @@ let
     "delegation"
   ]
   ++ cfg.extraToolsets;
-  # Every platform key of hermes v1.1.0's registry (hermes_cli/platforms.py),
+  # Every platform key of hermes v1.1.2's registry (hermes_cli/platforms.py),
   # acp (its adapter resolves `acp`, which has no registry entry), and the
   # six v0.23.0 platforms that left core for plugins in v1.0 (dingtalk,
   # feishu, wecom(_callback), weixin, qqbot, yuanbao; upstream #150210
@@ -156,7 +156,7 @@ let
   ];
   # Every toolset that shares no tool with the four above (toolsets.py
   # TOOLSETS; `safe` and `hermes-webhook` are composites of such), and the
-  # bundled a2a plugin's. Re-derived for v1.1.0 (tools/toolsets.py): the same set (yuanbao,
+  # bundled a2a plugin's. Re-derived for v1.1.2 (tools/toolsets.py): the same set (yuanbao,
   # feishu_doc and feishu_drive left core with their platforms; kept as a
   # cap should their plugins come back).
   disabledToolsets = [

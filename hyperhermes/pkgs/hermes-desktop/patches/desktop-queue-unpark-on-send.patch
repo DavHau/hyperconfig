@@ -32,10 +32,11 @@ unanswered can, in some orders, pause or release once too often.
 Tests: src/app/chat/composer/paused-queue-release.test.tsx,
 src/app/chat/composer/hooks/paused-queue-order.test.tsx and
 src/app/session/hooks/use-prompt-actions/queue-release.test.tsx.
+v1.1.2 port: rebased: a steered row passes v1.1.2's busy mode (steer or interrupt).
 
 diff --git a/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx b/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
 new file mode 100644
-index 00000000..8102463f
+index 0000000000..8102463f71
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
 @@ -0,0 +1,203 @@
@@ -243,10 +244,10 @@ index 00000000..8102463f
 +  expect(getQueuedPrompts(KEY)).toEqual([])
 +})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
-index 8b40cfc2..5865b212 100644
+index 4cddb54f74..60e3e754fa 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
-@@ -20,6 +20,7 @@ import {
+@@ -21,6 +21,7 @@ import {
    isSteerableEntry,
    MAX_AUTO_DRAIN_ATTEMPTS,
    migrateQueuedPrompts,
@@ -254,7 +255,7 @@ index 8b40cfc2..5865b212 100644
    pinQueuedDrainBatch,
    promoteQueuedPrompt,
    type QueuedPromptEntry,
-@@ -28,6 +29,7 @@ import {
+@@ -29,6 +30,7 @@ import {
    resolveQueuedPromptTransport,
    serverOwnsComposerQueue,
    shouldAutoDrain,
@@ -262,7 +263,7 @@ index 8b40cfc2..5865b212 100644
    unparkQueuedPrompts,
    updateQueuedPrompt,
    withQueueDrainClaim
-@@ -243,6 +245,9 @@ export function useComposerQueue({
+@@ -248,6 +250,9 @@ export function useComposerQueue({
    currentQueueKeyRef.current = activeQueueSessionKey
    const prevQueueKeyRef = useRef(activeQueueSessionKey)
    const drainingQueueRef = useRef(false)
@@ -272,7 +273,7 @@ index 8b40cfc2..5865b212 100644
    // The row a send-now promoted while busy: the settle drain sends it alone, as the per-row send it is.
    const sendNowIdRef = useRef<null | string>(null)
    const drainFailuresRef = useRef(new Map<string, number>())
-@@ -564,7 +569,7 @@ export function useComposerQueue({
+@@ -569,7 +574,7 @@ export function useComposerQueue({
      }
  
      const entry = enqueueQueuedPrompt(activeQueueSessionKey, {
@@ -281,7 +282,7 @@ index 8b40cfc2..5865b212 100644
        interruptTurn: interrupt,
        ...frozen,
        ...replyParam,
-@@ -640,6 +645,8 @@ export function useComposerQueue({
+@@ -645,6 +650,8 @@ export function useComposerQueue({
  
            pinQueuedDrainBatch(drainQueueSessionKey, sent)
  
@@ -290,7 +291,7 @@ index 8b40cfc2..5865b212 100644
            const accepted = await Promise.resolve(
              onSubmit(sent.transportText, {
                attachments: sent.attachments,
-@@ -685,7 +692,8 @@ export function useComposerQueue({
+@@ -690,7 +697,8 @@ export function useComposerQueue({
            // so the remaining entries follow. Manual drains (Enter on an empty
            // composer, the per-row send arrow) are exactly the resume gestures a
            // parked queue waits for; the auto path only reaches here unparked.
@@ -300,13 +301,15 @@ index 8b40cfc2..5865b212 100644
  
            return true
          })
-@@ -785,21 +793,31 @@ export function useComposerQueue({
+@@ -790,23 +798,33 @@ export function useComposerQueue({
        }
  
        triggerHaptic('submit')
 +      const releaseQueue = parkReleaser(activeQueueSessionKey)
  
--      const accepted = await Promise.resolve(onSteer(resolved.transportText))
+       // Only `interrupt` may cut the reply being written; under the other modes it joins the turn.
+       const mode = busyInputMode === 'steer' || busyInputMode === 'queue' ? 'steer' : 'interrupt'
+-      const accepted = await Promise.resolve(onSteer(resolved.transportText, mode))
 +      steeringRowsRef.current.add(id)
  
 -      // Rejected (turn already settling, gateway said no): leave the entry
@@ -315,7 +318,7 @@ index 8b40cfc2..5865b212 100644
 -      if (!accepted) {
 -        return false
 +      try {
-+        const accepted = await Promise.resolve(onSteer(resolved.transportText))
++        const accepted = await Promise.resolve(onSteer(resolved.transportText, mode))
 +
 +        // Rejected (turn already settling, gateway said no): leave the entry
 +        // queued exactly where it was — the settle drain picks it up, so the
@@ -341,7 +344,7 @@ index 8b40cfc2..5865b212 100644
  
        return true
      },
-@@ -846,12 +864,15 @@ export function useComposerQueue({
+@@ -870,12 +888,15 @@ export function useComposerQueue({
        }
  
        steeringIdsRef.current.add(id)
@@ -359,8 +362,8 @@ index 8b40cfc2..5865b212 100644
            getQueuedPrompts(activeQueueSessionKey!).some(e => e.id === id) &&
            sendQueuedUnlessPaused(id))
        )
-@@ -859,6 +880,14 @@ export function useComposerQueue({
-     [activeQueueSessionKey, busy, sendQueuedUnlessPaused, sessionLoading, steerQueuedUnlessPaused]
+@@ -883,6 +904,14 @@ export function useComposerQueue({
+     [activeQueueSessionKey, backendSwitching, busy, queueEdit, sendQueuedUnlessPaused, sessionId, sessionLoading, steerQueuedUnlessPaused, t]
    )
  
 +  // Writing on after a Stop is fresh intent: entries that used up their attempts before it get new ones,
@@ -374,7 +377,7 @@ index 8b40cfc2..5865b212 100644
    // Edge-independent auto-drain: send the head (and everything queued behind it,
    // as one message) whenever the session is idle and the queue is non-empty, bounding retries so a thrown/rejected onSubmit (e.g.
    // a stale-session 404) can't strand the entry permanently nor spin-loop. The
-@@ -866,7 +895,14 @@ export function useComposerQueue({
+@@ -890,7 +919,14 @@ export function useComposerQueue({
    const autoDrainNext = useCallback(() => {
      // A planned transition of the profile's backend holds the queue like a running turn; it drains once
      // the transition has completed.
@@ -391,7 +394,7 @@ index 8b40cfc2..5865b212 100644
      }
  
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts
-index 443931e4..06a3c036 100644
+index 92033c7cde..8b94f6b541 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts
 @@ -1,6 +1,7 @@
@@ -402,7 +405,7 @@ index 443931e4..06a3c036 100644
  import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
  import { translateNow, useI18n } from '@/i18n'
  import { isSlashCommandText } from '@/lib/chat-runtime'
-@@ -22,7 +23,13 @@ import {
+@@ -23,7 +24,13 @@ import {
  import { type ComposerDraftRetry, draftRetry } from '@/store/composer-draft-retry'
  import { resetBrowseState } from '@/store/composer-input-history'
  import { journalOutgoingSend, type OutgoingSend } from '@/store/composer-outbox'
@@ -417,7 +420,7 @@ index 443931e4..06a3c036 100644
  import { hasConnectionRequest, skipConnectionRequest } from '@/store/connection-request'
  import { mintSubmissionId } from '@/store/fresh-submission-ids'
  import { notify } from '@/store/notifications'
-@@ -382,11 +389,15 @@ export function useComposerSubmit({
+@@ -386,11 +393,15 @@ export function useComposerSubmit({
            const queueKey = activeQueueSessionKeyRef.current
  
            // External requests contain only text; the unsent draft and its attachments stay in the composer.
@@ -434,7 +437,7 @@ index 443931e4..06a3c036 100644
                ...(displayKind ? { displayKind } : {})
              })
  
-@@ -401,6 +412,14 @@ export function useComposerSubmit({
+@@ -405,6 +416,14 @@ export function useComposerSubmit({
            }
  
            if (!current.busy) {
@@ -449,7 +452,7 @@ index 443931e4..06a3c036 100644
              // Explicitly no attachments: the send must not pick up the draft's files. A rejected
              // visible request goes to the queue (sendable, editable), never over the user's draft:
              // under its own submission id (a rejection can follow an uncertain delivery, and the
-@@ -487,13 +506,18 @@ export function useComposerSubmit({
+@@ -495,13 +514,18 @@ export function useComposerSubmit({
    // The profile's backend restarts (the same backend and sessions come back): a message waits in the
    // chat's LOCAL queue, also with the connection down, and drains once the backend is back
    // (use-composer-queue). A slash command still runs at once.
@@ -469,7 +472,7 @@ index 443931e4..06a3c036 100644
        dispatchSubmit(text, sent, undefined, {
          ...(retry ? { submission_id: retry.id } : {}),
          ...(replyTo ? { replyTo } : {})
-@@ -502,7 +526,7 @@ export function useComposerSubmit({
+@@ -510,7 +534,7 @@ export function useComposerSubmit({
        return
      }
  
@@ -478,7 +481,7 @@ index 443931e4..06a3c036 100644
        // Not held (a terminal selection is gone, or no queue yet): nothing went out, so the words come back.
        stashAt(draftScopeRef.current, text, sent)
        loadIntoComposer(text, sent)
-@@ -513,12 +537,12 @@ export function useComposerSubmit({
+@@ -521,12 +545,12 @@ export function useComposerSubmit({
      }
    }
  
@@ -493,7 +496,7 @@ index 443931e4..06a3c036 100644
          text: frozen.text,
          attachments: sent,
          ...(frozen.displayText ? { displayText: frozen.displayText } : {}),
-@@ -636,7 +660,10 @@ export function useComposerSubmit({
+@@ -644,7 +668,10 @@ export function useComposerSubmit({
        }
      }
  
@@ -505,7 +508,7 @@ index 443931e4..06a3c036 100644
        triggerHaptic('submit')
        resetBrowseState(sessionId)
        clearDraft()
-@@ -930,11 +957,15 @@ export function useComposerSubmit({
+@@ -942,11 +969,15 @@ export function useComposerSubmit({
      const hasTerminalTransport = frozen.displayText !== frozen.transportText
      const canonical = serverOwnsComposerQueue(sessionId ?? activeQueueSessionKey)
  
@@ -522,7 +525,7 @@ index 443931e4..06a3c036 100644
          // `fromQueue` skips the submit-side freeze, so hand it the frozen transport.
          dispatchSubmit(frozen.transportText, [], undefined, {
            ...(hasTerminalTransport ? { displayText: frozen.displayText } : {}),
-@@ -943,9 +974,11 @@ export function useComposerSubmit({
+@@ -955,9 +986,11 @@ export function useComposerSubmit({
            storedSessionId: activeQueueSessionKey
          })
        } else {
@@ -535,7 +538,7 @@ index 443931e4..06a3c036 100644
          })
        }
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
-index 20fca38c..d5608a7a 100644
+index 20fca38c27..d5608a7a13 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
 @@ -5,6 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
@@ -557,7 +560,7 @@ index 20fca38c..d5608a7a 100644
      speech: prompt =>
        voicePromptSpeech(prompt, {
 diff --git a/apps/desktop/src/app/chat/composer/index.tsx b/apps/desktop/src/app/chat/composer/index.tsx
-index 6391fd99..bba4ef4b 100644
+index 345e20a8aa..ec85ce13f7 100644
 --- a/apps/desktop/src/app/chat/composer/index.tsx
 +++ b/apps/desktop/src/app/chat/composer/index.tsx
 @@ -24,6 +24,7 @@ import { useI18n } from '@/i18n'
@@ -568,7 +571,7 @@ index 6391fd99..bba4ef4b 100644
  import { triggerHaptic } from '@/lib/haptics'
  import { $touchPointer } from '@/lib/touch-interaction'
  import { useStoreSelector } from '@/lib/use-session-slice'
-@@ -439,6 +440,12 @@ function handleComposerEscape(event: KeyboardEvent<HTMLDivElement>, state: {
+@@ -430,6 +431,12 @@ function handleComposerEscape(event: KeyboardEvent<HTMLDivElement>, state: {
    sessionLoading: boolean
    voiceStatus: 'idle' | 'recording' | 'transcribing'
  }): void {
@@ -581,7 +584,7 @@ index 6391fd99..bba4ef4b 100644
    // Editing a queued turn → Esc cancels the edit, restoring the prior draft.
    if (state.queueEdit) {
      event.preventDefault()
-@@ -741,7 +748,8 @@ export const ChatBar = memo(function ChatBar({
+@@ -734,7 +741,8 @@ export const ChatBar = memo(function ChatBar({
    // queued text also seemed to vanish, since the collapsed panel row was its
    // only trace). Interrupts that exist to advance the queue (send-now-while-
    // busy) call the raw onCancel and keep draining on settle. Parked entries
@@ -591,7 +594,7 @@ index 6391fd99..bba4ef4b 100644
    // A live voice call's in-flight requests (set once the voice engine below is mounted).
    const cancelVoicePendingRef = useRef<(() => void) | undefined>(undefined)
    // Likewise an Enter still waiting for the busy policy (use-composer-submit).
-@@ -1452,6 +1460,16 @@ export const ChatBar = memo(function ChatBar({
+@@ -1444,6 +1452,16 @@ export const ChatBar = memo(function ChatBar({
        return
      }
  
@@ -610,7 +613,7 @@ index 6391fd99..bba4ef4b 100644
          awaitingInput,
 diff --git a/apps/desktop/src/app/chat/composer/paused-queue-release.test.tsx b/apps/desktop/src/app/chat/composer/paused-queue-release.test.tsx
 new file mode 100644
-index 00000000..b71d515d
+index 0000000000..b71d515d88
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/paused-queue-release.test.tsx
 @@ -0,0 +1,228 @@
@@ -843,7 +846,7 @@ index 00000000..b71d515d
 +  expect(text).toContain('steer words')
 +})
 diff --git a/apps/desktop/src/app/chat/composer/queue-panel.tsx b/apps/desktop/src/app/chat/composer/queue-panel.tsx
-index 24fa6c8c..349adc45 100644
+index 24fa6c8c13..349adc4569 100644
 --- a/apps/desktop/src/app/chat/composer/queue-panel.tsx
 +++ b/apps/desktop/src/app/chat/composer/queue-panel.tsx
 @@ -171,7 +171,13 @@ export function QueuePanel({
@@ -862,7 +865,7 @@ index 24fa6c8c..349adc45 100644
    return (
      <StatusSection
 diff --git a/apps/desktop/src/app/chat/composer/queue-slot.test.tsx b/apps/desktop/src/app/chat/composer/queue-slot.test.tsx
-index 2f3bd3c0..78a073d2 100644
+index 2f3bd3c050..78a073d22b 100644
 --- a/apps/desktop/src/app/chat/composer/queue-slot.test.tsx
 +++ b/apps/desktop/src/app/chat/composer/queue-slot.test.tsx
 @@ -163,7 +163,7 @@ it('guards held-only, empty, missing-key, reordered, unheld-lost, local, and loa
@@ -875,13 +878,13 @@ index 2f3bd3c0..78a073d2 100644
    await vi.waitFor(() => expect(drainNextQueued).toHaveBeenCalledTimes(1))
    expect(request).not.toHaveBeenCalledWith('prompt.resolve_unknown', expect.anything())
 diff --git a/apps/desktop/src/app/chat/session-tile-actions.ts b/apps/desktop/src/app/chat/session-tile-actions.ts
-index aee93a4e..f85bef1d 100644
+index de2e7caa67..b956c13bdf 100644
 --- a/apps/desktop/src/app/chat/session-tile-actions.ts
 +++ b/apps/desktop/src/app/chat/session-tile-actions.ts
 @@ -22,6 +22,7 @@ import { triggerHaptic } from '@/lib/haptics'
  import { isGatewayStagedKind } from '@/lib/media-attachments'
  import type { VoiceAside } from '@/lib/voice-aside'
- import type { ComposerAttachment } from '@/store/composer'
+ import type { ComposerAttachment, ComposerAttachmentPatch } from '@/store/composer'
 +import { parkReleaser } from '@/store/composer-queue'
  import { resetSessionBackground } from '@/store/composer-status'
  import { confirm } from '@/store/confirm'
@@ -894,7 +897,7 @@ index aee93a4e..f85bef1d 100644
  import {
    applyBranchVisibility,
    applyReloadOptimistic,
-@@ -451,6 +453,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -466,6 +468,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
          return false
        }
  
@@ -903,7 +906,7 @@ index aee93a4e..f85bef1d 100644
        try {
          const { result } = await withSessionNotFoundResume(
            sessionId,
-@@ -467,6 +471,11 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -482,6 +486,11 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
            }
          )
  
@@ -915,7 +918,7 @@ index aee93a4e..f85bef1d 100644
          return result?.status === 'queued'
        } catch {
          return false
-@@ -517,6 +526,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -532,6 +541,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
              : state
          })
  
@@ -924,7 +927,7 @@ index aee93a4e..f85bef1d 100644
        try {
          const { result } = await withSessionNotFoundResume(
            sessionId,
-@@ -539,6 +550,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -558,6 +569,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
              mutate(state => sealAcceptedCorrection(state, messageId))
            }
  
@@ -932,7 +935,7 @@ index aee93a4e..f85bef1d 100644
            triggerHaptic('submit')
  
            return true
-@@ -554,6 +566,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -573,6 +585,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
              moveOptimisticMessageToEnd()
            }
  
@@ -940,7 +943,7 @@ index aee93a4e..f85bef1d 100644
            triggerHaptic('submit')
  
            return true
-@@ -838,6 +851,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -857,6 +870,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
        }
  
        const sessionId = runtimeIdRef.current
@@ -948,7 +951,7 @@ index aee93a4e..f85bef1d 100644
  
        clearSessionTodos(sessionId)
        resetSessionBackground(sessionId)
-@@ -866,6 +880,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+@@ -885,6 +899,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
              plan.truncateRowId === undefined ? undefined : { targetRowId: plan.truncateRowId }
            )
          )
@@ -957,7 +960,7 @@ index aee93a4e..f85bef1d 100644
          update(state => ({
            ...state,
 diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
-index 91302759..ce235720 100644
+index 8006fbd0a5..00e9328605 100644
 --- a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
 +++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
 @@ -26,7 +26,7 @@ import {
@@ -969,7 +972,7 @@ index 91302759..ce235720 100644
  import { resetSessionBackground } from '@/store/composer-status'
  import { confirm } from '@/store/confirm'
  import { holdPrompt } from '@/store/held-prompt'
-@@ -64,6 +64,7 @@ import type { CreateBackendSessionForSend } from '../use-session-actions/create-
+@@ -65,6 +65,7 @@ import { bindAcceptedCorrection } from '../use-session-actions/optimistic-user-d
  import type { BranchTarget } from '../use-session-actions/options'
  
  import { uploadComposerMedia } from './attach-media'
@@ -977,7 +980,7 @@ index 91302759..ce235720 100644
  import {
    appendMidTurnUserMessage,
    applyBranchVisibility,
-@@ -1015,6 +1016,8 @@ export function usePromptActions({
+@@ -1023,6 +1024,8 @@ export function usePromptActions({
          return false
        }
  
@@ -986,7 +989,7 @@ index 91302759..ce235720 100644
        // Accepted whether the live turn was redirected in place or queued for
        // the next turn (the build window, before the agent is wired) — either
        // way the correction reaches the model, so record it once as a real user
-@@ -1064,6 +1067,7 @@ export function usePromptActions({
+@@ -1076,6 +1079,7 @@ export function usePromptActions({
                updateSessionState(id, state => sealAcceptedCorrection(state, messageId))
              }
  
@@ -994,7 +997,7 @@ index 91302759..ce235720 100644
              triggerHaptic('submit')
  
              return true
-@@ -1081,6 +1085,7 @@ export function usePromptActions({
+@@ -1093,6 +1097,7 @@ export function usePromptActions({
                moveOptimisticMessageToEnd()
              }
  
@@ -1002,7 +1005,7 @@ index 91302759..ce235720 100644
              triggerHaptic('submit')
  
              return true
-@@ -1148,6 +1153,8 @@ export function usePromptActions({
+@@ -1160,6 +1165,8 @@ export function usePromptActions({
          return false
        }
  
@@ -1011,7 +1014,7 @@ index 91302759..ce235720 100644
        const send = async (id: string): Promise<boolean> => {
          const response = await target.requestGateway<SessionRedirectResponse>('session.steer', {
            session_id: id,
-@@ -1161,6 +1168,11 @@ export function usePromptActions({
+@@ -1173,6 +1180,11 @@ export function usePromptActions({
        try {
          const { result } = await withSessionNotFoundResume(target.sessionId, target.storedSessionId, send, target)
  
@@ -1023,7 +1026,7 @@ index 91302759..ce235720 100644
          return result
        } catch {
          return false
-@@ -1681,6 +1693,7 @@ export function usePromptActions({
+@@ -1693,6 +1705,7 @@ export function usePromptActions({
        }
  
        const { messages, plan } = planned
@@ -1031,7 +1034,7 @@ index 91302759..ce235720 100644
  
        // Sending an edit is a revert: rewind to this prompt and re-run with the
        // new text (submitRewindPrompt interrupts a live turn first). Same as
-@@ -1719,6 +1732,7 @@ export function usePromptActions({
+@@ -1731,6 +1744,7 @@ export function usePromptActions({
          )
  
          applySurvivorRowIds(sessionId, survivorRowIds)
@@ -1039,7 +1042,7 @@ index 91302759..ce235720 100644
        } catch (err) {
          let surfaced: unknown = err
          let unavailable = isCompressedAwayError(err)
-@@ -1730,6 +1744,8 @@ export function usePromptActions({
+@@ -1742,6 +1756,8 @@ export function usePromptActions({
            const retried = await retryStaleEdit(sessionId, edited, plan, messages)
  
            if (retried === 'done') {
@@ -1050,7 +1053,7 @@ index 91302759..ce235720 100644
  
 diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.test.tsx b/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.test.tsx
 new file mode 100644
-index 00000000..0b6d7229
+index 0000000000..0b6d7229a7
 --- /dev/null
 +++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.test.tsx
 @@ -0,0 +1,163 @@
@@ -1219,7 +1222,7 @@ index 00000000..0b6d7229
 +})
 diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.ts
 new file mode 100644
-index 00000000..e4474491
+index 0000000000..e4474491c4
 --- /dev/null
 +++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/queue-release.ts
 @@ -0,0 +1,48 @@
@@ -1272,7 +1275,7 @@ index 00000000..e4474491
 +  return runtimeId && gateway ? releaseQueueOnCorrection(queueKey, runtimeId, gateway.request.bind(gateway)) : undefined
 +}
 diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts
-index 78c35e29..a3709bbb 100644
+index 78c35e295a..a3709bbbf1 100644
 --- a/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts
 +++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts
 @@ -4,11 +4,12 @@ import type { ClientSessionState, SessionRedirectResponse } from '@/app/types'
@@ -1340,10 +1343,10 @@ index 78c35e29..a3709bbb 100644
      queue: async (ctx: C) => {
        const out = await env.withSlashOutput(ctx)
 diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/submit.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/submit.ts
-index 4fa12fb4..8092492a 100644
+index 679b01890e..63be24b815 100644
 --- a/apps/desktop/src/app/session/hooks/use-prompt-actions/submit.ts
 +++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/submit.ts
-@@ -23,7 +23,7 @@ import {
+@@ -24,7 +24,7 @@ import {
    patchMainComposerAttachmentOccurrence,
    revokeDiscardedAttachmentPreviews
  } from '@/store/composer'
@@ -1352,7 +1355,7 @@ index 4fa12fb4..8092492a 100644
  import { takeFreshSubmissionId } from '@/store/fresh-submission-ids'
  import { retainGatewayForAgent } from '@/store/gateway'
  import { $hudMode } from '@/store/hud'
-@@ -68,6 +68,7 @@ import {
+@@ -69,6 +69,7 @@ import {
    removePreparedSubmission,
    writePreparedSubmission
  } from './prepared-submissions'
@@ -1360,7 +1363,7 @@ index 4fa12fb4..8092492a 100644
  import { registerRecoveredRuntime, singleFlightSessionResume, takeRecoveredRuntime } from './single-flight-resume'
  import { captureSubmissionDestination, destinationAfterCreate, sameAuthorityPublishedOwner } from './submission-destination'
  import {
-@@ -486,8 +487,7 @@ type SubmitReceipt = Pick<PromptSubmitResult, 'forwarded' | 'user_row_id'> & {
+@@ -487,8 +488,7 @@ type SubmitReceipt = Pick<PromptSubmitResult, 'forwarded' | 'user_row_id'> & {
  /** A refusal the backend issued before admitting anything, so an identityless retry cannot duplicate a turn. */
  /** Same composer queue key the queue panel and queue-if-busy read for this target. */
  function pausedOnLostTurn(storedSessionId: null | string | undefined, runtimeId: null | string): boolean {
@@ -1370,7 +1373,7 @@ index 4fa12fb4..8092492a 100644
  
    return Boolean(queueKey && queuePausedOnLostTurn(queueKey))
  }
-@@ -815,6 +815,13 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
+@@ -826,6 +826,13 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
          targetStartedInCurrentView = true
        }
  
@@ -1384,7 +1387,7 @@ index 4fa12fb4..8092492a 100644
        const captured =
          options?.destination ?? captureSubmissionDestination(targetStoredSessionId ?? sessionId, ambientRequestGateway)
  
-@@ -1674,6 +1681,10 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
+@@ -1692,6 +1699,10 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
            acceptedByServer = true
            showAcceptedInterrupt(result, receiptSessionId, targetStoredSessionId, updateSessionState, seedTurn)
            noteAcceptedPromptSubmit(receiptSessionId)
@@ -1396,7 +1399,7 @@ index 4fa12fb4..8092492a 100644
            if (firstErr instanceof SessionRecoveryAborted) {
              console.warn('[submit-drift-abort]', firstErr.reason, { phase: 'post-resume-retry' })
 diff --git a/apps/desktop/src/components/chat/status-section.tsx b/apps/desktop/src/components/chat/status-section.tsx
-index b07ed1a1..834ed4e2 100644
+index b07ed1a1bf..834ed4e21e 100644
 --- a/apps/desktop/src/components/chat/status-section.tsx
 +++ b/apps/desktop/src/components/chat/status-section.tsx
 @@ -47,7 +47,9 @@ export function StatusSection({
@@ -1411,7 +1414,7 @@ index b07ed1a1..834ed4e2 100644
          </button>
          {accessory && <div className="flex shrink-0 items-center gap-1">{accessory}</div>}
 diff --git a/apps/desktop/src/i18n/ar_chat.ts b/apps/desktop/src/i18n/ar_chat.ts
-index b3648760..e5c2e171 100644
+index b3648760a1..e5c2e17160 100644
 --- a/apps/desktop/src/i18n/ar_chat.ts
 +++ b/apps/desktop/src/i18n/ar_chat.ts
 @@ -175,6 +175,7 @@ export const arChat = {
@@ -1423,10 +1426,10 @@ index b3648760..e5c2e171 100644
      attachmentOnly: 'إرفاق فقط',
      emptyTurn: 'اكتب رسالة أو أرفق ملفا.',
 diff --git a/apps/desktop/src/i18n/de.ts b/apps/desktop/src/i18n/de.ts
-index b2c63bdd..e48e70f4 100644
+index 34b730e6d3..c8b9288a98 100644
 --- a/apps/desktop/src/i18n/de.ts
 +++ b/apps/desktop/src/i18n/de.ts
-@@ -4320,6 +4320,7 @@ export const deOverrides = {
+@@ -4342,6 +4342,7 @@ export const deOverrides = {
      queued: count => `${count} eingereiht`,
      queuedPaused: count => `${count} eingereiht — pausiert`,
      queuedAutomatic: count => `${count} automatisch`,
@@ -1435,10 +1438,10 @@ index b2c63bdd..e48e70f4 100644
      attachmentOnly: 'Nur-Anhang-Turn',
      emptyTurn: 'Leerer Turn',
 diff --git a/apps/desktop/src/i18n/en.ts b/apps/desktop/src/i18n/en.ts
-index da599da4..323449fe 100644
+index 4aa6d2824e..e369a4cbc5 100644
 --- a/apps/desktop/src/i18n/en.ts
 +++ b/apps/desktop/src/i18n/en.ts
-@@ -3779,6 +3779,7 @@ export const en: Translations = {
+@@ -3800,6 +3800,7 @@ export const en: Translations = {
      queued: count => `${count} Queued`,
      queuedPaused: count => `${count} Queued — paused`,
      queuedAutomatic: count => `${count} automatic`,
@@ -1447,10 +1450,10 @@ index da599da4..323449fe 100644
      attachmentOnly: 'Attachment-only turn',
      emptyTurn: 'Empty turn',
 diff --git a/apps/desktop/src/i18n/es.ts b/apps/desktop/src/i18n/es.ts
-index 46757501..73698ab2 100644
+index 70c7587caa..dac37866ae 100644
 --- a/apps/desktop/src/i18n/es.ts
 +++ b/apps/desktop/src/i18n/es.ts
-@@ -4312,6 +4312,7 @@ export const esOverrides = {
+@@ -4334,6 +4334,7 @@ export const esOverrides = {
      queued: count => `${count} en cola`,
      queuedPaused: count => `${count} en cola — en pausa`,
      queuedAutomatic: count => `${count} ${count === 1 ? 'automático' : 'automáticos'}`,
@@ -1459,10 +1462,10 @@ index 46757501..73698ab2 100644
      attachmentOnly: 'Turno solo con adjunto',
      emptyTurn: 'Turno vacío',
 diff --git a/apps/desktop/src/i18n/fr.ts b/apps/desktop/src/i18n/fr.ts
-index e32f5b92..a3c506a3 100644
+index c7bf1f4b2a..44ff118727 100644
 --- a/apps/desktop/src/i18n/fr.ts
 +++ b/apps/desktop/src/i18n/fr.ts
-@@ -4327,6 +4327,7 @@ export const frOverrides = {
+@@ -4349,6 +4349,7 @@ export const frOverrides = {
      queued: count => `${count} en file d'attente`,
      queuedPaused: count => `${count} en file d'attente — en pause`,
      queuedAutomatic: count => `${count} automatique${count === 1 ? '' : 's'}`,
@@ -1471,10 +1474,10 @@ index e32f5b92..a3c506a3 100644
      attachmentOnly: 'Tour avec seulement des pièces jointes',
      emptyTurn: 'Tour vide',
 diff --git a/apps/desktop/src/i18n/ja.ts b/apps/desktop/src/i18n/ja.ts
-index 220b0092..077c6466 100644
+index 62621613c4..93bd4805d3 100644
 --- a/apps/desktop/src/i18n/ja.ts
 +++ b/apps/desktop/src/i18n/ja.ts
-@@ -2903,6 +2903,7 @@ export const jaOverrides = {
+@@ -2925,6 +2925,7 @@ export const jaOverrides = {
      queued: count => `${count} 件キュー済み`,
      queuedPaused: count => `${count} 件キュー済み — 一時停止中`,
      queuedAutomatic: count => `自動 ${count} 件`,
@@ -1483,10 +1486,10 @@ index 220b0092..077c6466 100644
      attachmentOnly: '添付のみのターン',
      emptyTurn: '空のターン',
 diff --git a/apps/desktop/src/i18n/ru.ts b/apps/desktop/src/i18n/ru.ts
-index 78887e72..b994bd65 100644
+index 07b66a33e1..298a6d1ff2 100644
 --- a/apps/desktop/src/i18n/ru.ts
 +++ b/apps/desktop/src/i18n/ru.ts
-@@ -3120,6 +3120,7 @@ export const ruOverrides = {
+@@ -3144,6 +3144,7 @@ export const ruOverrides = {
      queued: count => `${count} в очереди`,
      queuedPaused: count => `${count} в очереди — пауза`,
      queuedAutomatic: count => `автоматических: ${count}`,
@@ -1495,10 +1498,10 @@ index 78887e72..b994bd65 100644
      attachmentOnly: 'Ход только с вложениями',
      emptyTurn: 'Пустой ход',
 diff --git a/apps/desktop/src/i18n/types.ts b/apps/desktop/src/i18n/types.ts
-index b4d1e1d1..63084c3b 100644
+index 275b901a92..cf1f55cf4a 100644
 --- a/apps/desktop/src/i18n/types.ts
 +++ b/apps/desktop/src/i18n/types.ts
-@@ -3283,6 +3283,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
+@@ -3304,6 +3304,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
      queued: (count: number) => string
      queuedPaused: (count: number) => string
      queuedAutomatic: (count: number) => string
@@ -1507,7 +1510,7 @@ index b4d1e1d1..63084c3b 100644
      attachmentOnly: string
      emptyTurn: string
 diff --git a/apps/desktop/src/i18n/zh-hant_chat.ts b/apps/desktop/src/i18n/zh-hant_chat.ts
-index 684a8db7..7e8aad9c 100644
+index 684a8db7a7..7e8aad9ced 100644
 --- a/apps/desktop/src/i18n/zh-hant_chat.ts
 +++ b/apps/desktop/src/i18n/zh-hant_chat.ts
 @@ -192,6 +192,7 @@ export const zhHantChat = {
@@ -1519,10 +1522,10 @@ index 684a8db7..7e8aad9c 100644
      attachmentOnly: '僅附件回合',
      emptyTurn: '空回合',
 diff --git a/apps/desktop/src/i18n/zh.ts b/apps/desktop/src/i18n/zh.ts
-index 8f43f3c9..81df911b 100644
+index f14708fc64..b4d69bd073 100644
 --- a/apps/desktop/src/i18n/zh.ts
 +++ b/apps/desktop/src/i18n/zh.ts
-@@ -3760,6 +3760,7 @@ export const zhOverrides = {
+@@ -3787,6 +3787,7 @@ export const zhOverrides = {
      queued: count => `${count} 条排队`,
      queuedPaused: count => `${count} 条排队 — 已暂停`,
      queuedAutomatic: count => `${count} 条自动`,
@@ -1531,7 +1534,7 @@ index 8f43f3c9..81df911b 100644
      attachmentOnly: '仅附件回合',
      emptyTurn: '空回合',
 diff --git a/apps/desktop/src/store/composer-queue.ts b/apps/desktop/src/store/composer-queue.ts
-index cd2be3e9..cb57c45e 100644
+index cd2be3e97d..cb57c45e1f 100644
 --- a/apps/desktop/src/store/composer-queue.ts
 +++ b/apps/desktop/src/store/composer-queue.ts
 @@ -76,6 +76,9 @@ export interface QueuedPromptEntry {
@@ -1753,7 +1756,7 @@ index cd2be3e9..cb57c45e 100644
    const sid = sidOf(key)
  
 diff --git a/apps/desktop/src/store/parked-card-answers.ts b/apps/desktop/src/store/parked-card-answers.ts
-index 71b46fec..4ce6aee8 100644
+index 71b46fecb8..4ce6aee8c7 100644
 --- a/apps/desktop/src/store/parked-card-answers.ts
 +++ b/apps/desktop/src/store/parked-card-answers.ts
 @@ -53,16 +53,23 @@ export function registerParkedCardAnswer(id: string, kind: ParkedCardKind): () =
@@ -1784,7 +1787,7 @@ index 71b46fec..4ce6aee8 100644
            }
          })
 diff --git a/apps/desktop/src/store/voice-prompts.ts b/apps/desktop/src/store/voice-prompts.ts
-index b718ce8a..c14cdadc 100644
+index b718ce8aeb..c14cdadc12 100644
 --- a/apps/desktop/src/store/voice-prompts.ts
 +++ b/apps/desktop/src/store/voice-prompts.ts
 @@ -191,8 +191,13 @@ async function answerSpokenApproval(sessionId: string, choice: 'deny' | 'once'):

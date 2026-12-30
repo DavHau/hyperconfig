@@ -10,9 +10,10 @@ test_kanban_gateway_restart_handoff.py (1) failed, depending on the order.
 What they assert is unchanged. The gateway and the dashboard are not affected:
 a probe that says yes has just set the prefix, and a command reads the prefix
 only after a yes.
+v1.1.2 port: also isolates test_holder_read_conn_pool.py::test_the_store_read_longest_ago_gives_up_its_reader (new in v1.1.2): it lowers the process's reader ceiling to 2 while readers that earlier test files left open still hold permits, and fails on plain v1.1.2 in the same order. What it asserts is unchanged.
 
 diff --git a/tests/conftest.py b/tests/conftest.py
-index fe731b37..52ecfbb9 100644
+index fe731b3757..52ecfbb98b 100644
 --- a/tests/conftest.py
 +++ b/tests/conftest.py
 @@ -442,6 +442,16 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
@@ -34,7 +35,7 @@ index fe731b37..52ecfbb9 100644
      monkeypatch.setenv("TZ", "UTC")
 diff --git a/tests/gateway/test_systemd_scope_probe_isolation.py b/tests/gateway/test_systemd_scope_probe_isolation.py
 new file mode 100644
-index 00000000..3e144e16
+index 0000000000..3e144e16d3
 --- /dev/null
 +++ b/tests/gateway/test_systemd_scope_probe_isolation.py
 @@ -0,0 +1,18 @@
@@ -56,3 +57,17 @@ index 00000000..3e144e16
 +    systemd_scope._SYSTEMD_SCOPE_PROBED_AT = systemd_scope.time.monotonic()
 +    systemd_scope._OOM_PREFERENCE_PREFIX = ["/usr/bin/choom", "-n", "1000", "--"]
 +    systemd_scope._SYSTEMD_RUN_NO_EXPAND = False
+diff --git a/tests/persistence_sqlite/core/test_holder_read_conn_pool.py b/tests/persistence_sqlite/core/test_holder_read_conn_pool.py
+index 506d9dcaf9..09d2f1ba6b 100644
+--- a/tests/persistence_sqlite/core/test_holder_read_conn_pool.py
++++ b/tests/persistence_sqlite/core/test_holder_read_conn_pool.py
+@@ -581,6 +581,9 @@ def test_many_profiles_reuse_their_idle_readers_under_a_raised_limit(tmp_path, m
+ def test_the_store_read_longest_ago_gives_up_its_reader(tmp_path, monkeypatch):
+     """At the ceiling a background read of a third store must not cost the chat in use its warm reader."""
+     monkeypatch.setattr(readpool_module, "process_read_ceiling", lambda: 2)
++    # hyperhermes: the permits and budgets are the process's; test files run before this one can still hold some.
++    monkeypatch.setattr(readpool_module, "_process_read_permits", readpool_module._ProcessReadPermits())
++    monkeypatch.setattr(readpool_module, "_read_budgets", type(readpool_module._read_budgets)())
+     dbs = [StoreHolder(tmp_path / name / "state.db") for name in ("in_use", "quiet", "background")]
+     in_use, quiet, background = dbs
+     try:

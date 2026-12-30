@@ -20,12 +20,13 @@ read 7 GB an hour: one 4 KB page costs a 128 KB record there.
   times a minute per profile. It does so again only when the file changed.
 - A foreground command looked at every finished output log of the last 7 days
   (1,000 files). Old logs are now removed once an hour per process.
+v1.1.2 port: store_exists no longer needs our probe (upstream's StorageHealth.initialized does not open the store). v1.1.2 has an index of its own named idx_resumable_subagents_due: ours is now idx_resumable_subagents_owed, and an old one of ours under that name is dropped so that upstream's is made. recent_page reads through v1.1.2's fetch_rows.
 
 diff --git a/persistence/conversation/sessions.py b/persistence/conversation/sessions.py
-index 7ba53da0..070d65cf 100644
+index b5bbec7451..c5255ede76 100644
 --- a/persistence/conversation/sessions.py
 +++ b/persistence/conversation/sessions.py
-@@ -1264,8 +1264,9 @@ class SessionRepository(Protocol):
+@@ -1269,8 +1269,9 @@ class SessionRepository(Protocol):
          *,
          compact_rows: bool = False,
          include_preview: bool = True,
@@ -37,15 +38,15 @@ index 7ba53da0..070d65cf 100644
  
      def previews_for(self, session_ids: Sequence[SessionId]) -> dict[SessionId, str]:
 diff --git a/persistence/sqlite/_schema_ddl.py b/persistence/sqlite/_schema_ddl.py
-index 1e94a957..d94b4c46 100644
+index 69cfa7b2c6..8e0567e20c 100644
 --- a/persistence/sqlite/_schema_ddl.py
 +++ b/persistence/sqlite/_schema_ddl.py
-@@ -634,7 +634,18 @@ BEGIN
+@@ -659,7 +659,18 @@ BEGIN
  # gateway runtime reaches it. Such a release (schema_version 31 too, and it never refuses a newer schema)
  # otherwise dies on the bare FK with no hint. It prints the RAISE text verbatim and buckets errors by phrase,
  # so the text must stay free of the words it reads as storage damage, lock contention or disk trouble.
 -DEFERRED_INDEX_SQL = """
-+# hyperhermes, idx_resumable_subagents_due: the rows that can be due (authority/subagents.py asks each again), which the
++# hyperhermes, idx_resumable_subagents_owed: the rows that can be due (authority/subagents.py asks each again), which the
 +# auto-resume tick asks for every 15 s. Without it each tick read the run document of every finished record, and so did
 +# the sweep for lost completions, which asks for those in flight (idx_resumable_subagents_inflight).
 +# A document json_valid refuses stays in: json.dumps writes NaN, which json_extract reads and json_valid does not
@@ -54,14 +55,14 @@ index 1e94a957..d94b4c46 100644
 +                     "json_extract(record_json, '$.auto_promised') AND json_extract(record_json, '$.auto_gave_up') IS NULL "
 +                     "ELSE 1 END))")
 +DEFERRED_INDEX_SQL = f"""
-+CREATE INDEX IF NOT EXISTS idx_resumable_subagents_due ON resumable_subagents(updated_at) WHERE {DUE_SUBAGENTS_SQL};
++CREATE INDEX IF NOT EXISTS idx_resumable_subagents_owed ON resumable_subagents(updated_at) WHERE {DUE_SUBAGENTS_SQL};
 +CREATE INDEX IF NOT EXISTS idx_resumable_subagents_inflight ON resumable_subagents(state) WHERE state IN ('running','claimed');
 +""" + """
- DROP TRIGGER IF EXISTS sessions_runtime_ledger_delete_guard;
- CREATE TRIGGER IF NOT EXISTS sessions_runtime_ledger_delete_guard
- BEFORE DELETE ON sessions
+ DROP TRIGGER IF EXISTS sessions_turn_clock_end;
+ CREATE TRIGGER IF NOT EXISTS sessions_turn_clock_end
+ AFTER UPDATE OF ended_at ON sessions
 diff --git a/persistence/sqlite/authority/subagents.py b/persistence/sqlite/authority/subagents.py
-index 0f392248..60c814fb 100644
+index 860cde9e62..621ca4cb18 100644
 --- a/persistence/sqlite/authority/subagents.py
 +++ b/persistence/sqlite/authority/subagents.py
 @@ -30,6 +30,7 @@ from persistence.authority.subagents import (
@@ -71,8 +72,20 @@ index 0f392248..60c814fb 100644
 +from .._schema_ddl import DUE_SUBAGENTS_SQL
  from ..conversation._store.compression import _CHAIN_STEP_SQL, _walk_compression_chain
  
- __all__ = ["KEEP_PROTECTED_ROUTES_SQL", "SubagentLedgerVerbs", "recover_subagents"]
-@@ -274,8 +275,9 @@ class SubagentLedgerVerbs:
+ __all__ = ["KEEP_PROTECTED_ROUTES_SQL", "SubagentLedgerVerbs", "ensure_subagent_indexes", "recover_subagents"]
+@@ -76,6 +77,11 @@ def ensure_subagent_indexes(conn) -> None:
+     """The ledger's table step (``_ledger_setup``): the indexes its writes look records up by. They only save time, so
+     a disk with no room for them must not refuse writes that still fit; the next writer connection tries again."""
+     try:
++        # hyperhermes: up to v1.1.0 an index of ours had this name (now idx_resumable_subagents_owed, _schema_ddl.py);
++        # IF NOT EXISTS would keep it, and the TTL sweep would scan every record.
++        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='idx_resumable_subagents_due' "
++                        "AND sql LIKE '%(updated_at)%'").fetchone():
++            conn.execute("DROP INDEX IF EXISTS idx_resumable_subagents_due")
+         for name, columns in _INDEXES:
+             conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON resumable_subagents{columns}")
+     except sqlite3.OperationalError as exc:
+@@ -301,8 +307,9 @@ class SubagentLedgerVerbs:
  
      def list_auto_resume_candidates(self, *, owed_only: bool = False) -> tuple[SubagentRecord, ...]:
          return self._subagent_read(lambda conn: _rows(
@@ -85,7 +98,7 @@ index 0f392248..60c814fb 100644
  
      def between_commits(self, look: Callable[[], T]) -> Optional[T]:
 diff --git a/persistence/sqlite/conversation/_store/messages.py b/persistence/sqlite/conversation/_store/messages.py
-index d9689524..3dda52d7 100644
+index 4d6202fde1..ad39c5716a 100644
 --- a/persistence/sqlite/conversation/_store/messages.py
 +++ b/persistence/sqlite/conversation/_store/messages.py
 @@ -5,6 +5,7 @@ import hashlib
@@ -96,7 +109,7 @@ index d9689524..3dda52d7 100644
  from typing import Any, MutableMapping, Optional
  from session_rules.checkpoints import newest_checkpoint_carrier as _newest_checkpoint_carrier, without_checkpoints
  from session_rules.tool_call_uids import tool_call_uid_map
-@@ -1375,7 +1376,9 @@ def display_message_count(holder: StoreHolder, session_id: str) -> int:
+@@ -1336,7 +1337,9 @@ def display_message_count(holder: StoreHolder, session_id: str) -> int:
      ``_display_rows_from_conn``'s set. Unindexed legacy rows count as one group (the read
      backfills them), so the count is zero exactly when the read paints nothing. It reads the whole chat and the
      roster polls it, so it runs once per ``shown_rows`` generation."""
@@ -108,7 +121,7 @@ index d9689524..3dda52d7 100644
  
  def _display_count_sql(conn) -> str:
 diff --git a/persistence/sqlite/conversation/_store/recent_page.py b/persistence/sqlite/conversation/_store/recent_page.py
-index fdb4ef65..43dbb78b 100644
+index fdb4ef65fc..64b58e8824 100644
 --- a/persistence/sqlite/conversation/_store/recent_page.py
 +++ b/persistence/sqlite/conversation/_store/recent_page.py
 @@ -19,6 +19,11 @@ below the lowest one; what can raise or list it is
@@ -123,7 +136,15 @@ index fdb4ef65..43dbb78b 100644
  Not seen until the session's next change:
  
  - messages deleted without a change of ``message_count``: a session older than its start then ranks by that. Only
-@@ -87,6 +92,7 @@ class _Page:
+@@ -43,6 +48,7 @@ from persistence.housekeeping.maintenance import (
+ )
+ from persistence.sqlite._schema_ddl import LIST_MARKER_TRIGGER, LIST_SURFACE_TRIGGER, _RESET_END_REASONS_SQL
+ from persistence.sqlite._state.common import stat_db_file_identity
++from persistence.sqlite._state.packed_rows import fetch_rows
+ 
+ if TYPE_CHECKING:
+     from persistence.sqlite._holder import StoreHolder
+@@ -87,6 +93,7 @@ class _Page:
      revision: int
      message_id: int
      above: dict[int, Any]    # rowid -> own time of every session at or above the lowest rank
@@ -131,7 +152,7 @@ index fdb4ef65..43dbb78b 100644
  
  
  _pages: OrderedDict[tuple, _Page] = OrderedDict()
-@@ -114,7 +120,8 @@ def _above(conn: sqlite3.Connection, lowest: Optional[tuple]) -> Optional[dict[i
+@@ -114,7 +121,8 @@ def _above(conn: sqlite3.Connection, lowest: Optional[tuple]) -> Optional[dict[i
  
  
  def _candidates(conn: sqlite3.Connection, page: _Page, above: dict[int, Any], revision: int,
@@ -141,7 +162,7 @@ index fdb4ef65..43dbb78b 100644
      if revision < page.revision or message_id < page.message_id or revision - page.revision > _MAX_MESSAGES:
          return None  # a restored or older state, or its newest messages were deleted
      if message_id - page.message_id > _MAX_MESSAGES:
-@@ -127,6 +134,9 @@ def _candidates(conn: sqlite3.Connection, page: _Page, above: dict[int, Any], re
+@@ -127,6 +135,9 @@ def _candidates(conn: sqlite3.Connection, page: _Page, above: dict[int, Any], re
      raised = {row[0] for row in journaled}
      raised.update(row[0] for row in conn.execute("SELECT session_id FROM messages WHERE id > ?", (page.message_id,)))
      moved = [rowid for rowid, at in above.items() if rowid not in page.above or page.above[rowid] != at]
@@ -151,7 +172,7 @@ index fdb4ef65..43dbb78b 100644
      if len(moved) > _MAX_RAISED:
          return None
      raised.update(row[0] for row in conn.execute(
-@@ -134,7 +144,14 @@ def _candidates(conn: sqlite3.Connection, page: _Page, above: dict[int, Any], re
+@@ -134,7 +145,14 @@ def _candidates(conn: sqlite3.Connection, page: _Page, above: dict[int, Any], re
      if len(raised) > _MAX_RAISED or not all(isinstance(sid, str) for sid in raised):  # damaged rows
          return None
      ids = {row[0] for row in conn.execute(_WITH_RELATIVES_SQL, (json.dumps(sorted(raised)), 2 * _MAX_RAISED + 1))}
@@ -167,7 +188,7 @@ index fdb4ef65..43dbb78b 100644
  
  
  def _still_on_top(rows: list, page: _Page, limit: int) -> bool:
-@@ -147,9 +164,10 @@ def _still_on_top(rows: list, page: _Page, limit: int) -> bool:
+@@ -147,12 +165,13 @@ def _still_on_top(rows: list, page: _Page, limit: int) -> bool:
  
  
  def recent_page(conn: sqlite3.Connection, holder: StoreHolder, limit: int, name: tuple,
@@ -179,8 +200,12 @@ index fdb4ef65..43dbb78b 100644
 +    see above."""
      def read(ids: Optional[str]) -> list:
          sql, params = query(ids)
-         return conn.execute(sql, params).fetchall()
-@@ -172,9 +190,16 @@ def recent_page(conn: sqlite3.Connection, holder: StoreHolder, limit: int, name:
+-        return conn.execute(sql, params).fetchall()
++        return fetch_rows(conn, sql, params)
+ 
+     if conn.in_transaction or limit <= 0:  # uncommitted rows or an older snapshot: nothing to remember
+         return read(None)
+@@ -172,9 +191,16 @@ def recent_page(conn: sqlite3.Connection, holder: StoreHolder, limit: int, name:
              page = _pages.get(key)
          rows = above = None
          if (page is not None and (above := _above(conn, page.lowest)) is not None
@@ -200,7 +225,7 @@ index fdb4ef65..43dbb78b 100644
                  rows = None
          if rows is None:
              rows = read(None)
-@@ -182,12 +207,13 @@ def recent_page(conn: sqlite3.Connection, holder: StoreHolder, limit: int, name:
+@@ -182,12 +208,13 @@ def recent_page(conn: sqlite3.Connection, holder: StoreHolder, limit: int, name:
          lowest = _rank(rows[-1]) if len(rows) == limit else None
          ids = tuple(row["id"] for row in rows)
          if (lowest is None or None not in lowest) and all(isinstance(sid, str) for sid in ids):
@@ -217,10 +242,10 @@ index fdb4ef65..43dbb78b 100644
                  while len(_pages) > _MAX_PAGES:
                      _pages.popitem(last=False)
 diff --git a/persistence/sqlite/conversation/_store/sessions.py b/persistence/sqlite/conversation/_store/sessions.py
-index 716f7c58..b3852a85 100644
+index 3ce282f948..3755f2b64e 100644
 --- a/persistence/sqlite/conversation/_store/sessions.py
 +++ b/persistence/sqlite/conversation/_store/sessions.py
-@@ -1322,7 +1322,7 @@ def list_sessions_rich(
+@@ -1311,7 +1311,7 @@ def list_sessions_rich(
      id_query: str | None = None, search_query: str | None = None, compact_rows: bool = False,
      include_pinned: bool = False, session_key: str | None = None, include_hidden: bool = False,
      include_subagents: bool = False, local_created_sources: Sequence[str] | None = None,
@@ -229,7 +254,7 @@ index 716f7c58..b3852a85 100644
  ) -> list[dict[str, Any]]:
      """List sessions with preview and ``last_active`` in one query. ``order_by_last_active`` sorts
      by the chain TIP via a recursive CTE (the only path honouring ``id_query`` / ``search_query``);
-@@ -1439,7 +1439,7 @@ def list_sessions_rich(
+@@ -1428,7 +1428,7 @@ def list_sessions_rich(
      try:
          if order_by_last_active and not searching and not offset and not min_message_count:
              rows = holder._read_retrying_ioerr(lambda conn: recent_page(
@@ -239,7 +264,7 @@ index 716f7c58..b3852a85 100644
              rows = holder._read_all(query, bound)
      except sqlite3.OperationalError as exc:
 diff --git a/persistence/sqlite/conversation/_store/shown_rows.py b/persistence/sqlite/conversation/_store/shown_rows.py
-index b794af97..72b5ca17 100644
+index b794af979f..19330991ab 100644
 --- a/persistence/sqlite/conversation/_store/shown_rows.py
 +++ b/persistence/sqlite/conversation/_store/shown_rows.py
 @@ -13,17 +13,29 @@ roster's handle is read-only), and nothing has to be filled in for existing chat
@@ -317,7 +342,7 @@ index b794af97..72b5ca17 100644
 +            for old in list(entries)[:-_MAX_KEPT]:
 +                del entries[old]
 +            path.parent.mkdir(exist_ok=True)
-+            atomic_json_write(path, entries, indent=None, mode=0o600, durable=False)
++            atomic_json_write(path, entries, indent=None, mode=0o600, fsync=False)
 +    except (OSError, ValueError) as exc:  # a full or read-only disk: counted again after the next start
 +        logger.debug("shown rows not kept in %s: %s", path, exc)
 +
@@ -355,10 +380,10 @@ index b794af97..72b5ca17 100644
  
  def _number(row: Any) -> int:
 diff --git a/persistence/sqlite/conversation/sessions.py b/persistence/sqlite/conversation/sessions.py
-index 2e4338e5..67e8ee91 100644
+index 910da538c8..0e907e256f 100644
 --- a/persistence/sqlite/conversation/sessions.py
 +++ b/persistence/sqlite/conversation/sessions.py
-@@ -917,6 +917,7 @@ class SQLiteSessionRepository:
+@@ -919,6 +919,7 @@ class SQLiteSessionRepository:
          *,
          compact_rows: bool = False,
          include_preview: bool = True,
@@ -366,7 +391,7 @@ index 2e4338e5..67e8ee91 100644
      ) -> tuple[SessionListEntry, ...]:
          holder = self._store.holder()
          with refusals(holder):
-@@ -930,7 +931,7 @@ class SQLiteSessionRepository:
+@@ -932,7 +933,7 @@ class SQLiteSessionRepository:
                  compact_rows=compact_rows, include_pinned=query.include_pinned, session_key=query.session_key,
                  include_hidden=query.include_hidden, include_subagents=query.include_subagents,
                  local_created_sources=_optional_list(query.local_created_sources), workspace_key=query.workspace_key,
@@ -375,42 +400,8 @@ index 2e4338e5..67e8ee91 100644
              )
          return tuple(_list_entry(holder, row, compact=compact_rows) for row in rows)
  
-diff --git a/persistence_assembly.py b/persistence_assembly.py
-index f7b6bde8..23629f07 100644
---- a/persistence_assembly.py
-+++ b/persistence_assembly.py
-@@ -388,9 +388,27 @@ def storage_health(scope: ProfileScope) -> StorageHealth:
-     return SQLiteStorageHealth(_state_db(scope))
- 
- 
-+_probed: dict[str, tuple] = {}  # store -> its file's (device, inode, mtime, size) when a probe last found it readable
-+
-+
- def store_exists(scope: ProfileScope) -> bool:
--    """Whether ``scope`` has a store yet, answered by its readiness probe without opening, creating or migrating it."""
--    return storage_health(scope).probe().detail != "not initialized"
-+    """Whether ``scope`` has a store yet, answered by its readiness probe without opening, creating or migrating it.
-+
-+    hyperhermes: pollers ask this several times a minute per profile, and each probe opened the database and read its
-+    schema. The probe also records a damaged store, so it still runs whenever the file changed since the last good one."""
-+    path = _state_db(scope)
-+    try:
-+        stat = path.stat()
-+    except OSError:
-+        return storage_health(scope).probe().detail != "not initialized"
-+    state = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
-+    if _probed.get(str(path)) != state:
-+        probe = storage_health(scope).probe()
-+        if probe.detail == "not initialized":
-+            return False
-+        if probe.detail is None:
-+            _probed[str(path)] = state
-+    return True
- 
- 
- @contextmanager
 diff --git a/terminal_backends/process_registry_output_log.py b/terminal_backends/process_registry_output_log.py
-index fe18387f..dd8c5e07 100644
+index fe18387fb5..dd8c5e0728 100644
 --- a/terminal_backends/process_registry_output_log.py
 +++ b/terminal_backends/process_registry_output_log.py
 @@ -23,6 +23,10 @@ logger = logging.getLogger("terminal_backends.process_registry")
@@ -454,7 +445,7 @@ index fe18387f..dd8c5e07 100644
  
  def adoptable_log(path) -> str:
 diff --git a/tests/contracts/_reference/conversation/sessions_listing.py b/tests/contracts/_reference/conversation/sessions_listing.py
-index 736a4534..85d776cb 100644
+index d57317e0b6..002bb963e0 100644
 --- a/tests/contracts/_reference/conversation/sessions_listing.py
 +++ b/tests/contracts/_reference/conversation/sessions_listing.py
 @@ -339,6 +339,7 @@ class SessionListingMixin:
@@ -467,10 +458,10 @@ index 736a4534..85d776cb 100644
          table = self._table(scope)
 diff --git a/tests/persistence_sqlite/authority/test_poll_reads.py b/tests/persistence_sqlite/authority/test_poll_reads.py
 new file mode 100644
-index 00000000..fcf5bed0
+index 0000000000..6db4cb14d1
 --- /dev/null
 +++ b/tests/persistence_sqlite/authority/test_poll_reads.py
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,129 @@
 +"""hyperhermes: the pollers' questions to a store read what they ask for, not the schema or every finished record."""
 +
 +import json
@@ -501,24 +492,16 @@ index 00000000..fcf5bed0
 +        return [row.subagent_id for row in store.coordination.list_auto_resume_candidates()]
 +
 +
-+def test_whether_a_store_exists_opens_it_once(home, monkeypatch, tmp_path):
++def test_whether_a_store_exists_does_not_open_it(home, monkeypatch, tmp_path):
++    """Upstream's own since hermes v1.1.2 (``StorageHealth.initialized``); kept as the pollers' regression check."""
 +    opened, real = [], sqlite3.connect
 +    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kw: (opened.append(args), real(*args, **kw))[1])
 +    assert all(store_exists(profile_scope(home=home)) for _ in range(5))
-+    assert len(opened) == 1
++    assert opened == []
 +    assert not store_exists(profile_scope(home=tmp_path / "none"))
 +    assert not (tmp_path / "none").exists()
 +    (home / "state.db").unlink()
 +    assert not store_exists(profile_scope(home=home))
-+
-+
-+def test_a_store_that_gets_damaged_is_still_recorded(home):
-+    from persistence import StorageState
-+    from persistence_assembly import storage_health
-+    scope = profile_scope(home=home)
-+    assert store_exists(scope) and storage_health(scope).storage_state() is StorageState.OK
-+    (home / "state.db").write_bytes(b"SQLite format 3\0" + b"made up" * 2000)
-+    assert store_exists(scope) and storage_health(scope).storage_state() is StorageState.CORRUPT
 +
 +
 +def test_the_candidates_are_those_of_a_scan(home):
@@ -556,7 +539,7 @@ index 00000000..fcf5bed0
 +        plan, few = steps()
 +        for i in range(500):
 +            _record(conn, f"old{i}", "expired", {"goal": "made up"})
-+        assert "idx_resumable_subagents_due" in " ".join(plan)
++        assert "idx_resumable_subagents_owed" in " ".join(plan)
 +        assert steps()[1] == few
 +
 +
@@ -565,12 +548,12 @@ index 00000000..fcf5bed0
 +    path = tmp_path / "state.db"
 +    StoreHolder(path).close()
 +    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
-+        conn.execute("DROP INDEX IF EXISTS idx_resumable_subagents_due")
++        conn.execute("DROP INDEX IF EXISTS idx_resumable_subagents_owed")
 +        _record(conn, "bad", "expired", "{")
 +        _record(conn, "good", "resumable", {})
 +    StoreHolder(path).close()
 +    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
-+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'idx_resumable_subagents_due'").fetchone()
++        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'idx_resumable_subagents_owed'").fetchone()
 +        _record(conn, "bad2", "expired", "not json")
 +        conn.execute("DELETE FROM resumable_subagents WHERE subagent_id IN ('bad', 'bad2')")
 +    assert _candidates(tmp_path) == ["good"]
@@ -594,9 +577,23 @@ index 00000000..fcf5bed0
 +    assert "idx_resumable_subagents_inflight" in plan
 +    with open_persistence_reader(Path(home)) as store:
 +        assert {row.subagent_id for row in store.coordination.list_inflight_subagents()} == {"a", "b"}
++
++
++def test_an_index_of_ours_from_before_makes_room_for_upstreams_of_that_name(home):
++    """hermes v1.1.2 has an index of its own named idx_resumable_subagents_due, on another column."""
++    from persistence_assembly import open_persistence
++    with closing(sqlite3.connect(home / "state.db", isolation_level=None)) as conn:
++        conn.execute("DROP INDEX IF EXISTS idx_resumable_subagents_due")
++        conn.execute("CREATE INDEX idx_resumable_subagents_due ON resumable_subagents(updated_at) WHERE state='resumable'")
++    for _ in range(2):
++        with open_persistence(profile_scope(home=home), eager=True) as store:
++            store.coordination.note_subagent(subagent_id="none", note="x")
++    with closing(sqlite3.connect(home / "state.db", isolation_level=None)) as conn:
++        stored = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE name LIKE 'idx_resumable_subagents_%'"))
++    assert "(expires_at)" in stored["idx_resumable_subagents_due"] and "idx_resumable_subagents_owed" in stored
 diff --git a/tests/persistence_sqlite/conversation/test_display_count_kept.py b/tests/persistence_sqlite/conversation/test_display_count_kept.py
 new file mode 100644
-index 00000000..bc4df21e
+index 0000000000..bc4df21e22
 --- /dev/null
 +++ b/tests/persistence_sqlite/conversation/test_display_count_kept.py
 @@ -0,0 +1,128 @@
@@ -729,7 +726,7 @@ index 00000000..bc4df21e
 +    assert [key.split()[-1] for key in json.loads(file.read_text())] == [f"n{i}" for i in range(3, 8)]
 +    assert file.stat().st_mode & 0o777 == 0o600
 diff --git a/tests/persistence_sqlite/conversation/test_roster_poll_reads.py b/tests/persistence_sqlite/conversation/test_roster_poll_reads.py
-index 8678f997..17840eea 100644
+index 8678f99727..17840eeabc 100644
 --- a/tests/persistence_sqlite/conversation/test_roster_poll_reads.py
 +++ b/tests/persistence_sqlite/conversation/test_roster_poll_reads.py
 @@ -2,6 +2,7 @@
@@ -838,9 +835,29 @@ index 8678f997..17840eea 100644
 +    _settled(db, settled_rows=True)
 +    _run(db, "UPDATE sessions SET input_tokens = 7 WHERE id = 's00039'")
 +    assert list_sessions_rich(db, order_by_last_active=True, compact_rows=True, include_preview=False)[0]["input_tokens"] == 7
+diff --git a/tests/persistence_sqlite/conversation_store/test_reads_in_chunks.py b/tests/persistence_sqlite/conversation_store/test_reads_in_chunks.py
+index 8b022e2a05..3ba8cd1158 100644
+--- a/tests/persistence_sqlite/conversation_store/test_reads_in_chunks.py
++++ b/tests/persistence_sqlite/conversation_store/test_reads_in_chunks.py
+@@ -9,6 +9,7 @@ import pytest
+ 
+ from persistence.sqlite._holder import StoreHolder
+ from persistence.sqlite._state import packed_rows
++from persistence.sqlite.conversation._store import recent_page
+ from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+ from persistence.sqlite.conversation._store.messages import append_messages_batch, get_messages, get_messages_as_conversation
+ from persistence.sqlite.conversation._store.sessions import create_session, list_sessions_rich
+@@ -38,6 +39,7 @@ def _store(path, size):
+ def _statements(path, read):
+     """*read*'s answer and the statements it ran, on a reader that has not cached anything yet."""
+     statements = []
++    recent_page._pages.clear()  # hyperhermes: what the process remembers of a page answers the next read another way
+     with StoreHolder(path, read_only=True) as holder:
+         holder._conn.set_trace_callback(statements.append)
+         return read(holder), statements
 diff --git a/tests/tools/test_output_log_retirement.py b/tests/tools/test_output_log_retirement.py
 new file mode 100644
-index 00000000..c2e9ab26
+index 0000000000..c2e9ab2691
 --- /dev/null
 +++ b/tests/tools/test_output_log_retirement.py
 @@ -0,0 +1,64 @@
@@ -909,7 +926,7 @@ index 00000000..c2e9ab26
 +    logs.prepare_output_log("proc_b")
 +    assert not old.exists()
 diff --git a/tui_gateway/methods_profiles.py b/tui_gateway/methods_profiles.py
-index 53cc9e6e..6b5b4465 100644
+index 258c1e7d42..5a4146d2ad 100644
 --- a/tui_gateway/methods_profiles.py
 +++ b/tui_gateway/methods_profiles.py
 @@ -204,9 +204,10 @@ def _latest_profile_session_rows(persistence):

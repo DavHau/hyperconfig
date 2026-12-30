@@ -1,0 +1,157 @@
+An agent whose approvals are off is not lent to group chats on other machines,
+and a gateway without an api_server opens no listener for them.
+
+v1.1.2 lends a profile with approvals.mode = off (hyperhermes' default) as
+"manual"; up to v1.1.0 the catalog refused it. "manual" does not hold: the room
+policy is bound to the turn only, so a cron job the lent agent saves, or a
+subagent resumed after a restart, runs at the profile's own "off", and the
+borrowing machine answers the turn's prompts itself (a grant includes
+`approve`). The refusal is back; manual and smart profiles are lent as upstream.
+
+v1.1.2 also gives every gateway without an api_server platform a loopback
+listener for those chats, on a random port that an owner-only firewall rule
+cannot name. It is not started, as up to v1.1.0. Group chats on the same
+machine do not use it.
+
+A lent turn still queued when its profile's approvals go off is refused when it
+is recovered or run, like any other that no longer matches; upstream (v1.1.0
+too) let the catalog's error stop the gateway from starting.
+
+Upstream's tests/gateway/test_room_link_member_daemon.py expects the listener
+and the lending as manual, so it fails with this patch; no check runs it.
+
+--- a/gateway/hosted_room_execution_policy.py
++++ b/gateway/hosted_room_execution_policy.py
+@@ -106,10 +106,9 @@
+     unsigned = {
+         "version": POLICY_VERSION, "target_profile": _identifier(target_profile, field="target_profile"),
+         "enabled_toolsets": toolsets,
+-        # Another machine's room never runs unprompted: a profile with approvals off lends as manual,
+-        # which the turn's bound policy enforces. Process-wide YOLO outranks that policy, so it stays
+-        # "off" and the catalog refuses it.
+-        "approval_mode": "off" if _YOLO_MODE_FROZEN else "manual" if mode == "off" else mode,
++        # hyperhermes: a profile with approvals off is not lent (the catalog refuses "off"), as up to v1.1.0.
++        # Lent as manual, a cron job it saves or a subagent resumed after a restart runs at the profile's "off".
++        "approval_mode": "off" if _YOLO_MODE_FROZEN else mode,
+         "max_iterations": min(resolve_turn_limit(agent.get("max_turns")), MAX_POLICY_ITERATIONS)}
+     value = {**unsigned, "policy_digest": _policy_digest(unsigned)}
+     return RoomExecutionPolicy.from_mapping(value).as_mapping()
+--- a/gateway/room_link_listener.py
++++ b/gateway/room_link_listener.py
+@@ -32,12 +32,8 @@
+ 
+ async def ensure_room_runtime(runner: Any):
+     """Boot's and the room watcher's pass: the RoomLink listener, then the room worker."""
+-    if not api_adapters(runner) and not getattr(runner, "room_link_failed", False):
+-        try:
+-            await _start(runner)
+-        except Exception:  # health: allow BLE001 -- logged once; the gateway runs on without lending bots
+-            runner.room_link_failed = True
+-            logger.error("Bots here cannot join group chats on other machines: listener failed", exc_info=True)
++    # hyperhermes: no internal listener. Its loopback port is open to every local user, and a gateway without
++    # an api_server lends no bots (groups.peer.invite: room_link_unavailable), as up to v1.1.0.
+     from gateway.session_hosted_service import ensure_hosted_service
+     return await ensure_hosted_service(runner)
+ 
+--- a/gateway/session_api_turn.py
++++ b/gateway/session_api_turn.py
+@@ -99,13 +99,18 @@
+     if dispatch is None and getattr(adapter, 'room_turns_only', False):
+         raise AuthorityRefusal('runtime_draining')  # no api_server platform is running here
+     if dispatch is not None:
+-        from gateway.hosted_room_peer import HostedMemberDispatch, GatewayRoomCatalog
++        from gateway.hosted_room_peer import HostedMemberDispatch, HostedRoomPeerError, GatewayRoomCatalog
+         from gateway.platforms.api_server_room_grants import _local_room_catalog
+         from gateway import hosted_rooms
+         bound = HostedMemberDispatch.from_mapping(dispatch)
+         if bound.target_install_id != hosted_rooms.local_authority_gateway_id():
+             raise AuthorityRefusal('permission_denied')
+-        _, catalog = _local_room_catalog(adapter, bound.target_profile, bound.target_install_id)
++        try:
++            _, catalog = _local_room_catalog(adapter, bound.target_profile, bound.target_install_id)
++        except HostedRoomPeerError as exc:
++            # hyperhermes: not lent any more (approvals went off after this turn was queued). A refusal pauses
++            # the session; the bare error left recovery and stopped the gateway from starting.
++            raise AuthorityRefusal('permission_denied') from exc
+         current = GatewayRoomCatalog.from_mapping(catalog)
+         if (current.catalog_digest != bound.capability_digest
+                 or current.execution_policy.as_mapping() != settings.get('room_execution_policy')):
+--- a/tests/gateway/test_api_room_policy_settings.py
++++ b/tests/gateway/test_api_room_policy_settings.py
+@@ -73,3 +73,34 @@
+     with pytest.raises(AuthorityRefusal, match='runtime_draining'):
+         admit_api_turn(api, session_id='ordinary', user_message='hello', conversation_history=[])
+     assert owner.persistence.admissions.list(session_id='ordinary') == []
++
++
++def test_a_lent_turn_queued_before_approvals_went_off_pauses_at_recovery(api, owner, monkeypatch):
++    """hyperhermes: the profile is not lent any more; the gateway still starts, and the turn does not run."""
++    from gateway import hosted_rooms
++    from gateway.platforms import api_server_room_grants
++    from gateway.session_api_turn import recover_api_turns
++    policy = _policy()
++    dispatch = _dispatch(policy).as_mapping()
++    catalog = catalog_mapping(installation_id='install-peer', persistent_process=True,
++                              target_profile='reviewer', execution_policy=policy)
++    monkeypatch.setattr(hosted_rooms, 'local_authority_gateway_id', lambda: 'install-peer')
++    monkeypatch.setattr(api_server_room_grants, '_local_room_catalog', lambda *_: (policy, catalog))
++    seed = '\0'.join(dispatch[k] for k in ('home_install_id', 'room_id', 'member_id', 'target_profile'))
++    sid = 'room_' + hashlib.sha256(seed.encode()).hexdigest()[:32]
++    _, ref, row = admit_api_turn(api, session_id=sid, user_message=dispatch['prompt'], conversation_history=[],
++                                 room_dispatch=dispatch, room_execution_policy=policy)
++
++    def approvals_off(*_):
++        off = _policy(approval_mode='off')
++        return off, catalog_mapping(installation_id='install-peer', persistent_process=True,
++                                    target_profile='reviewer', execution_policy=off)
++
++    monkeypatch.setattr(api_server_room_grants, '_local_room_catalog', approvals_off)
++    owner.sessions.clear()
++    scheduled = []
++    monkeypatch.setattr(owner, '_schedule', lambda ref: scheduled.append(ref.session_id))
++    recover_api_turns(api)
++    assert scheduled == []
++    with pytest.raises(AuthorityRefusal, match='permission_denied'):
++        check_api_turn(owner, ref, row['payload'])
+--- a/tests/gateway/test_hosted_room_execution_policy.py
++++ b/tests/gateway/test_hosted_room_execution_policy.py
+@@ -136,9 +136,9 @@
+         reset_room_execution_policy(policy_token)
+ 
+ 
+-def test_approvals_off_lends_as_manual_but_process_wide_yolo_is_refused(monkeypatch):
+-    assert _policy(approval_mode="off") == _policy(approval_mode="manual")
+-    monkeypatch.setattr("approval.gate._YOLO_MODE_FROZEN", True)  # outranks a room policy
++@pytest.mark.parametrize("yolo", [False, True])
++def test_approvals_off_and_process_wide_yolo_are_not_lent(monkeypatch, yolo):
++    monkeypatch.setattr("approval.gate._YOLO_MODE_FROZEN", yolo)
+     with pytest.raises(ValueError, match="requires manual or smart approvals"):
+         catalog_mapping(
+             installation_id="install-peer",
+--- a/tests/gateway/test_room_link_off.py
++++ b/tests/gateway/test_room_link_off.py
+@@ -0,0 +1,24 @@
++"""hyperhermes: a gateway without an api_server opens no RoomLink listener, and still starts its room worker."""
++import asyncio
++from types import SimpleNamespace
++
++from gateway import room_link_listener
++
++
++def test_no_internal_listener_without_an_api_server(monkeypatch):
++    started, hosted = [], []
++
++    async def start(runner):
++        started.append(runner)
++
++    async def ensure_hosted_service(runner):
++        hosted.append(runner)
++        return "service"
++
++    monkeypatch.setattr(room_link_listener, "_start", start)
++    monkeypatch.setattr("gateway.session_hosted_service.ensure_hosted_service", ensure_hosted_service)
++    runner = SimpleNamespace(adapters={})
++    assert asyncio.run(room_link_listener.ensure_room_runtime(runner)) == "service"
++    assert hosted == [runner]
++    assert started == []
++    assert room_link_listener.api_adapters(runner) == []

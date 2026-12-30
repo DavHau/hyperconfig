@@ -112,7 +112,7 @@ rec {
   camofoxDir = user: "${stateDir user}/camofox";
 
   # Where a sign-in's code comes back to hermes: its own login, an MCP
-  # server's and a gateway connection's OAuth (hermes_cli v1.1.0:
+  # server's and a gateway connection's OAuth (hermes_cli v1.1.2:
   # dashboard_auth/routes.py, web_routers/mcp.py, gateway_connections_oauth.py).
   signInCallbackLocation = "~ ^/(auth/callback$|api/mcp/oauth/callback/|webapp/gateway-connections/oauth/callback$)";
   # For the location a sign-in's code arrives at. nginx's error log quotes the

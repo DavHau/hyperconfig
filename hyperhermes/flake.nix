@@ -6,7 +6,7 @@
     # that one instead.
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
-    hermes-agent.url = "github:NousResearch/hermes-agent/v1.1.0";
+    hermes-agent.url = "github:NousResearch/hermes-agent/v1.1.2";
     hermes-agent.inputs.nixpkgs.follows = "nixpkgs";
     # hermes-agent uses home-manager only for its own checks (its flake.nix
     # says so); pointing the input at this flake keeps home-manager out of
@@ -311,6 +311,9 @@
         bridge-oauth-names = import ./checks/bridge-oauth-names { inherit pkgs hermesPackage hermes-agent; };
         # A full storage limit names ~/scratch.
         quota-hint = import ./checks/quota-hint { inherit pkgs hermesPackage hermes-agent; };
+        # Offline: agents with approvals off are not lent to other machines'
+        # group chats, and no gateway listens for them.
+        room-link-off = import ./checks/room-link-off { inherit pkgs hermesPackage hermes-agent; };
         # Offline: a gateway stop during a system shutdown fits the unit's
         # budget; a deploy restart keeps the full drain.
         system-shutdown-stop = import ./checks/system-shutdown-stop { inherit pkgs hermesPackage hermes-agent; };

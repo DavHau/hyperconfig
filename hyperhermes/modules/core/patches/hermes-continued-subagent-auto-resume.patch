@@ -20,12 +20,13 @@ A stop asked for by the parent or a person now wins over a restart or crash
 that follows before the run has unwound (stop_requested on the running
 record); upstream resumed such a child, spawned ones too. Desktop's Stop
 records it off the event loop.
+v1.1.2 port: rebased: the stop is recorded after the interrupt in v1.1.2's _request_stop, which also stops a child that never started.
 
 diff --git a/agent/subagents/continuation.py b/agent/subagents/continuation.py
-index 9e010d99..83784ea4 100644
+index 67984329d0..f036f4b97f 100644
 --- a/agent/subagents/continuation.py
 +++ b/agent/subagents/continuation.py
-@@ -263,7 +263,7 @@ def _start(
+@@ -274,7 +274,7 @@ def _start(
              children[0][2]._delegate_continue_history = in_place["history"]
              children[0][2]._resume_in_place = {"user": in_place["user"], "tail": in_place["tail"],
                                                 "note": in_place["note"]}
@@ -35,27 +36,27 @@ index 9e010d99..83784ea4 100644
          if record is not None:  # a run that fails before it records itself hands the claim back
              hold_claim(children[0][2], parent_agent, sid, record)
 diff --git a/agent/subagents/registry.py b/agent/subagents/registry.py
-index 208459d9..4c839255 100644
+index 526a03c7ca..5c3ae79db9 100644
 --- a/agent/subagents/registry.py
 +++ b/agent/subagents/registry.py
-@@ -162,6 +162,12 @@ def interrupt_child(agent: Any, subagent_id: str, *, source: str = "TUI") -> boo
-     except Exception:
-         logger.debug("interrupt_child(%s) failed", subagent_id, exc_info=True)
-         return False
-+    finally:  # hyperhermes: after the interrupt, which no slow store may hold up
-+        from agent.subagents.resumable import note_stop
-+        try:
-+            note_stop(agent)
-+        except Exception:  # health: allow BLE001 -- the stop itself was requested
-+            logger.warning("the stop of subagent %s could not be recorded", subagent_id, exc_info=True)
+@@ -199,6 +199,12 @@ def _request_stop(subagent_id: str, *, agent: Any = None, surface: str = "TUI")
+     except Exception as exc:  # the child's own interrupt hook: any failure leaves the stop flag set
+         logger.debug("interrupt_child(%s) failed: %s", subagent_id, exc, exc_info=True)
+         ok = False
++    # hyperhermes: after the interrupt, which no slow store may hold up
++    from agent.subagents.resumable import note_stop
++    try:
++        note_stop(agent)
++    except Exception:  # health: allow BLE001 -- the stop itself was requested
++        logger.warning("the stop of subagent %s could not be recorded", subagent_id, exc_info=True)
+     # A child that never starts is stopped by the flag alone, whatever its interrupt hook did.
+     return ok or never_starts, never_starts
  
- def _subagent_transport_matches(record, transport) -> bool:
-     """Authority follows the owning session's LIVE transport slot, read at check time.
 diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
-index a53e7455..87b8cea2 100644
+index 8234c03f4e..4c17b6a027 100644
 --- a/agent/subagents/resumable.py
 +++ b/agent/subagents/resumable.py
-@@ -292,11 +292,17 @@ def record_start(run: Any) -> None:
+@@ -293,11 +293,17 @@ def record_start(run: Any) -> None:
      start_trees = _worktrees_of(start_cwd)
      # ``lock`` serializes the start-record retries (heartbeat thread vs the stop path) with the terminal write, so a
      # retry still waiting on the busy timeout can never land after ``record_stop`` and flip the row back to running.
@@ -76,7 +77,7 @@ index a53e7455..87b8cea2 100644
              # The automatic-resume deadline counts from the FIRST stop, across every resumed run.
              "auto_first_stopped_at": earlier.get("auto_first_stopped_at"),
              # hyperhermes: how often a restart gave this child its attempt back (capped, _MAX_REFUNDS).
-@@ -333,6 +339,10 @@ def record_start(run: Any) -> None:
+@@ -334,6 +340,10 @@ def record_start(run: Any) -> None:
                        # hyperhermes: which scheduler may resume it (auto_resume.scheduler_kind; None: the gateway).
                        "scheduler": _scheduler_kind()}
              record.pop("steers", None)  # hyperhermes: stored steers ride on the resume message only, once
@@ -87,7 +88,7 @@ index a53e7455..87b8cea2 100644
              record["repo_baselines"] = durable["baselines"]
              # A running record pins too (its paths are resolved at sweep time): a crash before boot recovery ran
              # must not hand its tree to the sweep. Bounded by the same TTL.
-@@ -430,13 +440,48 @@ def checkpoint(run: Any) -> None:
+@@ -431,13 +441,48 @@ def checkpoint(run: Any) -> None:
  
  def stop_cause_live(run: Any) -> Optional[str]:
      """``gateway_shutdown`` when the gateway's shutdown stopped this child (``note_gateway_shutdown`` marked it, or
@@ -137,7 +138,7 @@ index a53e7455..87b8cea2 100644
  def keeps_worktree(run: Any, entry: dict[str, Any]) -> bool:
      """Whether the stopped child is resumable, so its isolation worktree must survive the stop: only with its
      record persisted (a pending one is retried first); without one nothing pins the tree, so it is finalized as
-@@ -444,7 +489,7 @@ def keeps_worktree(run: Any, entry: dict[str, Any]) -> bool:
+@@ -445,7 +490,7 @@ def keeps_worktree(run: Any, entry: dict[str, Any]) -> bool:
      durable = getattr(run.child, "_delegate_durable", None)
      if not run.subagent_id or not isinstance(durable, dict) or not _flush(durable):
          return False
@@ -146,7 +147,7 @@ index a53e7455..87b8cea2 100644
  
  
  def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
-@@ -455,12 +500,15 @@ def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
+@@ -456,12 +501,15 @@ def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
      durable["cwd"] = _child_cwd(run) or durable.get("cwd")  # before cleanup drops the child's cwd record
      if not _flush(durable):
          return  # no record to continue from: the entry must not offer a resume
@@ -164,7 +165,7 @@ index a53e7455..87b8cea2 100644
              from agent.subagents.auto_resume import promise
              from agent.subagents.auto_resume import gave_up, gave_up_line
              candidate = {**durable["auto"], "resume_mode": mode, "next_attempt_at": next_at}
-@@ -584,6 +632,7 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
+@@ -585,6 +633,7 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
      entry = entry or {"status": "unknown"}
      cwd = durable.get("cwd") or _child_cwd(run)
      live_cause = stop_cause_live(run)
@@ -172,7 +173,7 @@ index a53e7455..87b8cea2 100644
      # The segment it stopped in: with ``compression.in_place: false`` each rotation moved it to a new session.
      session_id = getattr(run.child, "session_id", None)
  
-@@ -591,6 +640,8 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
+@@ -592,6 +641,8 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
          for _ in range(_CAS_TRIES):
              stored = ledger.get_subagent(subagent_id=sid)
              record = _as_record(stored) or {}
@@ -181,7 +182,7 @@ index a53e7455..87b8cea2 100644
              if isinstance(session_id, str) and session_id:
                  record["session_id"] = session_id
              record["auto_promised"] = bool(durable.get("promised"))
-@@ -606,7 +657,7 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
+@@ -607,7 +658,7 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
              if durable.get("refunded"):
                  record.update({k: durable["auto"][k] for k in ("auto_attempts", "auto_first_stopped_at",
                                                                 "auto_refunds")})
@@ -190,7 +191,7 @@ index a53e7455..87b8cea2 100644
                  return True
          return None
  
-@@ -630,6 +681,8 @@ def _stopped(record: dict[str, Any], entry: dict[str, Any], cause: Optional[str]
+@@ -631,6 +682,8 @@ def _stopped(record: dict[str, Any], entry: dict[str, Any], cause: Optional[str]
      """``(record, columns)`` of the stopped record ``_upsert`` writes."""
      ttl, _cap = _settings()
      state, mode, next_at = classify(entry, cause)
@@ -199,7 +200,7 @@ index a53e7455..87b8cea2 100644
      record = {**record, "cwd": cwd or record.get("cwd"), "outcome": entry.get("status"), "resume_mode": mode,
                "next_attempt_at": next_at, "failure_reason": entry.get("failure_reason"),
                "failure_resets_at": entry.get("failure_resets_at"), "usage_limit": entry.get("usage_limit"),
-@@ -659,8 +712,16 @@ def note_gateway_shutdown() -> int:
+@@ -660,8 +713,16 @@ def note_gateway_shutdown() -> int:
      return marked
  
  
@@ -217,10 +218,10 @@ index a53e7455..87b8cea2 100644
      return {"status": "interrupted" if cause == GATEWAY_SHUTDOWN else "unknown"}, cause
  
 diff --git a/gateway/session_ancillary.py b/gateway/session_ancillary.py
-index b3c99592..e0285c94 100644
+index 617f10a7a7..b0afebf0d4 100644
 --- a/gateway/session_ancillary.py
 +++ b/gateway/session_ancillary.py
-@@ -71,7 +71,8 @@ async def subagent_control(connection, ref, params, *, steer):
+@@ -72,7 +72,8 @@ async def subagent_control(connection, ref, params, *, steer):
              raise AuthorityRefusal('storage_unavailable')
      if not steer:
          from agent.subagents.registry import interrupt_child
@@ -232,7 +233,7 @@ index b3c99592..e0285c94 100644
      with registry._active_subagents_lock:  # linearized with the child's final steer drain
 diff --git a/tests/tools/test_continued_subagent_restart.py b/tests/tools/test_continued_subagent_restart.py
 new file mode 100644
-index 00000000..ac1fa224
+index 0000000000..ac1fa2243e
 --- /dev/null
 +++ b/tests/tools/test_continued_subagent_restart.py
 @@ -0,0 +1,318 @@

@@ -15,21 +15,22 @@ The delete and update triggers now ask the index itself, and the writers of
 transaction. An existing store gets the new triggers at its next open, without
 a rebuild. No new trigger or table: an older build opens the store and detaches
 a damaged index as before.
+v1.1.2 port: rebased: context only.
 
 diff --git a/persistence/sqlite/_schema.py b/persistence/sqlite/_schema.py
-index be5ce7c9..a309cb60 100644
+index 37536da871..a9ddcc9bd3 100644
 --- a/persistence/sqlite/_schema.py
 +++ b/persistence/sqlite/_schema.py
 @@ -36,7 +36,7 @@ from storage_errors import is_fts_scoped_corruption_error, is_sqlite_lock_error
  from ._schema_ddl import (
-     DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY,
+     DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY, READER_OPTIONAL_COLUMNS,
      FTS_SQL, FTS_STALE_KEY, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL,
 -    SCHEMA_SQL, SCHEMA_VERSION, _FTS5_SHADOW_SUFFIXES, _non_continuation_child_sql, _FTS_TRIGGERS, _drop_orphan_fts_shadow_tables,
 +    SCHEMA_SQL, SCHEMA_VERSION, _FTS5_SHADOW_SUFFIXES, _non_continuation_child_sql, _FTS_TRIGGERS, _drop_orphan_fts_shadow_tables, trigram_layout_current,
      SESSIONS_LIST_REVISION_SQL, create_state_meta_value_indexes,
      _ephemeral_child_sql, _first_segments_not_marked_with_their_parent, _sql_json_extract, base_index_recognised,
-     base_source_view_is_stale, fts_layout_current, fts_layout_drift, fts_trigram_session_sql,
-@@ -339,6 +339,36 @@ def _migrate_broad_fts_update_triggers(holder: StoreHolder, cursor: sqlite3.Curs
+     base_source_view_is_stale, declared_columns, execute_schema_columns, fts_layout_current, fts_layout_drift, fts_trigram_session_sql,
+@@ -333,6 +333,36 @@ def _migrate_broad_fts_update_triggers(holder: StoreHolder, cursor: sqlite3.Curs
      return len(to_drop)
  
  
@@ -66,7 +67,7 @@ index be5ce7c9..a309cb60 100644
  def _fts_index_is_misaligned_source(cursor: sqlite3.Cursor) -> bool:
      """True when ``messages_fts`` is still external-content over the raw
      ``messages`` table (FTS_STORAGE_VERSION < 3): its index holds a TRUNCATED
-@@ -1519,6 +1549,8 @@ def _init_fts(holder: StoreHolder, cursor: sqlite3.Cursor) -> None:
+@@ -1492,6 +1522,8 @@ def _init_fts(holder: StoreHolder, cursor: sqlite3.Cursor) -> None:
      # IF NOT EXISTS cannot rewrite pre-existing broad AFTER UPDATE triggers.
      if holder._fts_enabled:
          _migrate_broad_fts_update_triggers(holder, cursor)
@@ -76,10 +77,10 @@ index be5ce7c9..a309cb60 100644
  
  def _run_admitted_startup_rebuild(holder: StoreHolder, cursor, rebuild_fn) -> None:
 diff --git a/persistence/sqlite/_schema_ddl.py b/persistence/sqlite/_schema_ddl.py
-index f5bc707e..46b8035a 100644
+index e24b44d6c6..28ea6e381d 100644
 --- a/persistence/sqlite/_schema_ddl.py
 +++ b/persistence/sqlite/_schema_ddl.py
-@@ -925,6 +925,11 @@ def fts_trigram_session_sql(alias: str = "") -> str:
+@@ -958,6 +958,11 @@ def fts_trigram_session_sql(alias: str = "") -> str:
  
  FTS_TRIGRAM_SESSION_SQL = fts_trigram_session_sql()
  
@@ -91,7 +92,7 @@ index f5bc707e..46b8035a 100644
  
  FTS_TRIGRAM_SQL = f"""
  CREATE VIEW IF NOT EXISTS messages_fts_trigram_src AS
-@@ -955,13 +960,7 @@ BEGIN
+@@ -988,13 +993,7 @@ BEGIN
  END;
  
  CREATE TRIGGER IF NOT EXISTS messages_fts_trigram_delete AFTER DELETE ON messages
@@ -106,7 +107,7 @@ index f5bc707e..46b8035a 100644
  BEGIN
      INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name)
      VALUES ('delete', old.id, old.content, old.tool_name);
-@@ -979,9 +978,7 @@ WHEN (old.content IS NOT new.content
+@@ -1012,9 +1011,7 @@ WHEN (old.content IS NOT new.content
  BEGIN
      INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name)
      SELECT 'delete', old.id, old.content, old.tool_name
@@ -117,7 +118,7 @@ index f5bc707e..46b8035a 100644
      INSERT INTO messages_fts_trigram(rowid, content, tool_name)
      SELECT new.id, new.content, new.tool_name
      WHERE new.role <> 'tool'
-@@ -1157,6 +1154,12 @@ def fts_layout_drift(cursor: sqlite3.Cursor) -> list[str]:
+@@ -1190,6 +1187,12 @@ def fts_layout_drift(cursor: sqlite3.Cursor) -> list[str]:
              and not (table == "messages_fts" and base_index_realigned_on_open(stored))]
  
  
@@ -131,18 +132,18 @@ index f5bc707e..46b8035a 100644
      """True when every present FTS table, and the base index's source view, is exactly what this code creates:
      the only state the ``fts_storage_version`` stamp may be written over."""
 diff --git a/persistence/sqlite/conversation/_store/sessions.py b/persistence/sqlite/conversation/_store/sessions.py
-index ba8f3b33..ae72e3e8 100644
+index daaac601c3..5c76a3da3d 100644
 --- a/persistence/sqlite/conversation/_store/sessions.py
 +++ b/persistence/sqlite/conversation/_store/sessions.py
-@@ -29,6 +29,7 @@ from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE
- from persistence.sqlite.conversation._store.messages import _bump_conversation_generation, _display_messages_from_conn, _is_explicit_fork_child_row
+@@ -31,6 +31,7 @@ from persistence.sqlite.conversation._store.messages import _bump_conversation_g
  from persistence.sqlite.conversation._store.portability import _compact_session_cols
+ from persistence.sqlite.conversation._store.turn_clock import clear_activity, restore_turn_clock, stamp_activity
  from persistence.sqlite.conversation._store.write_guards import _guarded_ids
 +from persistence.sqlite.conversation._store.trigram_sessions import trigram_follows
  
  
  logger = logging.getLogger("hermes_state")
-@@ -690,10 +691,11 @@ def update_session_meta(
+@@ -684,10 +685,11 @@ def update_session_meta(
  ) -> None:
      """Update model_config and (COALESCE) optionally model."""
      holder.flush_token_counts()  # barrier against queued token deltas — see update_session_model
@@ -158,7 +159,7 @@ index ba8f3b33..ae72e3e8 100644
  
  
  def update_system_prompt(holder: StoreHolder, session_id: str, system_prompt: Optional[str]) -> None:
-@@ -768,7 +770,8 @@ def _write_model_config_patch(
+@@ -756,7 +758,8 @@ def _write_model_config_patch(
          merged = _merge_model_config_json(holder, conn, session_id, patch)
          if merged is _MODEL_CONFIG_ROW_MISSING:
              return
@@ -170,7 +171,7 @@ index ba8f3b33..ae72e3e8 100644
  
 diff --git a/persistence/sqlite/conversation/_store/trigram_sessions.py b/persistence/sqlite/conversation/_store/trigram_sessions.py
 new file mode 100644
-index 00000000..217fa8a6
+index 0000000000..217fa8a6da
 --- /dev/null
 +++ b/persistence/sqlite/conversation/_store/trigram_sessions.py
 @@ -0,0 +1,58 @@
@@ -233,12 +234,12 @@ index 00000000..217fa8a6
 +        for sid, now in moved.items():
 +            conn.execute(_ENTER_SQL if now else _LEAVE_SQL, (sid,))
 diff --git a/persistence/sqlite/conversation/_store/worker_lifecycle.py b/persistence/sqlite/conversation/_store/worker_lifecycle.py
-index 49febebf..381c8faf 100644
+index 053a38550a..25626b861f 100644
 --- a/persistence/sqlite/conversation/_store/worker_lifecycle.py
 +++ b/persistence/sqlite/conversation/_store/worker_lifecycle.py
 @@ -6,6 +6,7 @@ import time
  from persistence.core.errors import AuthorityRefusal
- from persistence.sqlite.conversation._store.core import _delete_unreferenced_system_prompts
+ from persistence.sqlite.conversation._store.prompt_refs import drop_prompts_if_unreferenced
  from persistence.sqlite.conversation._store.sessions import _inherit_parent_session_metadata, _own_profile_name
 +from persistence.sqlite.conversation._store.trigram_sessions import trigram_follows
  
@@ -255,7 +256,7 @@ index 49febebf..381c8faf 100644
             id, source, created_source, user_id, session_key, chat_id, chat_type, thread_id,
             model, model_config, system_prompt, system_prompt_hash,
 diff --git a/persistence/sqlite/gateway/_local_lineage.py b/persistence/sqlite/gateway/_local_lineage.py
-index 2fb161c1..1ebf655c 100644
+index 2fb161c14d..1ebf655ce2 100644
 --- a/persistence/sqlite/gateway/_local_lineage.py
 +++ b/persistence/sqlite/gateway/_local_lineage.py
 @@ -9,6 +9,7 @@ import json
@@ -279,7 +280,7 @@ index 2fb161c1..1ebf655c 100644
          handed[owner] = (target, source)
      release_receipts(conn, handed)
 diff --git a/persistence/sqlite/gateway/routing.py b/persistence/sqlite/gateway/routing.py
-index be265e8d..b2d8a3c8 100644
+index be265e8d4a..b2d8a3c8b7 100644
 --- a/persistence/sqlite/gateway/routing.py
 +++ b/persistence/sqlite/gateway/routing.py
 @@ -24,6 +24,7 @@ from .._backend import SQLiteStore, register_repository, translated
@@ -323,7 +324,7 @@ index be265e8d..b2d8a3c8 100644
                  # An explicit repoint to a messaging lane moved these rows: the local conversation whose receipt
                  # names one of them goes with it in the same write, or it would match neither lane.
 diff --git a/tests/persistence_sqlite/core/test_fts_layout_drift.py b/tests/persistence_sqlite/core/test_fts_layout_drift.py
-index 23f048ff..631263bf 100644
+index 23f048fff8..631263bf0e 100644
 --- a/tests/persistence_sqlite/core/test_fts_layout_drift.py
 +++ b/tests/persistence_sqlite/core/test_fts_layout_drift.py
 @@ -287,8 +287,15 @@ def test_a_quoted_table_name_in_the_stored_definition_is_still_current(tmp_path,
@@ -344,7 +345,7 @@ index 23f048ff..631263bf 100644
      db._conn.execute("DELETE FROM state_meta WHERE key = 'fts_storage_version'")
 diff --git a/tests/persistence_sqlite/core/test_fts_trigram_session_moves.py b/tests/persistence_sqlite/core/test_fts_trigram_session_moves.py
 new file mode 100644
-index 00000000..7cb5ab4f
+index 0000000000..7cb5ab4fe1
 --- /dev/null
 +++ b/tests/persistence_sqlite/core/test_fts_trigram_session_moves.py
 @@ -0,0 +1,320 @@

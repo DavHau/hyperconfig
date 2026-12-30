@@ -32,12 +32,13 @@ in source code; `<a.sql` without a space before the options and a `>` after
 them; in a streamed reply, a command with more than 16 KB before the option.
 A streamed `-p $(a b)...` can be shortened to `***` after its start was shown;
 the password itself is not shown.
+v1.1.2 port: rebased: context only.
 
 diff --git a/agent/redact.py b/agent/redact.py
-index 3e09d95f..3795b137 100644
+index 7be089dda5..f029235c8d 100644
 --- a/agent/redact.py
 +++ b/agent/redact.py
-@@ -34,6 +34,7 @@ from agent.redact_headers import (
+@@ -42,6 +42,7 @@ from agent.redact_headers import (
  )
  from agent.redact_partial_keys import _redact_partial_private_keys
  from agent.redact_hermes_home import _is_under_hermes_home
@@ -45,17 +46,17 @@ index 3e09d95f..3795b137 100644
  from agent.redact_pattern_shape import _pattern_structure
  from agent.redact_secret_sources import redact_secret_source_values
  from agent.redact_spaced_cfg import redact_spaced_cfg_assignments
-@@ -1022,6 +1023,7 @@ def _redact_cli_secrets(text: str, mask=None) -> str:
+@@ -972,6 +973,7 @@ def _redact_cli_secrets(text: str, folded: FoldedText, mask=None) -> str:
      def sub(m: "re.Match[str]") -> str:
          return _mask_flag_value(m, mask)
  
 +    text = redact_login_flags(text, mask)  # hyperhermes: ``sshpass -p <pw>``, ``curl -u user:<pw>``
      if "=" in text or " " in text:
-         if _CLI_SECRET_FLAG_GATE.search(text):
+         if folded.contains(text, CLI_FLAG_LITERALS) and _CLI_SECRET_FLAG_GATE.search(text):
              text = _CLI_SECRET_FLAG_RE.sub(sub, text)
 diff --git a/agent/redact_login_flags.py b/agent/redact_login_flags.py
 new file mode 100644
-index 00000000..23d2798c
+index 0000000000..23d2798cc9
 --- /dev/null
 +++ b/agent/redact_login_flags.py
 @@ -0,0 +1,599 @@
@@ -659,7 +660,7 @@ index 00000000..23d2798c
 +                best = word.start if best < 0 else min(best, word.start)
 +    return best if best < 0 else lo + best
 diff --git a/gateway/stream_consumer_redact.py b/gateway/stream_consumer_redact.py
-index d2c179e1..82f08d5f 100644
+index d2c179e16f..82f08d5f62 100644
 --- a/gateway/stream_consumer_redact.py
 +++ b/gateway/stream_consumer_redact.py
 @@ -21,6 +21,7 @@ import re
@@ -700,7 +701,7 @@ index d2c179e1..82f08d5f 100644
      if newline >= 0 or lo == 0:
 diff --git a/tests/agent/test_redact_login_flags.py b/tests/agent/test_redact_login_flags.py
 new file mode 100644
-index 00000000..bf38f08b
+index 0000000000..bf38f08bd9
 --- /dev/null
 +++ b/tests/agent/test_redact_login_flags.py
 @@ -0,0 +1,250 @@

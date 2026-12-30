@@ -54,12 +54,13 @@ Checked by ../../../checks/managed-unit (offline, on the patched package).
 Applied with fuzz 0 (../package.nix): a moved anchor fails the build.
 
 v1.0.2 port: rebased: upstream still discovers only hermes-gateway[-<profile>].service units; hooks moved next to run_gateway's new listen/sessions_only guards and start_gateway's _refuse_profile_run_elsewhere.
+v1.1.2 port: rebased in gateway_runtime.py; upstream's waiting handling is kept.
 
 diff --git a/gateway/run_bootstrap.py b/gateway/run_bootstrap.py
-index bdd36c7237..1142924f6d 100644
+index 1728e87787..ecb255ebfe 100644
 --- a/gateway/run_bootstrap.py
 +++ b/gateway/run_bootstrap.py
-@@ -1057,6 +1057,13 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
+@@ -1052,6 +1052,13 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
          os,
          threading,
      )
@@ -266,10 +267,10 @@ index 0000000000..e768225719
 +            return self._state
 +        return None
 diff --git a/hermes_cli/gateway_runtime.py b/hermes_cli/gateway_runtime.py
-index 9db3197315..b16630c12b 100644
+index 310b5c56a5..6ca7e367a6 100644
 --- a/hermes_cli/gateway_runtime.py
 +++ b/hermes_cli/gateway_runtime.py
-@@ -555,6 +555,7 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None,
+@@ -603,6 +603,7 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None,
          start_existing_gateway_service,
      )
      from hermes_constants import get_default_hermes_root, get_process_hermes_home
@@ -277,7 +278,7 @@ index 9db3197315..b16630c12b 100644
  
      from hermes_cli.gateway_launchd_runtime import GatewayJob
      from hermes_cli.gateway_runtime_progress import StartRunway
-@@ -571,6 +572,7 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None,
+@@ -622,6 +623,7 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None,
      retiring = False
      replaced: set[Path] | None = set() if replace_existing else None
      delay = 0.025
@@ -285,10 +286,10 @@ index 9db3197315..b16630c12b 100644
      try:
          while True:
              # The install-root marker also covers profiles.
-@@ -624,6 +626,16 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None,
+@@ -670,6 +672,16 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None,
              if reserved is not None:
                  requested = True
-                 waiting[reserved] = None
+                 waiting[reserved] = asked_at
 +            if observed.state == "absent" and not requested and serving_unit is not None:
 +                # hyperhermes: the agent's systemd unit owns the gateway serving this home. Wait for
 +                # it while it (re)starts; starting our own would outlive the unit's restart and block
@@ -303,10 +304,10 @@ index 9db3197315..b16630c12b 100644
                  # A named profile the default multiplexer serves has no daemon of its own: start
                  # (or await) the MULTIPLEXER. A per-profile spawn here would become a second owner
 diff --git a/hermes_cli/gateway_runtime_start.py b/hermes_cli/gateway_runtime_start.py
-index bf81994396..db388c4c60 100644
+index d7b376ec1c..ff078c8a34 100644
 --- a/hermes_cli/gateway_runtime_start.py
 +++ b/hermes_cli/gateway_runtime_start.py
-@@ -155,6 +155,10 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
+@@ -156,6 +156,10 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
      if process_is_elevated() and process_elevation_type() != TOKEN_ELEVATION_TYPE_DEFAULT:
          raise RuntimeStartError("client_elevated", detail=CLIENT_ELEVATED_REMEDY)
      home = profile_home.resolve()
@@ -317,7 +318,7 @@ index bf81994396..db388c4c60 100644
      root = Path(project_root_str())
      # A root home is only pinned by an explicit selector: without one the child's
      # _apply_profile_override follows the sticky active_profile and boots the wrong
-@@ -224,6 +228,11 @@ def start_detached_replacement(profile_home: Path, *, force: bool = False) -> in
+@@ -225,6 +229,11 @@ def start_detached_replacement(profile_home: Path, *, force: bool = False) -> in
      ``gateway ensure`` starts an absent one. In the foreground, the restarting client (Desktop's
      bounded, piped call) would itself become the long-lived gateway it only meant to restart."""
      import time

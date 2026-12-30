@@ -15,10 +15,11 @@ composer-status.ts has the same for background processes (retireSupersededRows).
 
 Tests: src/store/superseded-subagents.test.ts and
 src/app/chat/composer/status-stack/superseded-subagents.test.tsx.
+v1.1.2 port: rebased: the completion hook is in v1.1.2's handleSubagentEvent; the snapshot retires rows after upstream recorded the outcomes.
 
 diff --git a/apps/desktop/src/app/chat/composer/status-stack/superseded-subagents.test.tsx b/apps/desktop/src/app/chat/composer/status-stack/superseded-subagents.test.tsx
 new file mode 100644
-index 0000000..69e8a07
+index 0000000000..e6b262c6e6
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/status-stack/superseded-subagents.test.tsx
 @@ -0,0 +1,85 @@
@@ -108,27 +109,27 @@ index 0000000..69e8a07
 +  expect($subagentsBySession.get().old).toEqual([])
 +})
 diff --git a/apps/desktop/src/app/chat/composer/status-stack/use-subagent-snapshot.ts b/apps/desktop/src/app/chat/composer/status-stack/use-subagent-snapshot.ts
-index cb70c13..ae35929 100644
+index 62f510e200..df365b7b85 100644
 --- a/apps/desktop/src/app/chat/composer/status-stack/use-subagent-snapshot.ts
 +++ b/apps/desktop/src/app/chat/composer/status-stack/use-subagent-snapshot.ts
-@@ -6,6 +6,7 @@ import { $liveWorkRoster, latestRosterKindAt } from '@/store/live-work-roster'
- import { $gatewayState, $sessions, lineageAliases } from '@/store/session'
- import { knownOwnerForSession, requestForOwnedSession } from '@/store/session-states'
- import { $subagentsBySession, reconcileSubagentSnapshot, type SubagentPayload } from '@/store/subagents'
+@@ -12,6 +12,7 @@ import {
+   recordDelegationOutcomes,
+   type SubagentPayload
+ } from '@/store/subagents'
 +import { retireSupersededSubagents } from '@/store/superseded-subagents'
  
- export const rejectUnownedSubagentRequest = async <T>(): Promise<T> => {
-   throw new Error('Subagent owner unavailable')
-@@ -49,6 +50,7 @@ export function useSubagentSnapshot(sessionId: string | null, poll = true, store
-           Array.isArray(snapshot.subagents)
-         ) {
-           reconcileSubagentSnapshot(sessionId, snapshot.subagents, snapshot.delegations ?? [])
-+          retireSupersededSubagents(sessionId)
-         }
- 
-         state.failures = 0
+ /** Safety-net poll while a subagent is running with no recent stream updates. */
+ export const SUBAGENT_POLL_MS = 5_000
+@@ -72,6 +73,7 @@ export function useSubagentSnapshot(sessionId: string | null, poll = true, store
+           try {
+             reconcileSubagentSnapshot(sessionId, snapshot.subagents, snapshot.delegations ?? [])
+             recordDelegationOutcomes(sessionId, Array.isArray(snapshot.outcomes) ? snapshot.outcomes : [])
++            retireSupersededSubagents(sessionId)
+           } finally {
+             state.reconciling = false
+           }
 diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/tools.ts b/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/tools.ts
-index fcd01f8..5aef90c 100644
+index bf28d6397c..af0807628a 100644
 --- a/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/tools.ts
 +++ b/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/tools.ts
 @@ -14,6 +14,7 @@ import { $sessionStates, storedSessionIdForRuntimeId } from '@/store/session-sta
@@ -139,20 +140,20 @@ index fcd01f8..5aef90c 100644
  import { restoreSessionTodosFromSnapshot } from '@/store/todos'
  import { setSessionDraftingTool } from '@/store/tool-drafting'
  import { clearSessionToolProgress, clearToolProgress, setToolProgress } from '@/store/tool-progress'
-@@ -273,6 +274,11 @@ export function handleToolEvent(ctx: GatewayEventContext): boolean {
-         event.type
-       )
+@@ -169,6 +170,11 @@ function handleSubagentEvent({ deps, event, payload, sessionId }: GatewayEventCo
+       event.type
+     )
  
-+      // Whatever its status: "blocked" ends a run too.
-+      if (event.type === 'subagent.complete') {
-+        retireSupersededSubagents(sessionId, payload as Record<string, unknown>)
-+      }
++    // Whatever its status: "blocked" ends a run too.
++    if (event.type === 'subagent.complete') {
++      retireSupersededSubagents(sessionId, payload as Record<string, unknown>)
++    }
 +
-       // A finished subagent may have handed off a running background process
-       // (or had its own background processes reaped at teardown).
-       if (acceptWhileInterrupted) {
+     // A finished subagent may have handed off a running background process
+     // (or had its own background processes reaped at teardown).
+     if (acceptWhileInterrupted) {
 diff --git a/apps/desktop/src/store/composer-status.ts b/apps/desktop/src/store/composer-status.ts
-index 7ef5ca7..5a2c3d4 100644
+index 32b3775438..7e2d7897c3 100644
 --- a/apps/desktop/src/store/composer-status.ts
 +++ b/apps/desktop/src/store/composer-status.ts
 @@ -98,7 +98,7 @@ const runningBackgroundRows = (items: readonly ComposerStatusItem[] | undefined)
@@ -179,10 +180,10 @@ index 7ef5ca7..5a2c3d4 100644
    owner: ReturnType<typeof knownOwnerForSession>,
    rows: ReturnType<typeof sessionsWithHydratedProjects>
 diff --git a/apps/desktop/src/store/subagents.ts b/apps/desktop/src/store/subagents.ts
-index 0fa0d68..e6cee5b 100644
+index 8652485ca9..143b9a0005 100644
 --- a/apps/desktop/src/store/subagents.ts
 +++ b/apps/desktop/src/store/subagents.ts
-@@ -422,6 +422,16 @@ export function reconcileSubagentSnapshot(
+@@ -612,6 +612,16 @@ export function recordDelegationOutcomes(sid: string, payloads: readonly Subagen
    }
  }
  
@@ -197,11 +198,11 @@ index 0fa0d68..e6cee5b 100644
 +}
 +
  export function clearSessionSubagents(sid: string) {
-   const map = $subagentsBySession.get()
+   const outcomes = $delegationOutcomesBySession.get()
  
 diff --git a/apps/desktop/src/store/superseded-subagents.test.ts b/apps/desktop/src/store/superseded-subagents.test.ts
 new file mode 100644
-index 0000000..c42dc15
+index 0000000000..0909973b99
 --- /dev/null
 +++ b/apps/desktop/src/store/superseded-subagents.test.ts
 @@ -0,0 +1,163 @@
@@ -370,7 +371,7 @@ index 0000000..c42dc15
 +})
 diff --git a/apps/desktop/src/store/superseded-subagents.ts b/apps/desktop/src/store/superseded-subagents.ts
 new file mode 100644
-index 0000000..6b47e10
+index 0000000000..6b47e10c1a
 --- /dev/null
 +++ b/apps/desktop/src/store/superseded-subagents.ts
 @@ -0,0 +1,126 @@

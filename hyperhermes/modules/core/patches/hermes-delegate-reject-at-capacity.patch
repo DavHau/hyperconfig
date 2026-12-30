@@ -49,12 +49,13 @@ modules/core/package.nix applied.
 v1.0.2 port: rewritten: full pool rejects in agent/subagents/batch.py; _RESUME_META bypass dropped, detached_only (auto_resume) keeps upstream's transient 'capacity' refusal; inline note renamed not_accepted
 v1.0.8 port: rewritten: v1.0.8 moved admission into _register_dispatch and the first-unit refusal into _refused_call; the capacity refusal is tagged there and _refused_call rejects it (reports_full and retiring keep upstream's inline runs).
 v1.1.0 port: rebased: config comment context. The rejection carries reason=at_capacity and releases v1.1.0's dispatch receipt (agent/subagents/dispatch_receipts.py), so the same call resent later runs instead of replaying the refusal.
+v1.1.2 port: rebased: _release_unstarted_child takes the parent, the child and the error; its new caller in agent/subagents/batch.py passes them.
 
 diff --git a/agent/subagents/background.py b/agent/subagents/background.py
-index 878fddb87b..7359ba9ad6 100644
+index b2a06d66c6..78574d1187 100644
 --- a/agent/subagents/background.py
 +++ b/agent/subagents/background.py
-@@ -959,7 +959,7 @@ def _register_dispatch(
+@@ -1173,7 +1173,7 @@ def _register_dispatch(
              active_slots = {r.get("slot_key") or r["delegation_id"] for r in _records.values()
                              if r.get("status") in _ACTIVE_STATES}
              if record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
@@ -64,10 +65,10 @@ index 878fddb87b..7359ba9ad6 100644
              live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
          _persist_dispatch(*records)
 diff --git a/agent/subagents/batch.py b/agent/subagents/batch.py
-index ed90218b39..95abd6b059 100644
+index 6a22898ca0..d62373ce76 100644
 --- a/agent/subagents/batch.py
 +++ b/agent/subagents/batch.py
-@@ -296,10 +296,9 @@ _SYNC_FALLBACK_NOTES = {
+@@ -332,10 +332,9 @@ _SYNC_FALLBACK_NOTES = {
          "job, a Kanban worker, or a stateless HTTP endpoint). The subagent(s) ran SYNCHRONOUSLY and the result is included above."
      ),
      RETIRING: "The backend is retiring, so the subagent(s) ran SYNCHRONOUSLY instead of in the background.",
@@ -81,7 +82,7 @@ index ed90218b39..95abd6b059 100644
      ),
      REPORTS_FULL: (
          "This profile has reached its limit for outstanding background reports, including work still running "
-@@ -308,6 +307,27 @@ _SYNC_FALLBACK_NOTES = {
+@@ -344,6 +343,27 @@ _SYNC_FALLBACK_NOTES = {
      ),
  }
  
@@ -92,7 +93,7 @@ index ed90218b39..95abd6b059 100644
 +    error = (f"background delegation pool full ({max_async}/{max_async} running); nothing was started. Wait for a "
 +             "running delegation to finish (its result re-enters the chat) and dispatch again, or tell the user.")
 +    for _, _, child in batch.children:
-+        _release_unstarted_child(batch, child)
++        _release_unstarted_child(batch.parent_agent, child, error)
 +    # No child ran: settle its transcripts and manifest as rejected and close the call's metrics row.
 +    entries = [{**_fabricated_entry(i, "rejected", error, c), "exit_reason": "at_capacity"} for i, _, c in batch.children]
 +    for entry in entries:
@@ -109,7 +110,7 @@ index ed90218b39..95abd6b059 100644
  def _run_sync_with_note(batch: _Batch, reason: str) -> str:
      """Inline fallback: run the batch now and explain why it was not detached."""
      result = _execute_and_aggregate(batch)
-@@ -505,7 +525,7 @@ def _dispatch_background(batch: _Batch) -> str:
+@@ -546,7 +566,7 @@ def _dispatch_background(batch: _Batch) -> str:
      """Dispatch the call as independent async units (see ``_units_of``) and return the tool result JSON. Every unit
      of one call shares ONE pool slot (``slot_key``), so grouping never changes capacity accounting. Falls back to
      running synchronously (with an explanatory ``note``) when the session cannot receive detached completions or the
@@ -118,7 +119,7 @@ index ed90218b39..95abd6b059 100644
      wake_sid = _resolve_async_wake_sid(
          batch.origin_wake_sid, batch.origin_session_history_delivery,
          oneshot_session=getattr(batch.parent_agent, "_oneshot_session", None) is True,  # agent_is_oneshot's pin
-@@ -636,8 +656,12 @@ def _refused_call(batch: _Batch, units: list[_Batch], refusal: dict) -> str:
+@@ -704,8 +724,12 @@ def _refused_call(batch: _Batch, units: list[_Batch], refusal: dict) -> str:
      if reason == RETIRING:
          logger.info("delegate_task: backend is retiring; running the whole batch synchronously instead.")
          return _run_sync_with_note(batch, RETIRING)
@@ -133,10 +134,10 @@ index ed90218b39..95abd6b059 100644
      return _run_sync_with_note(batch, note)
  
 diff --git a/agent/subagents/config.py b/agent/subagents/config.py
-index 871c2a0a49..4c51f5953d 100644
+index 9c5b1d9375..046e49b62d 100644
 --- a/agent/subagents/config.py
 +++ b/agent/subagents/config.py
-@@ -172,7 +172,7 @@ def _get_worktree_isolation() -> bool:
+@@ -174,7 +174,7 @@ def _get_worktree_isolation() -> bool:
  def _get_max_async_children() -> int:
      """Concurrency cap for background delegations == delegation.max_concurrent_children. At capacity a new async
      dispatch is REJECTED (not queued) so a runaway model can't pile up unbounded background work; the caller then
@@ -160,10 +161,10 @@ index a455cfc479..c219e6ca5d 100644
          and "results" not in data
      )
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index f4fcb9650d..5d1d916a71 100644
+index 2841bcbd79..551cafc0ea 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
-@@ -1311,7 +1311,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
+@@ -1291,7 +1291,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
          "child_timeout_seconds": 0,
          # Subagent effort: "ultra" | "max" | "xhigh" | "high" | "medium" | "low" | "minimal" | "none" (empty = inherit)
          "reasoning_effort": "",
@@ -171,7 +172,7 @@ index f4fcb9650d..5d1d916a71 100644
 +        # Max parallel children per batch AND concurrent background units (async beyond it is rejected). Floor 1.
          "max_concurrent_children": 10,
          "prefix_stagger_seconds": 0,  # max s a cache group waits for its 1st child's 1st chunk; 0 = off
-         # Background fan-outs return as ONE message when the whole call finishes. true = each task
+         # Return one message per call unless each task (or group) should wake the orchestrator separately.
 diff --git a/tests/agent/subagents/test_dispatch_request_identity.py b/tests/agent/subagents/test_dispatch_request_identity.py
 index 9edd0683ab..b3de94ae5b 100644
 --- a/tests/agent/subagents/test_dispatch_request_identity.py

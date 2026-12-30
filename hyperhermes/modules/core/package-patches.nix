@@ -3,7 +3,7 @@
 # own tests (../../checks/patch-tests.nix).
 {
   hermesWheelPatches = [
-    # In the order of the v1.1.0 port's commits: the patches apply with
+    # In the order of the v1.1.2 port's commits: the patches apply with
     # fuzz 0 in exactly this order. "After X" notes name what a patch
     # builds on.
     ./patches/hermes-gateway-restart-foreign-unit.patch
@@ -275,9 +275,15 @@
     # Tests only: the 0.3 s deadlines of test_tool_dispatch_evidence.py begin
     # when the worker is there.
     ./patches/hermes-dispatch-evidence-test-deadline.patch
-    # Tests only: a test's systemd scope probe leaves nothing for the next test.
-    # Order-free: tests/conftest.py and a file of its own.
+    # Tests only: a test's systemd scope probe leaves nothing for the next test,
+    # nor do the store readers earlier tests left open. Order-free:
+    # tests/conftest.py, test_holder_read_conn_pool.py and a file of its own.
     ./patches/hermes-scope-probe-test-isolation.patch
+    # An agent with approvals off is not lent to other machines' group chats,
+    # and no gateway opens a listener for them. Order-free:
+    # hosted_room_execution_policy.py, room_link_listener.py and
+    # session_api_turn.py (check_api_settings).
+    ./patches/hermes-room-link-off.patch
     # A scheduled run that a restart ended before the model's first answer gets
     # hermes' own re-runs after 5, 15 and 30 minutes. Last: made on top of all
     # the patches above; store-contention edits turn_tool_round.py, too.

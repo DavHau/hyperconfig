@@ -36,9 +36,10 @@ counts the call as not run, as before.
 Also corrects upstream's test of a desktop command blocked after its deadline:
 its 2 s covered the preparation of the batch as well, which imports modules for
 the first time and took longer on a loaded host.
+v1.1.2 port: rebased: v1.1.2 marks a refused call "executed": false, which compaction reads as proof that nothing ran; it is removed where a plugin had already taken the call up.
 
 diff --git a/agent/relay_tools.py b/agent/relay_tools.py
-index ce00788b..e61ccd90 100644
+index ce00788b99..e61ccd9014 100644
 --- a/agent/relay_tools.py
 +++ b/agent/relay_tools.py
 @@ -13,6 +13,17 @@ from agent import relay_llm, relay_runtime
@@ -60,7 +61,7 @@ index ce00788b..e61ccd90 100644
      tool_name: str, args: dict[str, Any], callback: Callable[[dict[str, Any]], Any], *,
      session_id: str, tool_call_id: str | None = None, metadata: dict[str, Any] | None = None,
 diff --git a/agent/terminal_approval_batch.py b/agent/terminal_approval_batch.py
-index 3a98a88f..4cce6e0a 100644
+index 3a98a88f70..4cce6e0adf 100644
 --- a/agent/terminal_approval_batch.py
 +++ b/agent/terminal_approval_batch.py
 @@ -49,6 +49,33 @@ class _TerminalSlot:
@@ -204,7 +205,7 @@ index 3a98a88f..4cce6e0a 100644
          # authority for different arguments, even with identical display text.
          if args != slot.args:
 diff --git a/agent/tool_attempts.py b/agent/tool_attempts.py
-index 913864ff..3b245660 100644
+index 913864ff18..3b2456607e 100644
 --- a/agent/tool_attempts.py
 +++ b/agent/tool_attempts.py
 @@ -27,6 +27,30 @@ def bind_attempt_recorder(dispatch):
@@ -239,7 +240,7 @@ index 913864ff..3b245660 100644
  def record_tool_attempts(agent, request):
      lease = getattr(agent, "_active_session_turn_lease_holder", None)
 diff --git a/agent/tool_batch_publication.py b/agent/tool_batch_publication.py
-index defa0b3c..f4c8725d 100644
+index defa0b3c8c..f4c8725d9c 100644
 --- a/agent/tool_batch_publication.py
 +++ b/agent/tool_batch_publication.py
 @@ -153,7 +153,8 @@ class ConcurrentBatchLanding:
@@ -253,10 +254,10 @@ index defa0b3c..f4c8725d 100644
                  ref.emit_invalid_arguments(agent, outcome.result)
          facts = outcome.facts if outcome else DispatchFacts()
 diff --git a/agent/tool_dispatch_helpers.py b/agent/tool_dispatch_helpers.py
-index f8364da2..12a6726e 100644
+index 2388e426d0..beae5f55a7 100644
 --- a/agent/tool_dispatch_helpers.py
 +++ b/agent/tool_dispatch_helpers.py
-@@ -141,6 +141,8 @@ class _TerminalPostClaim:
+@@ -142,6 +142,8 @@ class _TerminalPostClaim:
          self._started = False
  
      def begin_dispatch(self) -> bool:
@@ -266,7 +267,7 @@ index f8364da2..12a6726e 100644
              if self.abandoned.is_set():
                  return False
 diff --git a/agent/tool_executor.py b/agent/tool_executor.py
-index 6e3e3669..39872931 100644
+index 37b071b6c0..e4b2924e9a 100644
 --- a/agent/tool_executor.py
 +++ b/agent/tool_executor.py
 @@ -19,7 +19,7 @@ import os
@@ -278,7 +279,7 @@ index 6e3e3669..39872931 100644
  from types import SimpleNamespace
  from typing import Any, Callable, Optional
  
-@@ -337,6 +337,25 @@ class _ToolCallRef:
+@@ -337,6 +337,27 @@ class _ToolCallRef:
          )
  
  
@@ -297,6 +298,8 @@ index 6e3e3669..39872931 100644
 +        return result
 +    if not isinstance(body, dict):
 +        return result
++    if body.get("executed") is False:  # says that nothing ran, and compaction would keep only that
++        body.pop("executed")
 +    return json.dumps({**body, "plugin_note": "A plugin had taken this call up before Hermes' own handler, so it may have "
 +                       "had effects even if the command was not started. Check before repeating it."}, ensure_ascii=False)
 +
@@ -304,7 +307,7 @@ index 6e3e3669..39872931 100644
  def _append_skipped_tool_results(
      agent,
      messages: list,
-@@ -360,15 +379,21 @@ def _append_skipped_tool_results(
+@@ -360,15 +381,21 @@ def _append_skipped_tool_results(
  
      hyperhermes: ``effect_disposition=NOT_STARTED`` only from a caller that knows no call of ``tool_calls`` was entered."""
      from agent.storage_wait import interrupted_wait
@@ -331,7 +334,7 @@ index 6e3e3669..39872931 100644
              )
          if flush_stage is not None:
              flushed = _flush_session_db_after_tool_progress(agent, messages, stage=f"{flush_stage} {name}")
-@@ -483,6 +508,7 @@ class _ManagedToolResult:
+@@ -483,6 +510,7 @@ class _ManagedToolResult:
      blocked: bool
      dispatched: bool
      facts: DispatchFacts = field(default_factory=DispatchFacts)
@@ -339,7 +342,7 @@ index 6e3e3669..39872931 100644
  
  
  class _ToolTimeoutResult(str):
-@@ -681,6 +707,7 @@ def _dispatch_authorized_once(
+@@ -681,6 +709,7 @@ def _dispatch_authorized_once(
      execute, scope_block: str | None, display_index: int | None, begin_execution,
      authorization_gate: _ConcurrentToolAuthorizationGate | None, emit_tool_start: bool = True,
      sdk_wrappers: list[Callable] | None = None, original_args: dict[str, Any] | None = None,
@@ -347,7 +350,7 @@ index 6e3e3669..39872931 100644
  ) -> Any:
      """Hermes policy (scope → plugin pre-hooks → pruned-arg check → guardrails) then the one real dispatch.
  
-@@ -740,6 +767,14 @@ def _dispatch_authorized_once(
+@@ -740,6 +769,15 @@ def _dispatch_authorized_once(
      if block_body is not None or guardrail_decision is not None:
          return _blocked(block_body, block_error_type, guardrail_decision)
  
@@ -355,6 +358,7 @@ index 6e3e3669..39872931 100644
 +        """hyperhermes: the handler does not run, but a plugin that forwarded the call may have acted before."""
 +        if state.wrapped:
 +            state.facts = DispatchFacts(effect_disposition="unknown")
++            body = {k: v for k, v in body.items() if k != "executed"}  # not proven: compaction would say it never ran
 +            body = {**body, "message": "Hermes did not run this tool, but a plugin had already taken the call up, so its "
 +                                       "effects are unknown. Check what it changed before repeating it."}
 +        return _blocked(body, body["error"])
@@ -362,19 +366,19 @@ index 6e3e3669..39872931 100644
      def dispatch(args: dict[str, Any]) -> Any:
          state.dispatched = True
          ref.args = args
-@@ -747,9 +782,9 @@ def _dispatch_authorized_once(
+@@ -747,9 +785,9 @@ def _dispatch_authorized_once(
          prepare_current_terminal(ref)
          # Before the start is announced: a call refused here never ran, so it must not show as started.
          if (dispatch_refusal := refuse_unrecorded_dispatch(agent, ref)) is not None:
 -            return _blocked(dispatch_refusal, dispatch_refusal["error"])
 +            return _refused(dispatch_refusal)
          if not _release_post_claim():
--            return _blocked({"error": DISPATCH_INTERRUPTED}, DISPATCH_INTERRUPTED)
-+            return _refused({"error": DISPATCH_INTERRUPTED})
+-            return _blocked({"error": DISPATCH_INTERRUPTED, "executed": False}, DISPATCH_INTERRUPTED)
++            return _refused({"error": DISPATCH_INTERRUPTED, "executed": False})
          if ref.name == "memory":
              agent._turns_since_memory = 0
          elif ref.name == "skill_manage":
-@@ -758,19 +793,30 @@ def _dispatch_authorized_once(
+@@ -758,19 +796,30 @@ def _dispatch_authorized_once(
          if emit_tool_start and ref.name != "tool_call":
              emit_on_tool_start(agent, function_name=ref.name, function_args=ref.args, effective_task_id=ref.task_id, tool_call_id=ref.call_id, middleware_trace=ref.trace)
          from tools.mcp.elicitation import bound_form_asker
@@ -407,7 +411,7 @@ index 6e3e3669..39872931 100644
  
      result = run_checked_tool_execution(
          ref.name, ref.args, dispatch, wrappers=sdk_wrappers, original_args=original_args,
-@@ -796,8 +842,12 @@ def _run_agent_tool_execution_middleware(
+@@ -796,8 +845,12 @@ def _run_agent_tool_execution_middleware(
      begin_execution=None,
      authorization_gate: _ConcurrentToolAuthorizationGate | None = None,
      emit_tool_start: bool = True,
@@ -421,7 +425,7 @@ index 6e3e3669..39872931 100644
      from agent import relay_tools
      from hermes_cli import middleware
  
-@@ -818,7 +868,7 @@ def _run_agent_tool_execution_middleware(
+@@ -818,7 +871,7 @@ def _run_agent_tool_execution_middleware(
              agent, state, _ToolCallRef(function_name, final_args, effective_task_id, tool_call_id, trace),
              execute=execute, scope_block=scope_block, display_index=display_index,
              begin_execution=begin_execution, authorization_gate=authorization_gate,
@@ -430,7 +434,7 @@ index 6e3e3669..39872931 100644
          )
  
      if hosted_tool_refusal(function_name) is not None:
-@@ -842,12 +892,25 @@ def _run_agent_tool_execution_middleware(
+@@ -842,12 +895,25 @@ def _run_agent_tool_execution_middleware(
          request_args = request_result.payload if isinstance(request_result.payload, dict) else relay_args
          trace.clear()
          trace.extend(request_result.trace)
@@ -456,7 +460,7 @@ index 6e3e3669..39872931 100644
      state.result, _relay_args = relay_tools.execute(
          function_name,
          function_args,
-@@ -975,7 +1038,8 @@ def _run_sequential_tool_execution_middleware(
+@@ -975,7 +1041,8 @@ def _run_sequential_tool_execution_middleware(
      def _run() -> _ManagedToolResult:
          with _registered_tool_worker(agent) as tid, _bound_post_claim(post_claim):
              worker_tid.append(tid)
@@ -466,7 +470,7 @@ index 6e3e3669..39872931 100644
  
      if ref.trace is None:
          ref.trace = []
-@@ -1412,6 +1476,15 @@ class _ConcurrentBatch:
+@@ -1412,6 +1479,15 @@ class _ConcurrentBatch:
              start_gate.advance(None if callback is None else lambda: checked(callback))
          return begin
  
@@ -482,7 +486,7 @@ index 6e3e3669..39872931 100644
      def _dispatch_worker(self, index: int, ref: _ToolCallRef, scope_block, start_gate: _WorkerStartOnce) -> Optional[_ToolOutcome]:
          """Run one call through the middleware and synthesize its slot outcome; ``None`` when
          abandoned at the gate (the main thread already wrote this slot; emitting would
-@@ -1437,6 +1510,7 @@ class _ConcurrentBatch:
+@@ -1437,6 +1513,7 @@ class _ConcurrentBatch:
                  scope_block=scope_block,
                  display_index=index + 1,
                  begin_execution=self._begin_before_deadline(index, start_gate),
@@ -490,7 +494,7 @@ index 6e3e3669..39872931 100644
                  authorization_gate=self.authorization_gate,
                  emit_tool_start=resolve_invoke_tool_executor(agent, ref.name) is not None,
              )
-@@ -1874,6 +1948,10 @@ def _run_sequential_call(
+@@ -1874,6 +1951,10 @@ def _run_sequential_call(
          function_result = dispatch.error_result(tool_error)
          logger.error(dispatch.error_log, ref.name, tool_error, exc_info=True)
          managed = _ManagedToolResult(result=function_result, args=ref.args, middleware_trace=ref.trace, blocked=False, dispatched=False)
@@ -502,7 +506,7 @@ index 6e3e3669..39872931 100644
          if dispatch.is_delegate:
              agent._delegate_spinner = None
 diff --git a/tests/agent/test_terminal_approval_batch.py b/tests/agent/test_terminal_approval_batch.py
-index 60c5b4fb..27a76c21 100644
+index 60c5b4fbdf..27a76c210a 100644
 --- a/tests/agent/test_terminal_approval_batch.py
 +++ b/tests/agent/test_terminal_approval_batch.py
 @@ -422,7 +422,11 @@ def test_a_prepared_slot_blocked_after_its_deadline_reports_one_hook(tmp_path, m
@@ -519,7 +523,7 @@ index 60c5b4fb..27a76c21 100644
      monkeypatch.setattr("agent.tool_dispatch_helpers._extend_tool_timeout", lambda name, default: default)
      key = "slot-deadline-terminal-batch"
 diff --git a/tests/tools/test_interrupted_call_names.py b/tests/tools/test_interrupted_call_names.py
-index 0e0cff4f..29125dc1 100644
+index 0e0cff4f33..29125dc1e4 100644
 --- a/tests/tools/test_interrupted_call_names.py
 +++ b/tests/tools/test_interrupted_call_names.py
 @@ -203,7 +203,8 @@ def test_only_a_call_nobody_entered_is_written_as_not_started(monkeypatch, tool)
@@ -534,10 +538,10 @@ index 0e0cff4f..29125dc1 100644
      finally:
 diff --git a/tests/tools/test_plugin_timeout_fenced.py b/tests/tools/test_plugin_timeout_fenced.py
 new file mode 100644
-index 00000000..304bf44f
+index 0000000000..319cea88dc
 --- /dev/null
 +++ b/tests/tools/test_plugin_timeout_fenced.py
-@@ -0,0 +1,533 @@
+@@ -0,0 +1,540 @@
 +"""hyperhermes: a plugin around a tool's execution that acts itself and outlives the tool deadline.
 +
 +The row said "timed out" with effect_disposition "none", so after a restart the effect fence let the call run again.
@@ -705,11 +709,12 @@ index 00000000..304bf44f
 +        acted.append(args["command"])
 +        return next_call(args)
 +
-+    monkeypatch.setattr(te, "refuse_unrecorded_dispatch", lambda _agent, _ref: {"error": "x", "message": "it never started"})
++    monkeypatch.setattr(te, "refuse_unrecorded_dispatch", lambda _agent, _ref: {"error": "x", "message": "it never started", "executed": False})
 +    rows, _note, refused = go(mode, calls, wrapper=acts_then_forwards, sdk=sdk)
 +    assert len(acted) == len(calls) and ran == []
 +    assert [r["effect_disposition"] for r in rows] == ["unknown"] * len(calls) and all(refused)
 +    assert not any("never started" in r["content"] for r in rows)
++    assert not any("executed" in r["content"] for r in rows)  # compaction reads that as proof that nothing ran
 +
 +
 +def test_a_dispatch_refused_without_a_plugin_stays_not_run(run, monkeypatch):
@@ -977,6 +982,12 @@ index 00000000..304bf44f
 +        assert noted == result
 +
 +
++def test_the_note_drops_the_proof_that_nothing_ran():
++    from agent.tool_executor import _with_plugin_note
++    noted = json.loads(_with_plugin_note('{"output": "", "exit_code": -1, "error": "stopped", "executed": false}'))
++    assert "executed" not in noted and noted["error"] == "stopped" and noted["plugin_note"]
++
++
 +def test_a_tool_start_hook_that_uses_the_terminal_before_a_stop_in_the_handler(tmp_path, monkeypatch):
 +    """The hook's call comes after the command was prepared: it must not count as the command itself."""
 +    from agent import terminal_approval_batch as tab
@@ -1072,7 +1083,7 @@ index 00000000..304bf44f
 +    batch.close()
 +    assert slot.post_claim.begin_dispatch() is False
 diff --git a/tools/terminal_tool.py b/tools/terminal_tool.py
-index 21c39f2c..a2768870 100644
+index 21c39f2c59..a276887072 100644
 --- a/tools/terminal_tool.py
 +++ b/tools/terminal_tool.py
 @@ -1790,7 +1790,13 @@ def terminal_tool(

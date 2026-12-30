@@ -4,11 +4,13 @@ The deltas of /v1/chat/completions also hold the text the model wrote before
 and between tool calls, and nothing marks which of it is the answer. The last
 chunk now carries hermes_final_response, what the same request without
 stream returns as the message (modules/nixos/voice-gateway/gateway.py).
+v1.1.2 port: rebased: context only.
 
 diff --git a/gateway/platforms/api_server_openai_routes.py b/gateway/platforms/api_server_openai_routes.py
+index c8678b3a3b..030c860097 100644
 --- a/gateway/platforms/api_server_openai_routes.py
 +++ b/gateway/platforms/api_server_openai_routes.py
-@@ -1236,6 +1236,10 @@
+@@ -1236,6 +1236,10 @@ class OpenAICompatRoutesMixin:
                  (isinstance(result, dict) and result.get("_notification_presentation_suppressed") is True)
                  or getattr(agent_error, "_notification_presentation_suppressed", False) is True
              )
@@ -20,6 +22,8 @@ diff --git a/gateway/platforms/api_server_openai_routes.py b/gateway/platforms/a
              # content) can return a final_response without firing any content delta; emit it
              # once so the client does not see an empty stream (#31449). Mirrors
 diff --git a/tests/gateway/test_stream_final_response.py b/tests/gateway/test_stream_final_response.py
+new file mode 100644
+index 0000000000..24eeb172f6
 --- /dev/null
 +++ b/tests/gateway/test_stream_final_response.py
 @@ -0,0 +1,48 @@

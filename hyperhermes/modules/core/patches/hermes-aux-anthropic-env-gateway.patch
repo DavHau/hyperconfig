@@ -34,9 +34,10 @@ main model through the gateway; without this patch 529 and 401 abort).
 
 v1.0.2 port: rebased (not upstream): ANTHROPIC_BASE_URL exception added to v1.0.2's _is_aux_anthropic_target guard (loopback-proxy aware); regression tests added to tests/agent/test_anthropic_env_base_url_call_sites.py (TestAuxExplicitEnvGateway, fails without the fix).
 v1.1.0 port: rebased: tests only (upstream removed the neighbouring test).
+v1.1.2 port: moved: v1.1.2 split context_compressor.py; the configured-model lookup is in agent/compaction/summary.py and applies only when no route was recorded.
 
 diff --git a/agent/auxiliary_client.py b/agent/auxiliary_client.py
-index 99fffd8ff7..f557c4a4ab 100644
+index d355d4c9eb..af94e17988 100644
 --- a/agent/auxiliary_client.py
 +++ b/agent/auxiliary_client.py
 @@ -2997,9 +2997,14 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
@@ -55,12 +56,12 @@ index 99fffd8ff7..f557c4a4ab 100644
              logger.warning(
                  "Auxiliary client: refusing anthropic explicit base_url %r — not an "
                  "Anthropic-compatible host; no client built and no request sent.", override_url,
-diff --git a/agent/context_compressor.py b/agent/context_compressor.py
-index 104eedebc7..6107da3e88 100644
---- a/agent/context_compressor.py
-+++ b/agent/context_compressor.py
-@@ -1897,6 +1897,16 @@ Describe agent/tool work only as completed actions, state, or historical work.]"
- }
+diff --git a/agent/compaction/summary.py b/agent/compaction/summary.py
+index 3a17a891cd..83fbbd857c 100644
+--- a/agent/compaction/summary.py
++++ b/agent/compaction/summary.py
+@@ -817,6 +817,16 @@ def render_tool_calls_for_summary(
+     return "\n[Tool calls:\n" + "\n".join(rendered) + "\n]", call_count
  
  
 +def _configured_compression_model() -> str:
@@ -73,11 +74,11 @@ index 104eedebc7..6107da3e88 100644
 +    return "" if model in ("", "auto", "default") else model
 +
 +
- class ContextCompressor(
-     SummaryDispatchMixin, SummaryInputSamplingMixin, PreLlmSkipMixin, CompressionTelemetryMixin, MicroCompactionMixin,
-     ProactivePruneMixin, CompactionWindowMixin, DurableStateMixin, ContextEngine,
-@@ -3330,7 +3340,13 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
-                 response = call_llm(**call_kwargs)
+ class SummaryGenerationMixin:
+     """Summary LLM dispatch, prompt assembly, static fallback, and failure classification."""
+ 
+@@ -1086,7 +1096,13 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
+                 response = self._summary_call_llm()(**call_kwargs)
          finally:
              route_known = bool(_aux_route.get("provider") and _aux_route.get("model"))
 -            _aux_model = _aux_route.get("model") or self.summary_model or self.model or ""
@@ -134,7 +135,7 @@ index 8823d3968c..9189df2715 100644
 +        client, _url = self._try(tmp_path, monkeypatch, GATEWAY)
 +        assert client is None
 diff --git a/tests/agent/test_compression_auto_summary_fallback.py b/tests/agent/test_compression_auto_summary_fallback.py
-index b0f692a31b..b947d279aa 100644
+index b0f692a31b..f1bcd93795 100644
 --- a/tests/agent/test_compression_auto_summary_fallback.py
 +++ b/tests/agent/test_compression_auto_summary_fallback.py
 @@ -44,3 +44,34 @@ def test_auto_resolved_summary_model_falls_back_to_main_on_empty_content():
@@ -163,7 +164,7 @@ index b0f692a31b..b947d279aa 100644
 +    with patch("agent.context_compressor.get_model_context_length", return_value=100000):
 +        c = ContextCompressor(model="main-model", provider="anthropic", quiet_mode=True)
 +    with (
-+        patch("agent.context_compressor._configured_compression_model", return_value="claude-opus-5-5"),
++        patch("agent.compaction.summary._configured_compression_model", return_value="claude-opus-5-5"),
 +        patch("agent.context_compressor.call_llm", side_effect=_route) as mock_call,
 +    ):
 +        result = c._generate_summary(_msgs())

@@ -43,12 +43,13 @@ here, still names the former).
 v1.0.2 port: rewritten (v1.0.2 still opens web links in the in-app Browser; openLink, the context menu's "Open in in-app browser" items (now via openUrlInNewBrowserTab) and the agent's preview.open are re-pointed as before; the new redesign click paths (overview-pane and chat-items-pane file rows) use openPreviewFromClick; the external-links toggle is hidden in both layouts via NATIVE_CONTROL_OFFERED; the openExternal permission deny is dropped: v1.0.2's preview-guest-permissions.ts (cd3cb53ca3) denies every non-allowlisted permission on every preview partition; new test gets the jsdom directive. Upstream tests that assert in-app browsing (preview.test.ts, external-link.test.tsx, app-context-menu.test.tsx, preview-guest-preload.test.ts) contradict this patch by design and are not run, as before)
 v1.0.8 port: rebased: the blank Browser's typed address goes to the system browser before v1.0.8's steered navigation (navigateTo(url, 'address'|'target')); a target load keeps upstream's path (an http(s) tab never opens, see openPreview). The context menu's v1.0.8 'Open in in-app browser' items (image, link, composer link) are removed as before.
 v1.1.0 port: rebased: upstream opens a directory target in the file manager first; everything else still goes through openPreviewFromClick. actOnActivePreview passes upstream's new mayStart on.
+v1.1.2 port: rebased: context only.
 
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index ac757e85bf..7ad5ea71b2 100644
+index 627f75b0f0..af16dd12c0 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
-@@ -11180,6 +11180,22 @@ function installPreviewGuestPreload() {
+@@ -11092,6 +11092,22 @@ function installPreviewGuestPreload() {
          installPreviewFileScope(session.fromPartition(p))
        )
      })
@@ -329,10 +330,10 @@ index 8e2eedf613..0c9fcf7782 100644
          return
        }
 diff --git a/apps/desktop/src/app/chat/items/chat-items-pane.tsx b/apps/desktop/src/app/chat/items/chat-items-pane.tsx
-index 623f60e258..7533eb0333 100644
+index 48ce98ae2b..047e99777a 100644
 --- a/apps/desktop/src/app/chat/items/chat-items-pane.tsx
 +++ b/apps/desktop/src/app/chat/items/chat-items-pane.tsx
-@@ -18,7 +18,7 @@ import type { PixelIconName } from '@/lib/pixel-icon-registry'
+@@ -19,7 +19,7 @@ import type { PixelIconName } from '@/lib/pixel-icon-registry'
  import { artifactPreviewTarget, type ArtifactRecord } from '@/store/artifacts'
  import { closeChatItems } from '@/store/chat-items'
  import { $showsAdvancedChrome } from '@/store/interface-mode'
@@ -341,7 +342,7 @@ index 623f60e258..7533eb0333 100644
  import { $focusedStoredSessionId } from '@/store/session-focus'
  
  import { PageTabs } from '../../redesign/page-header'
-@@ -94,7 +94,7 @@ function FileRow({ chat, item }: { chat: IndexedChat | undefined; item: IndexedI
+@@ -95,7 +95,7 @@ function FileRow({ chat, item }: { chat: IndexedChat | undefined; item: IndexedI
      const target = localPreviewTarget(item.value)
  
      if (target) {
@@ -414,10 +415,10 @@ index 13b7070a9b..b2fae400fd 100644
          // measurements do not include — ask the webview, not the window.
          webview.sendInputEvent(toWebviewInputSpace(event, webview.getZoomFactor?.()))
 diff --git a/apps/desktop/src/app/chat/right-rail/preview-file.tsx b/apps/desktop/src/app/chat/right-rail/preview-file.tsx
-index 30b06381f6..796d1e6f9a 100644
+index 4e0e7bc4bb..1fadeac804 100644
 --- a/apps/desktop/src/app/chat/right-rail/preview-file.tsx
 +++ b/apps/desktop/src/app/chat/right-rail/preview-file.tsx
-@@ -54,7 +54,7 @@ import {
+@@ -60,7 +60,7 @@ import {
    isPreviewTargetRetargeted,
    isRenamedPreviewTarget,
    markPreviewTabMissing,
@@ -426,7 +427,7 @@ index 30b06381f6..796d1e6f9a 100644
    type PreviewTarget
  } from '@/store/preview'
  import { setPreviewDirty } from '@/store/preview-edit'
-@@ -419,7 +419,7 @@ async function openLinkedNote(target: string, filePath?: string) {
+@@ -431,7 +431,7 @@ async function openLinkedNote(target: string, filePath?: string) {
    const preview = await normalizeOrLocalPreviewTarget(target, noteDirectory(filePath))
  
    if (preview) {
@@ -481,10 +482,10 @@ index bd6b90d247..754596a361 100644
  
  /** Register a live pane's input channel; returns an idempotent unregister. */
 diff --git a/apps/desktop/src/app/chat/right-rail/preview-pane.tsx b/apps/desktop/src/app/chat/right-rail/preview-pane.tsx
-index 5fcb02d728..01a6870b53 100644
+index 7159c4961d..d202139a2a 100644
 --- a/apps/desktop/src/app/chat/right-rail/preview-pane.tsx
 +++ b/apps/desktop/src/app/chat/right-rail/preview-pane.tsx
-@@ -44,6 +44,7 @@ import {
+@@ -45,6 +45,7 @@ import {
    commitBrowserTabLocation,
    failPreviewServerRestart,
    noteBrowserPage,
@@ -492,8 +493,8 @@ index 5fcb02d728..01a6870b53 100644
    popOutBrowserTab,
    type PreviewRenderMode,
    previewTabOwnerProfile,
-@@ -84,7 +85,7 @@ import { runPreviewGuestScript, usePreviewDriveChannels, withPreviewDeadline } f
- import { LocalFilePreview, PreviewEmptyState, PreviewModeSwitcher } from './preview-file'
+@@ -85,7 +86,7 @@ import { runPreviewGuestScript, usePreviewDriveChannels, withPreviewDeadline } f
+ import { LocalFilePreview, PreviewEmptyState, PreviewFileActions, PreviewModeSwitcher } from './preview-file'
  import { usePreviewFileWatch, usePreviewReloads, useRemoteHtmlPreviewData } from './preview-file-watch'
  import { usePreviewGuestOffscreen } from './preview-guest-offscreen'
 -import { type PreviewInputEvent } from './preview-input'
@@ -501,7 +502,7 @@ index 5fcb02d728..01a6870b53 100644
  import { PREVIEW_BROWSER_ATTR, registerPreviewNav } from './preview-nav'
  import { registerPreviewPageReader } from './preview-reader'
  import { watchPreviewDocumentLifecycle } from './preview-script-runner'
-@@ -865,6 +866,16 @@ export function PreviewPane({
+@@ -868,6 +869,16 @@ export function PreviewPane({
  
    const navigateTo = useCallback(
      (url: string, source: 'address' | 'target' = 'address') => {
@@ -518,7 +519,7 @@ index 5fcb02d728..01a6870b53 100644
        const navigation = navigationRef.current
        if (!navigation) {
          return
-@@ -1137,7 +1148,16 @@ export function PreviewPane({
+@@ -1141,7 +1152,16 @@ export function PreviewPane({
  
        const url = String(detail.args?.[0] ?? '')
  
@@ -655,10 +656,10 @@ index 9e5f70cde3..358f50cf1b 100644
      })
      .catch(() => undefined)
 diff --git a/apps/desktop/src/app/redesign/overview-pane.tsx b/apps/desktop/src/app/redesign/overview-pane.tsx
-index 647de54843..6a853c82bb 100644
+index b5aca00032..0814a3ad72 100644
 --- a/apps/desktop/src/app/redesign/overview-pane.tsx
 +++ b/apps/desktop/src/app/redesign/overview-pane.tsx
-@@ -45,7 +45,7 @@ import { machineReachable, machineRowFactsNow } from '@/store/machine-status'
+@@ -46,7 +46,7 @@ import { machineReachable, machineRowFactsNow } from '@/store/machine-status'
  import { notifyError } from '@/store/notifications'
  import { $activeOverviewContribution } from '@/store/overview-contributions'
  import { machineOrderKey } from '@/store/portal-agent-order'
@@ -667,7 +668,7 @@ index 647de54843..6a853c82bb 100644
  import {
    $activeGatewayProfile,
    $sessionListProfileScope,
-@@ -491,7 +491,7 @@ function OverviewPaneContent() {
+@@ -492,7 +492,7 @@ function OverviewPaneContent() {
      const target = localPreviewTarget(item.value)
  
      if (target) {
@@ -699,10 +700,10 @@ index 740e1684fb..f4f46156cd 100644
        notifyError(error, r.previewUnavailable)
      }
 diff --git a/apps/desktop/src/app/right-sidebar/review/file-tree.tsx b/apps/desktop/src/app/right-sidebar/review/file-tree.tsx
-index 160222a3f2..0fd819825f 100644
+index 750baeed82..7664165fc8 100644
 --- a/apps/desktop/src/app/right-sidebar/review/file-tree.tsx
 +++ b/apps/desktop/src/app/right-sidebar/review/file-tree.tsx
-@@ -30,7 +30,7 @@ import {
+@@ -31,7 +31,7 @@ import {
  } from '@/store/file-actions'
  import { $sidebarWorkspaceNodeOpen, revealFileInTree, toggleWorkspaceNodeCollapsed } from '@/store/layout'
  import { notifyError } from '@/store/notifications'
@@ -711,7 +712,7 @@ index 160222a3f2..0fd819825f 100644
  import {
    $reviewFiles,
    $reviewLoading,
-@@ -362,7 +362,7 @@ function ReviewFileRow({ node, depth }: { node: ReviewTreeNode; depth: number })
+@@ -361,7 +361,7 @@ function ReviewFileRow({ node, depth }: { node: ReviewTreeNode; depth: number })
          const preview = await normalizeOrLocalPreviewTarget(dragPath)
  
          if (preview) {
@@ -737,10 +738,10 @@ index c2b33f3da5..8c73894fa0 100644
    disableF12: nativeControl(() => Boolean(window.hermesDesktop?.setDisableF12)),
    /** The power-save blocker lives in the main process, likewise. */
 diff --git a/apps/desktop/src/components/chat/preview-attachment.tsx b/apps/desktop/src/components/chat/preview-attachment.tsx
-index 2450017aaf..6fe166a7ee 100644
+index 0e8dc726e8..cb97c628be 100644
 --- a/apps/desktop/src/components/chat/preview-attachment.tsx
 +++ b/apps/desktop/src/components/chat/preview-attachment.tsx
-@@ -9,7 +9,7 @@ import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
+@@ -12,7 +12,7 @@ import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
  import { deferNetworkPreview, downloadGatewayMediaFile } from '@/lib/media'
  import { previewName } from '@/lib/preview-targets'
  import { notifyError } from '@/store/notifications'
@@ -749,7 +750,7 @@ index 2450017aaf..6fe166a7ee 100644
  
  /** What the Electron main process said about this target's LOCAL filesystem
   * state (#101683). `null` keeps the stock card — remote-backend targets keep
-@@ -194,7 +194,7 @@ export function PreviewAttachment({ target }: { target: string }) {
+@@ -214,7 +214,7 @@ export function PreviewAttachment({ target }: { target: string }) {
          return
        }
  
@@ -759,10 +760,10 @@ index 2450017aaf..6fe166a7ee 100644
        if (
          !mountedRef.current ||
 diff --git a/apps/desktop/src/i18n/en.ts b/apps/desktop/src/i18n/en.ts
-index 22644c1ed6..da599da458 100644
+index c5d619fe6e..4aa6d2824e 100644
 --- a/apps/desktop/src/i18n/en.ts
 +++ b/apps/desktop/src/i18n/en.ts
-@@ -4750,6 +4750,8 @@ export const en: Translations = {
+@@ -4767,6 +4767,8 @@ export const en: Translations = {
      unavailable: 'Preview unavailable',
      missingTarget: 'That path does not exist on this computer',
      missingTitle: 'File no longer exists',
@@ -772,10 +773,10 @@ index 22644c1ed6..da599da458 100644
        `${label} was deleted, moved, or its temporary location was cleared. This tab will not be restored on the next launch.`,
      opening: 'Opening...',
 diff --git a/apps/desktop/src/i18n/types.ts b/apps/desktop/src/i18n/types.ts
-index e3590e370d..b4d1e1d140 100644
+index 95ea883c11..275b901a92 100644
 --- a/apps/desktop/src/i18n/types.ts
 +++ b/apps/desktop/src/i18n/types.ts
-@@ -4123,6 +4123,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
+@@ -4141,6 +4141,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
      unavailable: string
      missingTarget: string
      missingTitle: string

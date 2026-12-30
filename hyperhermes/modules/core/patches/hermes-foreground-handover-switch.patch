@@ -5,11 +5,13 @@ $HERMES_HOME/logs from the agent's own shell. With toolSandbox that shell may
 write nothing there: every command printed "Permission denied" errors and ran
 in a sandbox inside the sandbox. ../tool-sandbox.nix sets the switch; the
 command is then spawned as upstream does.
+v1.1.2 port: rebased: context only.
 
 diff --git a/terminal_backends/process_registry_restart.py b/terminal_backends/process_registry_restart.py
+index cb58b5f20f..9b86ed68ef 100644
 --- a/terminal_backends/process_registry_restart.py
 +++ b/terminal_backends/process_registry_restart.py
-@@ -302,6 +302,8 @@
+@@ -302,6 +302,8 @@ def prepare_foreground(args: list[str], run_env: dict, *, login: bool, stdin_dat
      owner = _foreground_owner.get()
      if owner is None or login or stdin_data is not None:
          return None
@@ -19,6 +21,8 @@ diff --git a/terminal_backends/process_registry_restart.py b/terminal_backends/p
          if not spawn_is_restart_safe(False):
              return None
 diff --git a/tests/tools/test_foreground_handover_off.py b/tests/tools/test_foreground_handover_off.py
+new file mode 100644
+index 0000000000..d3974d208d
 --- /dev/null
 +++ b/tests/tools/test_foreground_handover_off.py
 @@ -0,0 +1,21 @@

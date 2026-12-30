@@ -691,7 +691,7 @@ in
         # wrapped call and a chance to pick a wrong name. An explicit list
         # REPLACES hermes' curated default (tools/tool_search.py,
         # hermes_cli/config_defaults.py tools.tool_search.defer), so this
-        # is that default of hermes v1.1.0 minus process_manage and
+        # is that default of hermes v1.1.2 minus process_manage and
         # text_to_speech (direct here since before upstream deferred it):
         # recheck it on a hermes bump (a tool hermes adds to its default list
         # stays direct here until added). Plugin and MCP tools (browser_*)
@@ -838,7 +838,7 @@ in
         # stats?" strip, the TUI). Every surface reads consent_state
         # (hermes_cli/observability/shared_metrics_consent.py) from the raw
         # config.yaml: answered once enabled or send is written, but an
-        # "off" without offer_version == OFFER_VERSION (2 in v0.23.0 to v1.1.0) is
+        # "off" without offer_version == OFFER_VERSION (2 in v0.23.0 to v1.1.2) is
         # asked again; recheck it on a hermes bump. enabled is also the
         # only collection gate (relay_shared_metrics.py, enabled).
         # hermes 1.0 installs the catalog's `default: true` plugins into
@@ -872,6 +872,28 @@ in
         # messages the user gets read-only toolsets (tools/cronjob_consent.py);
         # one that needs the terminal has to name it.
         cron.proactive = lib.mkDefault false;
+        # v1.1.2's "Following through" prompt block (it replaced the two
+        # enforcement blocks) also goes to Claude in chats with a person: a
+        # question about something broken "is a request to fix it", and with
+        # approvals.mode = off nothing asks first. Upstream's default models
+        # (agent/model_guidance/follow_through.py) without claude, which
+        # had neither older block; recheck the list on a hermes bump.
+        # "auto" turns it on for Claude too.
+        agent.tool_use_enforcement = lib.mkDefault [
+          "gpt"
+          "codex"
+          "gemini"
+          "gemma"
+          "grok"
+          "glm"
+          "qwen"
+          "deepseek"
+          "muse"
+          "kimi"
+          "minimax"
+          "mimo"
+          "mistral"
+        ];
 
         telemetry.shared_metrics = {
           enabled = lib.mkDefault false;

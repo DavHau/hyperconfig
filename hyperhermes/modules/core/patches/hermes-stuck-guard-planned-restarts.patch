@@ -36,9 +36,10 @@ Changes:
   agent is told the old session's id and how to go back to it.
 - A session already replaced by such a suspension goes back to its own history
   on the next resume.
+v1.1.2 port: rebased: the suspended-session check runs before v1.1.2's attachment capture.
 
 diff --git a/gateway/restart_auto_continue.py b/gateway/restart_auto_continue.py
-index 4c284e84..974e4aa0 100644
+index 4c284e84de..974e4aa0a4 100644
 --- a/gateway/restart_auto_continue.py
 +++ b/gateway/restart_auto_continue.py
 @@ -17,6 +17,9 @@ With ``agent.restart_auto_continue: true``:
@@ -119,10 +120,10 @@ index 4c284e84..974e4aa0 100644
              # Nothing is owed: the turn is settled and continues. Without this the crash-left reply
              # pass would deliver the boundary notice as the turn's "reply" and drop resume_pending.
 diff --git a/gateway/run.py b/gateway/run.py
-index e82fd9d3..0c0bf57c 100644
+index 667e07a061..79d4090359 100644
 --- a/gateway/run.py
 +++ b/gateway/run.py
-@@ -3012,6 +3012,13 @@ _AUTO_RESET_CONTEXT_NOTES = {
+@@ -2981,6 +2981,13 @@ _AUTO_RESET_CONTEXT_NOTES = {
  }
  
  
@@ -137,7 +138,7 @@ index e82fd9d3..0c0bf57c 100644
      """Best-effort status publication; persistence must never abort or block the caller."""
      try:
 diff --git a/gateway/run_notifications_ownership.py b/gateway/run_notifications_ownership.py
-index 2e8d622e..17f48385 100644
+index 2e8d622e13..17f48385ed 100644
 --- a/gateway/run_notifications_ownership.py
 +++ b/gateway/run_notifications_ownership.py
 @@ -228,7 +228,8 @@ class GatewayNotificationOwnershipMixin:
@@ -151,10 +152,10 @@ index 2e8d622e..17f48385 100644
          try:
              restored = await cast(Any, self).async_session_store._poisoned_route_owner(session_key, proof_route)
 diff --git a/gateway/run_shutdown.py b/gateway/run_shutdown.py
-index 79e95b95..dbfa0c5c 100644
+index c6ea302b7c..db550fced0 100644
 --- a/gateway/run_shutdown.py
 +++ b/gateway/run_shutdown.py
-@@ -150,6 +150,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
+@@ -151,6 +151,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
          # Turns still running when the drain timed out, ``{key: (conversation, turn_token)}``: the only
          # ones a restart counts as stuck. Taken before the interrupt, while each marker is still held.
          stuck_strikes: dict = dataclasses.field(default_factory=dict)
@@ -163,7 +164,7 @@ index 79e95b95..dbfa0c5c 100644
          drain_elapsed: float = 0.0
          # API-server runs still live when the adapters were released; the adapter map is empty by the
          # time the SessionDB close gate runs, so the count has to be taken before ``adapters.clear()``.
-@@ -1227,9 +1229,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
+@@ -1226,9 +1228,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
          from gateway.run import _hermes_home
          return _hermes_home / self._STUCK_LOOP_FILE
  
@@ -219,7 +220,7 @@ index 79e95b95..dbfa0c5c 100644
              # One writer for the marker (gateway/restart_notice.py): the CLI restart stamps the same
              # file, and a rename on either side must not strand the other's write.
 diff --git a/gateway/run_turn_prepare.py b/gateway/run_turn_prepare.py
-index 03958260..523b092b 100644
+index 03958260cb..523b092b16 100644
 --- a/gateway/run_turn_prepare.py
 +++ b/gateway/run_turn_prepare.py
 @@ -273,6 +273,16 @@ def _resolve_channel_runtime(runner, source, model, runtime_kwargs, keep_model=F
@@ -262,10 +263,10 @@ index 03958260..523b092b 100644
          # Keep human text separate from skills, sender metadata, and other model context.
          # With no text (e.g. voice-only), retain the existing enriched-message title fallback.
 diff --git a/gateway/session_authority.py b/gateway/session_authority.py
-index f66ba332..d3170a42 100644
+index 7472b0c455..3e4bb79424 100644
 --- a/gateway/session_authority.py
 +++ b/gateway/session_authority.py
-@@ -1080,6 +1080,12 @@ class SessionAuthority:
+@@ -1092,6 +1092,12 @@ class SessionAuthority:
                  'clarify_batch', 'observe_computer', 'client'}
                  or not isinstance(request.payload['text'], str)):
              raise AuthorityRefusal('invalid_params')
@@ -275,11 +276,11 @@ index f66ba332..d3170a42 100644
 +            entry = self.runner.session_store.lookup_by_session_key(self.sessions[request.ref.session_id].route)
 +            if entry is not None and entry.suspended:
 +                raise AuthorityRefusal('session_suspended')
-         from gateway.session_ingress_media import admit_attachments
+         from gateway.session_ingress_media import admit_attachments, capture_lease, release_refused_capture
          from gateway.session_finite import admit_finite
          from gateway.session_surface import admit_surface
 diff --git a/gateway/session_lifecycle.py b/gateway/session_lifecycle.py
-index a4990482..48214981 100644
+index a499048287..4821498147 100644
 --- a/gateway/session_lifecycle.py
 +++ b/gateway/session_lifecycle.py
 @@ -215,8 +215,37 @@ class SessionLifecycleMixin(SessionStoreHost):
@@ -323,7 +324,7 @@ index a4990482..48214981 100644
      def _update_entry(self, session_key: str, mutate) -> bool:
          """Apply ``mutate(entry)`` under ``_lock`` and full-save outside ``_lock``; False when the
 diff --git a/gateway/session_local_recovery.py b/gateway/session_local_recovery.py
-index 9c0ac5fd..f0f7f050 100644
+index 9c0ac5fdfc..f0f7f050e8 100644
 --- a/gateway/session_local_recovery.py
 +++ b/gateway/session_local_recovery.py
 @@ -202,6 +202,20 @@ def restorable_receipt(authority, sid):
@@ -370,7 +371,7 @@ index 9c0ac5fd..f0f7f050 100644
              _publish_local_route_locked(store, entry)
          adapter.policies[chat_id] = policy
 diff --git a/gateway/stuck_loop_counts.py b/gateway/stuck_loop_counts.py
-index ebb19301..8c3a2e2e 100644
+index ebb19301e7..8c3a2e2eae 100644
 --- a/gateway/stuck_loop_counts.py
 +++ b/gateway/stuck_loop_counts.py
 @@ -3,13 +3,24 @@
@@ -649,7 +650,7 @@ index ebb19301..8c3a2e2e 100644
  
  def suspend_stuck_loop_sessions(path: Path, store: Any, threshold: int) -> int:
 diff --git a/hermes_cli/oneshot_restart_wait.py b/hermes_cli/oneshot_restart_wait.py
-index 6176d4cb..ccdc3d46 100644
+index 6176d4cb0f..ccdc3d46a2 100644
 --- a/hermes_cli/oneshot_restart_wait.py
 +++ b/hermes_cli/oneshot_restart_wait.py
 @@ -15,7 +15,8 @@ follows its own admission:
@@ -755,7 +756,7 @@ index 6176d4cb..ccdc3d46 100644
                      if result is not None:
 diff --git a/tests/gateway/test_stuck_guard_planned_restart.py b/tests/gateway/test_stuck_guard_planned_restart.py
 new file mode 100644
-index 00000000..bf66451a
+index 0000000000..bf66451a36
 --- /dev/null
 +++ b/tests/gateway/test_stuck_guard_planned_restart.py
 @@ -0,0 +1,398 @@
@@ -1159,7 +1160,7 @@ index 00000000..bf66451a
 +        close_stores_under(authority.persistence.scope.profile_dir)
 diff --git a/tests/hermes_cli/test_oneshot_planned_restarts.py b/tests/hermes_cli/test_oneshot_planned_restarts.py
 new file mode 100644
-index 00000000..565c271f
+index 0000000000..565c271f5b
 --- /dev/null
 +++ b/tests/hermes_cli/test_oneshot_planned_restarts.py
 @@ -0,0 +1,63 @@
@@ -1228,7 +1229,7 @@ index 00000000..565c271f
 +    assert "suspended" in result["error"] and "hermes chat --resume" in result["error"], result
 diff --git a/tests/tui_gateway/test_planned_restart_attempts.py b/tests/tui_gateway/test_planned_restart_attempts.py
 new file mode 100644
-index 00000000..c71288a2
+index 0000000000..c71288a285
 --- /dev/null
 +++ b/tests/tui_gateway/test_planned_restart_attempts.py
 @@ -0,0 +1,47 @@
@@ -1280,7 +1281,7 @@ index 00000000..c71288a2
 +    _age(tmp_path, 3600)
 +    assert tm.read_turn_marker(tmp_path, "key")["attempts"] == 2
 diff --git a/tui_gateway/session_reaper.py b/tui_gateway/session_reaper.py
-index 70f92a09..ec201526 100644
+index 34ce99115a..a789efb78e 100644
 --- a/tui_gateway/session_reaper.py
 +++ b/tui_gateway/session_reaper.py
 @@ -150,6 +150,10 @@ def _stop_turns_before_exit(budget_s: float | None = None) -> None:
@@ -1295,7 +1296,7 @@ index 70f92a09..ec201526 100644
              _interrupt_session_turn(sid, session)
          if (t := session.get("_run_thread")) is not None and t is not threading.current_thread():
 diff --git a/tui_gateway/turn_marker.py b/tui_gateway/turn_marker.py
-index 4cf862ec..1a52539c 100644
+index 4cf862ec37..1a52539cbf 100644
 --- a/tui_gateway/turn_marker.py
 +++ b/tui_gateway/turn_marker.py
 @@ -134,7 +134,30 @@ def record_turn_start(home: Path | str, session_key: str, prompt: str, *, attemp

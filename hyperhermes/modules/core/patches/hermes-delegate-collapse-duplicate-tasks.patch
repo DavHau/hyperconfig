@@ -76,9 +76,10 @@ modules/core/package.nix applied.
 
 v1.0.2 port: rebased: delegate_task collapse/note/index mapping moved into agent/subagents/spawn.py (before refuse_waiting_duplicates, so waiting-goal copies collapse to one refused entry); tests moved to tests/agent/subagents/. The _RESUME_META skip and its test are dropped: restart resume is now upstream delegation.auto_resume via delegate_task(action='continue'), which never reaches the tasks normalization.
 v1.1.0 port: rebased: the spawn path moved from delegate_task into _spawn (run once per request id, dispatch receipts); the collapse sits inside it, so a receipt's payload digest is the model's own array.
+v1.1.2 port: rebased; a refused task list goes through _fail like the other refusals.
 
 diff --git a/agent/subagents/spawn.py b/agent/subagents/spawn.py
-index 289f0bb895..32dbb6cdaf 100644
+index 83182d7df0..a2de5f0da6 100644
 --- a/agent/subagents/spawn.py
 +++ b/agent/subagents/spawn.py
 @@ -11,6 +11,7 @@ the delegation call and the summary result, never the child's intermediate
@@ -89,7 +90,7 @@ index 289f0bb895..32dbb6cdaf 100644
  import logging
  import time
  import weakref
-@@ -52,7 +53,8 @@ from agent.subagents.registry import (
+@@ -55,7 +56,8 @@ from agent.subagents.registry import (
      steer_subagent,
  )
  from tools.delegate_tool_tasks import (
@@ -99,10 +100,10 @@ index 289f0bb895..32dbb6cdaf 100644
  )
  from agent.subagents.resumable import refused_start
  from agent.subagents.tuning import pin_child_service_tier
-@@ -705,6 +707,15 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
+@@ -756,9 +758,18 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
              max_iterations, default_max_iter,
          )
-     max_children = _get_max_concurrent_children()
+     max_children = delegate_tool_config._get_max_concurrent_children(cfg)
 +    # Models sometimes repeat one entry (20 identical goals -> 20 children on one device) or leave an empty stray
 +    # entry that would fail the whole batch: collapse them before validation (and before refuse_waiting_duplicates,
 +    # which then sees one copy) and tell the model in the result. A restart resume (delegation.auto_resume) goes
@@ -113,9 +114,13 @@ index 289f0bb895..32dbb6cdaf 100644
 +        return _with_dedup_note(tool_error(message if mapped else _map_task_indexes(message, dedup_origin)), dedup_note)
 +
      task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
+     if task_list is None or err:
+-        return tool_error(err or "No tasks to delegate.")
++        return _fail(err or "No tasks to delegate.")
+     task_schemas, err = _coerce_task_schemas(task_list, output_schema)
      if not err:
-         task_schemas, err = _coerce_task_schemas(task_list, output_schema)
-@@ -717,20 +728,23 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
+         task_images, err = _coerce_task_images(task_list, images)
+@@ -769,20 +780,23 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
          # preflight failures (e.g. pinned delegation.command missing from PATH) refuse the spawn loudly (#80450).
          routes, err = _routes_for(task_list, cfg, credentials_cfg, parent_agent)
      if err:
@@ -143,7 +148,7 @@ index 289f0bb895..32dbb6cdaf 100644
  
      overall_start = time.monotonic()
      # Live transcripts: cache/delegation/live/<id>/task-<n>.log per task, a side channel with zero effect on message
-@@ -761,7 +775,7 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
+@@ -813,7 +827,7 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
          live_deleg_id=live_deleg_id, live_writers=live_writers, task_images=task_images,
      )
      if err:
@@ -152,7 +157,7 @@ index 289f0bb895..32dbb6cdaf 100644
      if admission is not None:  # from here on children may start: a lost reply must not respawn them
          try:
              admission.note_delegation(live_deleg_id)
-@@ -779,4 +793,18 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
+@@ -831,4 +845,18 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
          live_deleg_id, live_writers, live_paths, *origin, overall_start,
          live_home=_live_home, refused=refused, admission=admission,
      )

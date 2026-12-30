@@ -19,9 +19,10 @@ that gets a new internal id while the steer is unanswered; a steer the gateway
 took but whose answer was lost: the message stays queued and is sent again.
 
 Tests: cases added to src/app/chat/composer/hooks/paused-queue-order.test.tsx.
+v1.1.2 port: rebased: the claimed steer passes v1.1.2's busy mode; rows the gateway holds use upstream's own steer.
 
 diff --git a/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx b/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
-index 4237df58..506ca8bf 100644
+index 4237df5820..506ca8bfdf 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
 +++ b/apps/desktop/src/app/chat/composer/hooks/paused-queue-order.test.tsx
 @@ -16,8 +16,10 @@ import {
@@ -338,10 +339,10 @@ index 4237df58..506ca8bf 100644
 +  }
 +)
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
-index df8d623b..3d0a7072 100644
+index af97f43217..064b75941c 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
-@@ -36,7 +36,8 @@ import {
+@@ -37,7 +37,8 @@ import {
    stopWatcher,
    unparkQueuedPrompts,
    updateQueuedPrompt,
@@ -351,7 +352,7 @@ index df8d623b..3d0a7072 100644
  } from '@/store/composer-queue'
  import { activeGateway } from '@/store/gateway'
  import { notify } from '@/store/notifications'
-@@ -757,7 +758,7 @@ export function useComposerQueue({
+@@ -762,7 +763,7 @@ export function useComposerQueue({
    )
  
    // Deliver a queued entry as a mid-turn redirect — the queue-panel sibling of
@@ -360,16 +361,18 @@ index df8d623b..3d0a7072 100644
    // rides the live turn (the gateway either restarts the active request with
    // its displayed context or waits for the current tool boundary), so the turn
    // keeps flowing and the remaining queue is untouched. Only meaningful while
-@@ -796,22 +797,43 @@ export function useComposerQueue({
+@@ -801,24 +802,45 @@ export function useComposerQueue({
  
        triggerHaptic('submit')
        const releaseQueue = parkReleaser(activeQueueSessionKey)
 +      const stoppedSince = stopWatcher(activeQueueSessionKey)
  
+       // Only `interrupt` may cut the reply being written; under the other modes it joins the turn.
+       const mode = busyInputMode === 'steer' || busyInputMode === 'queue' ? 'steer' : 'interrupt'
        setRowSteering(id, true)
  
        try {
--        const accepted = await Promise.resolve(onSteer(resolved.transportText))
+-        const accepted = await Promise.resolve(onSteer(resolved.transportText, mode))
 +        const steered = await withRowSteerClaim(activeQueueSessionKey, async queue => {
 +          // While this waited for the claim the user can have pressed Stop, switched chats (a steer goes to
 +          // the chat on screen) or edited the row, and another window can have sent it.
@@ -388,7 +391,7 @@ index df8d623b..3d0a7072 100644
 +          // Rejected (turn already settling, gateway said no): leave the entry
 +          // queued exactly where it was — the settle drain picks it up, so the
 +          // words are never lost. Only a delivered redirect consumes the entry.
-+          if (!(await onSteer(now.transportText))) {
++          if (!(await onSteer(now.transportText, mode))) {
 +            return false
 +          }
  
@@ -413,7 +416,7 @@ index df8d623b..3d0a7072 100644
        } finally {
          setRowSteering(id, false)
        }
-@@ -873,12 +895,15 @@ export function useComposerQueue({
+@@ -897,12 +919,15 @@ export function useComposerQueue({
        return (
          steered ||
          (!stoppedSince().stopped &&
@@ -426,13 +429,13 @@ index df8d623b..3d0a7072 100644
            sendQueuedUnlessPaused(id))
        )
      },
--    [activeQueueSessionKey, busy, sendQueuedUnlessPaused, sessionLoading, steerQueuedUnlessPaused]
-+    [activeQueueSessionKey, busy, queueEditRef, sendQueuedUnlessPaused, sessionLoading, steerQueuedUnlessPaused]
+-    [activeQueueSessionKey, backendSwitching, busy, queueEdit, sendQueuedUnlessPaused, sessionId, sessionLoading, steerQueuedUnlessPaused, t]
++    [activeQueueSessionKey, backendSwitching, busy, queueEdit, queueEditRef, sendQueuedUnlessPaused, sessionId, sessionLoading, steerQueuedUnlessPaused, t]
    )
  
    // Writing on after a Stop is fresh intent: entries that used up their attempts before it get new ones,
 diff --git a/apps/desktop/src/store/composer-queue.ts b/apps/desktop/src/store/composer-queue.ts
-index 8e7e5eae..0ab15323 100644
+index 8e7e5eaebb..0ab1532369 100644
 --- a/apps/desktop/src/store/composer-queue.ts
 +++ b/apps/desktop/src/store/composer-queue.ts
 @@ -647,6 +647,19 @@ export const withQueueDrainClaim = <T>(sid: string, task: (queue: QueuedPromptEn

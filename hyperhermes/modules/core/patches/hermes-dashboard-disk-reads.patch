@@ -21,21 +21,22 @@ The gateway's channel directory asked every 5 minutes for the chats of one
 platform and read every session for it: 290 MB on a store with 16,000 cron
 sessions and one chat. The platform's spellings now come from the index of
 sources.
+v1.1.2 port: rebased: context only.
 
 diff --git a/persistence/sqlite/_schema.py b/persistence/sqlite/_schema.py
-index a309cb60..e5d51cf0 100644
+index a9ddcc9bd3..845477cf33 100644
 --- a/persistence/sqlite/_schema.py
 +++ b/persistence/sqlite/_schema.py
 @@ -37,7 +37,7 @@ from ._schema_ddl import (
-     DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY,
+     DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY, READER_OPTIONAL_COLUMNS,
      FTS_SQL, FTS_STALE_KEY, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL,
      SCHEMA_SQL, SCHEMA_VERSION, _FTS5_SHADOW_SUFFIXES, _non_continuation_child_sql, _FTS_TRIGGERS, _drop_orphan_fts_shadow_tables, trigram_layout_current,
 -    SESSIONS_LIST_REVISION_SQL, create_state_meta_value_indexes,
 +    LIST_MARKER_SQL, SESSIONS_LIST_REVISION_SQL, create_state_meta_value_indexes,
      _ephemeral_child_sql, _first_segments_not_marked_with_their_parent, _sql_json_extract, base_index_recognised,
-     base_source_view_is_stale, fts_layout_current, fts_layout_drift, fts_trigram_session_sql,
+     base_source_view_is_stale, declared_columns, execute_schema_columns, fts_layout_current, fts_layout_drift, fts_trigram_session_sql,
  )
-@@ -1147,6 +1147,7 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
+@@ -1120,6 +1120,7 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
      # A missing list-revision trigger is (re)created here; that DDL moves the schema cookie
      # session_projection_revision() returns with the revision, so no stamp read before the gap matches.
      _execute_ddl_skipping_settled_triggers(cursor, SESSIONS_LIST_REVISION_SQL)
@@ -44,10 +45,10 @@ index a309cb60..e5d51cf0 100644
      # Heal NULL ``active`` rows on every startup: older reconciler builds added ``active``
      # without NOT NULL DEFAULT 1, so ``WHERE active = 1`` loaders hid whole histories. A
 diff --git a/persistence/sqlite/_schema_ddl.py b/persistence/sqlite/_schema_ddl.py
-index 46b8035a..1e94a957 100644
+index 28ea6e381d..69cfa7b2c6 100644
 --- a/persistence/sqlite/_schema_ddl.py
 +++ b/persistence/sqlite/_schema_ddl.py
-@@ -608,6 +608,26 @@ BEGIN
+@@ -633,6 +633,26 @@ BEGIN
  {_list_revision_bump("new")}END;
  """
  
@@ -75,10 +76,10 @@ index 46b8035a..1e94a957 100644
  # sessions_runtime_ledger_delete_guard: every delete path in this release retires a session's ledger rows
  # (session_admissions / worker_executions, ON DELETE RESTRICT) first, so only a release that predates the
 diff --git a/persistence/sqlite/conversation/_store/compression.py b/persistence/sqlite/conversation/_store/compression.py
-index 1d3741a0..0d6d0ebd 100644
+index b84190f3d2..4e283474b8 100644
 --- a/persistence/sqlite/conversation/_store/compression.py
 +++ b/persistence/sqlite/conversation/_store/compression.py
-@@ -119,7 +119,7 @@ _UNSET_ANCESTOR_SQL = """
+@@ -137,7 +137,7 @@ _UNSET_ANCESTOR_SQL = """
  """
  
  
@@ -87,7 +88,7 @@ index 1d3741a0..0d6d0ebd 100644
      """Copy *session_id*'s ``created_source`` onto compression ancestors that have none.
  
      A list page shows a compressed conversation as its root, painted as the tip, and filters on
-@@ -130,24 +130,27 @@ def stamp_compression_ancestors(conn, session_id: str) -> None:
+@@ -148,24 +148,27 @@ def stamp_compression_ancestors(conn, session_id: str) -> None:
      count as unset, as in the creator upsert. An ancestor already on the same surface is walked through
      (a NULL root behind a stamped mid segment still gets stamped); another surface stops it.
      A chain with no unset ancestor returns after one query (``_UNSET_ANCESTOR_SQL``).
@@ -120,7 +121,7 @@ index 1d3741a0..0d6d0ebd 100644
  
  
  _UNSTAMPED_EDGE_CHILD_SQL = f"""
-@@ -210,10 +213,9 @@ def stamp_legacy_compression_chains(holder: StoreHolder) -> int:
+@@ -229,10 +232,9 @@ def stamp_legacy_compression_chains(holder: StoreHolder) -> int:
      a one-hop walk per stamped child of an unset compression parent that the walk does not
      follow (a non-preferred sibling). Returns the rows stamped."""
      def _do(conn):
@@ -135,7 +136,7 @@ index 1d3741a0..0d6d0ebd 100644
  
  
 diff --git a/persistence/sqlite/conversation/_store/gateway.py b/persistence/sqlite/conversation/_store/gateway.py
-index 00c9a950..baec30ea 100644
+index 00c9a95091..baec30ea09 100644
 --- a/persistence/sqlite/conversation/_store/gateway.py
 +++ b/persistence/sqlite/conversation/_store/gateway.py
 @@ -29,6 +29,7 @@ def list_gateway_sessions(
@@ -149,7 +150,7 @@ index 00c9a950..baec30ea 100644
      return [_session_row_dict(r) for r in holder._read_all(query, params)]
 diff --git a/persistence/sqlite/conversation/_store/recent_page.py b/persistence/sqlite/conversation/_store/recent_page.py
 new file mode 100644
-index 00000000..33827cd3
+index 0000000000..33827cd3d4
 --- /dev/null
 +++ b/persistence/sqlite/conversation/_store/recent_page.py
 @@ -0,0 +1,193 @@
@@ -347,18 +348,18 @@ index 00000000..33827cd3
 +        if conn.in_transaction:
 +            conn.rollback()
 diff --git a/persistence/sqlite/conversation/_store/sessions.py b/persistence/sqlite/conversation/_store/sessions.py
-index ae72e3e8..716f7c58 100644
+index 5c76a3da3d..3ce282f948 100644
 --- a/persistence/sqlite/conversation/_store/sessions.py
 +++ b/persistence/sqlite/conversation/_store/sessions.py
-@@ -28,6 +28,7 @@ from persistence.sqlite.conversation._store.compression import (
- from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE, _delete_unreferenced_system_prompts, _session_row_dict
+@@ -29,6 +29,7 @@ from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE
+ from persistence.sqlite.conversation._store.prompt_refs import point_session_at_stored_text
  from persistence.sqlite.conversation._store.messages import _bump_conversation_generation, _display_messages_from_conn, _is_explicit_fork_child_row
  from persistence.sqlite.conversation._store.portability import _compact_session_cols
 +from persistence.sqlite.conversation._store.recent_page import ONLY_THESE, recent_page
+ from persistence.sqlite.conversation._store.turn_clock import clear_activity, restore_turn_clock, stamp_activity
  from persistence.sqlite.conversation._store.write_guards import _guarded_ids
  from persistence.sqlite.conversation._store.trigram_sessions import trigram_follows
- 
-@@ -304,14 +305,15 @@ _UPSERT_KEEP_EXISTING_SQL = ",\n".join(
+@@ -306,14 +307,15 @@ _UPSERT_KEEP_EXISTING_SQL = ",\n".join(
          "session_key", "chat_id", "chat_type", "thread_id", "parent_session_id", "cwd", "profile_name",
          "transport_profile", "git_repo_root", "origin_json", "display_name",
      )
@@ -382,7 +383,7 @@ index ae72e3e8..716f7c58 100644
  )
  
  
-@@ -1374,10 +1376,17 @@ def list_sessions_rich(
+@@ -1363,10 +1365,17 @@ def list_sessions_rich(
          # a child, at LIMIT 1 or 200.
          id_needle = (id_query or "").strip().lower()
          search_needle = (search_query or "").strip().lower()
@@ -404,7 +405,7 @@ index ae72e3e8..716f7c58 100644
                  WITH RECURSIVE chain(root_id, cur_id) AS (
                      SELECT s.id, s.id FROM sessions s {seed_where}
                      UNION ALL
-@@ -1415,8 +1424,9 @@ def list_sessions_rich(
+@@ -1404,8 +1413,9 @@ def list_sessions_rich(
                  JOIN sessions s ON s.id = page.page_id
                  {prompt_join}
                  ORDER BY _effective_last_active DESC, s.started_at DESC, s.id DESC
@@ -416,7 +417,7 @@ index ae72e3e8..716f7c58 100644
      else:
          query = f"""
                  {select_head}{_sql_session_last_active("s")} AS last_active
-@@ -1425,14 +1435,18 @@ def list_sessions_rich(
+@@ -1414,14 +1424,18 @@ def list_sessions_rich(
                  ORDER BY s.started_at DESC
                  LIMIT ? OFFSET ?
              """
@@ -439,7 +440,7 @@ index ae72e3e8..716f7c58 100644
      # Pinned back-fill runs BEFORE compression projection so a back-filled root
      # projects to its tip like any other row. Do not inherit the archived
 diff --git a/persistence/sqlite/conversation/_store/worker_lifecycle.py b/persistence/sqlite/conversation/_store/worker_lifecycle.py
-index 381c8faf..933a830f 100644
+index 25626b861f..a2b0ff2483 100644
 --- a/persistence/sqlite/conversation/_store/worker_lifecycle.py
 +++ b/persistence/sqlite/conversation/_store/worker_lifecycle.py
 @@ -20,7 +20,7 @@ def insert_session_row_in_transaction(
@@ -457,12 +458,12 @@ index 381c8faf..933a830f 100644
      )
 +    if prior is not None:
 +        conn.execute(_FILL_CREATED_SOURCE_SQL, {"id": session_id, "source": source})
-     if system_prompt_hash is not None:
-         _delete_unreferenced_system_prompts(conn)
+     # An existing row keeps the prompt it had: the text stored above then belongs to nobody.
+     drop_prompts_if_unreferenced(conn, system_prompt_hash)
      if parent_session_id:
 diff --git a/tests/persistence_sqlite/conversation/test_gateway_sessions_cost.py b/tests/persistence_sqlite/conversation/test_gateway_sessions_cost.py
 new file mode 100644
-index 00000000..24bd5ce9
+index 0000000000..24bd5ce9a6
 --- /dev/null
 +++ b/tests/persistence_sqlite/conversation/test_gateway_sessions_cost.py
 @@ -0,0 +1,56 @@
@@ -524,7 +525,7 @@ index 00000000..24bd5ce9
 +        assert _steps(many) - _steps(few) < 3000 * 10
 diff --git a/tests/persistence_sqlite/conversation/test_recent_page_cost.py b/tests/persistence_sqlite/conversation/test_recent_page_cost.py
 new file mode 100644
-index 00000000..326dd338
+index 0000000000..326dd33862
 --- /dev/null
 +++ b/tests/persistence_sqlite/conversation/test_recent_page_cost.py
 @@ -0,0 +1,354 @@
@@ -883,7 +884,7 @@ index 00000000..326dd338
 +        assert _list(db, **kw) == _full(db, **kw), (step, kw)
 +    assert hits[0] > 5  # it did answer from the remembered page
 diff --git a/tests/tui_gateway/test_change_watcher_journal_reads.py b/tests/tui_gateway/test_change_watcher_journal_reads.py
-index 54ae6f9c..134db3a2 100644
+index 54ae6f9c17..134db3a272 100644
 --- a/tests/tui_gateway/test_change_watcher_journal_reads.py
 +++ b/tests/tui_gateway/test_change_watcher_journal_reads.py
 @@ -111,12 +111,10 @@ def test_a_lost_journal_reads_every_row(profile, reads):
@@ -902,7 +903,7 @@ index 54ae6f9c..134db3a2 100644
  
  
 diff --git a/tui_gateway/change_notice_log.py b/tui_gateway/change_notice_log.py
-index a75ee27e..8031cfcd 100644
+index a75ee27e72..8031cfcd19 100644
 --- a/tui_gateway/change_notice_log.py
 +++ b/tui_gateway/change_notice_log.py
 @@ -123,10 +123,7 @@ def _read_journaled_window(before: ProfileSessionSig | None, after: ProfileSessi

@@ -23,79 +23,43 @@ redeems the upload's staged_upload receipt):
 v1.0.2 port: rebased (v1.0.2 still sends a remote attachment as one base64 frame; the OAuth bearer-path multipart hunk is dropped: v1.0.2's backend-json-fetch.ts (createBackendJsonFetcher) already passes uploads on the bearer leg; hermes:api keeps its withCloudSignInSentinel wrapper; the streamed upload is routed by the submission's owner route / captured source (v1.0.2 SubmissionDestination); the Webapp's 1 GiB stage now keeps images at 16 MiB as the header says (the old port raised them too). Upstream tests that assert the 16 MiB file cap (browser-uploads.test.ts x3, terminal-drop.test.ts x1) contradict this patch by design and are not run)
 v1.0.8 port: rebased: the streamed file's Content-Length joins v1.0.8's split request; formatApiRequestFailure is upstream's now (desktop-log-line.ts), our duplicate is dropped; a streamed receipt attaches through v1.0.8's attachFileWithLocalReadFallback as stagedUpload (no local-read fallback for it); the browser transport refuses a path upload before v1.0.8's transfer-target check.
 v1.1.0 port: rebased: fetchJson now builds requestHeaders before the request; the streamed body's Content-Length is set there.
+v1.1.2 port: rebuilt on v1.1.2's electron/local-file-upload.ts (StreamedBody, openFileForIpc), which streams images and media only; our own streaming code is gone. As upstream's uploader, a request without a connectionId is refused once the primary moved.
 
+diff --git a/apps/desktop/electron/local-file-upload.ts b/apps/desktop/electron/local-file-upload.ts
+index f87484b5d5..1e7467c504 100644
+--- a/apps/desktop/electron/local-file-upload.ts
++++ b/apps/desktop/electron/local-file-upload.ts
+@@ -80,7 +80,7 @@ function multipartFrame(filename: unknown, mimeType: unknown) {
+   }
+ }
+ 
+-function multipartFileBody(file: LocalFileUpload): StreamedBody {
++export function multipartFileBody(file: LocalFileUpload): StreamedBody {
+   const { contentType, head, tail } = multipartFrame(file.filename, file.mimeType)
+ 
+   return new StreamedBody(contentType, head.length + file.size + tail.length, async function* () {
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index 7ad5ea71b2..0866233529 100644
+index af16dd12c0..750334d37a 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
-@@ -4995,6 +4995,24 @@ function multipartBody(upload) {
-   const boundary = `----hermes-${crypto.randomBytes(12).toString('hex')}`
-   const filename = String(upload.filename || 'file').replace(/["\r\n]/g, '_')
- 
-+  if (upload.filePath) {
-+    // hyperhermes: a file on disk (an attachment for a remote gateway) streams from disk in the
-+    // request; it is never read whole into memory or sent as base64.
-+    const head = Buffer.from(
-+      `--${boundary}\r\n` +
-+        `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
-+        `Content-Type: ${upload.contentType || 'application/octet-stream'}\r\n\r\n`
-+    )
-+
-+    const tail = Buffer.from(`\r\n--${boundary}--\r\n`)
-+
-+    return {
-+      body: null,
-+      stream: { head, tail, filePath: upload.filePath, length: head.length + upload.size + tail.length },
-+      contentType: `multipart/form-data; boundary=${boundary}`
-+    }
-+  }
-+
-   const body = Buffer.concat([
-     Buffer.from(
-       `--${boundary}\r\n` +
-@@ -5017,11 +5035,12 @@ function fetchJson(url, token, options: any = {}) {
-         : null
- 
-       return new Promise((resolve, reject) => {
--        const { body, contentType } = options.upload
-+        const { body, contentType, stream: fileBody } = options.upload
-           ? multipartBody(options.upload)
-           : {
-               body: options.body === undefined ? undefined : Buffer.from(JSON.stringify(options.body)),
--              contentType: 'application/json'
-+              contentType: 'application/json',
-+              stream: null
-             }
- 
-         const parsed = new URL(url)
-@@ -5047,7 +5066,8 @@ function fetchJson(url, token, options: any = {}) {
-           // the gateway's OAuth gate verifies it via the provider stack with
-           // no cookie involved.
-           ...(options.bearer ? { Authorization: `Bearer ${options.bearer}` } : {}),
--          ...(body ? { 'Content-Length': String(body.length) } : {})
-+          ...(body ? { 'Content-Length': String(body.length) } : {}),
-+          ...(fileBody ? { 'Content-Length': String(fileBody.length) } : {})
-         }
- 
-         const conditional = prepareConditionalHeaders(
-@@ -5083,6 +5103,16 @@ function fetchJson(url, token, options: any = {}) {
-         // not be retried past this point.
-         requestState.bodySent = true
- 
-+        if (fileBody) {
-+          req.write(fileBody.head)
-+          const source = fs.createReadStream(fileBody.filePath, { highWaterMark: 1024 * 1024 })
-+          source.on('error', error => req.destroy(error))
-+          source.on('end', () => req.end(fileBody.tail))
-+          source.pipe(req, { end: false })
-+
-+          return
-+        }
-+
-         if (body) {
-           req.write(body)
-         }
-@@ -15065,7 +15095,11 @@ async function forwardHermesApiRequest(request, registryConnectionId) {
+@@ -347,6 +347,7 @@ import {
+   readFileDataUrlForIpc,
+   resolvePersistedRemoteToken,
+   resolvePreviewFilePath,
++  openFileForIpc,
+   resolveReadableFileForIpc,
+   resolveRemoteTokenPlainText,
+   resolveRequestedPathForIpc,
+@@ -396,7 +397,7 @@ import { parseNvidiaDriverMajor, parseNvidiaDriverVersion } from './linux-nvidia
+ import { createNvidiaEglRecovery } from './linux-nvidia-egl-recovery'
+ import { relaunchIfNoSandboxCameTooLate } from './linux-sandbox-relaunch'
+ import { createLocalBackendLifecycle, waitForTeardown } from './local-backend-lifecycle'
+-import { createLocalFileUploader, requestPayload, writePayload } from './local-file-upload'
++import { createLocalFileUploader, LocalFileUpload, multipartFileBody, requestPayload, StreamedBody, writePayload } from './local-file-upload'
+ import { isLaunchableLocalPath } from './local-filesystem-path'
+ import { localProfileIsLive } from './local-profile-liveness'
+ import { resolveIpcFileReadPath, resolveMediaStreamFile, resolvePreviewTargetPath } from './local-read-path'
+@@ -14975,7 +14976,12 @@ async function forwardHermesApiRequest(request, registryConnectionId) {
    return response
  }
  
@@ -104,32 +68,53 @@ index 7ad5ea71b2..0866233529 100644
 +  // hyperhermes: `upload.filePath` streams a file from disk (a large attachment for a remote
 +  // gateway). The path passes the same guard as the attachment read (sensitive paths, regular
 +  // file), capped at STREAMED_ATTACHMENT_MAX_BYTES; the renderer never names what main sends.
-+  const request = rawRequest?.upload?.filePath ? await withStreamedUploadFile(rawRequest) : rawRequest
++  const streamed = rawRequest?.upload?.filePath ? await openStreamedUpload(rawRequest) : null
++  const request = streamed ? streamed.request : rawRequest
    // Hold the deletion gate for BOTH profile deletes and renames: a concurrent
    // renderer reconnect entering ensureBackend() mid-mutation would otherwise
    // respawn the old-name backend and recreate its HERMES_HOME (#45474).
-@@ -15204,6 +15238,26 @@ ipcMain.handle('hermes:readFileDataUrl', async (_event, filePath, mode) => {
+@@ -15032,6 +15038,8 @@ ipcMain.handle('hermes:api', withCloudSignInSentinel(async (_event, request) =>
+     scheduleDesktopLogFlush()
+ 
+     throw error
++  } finally {
++    await streamed?.close()
    }
- })
+ }))
+ 
+@@ -15124,6 +15132,37 @@ ipcMain.handle('hermes:uploadLocalFile', withCloudSignInSentinel(createLocalFile
+   mimeTypeForPath, send: handleHermesApiRequest
+ })))
  
 +// hyperhermes: chat uploads stream up to 1 GiB (the dashboards' cap).
 +const STREAMED_ATTACHMENT_MAX_BYTES = 1024 * 1024 * 1024
 +
-+async function withStreamedUploadFile(request) {
-+  const { resolvedPath, stat } = await resolveReadableFileForIpc(resolveIpcFileReadPath(request.upload.filePath), {
-+    maxBytes: STREAMED_ATTACHMENT_MAX_BYTES,
-+    purpose: 'Attachment upload'
++/** hyperhermes: the request with its `upload.filePath` opened as upstream's streamed multipart body. As in
++ *  createLocalFileUploader, a request without a `connectionId` sends nothing of the file once the primary moved. */
++async function openStreamedUpload(request) {
++  const purpose = 'Attachment upload'
++  const filePath = resolveIpcFileReadPath(request.upload.filePath)
++
++  const current = () =>
++    request.connectionId
++      ? undefined
++      : profileRequestSource(request.profile || null, request.path, profileRouteOptions, remoteRouteFor)
++
++  const intended = current()
++  const mimeType = request.upload.contentType || mimeTypeForPath(resolveRequestedPathForIpc(filePath, { purpose }))
++  const { handle, size } = await openFileForIpc(filePath, { maxBytes: STREAMED_ATTACHMENT_MAX_BYTES, purpose })
++  const filename = request.upload.filename || path.basename(filePath)
++  const body = multipartFileBody(new LocalFileUpload(handle, size, mimeType, filename))
++
++  const upload = new StreamedBody(body.contentType, body.length, async function* () {
++    if (current() !== intended) {
++      throw new Error('Submission destination changed; retry from the original session')
++    }
++
++    yield* body.chunks()
 +  })
 +
-+  return {
-+    ...request,
-+    upload: {
-+      filename: request.upload.filename || path.basename(resolvedPath),
-+      contentType: request.upload.contentType || mimeTypeForPath(resolvedPath),
-+      filePath: resolvedPath,
-+      size: stat.size
-+    }
-+  }
++  return { close: () => handle.close(), request: { ...request, upload } }
 +}
 +
  // Remote attachment transfer is independent of the preview / Settings path.
@@ -149,7 +134,7 @@ index 0b96f74a69..6b8db44fbc 100644
  import { notify, notifyError } from '@/store/notifications'
  
 diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
-index 2a44c5b81b..426e69ae91 100644
+index 815f067e20..7dcccdfcd7 100644
 --- a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
 +++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
 @@ -4,6 +4,7 @@ import { stripAnsi } from '@hermes/shared/ansi'
@@ -160,7 +145,7 @@ index 2a44c5b81b..426e69ae91 100644
  import { type ResolvedOwner, transcribeAudio } from '@/hermes'
  import { useI18n } from '@/i18n'
  import { attachmentPathNeedsUpload } from '@/lib/attachment-upload-policy'
-@@ -97,6 +98,7 @@ import {
+@@ -99,6 +100,7 @@ import {
  import { captureSubmissionDestination } from './submission-destination'
  import { useSubmitPrompt } from './submit'
  import { uploadServerOwnedImage } from './upload-server-image'
@@ -168,7 +153,7 @@ index 2a44c5b81b..426e69ae91 100644
  import {
    blobToDataUrl,
    delay,
-@@ -216,7 +218,17 @@ export async function uploadComposerAttachment(
+@@ -218,7 +220,17 @@ export async function uploadComposerAttachment(
      throw new Error(`Could not attach ${label}: staged source changed; select the file again`)
    }
  
@@ -187,7 +172,7 @@ index 2a44c5b81b..426e69ae91 100644
  
    if (isMediaAttachmentKind(attachment.kind)) {
      return uploadComposerMedia(attachment, { ...opts, destination, label, path, requestGateway, uploadBytes })
-@@ -287,7 +299,7 @@ export async function uploadComposerAttachment(
+@@ -289,7 +301,7 @@ export async function uploadComposerAttachment(
        liveSessionId,
        path,
        requestGateway,
@@ -267,10 +252,10 @@ index 0000000000..c539179011
 +  return result?.staged_upload?.path ? result.staged_upload : undefined
 +}
 diff --git a/apps/desktop/src/global.d.ts b/apps/desktop/src/global.d.ts
-index 8dfb68b7c7..9537e4d307 100644
+index d4a22f23b7..7f4c41e706 100644
 --- a/apps/desktop/src/global.d.ts
 +++ b/apps/desktop/src/global.d.ts
-@@ -1871,7 +1871,8 @@ export interface HermesApiRequest {
+@@ -1894,7 +1894,8 @@ export interface HermesApiRequest {
    // Single-file multipart upload (FastAPI UploadFile endpoints). Mutually
    // exclusive with `body`; bytes transfer over IPC as a structured-clone
    // ArrayBuffer. Token-mode backends only.

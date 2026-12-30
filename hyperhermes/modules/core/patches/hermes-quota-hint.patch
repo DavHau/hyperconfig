@@ -5,42 +5,11 @@ modules/nixos/entity-storage). "Disk quota exceeded" alone names neither, and
 agents tried again or asked their owner. The terminal tool's failure hints get
 one more entry; it also reads the end of a long output, where a build log says
 that the disk is full. Own test tests/hyperhermes/test_quota_hint.py.
+v1.1.2 port: rebased: context only.
 
-diff --git a/tools/terminal_hints.py b/tools/terminal_hints.py
---- a/tools/terminal_hints.py
-+++ b/tools/terminal_hints.py
-@@ -43,6 +43,12 @@
-         f"`{missing}` is not installed or not on PATH. Verify with `which {missing}`; install it "
-         "or use an absolute path instead of retrying the same command.")
- 
-+
-+_STORAGE_HINT = _regex_hint(r"Disk quota exceeded|EDQUOT|No space left on device|ENOSPC",
-+    "One of your storage limits is full, or the disk is. `df -h ~ ~/scratch` shows which. "
-+    "The home (~) is small and only for what must stay: write rebuildable or downloaded "
-+    "data to ~/scratch/<project>/ instead, move what is there already, and delete what is "
-+    "finished. Then run the command again.")
- 
- # Ordered by production frequency — first match wins.
- _OUTPUT_HINTS: list[Callable[[str, str], Optional[str]]] = [
-@@ -67,6 +73,7 @@
-     _regex_hint(r"API rate limit|was submitted too quickly",
-                 "GitHub API rate limit hit — immediate retries will keep failing. Continue with "
-                 "other work and retry this operation later."),
-+    _STORAGE_HINT,
-     _regex_hint(r"Permission denied|EACCES",
-                 "Permission denied. Check ownership/mode of the target path (`ls -la`); prefer a "
-                 "user-writable location. Only escalate to sudo if the task genuinely requires it."),
-@@ -186,6 +193,8 @@
-     if exit_code == 126 and (hint := _wrapper_cd_hint(output)):
-         return hint
-     window = (output or "")[:_SCAN_CHARS]
-+    if len(output or "") > _SCAN_CHARS and (hint := _STORAGE_HINT(command or "", output[-_SCAN_CHARS:])):
-+        return hint
-     for fn in _OUTPUT_HINTS if window else ():
-         try:
-             if hint := fn(command or "", window):
 diff --git a/tests/hyperhermes/test_quota_hint.py b/tests/hyperhermes/test_quota_hint.py
 new file mode 100644
+index 0000000000..f3a14449d0
 --- /dev/null
 +++ b/tests/hyperhermes/test_quota_hint.py
 @@ -0,0 +1,17 @@
@@ -61,3 +30,37 @@ new file mode 100644
 +def test_others_unchanged():
 +    assert "~/scratch" not in (terminal_hints.annotate_failure("cat x", 1, "cat: x: Permission denied") or "")
 +    assert terminal_hints.annotate_failure("true", 0, "Disk quota exceeded") is None
+diff --git a/tools/terminal_hints.py b/tools/terminal_hints.py
+index 150c5b5a06..3691ae0eff 100644
+--- a/tools/terminal_hints.py
++++ b/tools/terminal_hints.py
+@@ -44,6 +44,12 @@ def _missing_command_hint(missing: str) -> str:
+         "or use an absolute path instead of retrying the same command.")
+ 
+ 
++_STORAGE_HINT = _regex_hint(r"Disk quota exceeded|EDQUOT|No space left on device|ENOSPC",
++    "One of your storage limits is full, or the disk is. `df -h ~ ~/scratch` shows which. "
++    "The home (~) is small and only for what must stay: write rebuildable or downloaded "
++    "data to ~/scratch/<project>/ instead, move what is there already, and delete what is "
++    "finished. Then run the command again.")
++
+ # Ordered by production frequency — first match wins.
+ _OUTPUT_HINTS: list[Callable[[str, str], Optional[str]]] = [
+     # gh version drift; gh already prints the valid field list.
+@@ -67,6 +73,7 @@ _OUTPUT_HINTS: list[Callable[[str, str], Optional[str]]] = [
+     _regex_hint(r"API rate limit|was submitted too quickly",
+                 "GitHub API rate limit hit — immediate retries will keep failing. Continue with "
+                 "other work and retry this operation later."),
++    _STORAGE_HINT,
+     _regex_hint(r"Permission denied|EACCES",
+                 "Permission denied. Check ownership/mode of the target path (`ls -la`); prefer a "
+                 "user-writable location. Only escalate to sudo if the task genuinely requires it."),
+@@ -186,6 +193,8 @@ def annotate_failure(command: str, exit_code: int, output: str) -> Optional[str]
+     if exit_code == 126 and (hint := _wrapper_cd_hint(output)):
+         return hint
+     window = (output or "")[:_SCAN_CHARS]
++    if len(output or "") > _SCAN_CHARS and (hint := _STORAGE_HINT(command or "", output[-_SCAN_CHARS:])):
++        return hint
+     for fn in _OUTPUT_HINTS if window else ():
+         try:
+             if hint := fn(command or "", window):

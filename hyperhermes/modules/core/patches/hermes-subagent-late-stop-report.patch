@@ -18,12 +18,13 @@ when the store cannot confirm the cancel. While a busy store holds up the
 ended run's record (hermes-store-contention.patch) a stop says "could not
 confirm" after some seconds; it is still taken to the record afterwards,
 unless a shutdown or 15 minutes of a busy store end the tries.
+v1.1.2 port: rebased onto v1.1.2's _request_stop; a child that never started keeps upstream's note.
 
 diff --git a/agent/subagents/auto_resume.py b/agent/subagents/auto_resume.py
-index 61096e69..1ada47a2 100644
+index 2591127dec..11bc46fe96 100644
 --- a/agent/subagents/auto_resume.py
 +++ b/agent/subagents/auto_resume.py
-@@ -680,6 +680,11 @@ def dismiss(parent_agent: Any, sid: str, *, claimed_only: bool = False) -> Optio
+@@ -692,6 +692,11 @@ def dismiss(parent_agent: Any, sid: str, *, claimed_only: bool = False) -> Optio
              # The parent's own continue holding it records the stop for its hand-back (``recorded``); an automatic
              # continue that claimed it but has not started it yet is cancelled too (``confirm_start``).
              if done := ledger.dismiss_subagent(expected=stored, note="dismissed by its parent"):
@@ -35,7 +36,7 @@ index 61096e69..1ada47a2 100644
                  return done
              if ledger.get_subagent(subagent_id=sid) == stored:
                  return None  # nothing to change on an unmoved row
-@@ -692,6 +697,10 @@ def stop_unregistered_continue(parent_agent: Any, sid: str) -> Optional[bool]:
+@@ -704,6 +709,10 @@ def stop_unregistered_continue(parent_agent: Any, sid: str) -> Optional[bool]:
      continue holds it and has not started it, record the stop on that claim (the ``stop_recorded`` path of
      ``delegate_task(action='stop')``), so the continue never runs. False for anything else (not this parent's,
      finished, waiting on an automatic resume, already running). None if storage could not confirm the stop."""
@@ -47,10 +48,10 @@ index 61096e69..1ada47a2 100644
      return None if decision == "unavailable" else decision == "recorded"
  
 diff --git a/agent/subagents/background.py b/agent/subagents/background.py
-index cb2e62fa..b0dad88e 100644
+index 5344a7c3cd..0490f20979 100644
 --- a/agent/subagents/background.py
 +++ b/agent/subagents/background.py
-@@ -1236,6 +1236,13 @@ def completion_event(record: dict[str, Any], result: dict[str, Any], status: str
+@@ -1510,6 +1510,13 @@ def completion_event(record: dict[str, Any], result: dict[str, Any], status: str
          result = {**result, **_stall_meta(record)}
      is_batch = bool(record.get("is_batch"))
      children = result.get("results") or ([] if is_batch else [result])
@@ -65,10 +66,10 @@ index cb2e62fa..b0dad88e 100644
      silent = bool(children) and len(waiting) == len(children)  # every child will resume: the parent hears nothing
      dispatched_at = record.get("dispatched_at") or time.time()
 diff --git a/agent/subagents/child_run.py b/agent/subagents/child_run.py
-index 4bb1777b..91448a31 100644
+index 4a35f81f43..eeee2c2df3 100644
 --- a/agent/subagents/child_run.py
 +++ b/agent/subagents/child_run.py
-@@ -1377,6 +1377,8 @@ class _ChildRun:
+@@ -1398,6 +1398,8 @@ class _ChildRun:
          child = self.child
          heartbeat.stop()
  
@@ -78,10 +79,10 @@ index 4bb1777b..91448a31 100644
          retained = _unregister_subagent(self.subagent_id, agent=child, stopping=True) if self.subagent_id else None
  
 diff --git a/agent/subagents/registry.py b/agent/subagents/registry.py
-index 4c839255..d8c5fa70 100644
+index 5c3ae79db9..b03c148383 100644
 --- a/agent/subagents/registry.py
 +++ b/agent/subagents/registry.py
-@@ -96,6 +96,8 @@ def _unregister_subagent(subagent_id: str, *, agent: Any = None, stopping: bool
+@@ -123,6 +123,8 @@ def _unregister_subagent(subagent_id: str, *, agent: Any = None, stopping: bool
          owners |= ancestor_session_ids(record.get("agent"))
          retained["ancestor_owner_session_ids"] = owners
          retained["state"] = "stopping" if stopping else "resumable"
@@ -90,7 +91,7 @@ index 4c839255..d8c5fa70 100644
          _recent_subagents[sid] = retained
          resume = _resume_spec(record)
          if resume is not None:
-@@ -110,6 +112,93 @@ def _mark_subagent_resumable(subagent_id: str, retained: Optional[dict[str, Any]
+@@ -148,6 +150,93 @@ def _mark_subagent_resumable(subagent_id: str, retained: Optional[dict[str, Any]
      with _active_subagents_lock:
          if retained is not None and _recent_subagents.get(subagent_id) is retained:
              retained["state"] = "resumable"
@@ -184,7 +185,7 @@ index 4c839255..d8c5fa70 100644
  
  def _resume_spec(record: dict[str, Any]) -> Optional[dict[str, Any]]:
      """Route, toolsets, goal/context (its system prompt), model and the session holding its transcript: what
-@@ -338,7 +427,11 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
+@@ -398,7 +487,11 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
          record = _active_subagents.get(sid)
      if record is None and action == "stop":
          from agent.subagents.auto_resume import dismiss
@@ -197,25 +198,25 @@ index 4c839255..d8c5fa70 100644
          if dismissed == "dismissed":  # not running, waiting to resume: it never resumes, its pin is released
              return json.dumps({"action": "stop", "subagent_id": sid, "status": "dismissed",
                                 "note": "It will not resume automatically; its worktree is no longer kept."})
-@@ -373,6 +466,13 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
-         return tool_error(f"Unknown action '{action}'. Use spawn, list, steer, stop, or continue.")
-     status, note, failure = outcome
-     ok = interrupt_child(record.get("agent"), sid) if action == "stop" else steer_subagent(sid, message.strip())
-+    late = settle_late_stop(record.get("agent"), parent_agent, sid) if action == "stop" else None  # hyperhermes
+@@ -440,6 +533,13 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
+         ok, never_starts = _request_stop(sid, agent=record.get("agent"))
+     else:
+         ok = steer_subagent(sid, (message or "").strip())
++    late = settle_late_stop(record.get("agent"), parent_agent, sid) if action == "stop" and not never_starts else None  # hyperhermes
 +    if late == "unavailable":
 +        return tool_error("Could not confirm Stop in the session store. The child may still resume.")
 +    if late == "dismissed":
 +        return json.dumps({"action": "stop", "subagent_id": sid, "status": "dismissed",
 +                           "note": "Its run had just been interrupted. It will not resume automatically; its worktree "
 +                                   "is no longer kept."})
+     if ok and never_starts:
+         note = "It had not started yet: it will never start, and the call reports it as not started."
      if ok:
-         return json.dumps({"action": action, "subagent_id": sid, "status": status, "note": note}, ensure_ascii=False)
-     return tool_error(failure.format(sid=sid))
 diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
-index 192be727..284bb09c 100644
+index 5c38b59796..34988d69b4 100644
 --- a/agent/subagents/resumable.py
 +++ b/agent/subagents/resumable.py
-@@ -675,12 +675,24 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
+@@ -676,12 +676,24 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
          return
      entry = entry or {"status": "unknown"}
      cwd = durable.get("cwd") or _child_cwd(run)
@@ -242,7 +243,7 @@ index 192be727..284bb09c 100644
          for _ in range(_CAS_TRIES):
              stored = ledger.get_subagent(subagent_id=sid)
              record = _as_record(stored) or {}
-@@ -705,13 +717,42 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
+@@ -706,13 +718,42 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
                  return True
          return None
  
@@ -286,10 +287,10 @@ index 192be727..284bb09c 100644
  
  def _shutting_down() -> bool:
 diff --git a/gateway/session_ancillary.py b/gateway/session_ancillary.py
-index e0285c94..c04f2320 100644
+index b0afebf0d4..d40d5c6611 100644
 --- a/gateway/session_ancillary.py
 +++ b/gateway/session_ancillary.py
-@@ -72,8 +72,12 @@ async def subagent_control(connection, ref, params, *, steer):
+@@ -73,8 +73,12 @@ async def subagent_control(connection, ref, params, *, steer):
      if not steer:
          from agent.subagents.registry import interrupt_child
          # hyperhermes: off the event loop, it records the stop in the store (resumable.note_stop).
@@ -306,7 +307,7 @@ index e0285c94..c04f2320 100644
          record = registry._active_subagents.get(sub)
 diff --git a/tests/tools/test_last_moment_stop.py b/tests/tools/test_last_moment_stop.py
 new file mode 100644
-index 00000000..cef86836
+index 0000000000..cef8683630
 --- /dev/null
 +++ b/tests/tools/test_last_moment_stop.py
 @@ -0,0 +1,137 @@
@@ -449,7 +450,7 @@ index 00000000..cef86836
 +    assert state == "stopped", record
 diff --git a/tests/tools/test_late_stop_answers.py b/tests/tools/test_late_stop_answers.py
 new file mode 100644
-index 00000000..828e2539
+index 0000000000..828e253905
 --- /dev/null
 +++ b/tests/tools/test_late_stop_answers.py
 @@ -0,0 +1,140 @@
@@ -595,7 +596,7 @@ index 00000000..828e2539
 +    assert event["results"][0]["status"] == "waiting_to_resume"  # another run of the same child is not meant
 diff --git a/tests/tools/test_late_stop_busy_store.py b/tests/tools/test_late_stop_busy_store.py
 new file mode 100644
-index 00000000..eef10bd6
+index 0000000000..eef10bd62b
 --- /dev/null
 +++ b/tests/tools/test_late_stop_busy_store.py
 @@ -0,0 +1,230 @@
@@ -830,10 +831,10 @@ index 00000000..eef10bd6
 +    child = SimpleNamespace(_delegate_durable={"lock": lock})
 +    assert registry.settle_late_stop(child, None, "sa-running") is None
 diff --git a/tui_gateway/methods_subagents.py b/tui_gateway/methods_subagents.py
-index 159576b0..5dd76ea7 100644
+index dd493859dc..624556d1a6 100644
 --- a/tui_gateway/methods_subagents.py
 +++ b/tui_gateway/methods_subagents.py
-@@ -241,6 +241,11 @@ def _(rid, params):
+@@ -263,6 +263,11 @@ def _(rid, params):
      agent = record.get("agent") if record else None
      # Interrupt the authorized object, never re-resolve a globally recyclable id.
      found = interrupt_child(agent, subagent_id)

@@ -115,6 +115,7 @@ Generated on top of hermes-v1's ported patch stack (applied last).
 
 v1.0.8 port: rewritten in gateway/run_startup.py and run_restored_delivery.py onto v1.0.8's resumable()/claims refactor: open-status admissions (held_statuses) go to resumable() and to startup_resume_superseded's dispatch-time re-check (else the re-check cancels a continue held only by settled rows); the defer of a continue behind queued turns runs before that filter; only_session passes through the new candidates/started arguments.
 v1.1.0 port: rebased: gateway/systemd_scope.py's new memory bound and OOM preference, process_registry's agent_job_prefix (CPU priority) and gateway_agent's steer notice are kept beside ours.
+v1.1.2 port: rebased: resume_pending_candidates keeps upstream's docstring contract beside only_session.
 
 diff --git a/agent/client_lifecycle.py b/agent/client_lifecycle.py
 index 6f15872cb4..b012288b93 100644
@@ -133,7 +134,7 @@ index 6f15872cb4..b012288b93 100644
                          process["session_id"], source="agent_close", consume_output=True,
                      )
 diff --git a/agent/subagents/continuation.py b/agent/subagents/continuation.py
-index 0132edac13..391ca5ea04 100644
+index a9237b6d31..ac7f1ebb80 100644
 --- a/agent/subagents/continuation.py
 +++ b/agent/subagents/continuation.py
 @@ -204,6 +204,13 @@ def _start(
@@ -151,10 +152,10 @@ index 0132edac13..391ca5ea04 100644
          live_id, writers, paths = create_live_transcripts(
              task_list, None, model=spec.get("model"), provider=route.creds.get("provider"), home=live_home,
 diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
-index 0d0dc10292..a53e74557f 100644
+index 86ec2ae559..bb4778bd6c 100644
 --- a/agent/subagents/resumable.py
 +++ b/agent/subagents/resumable.py
-@@ -298,7 +298,9 @@ def record_start(run: Any) -> None:
+@@ -299,7 +299,9 @@ def record_start(run: Any) -> None:
      auto = {"auto_attempts": int(earlier.get("auto_attempts") or 0), "auto_off": earlier.get("auto_off")
              or ("the parent continued it itself" if origin == "continue" else None),
              # The automatic-resume deadline counts from the FIRST stop, across every resumed run.
@@ -165,7 +166,7 @@ index 0d0dc10292..a53e74557f 100644
      durable: dict[str, Any] = {"db": path, "cwd": cwd, "start_main": start_trees[0] if start_trees else None,
                                 "baselines": dict(earlier.get("repo_baselines") or {}), "lock": threading.RLock(),
                                 "auto": auto}
-@@ -315,6 +317,10 @@ def record_start(run: Any) -> None:
+@@ -316,6 +318,10 @@ def record_start(run: Any) -> None:
              owners.discard("")
              record = {**prev, **spec, **_owner_identity(), "subagent_id": sid,
                        "delegation_id": getattr(child, "_delegation_id", None), "owners": sorted(owners),
@@ -176,7 +177,7 @@ index 0d0dc10292..a53e74557f 100644
                        # The async unit whose ledger row reports this run (``<call>-k`` with independent completions).
                        "unit_id": getattr(child, "_delegation_unit_id", None),
                        "task_index": getattr(run, "task_index", None),
-@@ -452,6 +458,8 @@ def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
+@@ -453,6 +459,8 @@ def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
      state, mode, next_at = classify(entry, stop_cause_live(run))
      if state == "resumable":
          entry["resume_mode"] = mode
@@ -185,7 +186,7 @@ index 0d0dc10292..a53e74557f 100644
          if getattr(run.child, "_delegation_unit_id", None) and not durable["auto"]["auto_off"]:
              from agent.subagents.auto_resume import promise
              from agent.subagents.auto_resume import gave_up, gave_up_line
-@@ -467,6 +475,106 @@ def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
+@@ -468,6 +476,106 @@ def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
                  durable["gave_up"] = reason
  
  
@@ -292,7 +293,7 @@ index 0d0dc10292..a53e74557f 100644
  def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
      """The child's run ended and its resources are closed: its outcome, resume mode, last cwd and pins."""
      durable = getattr(run.child, "_delegate_durable", None)
-@@ -488,6 +596,16 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
+@@ -489,6 +597,16 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
              record["auto_promised"] = bool(durable.get("promised"))
              if durable.get("gave_up"):
                  record["auto_gave_up"] = record["auto_note"] = durable["gave_up"]
@@ -491,7 +492,7 @@ index 0000000000..4c284e84de
 +                        entry.session_key)
 +    return resolved
 diff --git a/gateway/run_bootstrap.py b/gateway/run_bootstrap.py
-index 1142924f6d..21904efedb 100644
+index ecb255ebfe..ba66a5db66 100644
 --- a/gateway/run_bootstrap.py
 +++ b/gateway/run_bootstrap.py
 @@ -289,6 +289,14 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
@@ -510,11 +511,11 @@ index 1142924f6d..21904efedb 100644
      return shutdown_signal_handler
  
 diff --git a/gateway/run_restored_delivery.py b/gateway/run_restored_delivery.py
-index 5bd6fcc860..bc34a99734 100644
+index 78203842a7..b4482392c7 100644
 --- a/gateway/run_restored_delivery.py
 +++ b/gateway/run_restored_delivery.py
-@@ -7,8 +7,13 @@ from gateway.config import Platform
- logger = logging.getLogger("gateway.run")
+@@ -29,8 +29,13 @@ async def boot_owes_a_message(runner: Any) -> bool:
+         return True
  
  
 -def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None) -> Optional[list]:
@@ -529,7 +530,7 @@ index 5bd6fcc860..bc34a99734 100644
      relay = runner._primary_adapters().get(Platform.RELAY) if platform == Platform.RELAY else None
      fronts = getattr(relay, "fronts_platform", None)
      try:
-@@ -24,6 +29,7 @@ def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None)
+@@ -46,6 +51,7 @@ def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None)
                  and not entry.suspended
                  and entry.origin is not None
                  and entry.resume_reason in runner._AUTO_RESUME_REASONS
@@ -537,7 +538,7 @@ index 5bd6fcc860..bc34a99734 100644
                  and (platform is None or entry.origin.platform == platform
                       or (callable(fronts) and fronts(entry.origin.platform)))
                  and entry.session_key not in owed
-@@ -34,7 +40,9 @@ def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None)
+@@ -56,7 +62,9 @@ def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None)
      # Only boots with interrupted sessions count; a tripped boot still serves inbound. One process
      # is one boot: adapter reconnects and later platforms reuse its verdict instead of each
      # recording another boot and tripping the breaker on themselves.
@@ -548,7 +549,7 @@ index 5bd6fcc860..bc34a99734 100644
          tripped = runner.__dict__.get("_restart_loop_tripped")
          if tripped is None:
              try:
-@@ -50,7 +58,8 @@ def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None)
+@@ -72,7 +80,8 @@ def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None)
      return candidates
  
  
@@ -558,7 +559,7 @@ index 5bd6fcc860..bc34a99734 100644
      """``(source, adapter)`` when *entry* may be auto-resumed now, else ``None``. *recheck*: a deferred
      pass re-reads the live entry first, since a turn may have answered (or a /new replaced) it meanwhile."""
      from gateway.run import _is_fresh_gateway_interruption
-@@ -61,7 +70,8 @@ def resumable(runner: Any, entry: Any, window: float, *, recheck: bool = False)
+@@ -83,7 +92,8 @@ def resumable(runner: Any, entry: Any, window: float, *, recheck: bool = False)
              return None
      # Canonical admissions own restart decisions, including unknown pauses: legacy synthetic resume must
      # not race their restored FIFO.
@@ -568,7 +569,7 @@ index 5bd6fcc860..bc34a99734 100644
          return None
      # Epoch math: the marker was stamped naive-local by the previous process, possibly on the other side
      # of a DST change; wall-clock subtraction is off by the shift.
-@@ -106,7 +116,11 @@ def startup_resume_superseded(runner: Any, event: Any, session_key: str) -> bool
+@@ -128,7 +138,11 @@ def startup_resume_superseded(runner: Any, event: Any, session_key: str) -> bool
          current = resume_interruption_token(entry) if entry is not None else None
          same_sid = expected_sid is None or (entry is not None and entry.session_id == expected_sid)
          valid = bool(entry and entry.resume_pending and not entry.suspended and same_sid)
@@ -582,10 +583,10 @@ index 5bd6fcc860..bc34a99734 100644
      human_waiting = any(
          not queued.internal
 diff --git a/gateway/run_runtime.py b/gateway/run_runtime.py
-index 3e3eb72aa1..e711fd03f4 100644
+index 6ea43e3463..1a2c426296 100644
 --- a/gateway/run_runtime.py
 +++ b/gateway/run_runtime.py
-@@ -251,6 +251,11 @@ def release_unknown_turn_markers(runner):
+@@ -261,6 +261,11 @@ def release_unknown_turn_markers(runner):
              unknown = persistence.admissions.pending_targets(statuses=frozenset({'unknown'}))
              if not unknown:
                  continue
@@ -598,10 +599,10 @@ index 3e3eb72aa1..e711fd03f4 100644
                  if entry.active_turn_token and admission_owner(authority, entry.session_id) in unknown:
                      store.clear_turn_active(entry.session_key, entry.active_turn_token)
 diff --git a/gateway/run_shutdown.py b/gateway/run_shutdown.py
-index 36f4b5006e..0862dab9b2 100644
+index ec23379157..fa68cec28d 100644
 --- a/gateway/run_shutdown.py
 +++ b/gateway/run_shutdown.py
-@@ -1597,6 +1597,13 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
+@@ -1596,6 +1596,13 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
          logger.info("Stopping gateway%s...", " for restart" if self._restart_requested else "")
          ctx.started_at = time.monotonic()
          self._running = False
@@ -612,9 +613,9 @@ index 36f4b5006e..0862dab9b2 100644
 +            begin_host_shutdown(process_registry)
 +        except Exception:
 +            logger.debug("restart-safe job shutdown flag failed", exc_info=True)
+         wake_sleeping_watchers(self)
          self._clear_plugin_message_injector()
          self._draining = True
-         from gateway.run_runtime import drain_gateway_runtime
 @@ -1665,10 +1672,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
              _cron_at_start, self._active_cron_job_count(), _api_at_start, self._active_api_run_count(),
              _deferred_at_start, ctx.deferred_count(), _deleg_at_start, _active_async_delegation_count(),
@@ -631,10 +632,10 @@ index 36f4b5006e..0862dab9b2 100644
              if _sk not in self._running_agents:
                  try:
 diff --git a/gateway/run_startup.py b/gateway/run_startup.py
-index cba5508d78..8f9adb442f 100644
+index 16967856ee..d6dd51782f 100644
 --- a/gateway/run_startup.py
 +++ b/gateway/run_startup.py
-@@ -616,9 +616,11 @@ class GatewayStartupMixin:
+@@ -619,9 +619,11 @@ class GatewayStartupMixin:
                  row["obligation_id"], row.get("last_error") or "send_path_degraded") for row in owned])
              raise
  
@@ -648,7 +649,7 @@ index cba5508d78..8f9adb442f 100644
  
      def _resume_owner_authorized(self, session_key: str, source) -> bool:
          """Validate the session owner against the CURRENT allowlist: a session created before the
-@@ -635,24 +637,41 @@ class GatewayStartupMixin:
+@@ -638,24 +640,41 @@ class GatewayStartupMixin:
              logger.warning("Skipping auto-resume for %s: authorization check failed: %s", session_key, exc)
          return False
  
@@ -693,7 +694,7 @@ index cba5508d78..8f9adb442f 100644
          ]
          # Cold/reloading owner allowlists of resumable entries: those wait off the loop, the rest go now (#152902).
          if started is None and (homes := self._unready_authorization_homes(r[0] for _, r in ready)):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-@@ -665,6 +684,12 @@ class GatewayStartupMixin:
+@@ -668,6 +687,12 @@ class GatewayStartupMixin:
          for entry, (source, adapter) in ready:
              if not self._resume_owner_authorized(entry.session_key, source):
                  continue
@@ -751,7 +752,7 @@ index f6d1dfbf97..11e6b131d1 100644
          if not getattr(authority, 'retiring', False):
              raise
 diff --git a/gateway/session_settlement_recovery.py b/gateway/session_settlement_recovery.py
-index 6618c51c9b..d0d9fba7a6 100644
+index d40184ebde..2ef01442f5 100644
 --- a/gateway/session_settlement_recovery.py
 +++ b/gateway/session_settlement_recovery.py
 @@ -166,6 +166,11 @@ def owner_stop_notice(captured, outcome, row=None):
@@ -800,7 +801,7 @@ index e5892d174e..e1b01b0df6 100644
      memory accounting, so an OOM in the worker cannot kill the gateway cgroup, and make it
      the kernel's preferred victim when the whole host runs out (``_OOM_PREFERENCE_PREFIX``).
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index 1043655556..67030a67e5 100644
+index 6b25810b29..811082bc03 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
 @@ -105,6 +105,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
@@ -817,10 +818,10 @@ index 1043655556..67030a67e5 100644
          # metadata, skills scan) before failing visibly. The prompt is delivered as soon as the
          # build completes (progress notice past 30s), so this only fires on a hung build. Raise for
 diff --git a/hermes_cli/gateway_agent.py b/hermes_cli/gateway_agent.py
-index 9fdc124f17..6c739bbb1b 100644
+index 32d6c7063b..b36de7c24d 100644
 --- a/hermes_cli/gateway_agent.py
 +++ b/hermes_cli/gateway_agent.py
-@@ -1624,6 +1624,9 @@ class GatewayAgent:
+@@ -1659,6 +1659,9 @@ class GatewayAgent:
              # say what its delivery reached instead of a bare interrupted turn inviting a resend.
              from agent.turn_liveness import steer_evidence_notice
              out["steer_notice"] = steer_evidence_notice(receipt.get("steer_evidence"))
@@ -899,12 +900,12 @@ index 6c145d0195..52e399f692 100644
          return 130
      if not (result.get("failed") or result.get("partial") or result.get("completed") is False):
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index 35ea5061f9..3686ab46e6 100644
+index 6e4b797233..30a3b55e1f 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
-@@ -1274,9 +1274,34 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False, e
-     )
-     server = uvicorn.Server(config)
+@@ -1294,9 +1294,34 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False, e
+     from hermes_cli.web_server_idle_loop import quiet_when_idle
+     server = quiet_when_idle(uvicorn.Server(config))
      _install_shutdown_drain(server, _dash_cfg)
 +    _install_restart_safe_shutdown_flag(server)
      return config, server
@@ -937,7 +938,7 @@ index 35ea5061f9..3686ab46e6 100644
  def _turns_still_working() -> bool:
      """A running in-process turn is mid tool call (a running turn without one is between steps or in a
      model call, which the resumed turn repeats at no loss)."""
-@@ -1563,6 +1588,20 @@ def _on_server_started(
+@@ -1583,6 +1608,20 @@ def _on_server_started(
  
      _best_effort("subagent auto-resume scheduler", _subagent_auto_resume)
  
@@ -959,10 +960,10 @@ index 35ea5061f9..3686ab46e6 100644
  
      # Messages from another agent into a chat session (hyperhermes, tui_gateway/agent_notify.py):
 diff --git a/terminal_backends/process_registry.py b/terminal_backends/process_registry.py
-index cc68d261fa..630be973df 100644
+index 65bfd8c1bb..4d0c5d8826 100644
 --- a/terminal_backends/process_registry.py
 +++ b/terminal_backends/process_registry.py
-@@ -53,7 +53,9 @@ def _checkpoint_path() -> Path:
+@@ -55,7 +55,9 @@ def _checkpoint_path() -> Path:
      """Active profile's crash-recovery checkpoint file, resolved per call: the multiplexed gateway
      serves every profile from one process, so an import-time path would pin every profile's
      process checkpoint to the launch home."""
@@ -972,8 +973,8 @@ index cc68d261fa..630be973df 100644
 +    return get_hermes_home() / (DASHBOARD_CHECKPOINT if is_dashboard_host() else "processes.json")
  
  MAX_OUTPUT_CHARS = 200_000      # rolling output buffer
- # Tail of the output a completion notification carries. Right for a build log; a spawner whose
-@@ -158,6 +160,7 @@ class ProcessSession:
+ FINISHED_TTL_SECONDS = 1800     # keep finished processes 30 minutes
+@@ -147,6 +149,7 @@ class ProcessSession:
      persist_on_release: bool = False           # opt out of agent-lifecycle cleanup (release()/turn-abandon kill
                                                  # sweeps), per terminal(background=true, persist_on_release=true) (#41225)
      output_log: str = ""                        # file the process writes to (worker spawns; no pipe to lose)
@@ -981,7 +982,7 @@ index cc68d261fa..630be973df 100644
      pty_fallback: str = ""                      # why a pty=true local spawn runs in pipe mode instead
      # Watcher/notification routing (persisted for crash recovery)
      watcher_platform: str = ""
-@@ -201,6 +204,9 @@ class ProcessSession:
+@@ -190,6 +193,9 @@ class ProcessSession:
      _pty: Any = field(default=None, repr=False)  # ptyprocess handle (use_pty=True)
      _owned_pgid: Optional[int] = field(default=None, repr=False)  # see ProcessOwnershipMixin
      _retained_result: bool = field(default=False, repr=False)
@@ -991,7 +992,7 @@ index cc68d261fa..630be973df 100644
  
      def __post_init__(self):
          # A session built without an explicit owner is owned by its own task, so ownership checks compare
-@@ -250,7 +256,7 @@ _CHECKPOINT_FIELDS = (
+@@ -241,7 +247,7 @@ _CHECKPOINT_FIELDS = (
      "started_at", "task_id", "owner_task_id", "session_key",
      *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
      "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
@@ -1000,7 +1001,7 @@ index cc68d261fa..630be973df 100644
  _CHECKPOINT_DEFAULTS = {
      f.name: ([] if f.name == "watch_patterns" else f.default)
      for f in ProcessSession.__dataclass_fields__.values()
-@@ -712,10 +718,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+@@ -704,10 +710,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
          gateway and its messaging control plane)."""
          argv = [*agent_job_prefix(safe_command), _find_shell(), "-lic", f"set +m; {safe_command}"]
          # This applies to both pipe mode and the PTY path above. See #70716.
@@ -1016,7 +1017,7 @@ index cc68d261fa..630be973df 100644
          if in_supervised_gateway:
              # Under a supervisor but no private cgroup: a worker OOM can still take
              # the whole gateway down.
-@@ -789,6 +798,12 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+@@ -781,6 +790,12 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
          pty_scope_attempted = False
          # A worker's pipe or PTY dies with the worker (the child's next write is SIGPIPE): write to a log.
          log = worker_output_log(session.id)
@@ -1029,7 +1030,7 @@ index cc68d261fa..630be973df 100644
          if use_pty and log is None:
              try:
                  return self._spawn_local_pty(session, safe_command, env_vars)
-@@ -1440,6 +1455,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+@@ -1432,6 +1447,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
          """
          if session is None or session.exited:
              return
@@ -1040,7 +1041,7 @@ index cc68d261fa..630be973df 100644
          proc = getattr(session, "process", None)
          if proc is None:
              return
-@@ -1464,8 +1483,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+@@ -1456,8 +1475,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
              session._reader_finish_requested.set()
              # Flipping ``exited`` before that drain lands would hand poll()/wait() a truncated
              # snapshot (and wait() marks it consumed), so give the reader a moment to publish.
@@ -1051,7 +1052,7 @@ index cc68d261fa..630be973df 100644
              with session._lock:
                  session.mark_exited(rc)
              logger.info(
-@@ -1587,7 +1606,14 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+@@ -1581,7 +1600,14 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                  return _not_found(session_id)
              self._reconcile_local_exit(session)  # orphaned-pipe reader guard
              result = None
@@ -1067,7 +1068,7 @@ index cc68d261fa..630be973df 100644
                  self._completion_consumed.add(session.id)
                  result = self._exit_snapshot(session, "exited")
              elif _is_interrupted():
-@@ -1914,6 +1940,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+@@ -1908,6 +1934,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                  entry["notify_on_complete"] = True
              if s.persist_on_release:
                  entry["persist_on_release"] = True
@@ -1076,7 +1077,7 @@ index cc68d261fa..630be973df 100644
              if s.exited:
                  entry["exit_code"] = s.exit_code
                  entry["exited_at"] = s.exited_at
-@@ -2023,6 +2051,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+@@ -2017,6 +2045,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
          reaches them, so the user can always stop a persisted process on purpose."""
          from terminal_backends.hosted_scope import sandbox_visible
          lifecycle = source in self._LIFECYCLE_KILL_SOURCES
@@ -1084,7 +1085,7 @@ index cc68d261fa..630be973df 100644
          # A sweep reaches only the current activity's own processes; a hosted agent's run in its
          # sandbox and end with it (its kill would go through that agent's scope anyway).
          with self._lock:
-@@ -2031,6 +2060,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+@@ -2025,6 +2054,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                  if (task_id is None or s.owner_task_id == task_id) and sandbox_visible(s.sandbox_key)
                  and s.id not in exclude_ids and (not s.exited or s._scope_stop_pending)
                  and not (lifecycle and s.persist_on_release)
@@ -1229,7 +1230,7 @@ index 5524140c3b..1ec9446e8c 100644
  
 diff --git a/terminal_backends/process_registry_restart.py b/terminal_backends/process_registry_restart.py
 new file mode 100644
-index 0000000000..4bb4e83802
+index 0000000000..967a8952f6
 --- /dev/null
 +++ b/terminal_backends/process_registry_restart.py
 @@ -0,0 +1,230 @@
@@ -1757,7 +1758,7 @@ index 0000000000..4a1d8ce7c4
 +    assert not interrupted_by_gateway_stop(None)
 diff --git a/tests/tools/test_background_restart_safe.py b/tests/tools/test_background_restart_safe.py
 new file mode 100644
-index 0000000000..784a36fe72
+index 0000000000..4ceddeba5d
 --- /dev/null
 +++ b/tests/tools/test_background_restart_safe.py
 @@ -0,0 +1,168 @@
@@ -2469,10 +2470,10 @@ index 0000000000..8698ad31e9
 +    assert "sa-1-mid" in note_top and "sa-2-leaf" not in note_top
 +    assert "sa-2-leaf (" in note_mid and "sa-1-mid (" not in note_mid and "sa-0-top" not in note_mid
 diff --git a/tools/terminal_tool_background.py b/tools/terminal_tool_background.py
-index 03dcdc5785..26e987e505 100644
+index bdabfcd2ff..0a345d19de 100644
 --- a/tools/terminal_tool_background.py
 +++ b/tools/terminal_tool_background.py
-@@ -255,6 +255,13 @@ def spawn_background_process(
+@@ -259,6 +259,13 @@ def spawn_background_process(
              result_data["notify_on_complete"] = True
              if proc_session.watcher_platform:
                  _register_completion_watcher(process_registry, proc_session, session_key)
@@ -2487,7 +2488,7 @@ index 03dcdc5785..26e987e505 100644
              if is_delegated_child_context():
                  result_data["notify_on_complete"] = False
 diff --git a/tui_gateway/session_auto_continue.py b/tui_gateway/session_auto_continue.py
-index c53865e335..d78a3fc5b2 100644
+index b895559494..d3b0cc110d 100644
 --- a/tui_gateway/session_auto_continue.py
 +++ b/tui_gateway/session_auto_continue.py
 @@ -225,6 +225,16 @@ def _startup_resume_targets(home) -> list:
@@ -2508,7 +2509,7 @@ index c53865e335..d78a3fc5b2 100644
  
  
 diff --git a/tui_gateway/session_reaper.py b/tui_gateway/session_reaper.py
-index dece7b521d..2a5aa0badb 100644
+index 5156f3a62f..60a2c3ae48 100644
 --- a/tui_gateway/session_reaper.py
 +++ b/tui_gateway/session_reaper.py
 @@ -134,6 +134,13 @@ def _stop_turns_before_exit(budget_s: float | None = None) -> None:

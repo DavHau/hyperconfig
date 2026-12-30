@@ -11,8 +11,11 @@ started may not offer all of them yet. A server that answers the ping but not
 the tool list is therefore connected anew. Permanent errors (rejected credentials) still park, a
 server switched off in the config is not asked. Unset, or a stdio server: as
 upstream.
+v1.1.2 port: rebased: context only.
 
 diff --git a/tests/tools/test_mcp_reconnect_interval.py b/tests/tools/test_mcp_reconnect_interval.py
+new file mode 100644
+index 0000000000..744e1b1258
 --- /dev/null
 +++ b/tests/tools/test_mcp_reconnect_interval.py
 @@ -0,0 +1,212 @@
@@ -229,9 +232,10 @@ diff --git a/tests/tools/test_mcp_reconnect_interval.py b/tests/tools/test_mcp_r
 +    task._config = {"command": "x", "reconnect_interval": value}
 +    assert task._reconnect_interval() is None
 diff --git a/tools/mcp/connection.py b/tools/mcp/connection.py
+index 42c8f15574..351d8f808e 100644
 --- a/tools/mcp/connection.py
 +++ b/tools/mcp/connection.py
-@@ -148,6 +148,8 @@
+@@ -149,6 +149,8 @@ class MCPServerTask:
          # cause when the SDK reports only ``Server returned an error response``.
          self._http_rejection: dict = {}
          self._was_parked: bool = False
@@ -240,7 +244,7 @@ diff --git a/tools/mcp/connection.py b/tools/mcp/connection.py
          self._park_reason: Optional[str] = None
          self._last_park_line: Optional[str] = None
          self._auth_park: Optional[tuple] = None
-@@ -503,6 +505,8 @@
+@@ -504,6 +506,8 @@ class MCPServerTask:
                      try:
                          async with self._rpc_lock:
                              await self._keepalive_probe()
@@ -249,7 +253,7 @@ diff --git a/tools/mcp/connection.py b/tools/mcp/connection.py
                      except Exception as exc:
                          root = _unwrap_exception_group(exc)
                          logger.warning(
-@@ -758,7 +762,15 @@
+@@ -759,7 +763,15 @@ class MCPServerTask:
              self._reconnect_retries, budget.backoff = 0, 1.0
          else:
              self._reconnect_retries += 1
@@ -266,7 +270,7 @@ diff --git a/tools/mcp/connection.py b/tools/mcp/connection.py
                  self._log_park(
                      "MCP server '%s': %d consecutive reconnects without a healthy session (rapid-drop budget "
                      "exhausted), parking; will self-probe after %ds, backing off to 1h, until it recovers "
-@@ -791,6 +803,37 @@
+@@ -792,6 +804,37 @@ class MCPServerTask:
          self._ready.clear()
          return True
  
@@ -304,7 +308,7 @@ diff --git a/tools/mcp/connection.py b/tools/mcp/connection.py
      async def _backoff_sleep(self, budget: _RetryBudget) -> None:
          outcome = await self._wait_for_reconnect_or_shutdown(timeout=_jittered(budget.backoff))
          if outcome == "reconnect":
-@@ -810,6 +853,24 @@
+@@ -811,6 +854,24 @@ class MCPServerTask:
                  root,
              )
              self._recycled_reason = None
@@ -329,7 +333,7 @@ diff --git a/tools/mcp/connection.py b/tools/mcp/connection.py
          if not self._ever_connected:
              return await self._on_initial_connect_error(exc, root, failure_class, budget)
          self._ready.clear()
-@@ -1090,7 +1151,15 @@
+@@ -1091,7 +1152,15 @@ class MCPServerTask:
          self._in_connect_attempt = False
          self._reconnect_event.clear()
          self._ready.set()

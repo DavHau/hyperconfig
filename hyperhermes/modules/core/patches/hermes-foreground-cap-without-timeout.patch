@@ -14,10 +14,11 @@ can't hand over a process). A call that names its timeout keeps it.
 
 The tests also settle what the hang was first blamed on: a session-store write
 missed while a command runs (its heartbeat) doesn't hold the turn.
+v1.1.2 port: rebased; the test watches _execute_write, which v1.1.2's activity stamp uses.
 
 diff --git a/tests/tools/test_foreground_cap_yields.py b/tests/tools/test_foreground_cap_yields.py
 new file mode 100644
-index 00000000..0967c7df
+index 0000000000..266f6ce88e
 --- /dev/null
 +++ b/tests/tools/test_foreground_cap_yields.py
 @@ -0,0 +1,162 @@
@@ -152,16 +153,16 @@ index 00000000..0967c7df
 +    agent, path, db, holder = _agent_with_store(tmp_path, monkeypatch, "missed-heartbeat")
 +    monkeypatch.setattr(holder, "_ACTIVITY_WRITE_PATIENCE_S", 0.1)
 +    missed, ran = [], []
-+    real = holder._write_sql
++    real = holder._execute_write
 +
-+    def write_sql(sql, *args, **kwargs):
++    def execute_write(fn, patience_s=None, **kwargs):
 +        try:
-+            return real(sql, *args, **kwargs)
++            return real(fn, patience_s, **kwargs)
 +        except Exception:
-+            if "last_activity_at" in sql:
-+                missed.append(sql)
++            if patience_s == holder._ACTIVITY_WRITE_PATIENCE_S:
++                missed.append(fn)
 +            raise
-+    monkeypatch.setattr(holder, "_write_sql", write_sql)
++    monkeypatch.setattr(holder, "_execute_write", execute_write)
 +
 +    def handler(_args):
 +        blocker = _hold(holder, 1.5)
@@ -184,7 +185,7 @@ index 00000000..0967c7df
 +    assert reply["final_response"] == "done" and took < 30
 +    assert [m["role"] for m in _durable_messages(path, "missed-heartbeat")] == ["user", "assistant", "tool", "assistant"]
 diff --git a/tools/terminal_tool.py b/tools/terminal_tool.py
-index 3d09e6bd..21c39f2c 100644
+index 3d09e6bde9..21c39f2c59 100644
 --- a/tools/terminal_tool.py
 +++ b/tools/terminal_tool.py
 @@ -1119,7 +1119,7 @@ from tools.terminal_tool_guards import (
@@ -249,13 +250,13 @@ index 3d09e6bd..21c39f2c 100644
          }, ensure_ascii=False)
      if metered:
 diff --git a/tools/terminal_tool_background.py b/tools/terminal_tool_background.py
-index f8e5179e..64776bc8 100644
+index dfead10235..ceb0359e4c 100644
 --- a/tools/terminal_tool_background.py
 +++ b/tools/terminal_tool_background.py
-@@ -8,8 +8,10 @@ monkeypatch points authoritative.
- import json
+@@ -9,8 +9,10 @@ import json
  import logging
  import sys
+ from functools import partial
 +import threading
  from typing import Any, List, Optional
  
@@ -263,7 +264,7 @@ index f8e5179e..64776bc8 100644
  from tools.user_device.routes import current_call
  
  logger = logging.getLogger("tools.terminal_tool")
-@@ -300,6 +302,72 @@ _YIELDED_NOTE = (
+@@ -304,6 +306,72 @@ _YIELDED_NOTE = (
      "process_manage(action='poll'|'wait'|'log', session_id=...) to check on this command."
  )
  
