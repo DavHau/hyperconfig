@@ -7,6 +7,8 @@
 # `update`, `server`, `start`, `demo`, with their modules (updater,
 # selfhost, demo) and the bundled pointer model server (`pointer/`, loads
 # weights with transformers' from_pretrained; ours is llama-server on vit).
+# `attach` (5.4: solves in any browser whose CDP URL it is given) is removed
+# too: the agents' browser is reached through camofox-browser only.
 # LGPL-3.0-only since 4.x (3.x was source-available).
 {
   lib,
@@ -56,13 +58,13 @@ let
 in
 buildPythonPackage rec {
   pname = "captchakraken";
-  version = "5.3.0";
+  version = "5.5.0";
   format = "wheel";
   src = fetchPypi {
     inherit pname version format;
     dist = "py3";
     python = "py3";
-    hash = "sha256-yhgMz3pxnHgS1pFV4Sk1nxZvffT0Okc4nbGVgkij5l0=";
+    hash = "sha256-Mpfq81m4wsdbafwPrFFDvzzyy2vkW7C7Mtsh0ZRSu/E=";
   };
   dependencies = [
     av
@@ -97,8 +99,11 @@ buildPythonPackage rec {
       --replace-fail '    "start": _start,' "" \
       --replace-fail '    "demo": _demo,' "" \
       --replace-fail '    "fetch": _fetch,' "" \
-      --replace-fail '    "update": _fetch,' ""
-    rm -r $pkg/updater.py $pkg/selfhost.py $pkg/demo.py $pkg/pointer
+      --replace-fail '    "update": _fetch,' "" \
+      --replace-fail '    "attach": _attach,' ""
+    substituteInPlace $pkg/__init__.py \
+      --replace-fail 'from .attach import AttachResult, solve_over_cdp' 'AttachResult = solve_over_cdp = None  # Nix: removed'
+    rm -r $pkg/updater.py $pkg/selfhost.py $pkg/demo.py $pkg/attach.py $pkg/pointer
     # vLLM would load the removed pointer plugin from this entry point.
     sed -i '/^\[vllm.general_plugins\]/,$d' $out/${python.sitePackages}/captchakraken-${version}.dist-info/entry_points.txt
   '';

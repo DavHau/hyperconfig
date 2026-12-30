@@ -24,16 +24,16 @@ let
 in
 buildNpmPackage (finalAttrs: {
   pname = "captchakraken-js";
-  version = "5.3.0";
+  version = "5.5.0";
 
   src = fetchFromGitHub {
     owner = "CaptchaKraken";
     repo = "CaptchaKraken";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-OkPubXgcgTwP8CAZ2JyfoqyYr/6vw6I9SBYfTqM0964=";
+    hash = "sha256-8w9os2ChQZKU74iuPlelAIZLO9ZSi4y/L8ctQz+0iMI=";
   };
   sourceRoot = "${finalAttrs.src.name}/js";
-  npmDepsHash = "sha256-7kMuhuf1vKHnNb8LuquEbFB2+4/iJ6S8DXTxlS3o8PA=";
+  npmDepsHash = "sha256-reNsmUA8iIDrpbcAi/m8UNtGyjyflivurW8sjZ1iFW8=";
 
   # postinstall is the venv bootstrap above.
   npmFlags = [ "--ignore-scripts" ];
@@ -52,6 +52,15 @@ buildNpmPackage (finalAttrs: {
     substituteInPlace src/solver.ts --replace-fail \
       "if (fs.existsSync(path.join(stateDir, 'selfhost.json'))) await" \
       "if (false) await"
+    # `attach` (5.4) drives any browser whose CDP URL it is given: removed
+    # here as in the engine (./python.nix), command and library export.
+    rm src/attach.ts src/attach-cli.ts
+    substituteInPlace src/index.ts \
+      --replace-fail "export { solveOverCdp } from './attach';" "" \
+      --replace-fail "export type { AttachOptions, AttachResult } from './attach';" ""
+    substituteInPlace bin/captchakraken.js --replace-fail \
+      "require('../dist/attach-cli').runAttach(process.argv.slice(3)).then((code) => process.exit(code));" \
+      "console.error('[captchakraken] attach is not part of this build.'); process.exit(2);"
   '';
 
   # The driver asks the engine to POST each solve's outcome to the
