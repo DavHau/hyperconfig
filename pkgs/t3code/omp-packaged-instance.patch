@@ -1,11 +1,11 @@
 diff --git a/apps/server/src/provider/ProviderInstanceRegistryHydration.test.ts b/apps/server/src/provider/ProviderInstanceRegistryHydration.test.ts
-index 831f6dca609f1658556cdf6a993261b5e01ad013..8ce212eb59a8093362624d77599dd44e2a812c86 100644
+index 5398374aab16ea744b663be3556a3037f61149e1..b50370eefa4fb2349a7e7762183d3cfad030e08d 100644
 --- a/apps/server/src/provider/ProviderInstanceRegistryHydration.test.ts
 +++ b/apps/server/src/provider/ProviderInstanceRegistryHydration.test.ts
-@@ -7,16 +7,21 @@ import {
+@@ -6,16 +6,21 @@ import {
    SecretProviderKind,
    type ServerSettings,
- } from "@t3tools/contracts";
+ } from "@t3tools/contracts/settings";
 +import * as NodeServices from "@effect/platform-node/NodeServices";
  import { it as effectIt } from "@effect/vitest";
 +import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -24,7 +24,7 @@ index 831f6dca609f1658556cdf6a993261b5e01ad013..8ce212eb59a8093362624d77599dd44e
  } from "./ProviderInstanceRegistryHydration.ts";
  import { ProviderInstanceRegistryMutator } from "./ProviderInstanceRegistryMutator.ts";
  
-@@ -59,6 +64,83 @@ describe("deriveProviderInstanceConfigMap", () => {
+@@ -58,6 +63,83 @@ describe("deriveProviderInstanceConfigMap", () => {
    });
  });
  
@@ -109,10 +109,10 @@ index 831f6dca609f1658556cdf6a993261b5e01ad013..8ce212eb59a8093362624d77599dd44e
    const provider = (label: string) => ({
      [SecretProviderId.make("personal")]: {
 diff --git a/apps/server/src/provider/ProviderInstanceRegistryHydration.ts b/apps/server/src/provider/ProviderInstanceRegistryHydration.ts
-index 737b30e88f6f71d43e8fc5afc4b61bf05ae8376d..954df3e9627b2c88633d6d28cb145ccbba58a6e4 100644
+index 40c455f5e74041c206f4b7c5724b43fbfede21b0..1fc99593d0e933991010907559bc6a23f849d054 100644
 --- a/apps/server/src/provider/ProviderInstanceRegistryHydration.ts
 +++ b/apps/server/src/provider/ProviderInstanceRegistryHydration.ts
-@@ -127,6 +127,35 @@ const seedDevReplayInstance = Effect.fn("ProviderInstanceRegistryHydration.seedD
+@@ -129,6 +129,35 @@ const seedDevReplayInstance = Effect.fn("ProviderInstanceRegistryHydration.seedD
    },
  );
  
@@ -148,7 +148,7 @@ index 737b30e88f6f71d43e8fc5afc4b61bf05ae8376d..954df3e9627b2c88633d6d28cb145ccb
  // A label is display-only, so only kind and config can change what a vault returns.
  const vaultConfigs = (settings: ServerSettings) =>
    Object.entries(settings.secretProviders).map(([id, { kind, config }]) => [id, kind, config]);
-@@ -182,6 +211,9 @@ export const layer: Layer.Layer<
+@@ -184,6 +213,9 @@ export const layer: Layer.Layer<
      yield* seedDevReplayInstance().pipe(
        Effect.catchCause((cause) => Effect.logWarning("Dev replay agent unavailable", cause)),
      );

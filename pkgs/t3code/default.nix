@@ -7,10 +7,10 @@
 # ./unwrapped.nix and ./package.nix are llm-agents' packaging
 # (numtide/llm-agents.nix packages/t3code at e9bd8390, t3code 0.1.13;
 # llm-agents main at be6e7ab2 (0.1.14) differs only in version/hashes),
-# moved to 0.1.15 here, vendored because the llm-agents we take from afk
+# moved to 0.1.18 here, vendored because the llm-agents we take from afk
 # still pins 0.1.9, which predates T3's support for omp over ACP. Drop
 # this directory for `inputs.llm-agents.packages.<system>.t3code` once
-# afk's llm-agents has >= 0.1.15 and the patches below are upstream or
+# afk's llm-agents has >= 0.1.18 and the patches below are upstream or
 # applied there.
 # Update recipe: copy both files from llm-agents again, keep the `patches`
 # hook below, rebuild (pnpmDeps hash in unwrapped.nix).
@@ -28,7 +28,7 @@
 #
 # omp itself needs no patch: `omp --mode acp` (and `afk --mode acp`) is a
 # complete ACP agent (sessions, models, modes, tool calls, permission
-# requests), and T3 Code 0.1.15 drives local ACP commands natively.
+# requests), and T3 Code 0.1.18 drives local ACP commands natively.
 #
 # Built against the consumer's nixpkgs (electron_44, pnpm_11, playwright);
 # llm-agents' own helpers (formatelf hook, versionCheckHomeHook, the

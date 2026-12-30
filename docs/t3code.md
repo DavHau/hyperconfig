@@ -39,7 +39,7 @@ omp-specific handling (omp's ask-dialog questions as T3 question cards,
 - `omp-packaged-instance.patch`: `T3CODE_OMP_COMMAND` (set session-wide by
   the module) makes the server add the "oh-my-pi" instance once, if
   absent; never rewritten, so Settings edits stay. Unit tests in the
-  patch run in the package's checkPhase (13/13 in the file).
+  patch run in the package's checkPhase (7/7 in the file).
 
 Alternative considered: T3's `pi` provider (pi's JSONL RPC). omp's
 `--mode rpc` is pi-derived but not wire-identical (`get_commands` vs

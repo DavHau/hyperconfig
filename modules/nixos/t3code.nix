@@ -17,7 +17,10 @@
 # /etc/t3code/policy.json (T3's managed policy, read at server start):
 # no usage telemetry, and no self-update (`t3 update` would install an
 # unpatched upstream build under ~/.t3 that shadows this one). Remote
-# access (LAN pairing, T3 Connect) stays Dave's choice in the app.
+# access (LAN pairing, T3 Connect) stays Dave's choice in the app; since
+# 0.1.18 a server linked to Connect also listens on private LAN and
+# Tailscale addresses (limits.connect = false would forbid it), and T3's
+# MCP gateway is on by default (limits.mcpGateway = false).
 { config, lib, pkgs, inputs, ... }:
 let
   system = pkgs.stdenv.hostPlatform.system;

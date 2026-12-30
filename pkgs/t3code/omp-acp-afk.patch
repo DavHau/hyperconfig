@@ -1,8 +1,8 @@
 diff --git a/packages/provider-acp-registry/src/server/adapter.ts b/packages/provider-acp-registry/src/server/adapter.ts
-index ed8c88ae4be258f067bd9afe9867674971e15ab6..63e15b2916d87abf1a67efd8015eb37c9e678c04 100644
+index 49bcd6811049ab097694f86c7d7463d6b2d9ff65..f26e57bdc76206010d13ee88d0e44c1d4433ea67 100644
 --- a/packages/provider-acp-registry/src/server/adapter.ts
 +++ b/packages/provider-acp-registry/src/server/adapter.ts
-@@ -205,7 +205,8 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
+@@ -222,7 +222,8 @@ export const makeAcpRegistryAdapter = Effect.fn("makeAcpRegistryAdapter")(functi
      );
    const isOmp =
      options.settings.source === "local" &&
