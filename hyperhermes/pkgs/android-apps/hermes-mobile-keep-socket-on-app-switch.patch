@@ -17,7 +17,7 @@ the composer disabled (enabled = isConnected) until it finished.
 - ChatComposer: the text field stays editable while reconnecting; only
   Send waits for the connection.
 
-v5.5.2 port: applies unchanged; upstream touched none of WsTransport,
+v5.6.0 port: applies unchanged; upstream touched none of WsTransport,
 HermesWsClient and ChatComposer since v5.3.5, so the fix is still needed.
 v5.2.1 port: applies unchanged (git am -3 on v5.2.1, no conflict;
 upstream only added voice-call parameters to WsTransport's prompt submit,

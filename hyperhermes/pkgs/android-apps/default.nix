@@ -22,12 +22,12 @@ in
     pname = "hermes-mobile";
     # Upstream's version, then our patch level: Obtainium offers an update by
     # the file name, so a changed patch needs a new one.
-    version = "5.5.2.1";
+    version = "5.6.0.1";
     src = fetchFromGitHub {
       owner = "Hy4ri";
       repo = "hermes-mobile";
-      tag = "v5.5.2";
-      hash = "sha256-UfO2cY0tcgIkhidZEfslOvcBOeNUpNP9bTQK2THNm1U=";
+      tag = "v5.6.0";
+      hash = "sha256-hvNGvHeoGc+/AcK1ylX4qxRv1I9G+qoggr4LfGEAMD0=";
     };
     # Release signing is ours (the module); since v4 upstream's release
     # build type signs with nothing (its CI signs outside Gradle).
@@ -39,8 +39,8 @@ in
     jdks = [ jdk21_headless ];
     task = ":app:assembleRelease";
     extraGradleFlags = [
-      "-PversionName=5.5.2.1"
-      "-PversionCode=50502"
+      "-PversionName=5.6.0.1"
+      "-PversionCode=50600"
     ];
     apkGlob = "app/build/outputs/apk/release/app-release-unsigned.apk";
     deps = ./deps-hermes-mobile.json;

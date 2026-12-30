@@ -8,7 +8,7 @@ over ours, nor ours over theirs, without an uninstall.
 | app | package | source | base |
 |---|---|---|---|
 | Hermes Relay | `com.axiomlabs.hermesrelay.sideload` | github.com/Codename-11/hermes-relay | tag `android-v1.19.0`, flavor `sideload` |
-| Hermes Mobile | `com.m57.hermescontrol` | github.com/Hy4ri/hermes-mobile | tag `v5.5.2` |
+| Hermes Mobile | `com.m57.hermescontrol` | github.com/Hy4ri/hermes-mobile | tag `v5.6.0` |
 | Kyllene | `dev.herald.android` | github.com/Giton22/kyllene | tag `v0.24.0`, flavor `foss` |
 
 ## Where they come from
