@@ -1,6 +1,6 @@
 """An enrolled phone changes to another Headwind server without a factory reset: the same rig as ./watch.py.
 
-    python3 move.py --units DIR --agent UNSIGNED.apk --apk APK --state DIR
+    python3 move.py --units DIR --agent UNSIGNED.apk --old APK-18 --apk APK-19 --state DIR
 
 The new server knows the same hash secret, device number and agent. It runs the units of the old one, without nginx
 and TLS: this proves the agent's side, ../own-server-test.nix the server's. Before the real move come the ways it can go wrong; after
@@ -8,6 +8,8 @@ each of them the old server must still manage the phone.
 """
 
 import argparse
+import hashlib
+import os
 import re
 import signal
 import sys
@@ -20,7 +22,10 @@ import watch
 import run
 from run import sh, until
 from server import Server
-from watch import AGENT, MDM_PORT, NUMBER, PKG, Env
+from watch import AGENT, HERE, MDM_PORT, NUMBER, PKG, Env
+
+sys.path.insert(0, str(HERE.parent))
+import phone_access  # noqa: E402
 
 NEW_PORT = MDM_PORT + 10
 PROBE = "org.example.probe"
@@ -89,11 +94,13 @@ def test(e, a):
         """The old server installs the watch app; the new one has never heard of it."""
         apks = e.dir / "apks"
         apks.mkdir(exist_ok=True)
-        e.apk(out="pebble-link-roman-0-19.apk")
-        apk = (e.dir / "pebble-link-roman-0-19.apk").rename(apks / "pebble-link-roman-0-19.apk")
+        new_apk, e.a.apk = e.a.apk, e.a.old
+        e.apk(out="pebble-link-roman-0-18.apk")
+        e.a.apk = new_apk
+        apk = (e.dir / "pebble-link-roman-0-18.apk").rename(apks / "pebble-link-roman-0-18.apk")
         signer = re.search(r"SHA-256 digest: ([0-9a-f]{64})", sh("apksigner", "verify", "--print-certs", apk).stdout)[1]
         old.signed_apps(apks, signer, "10.0.2.2")
-        until("watch app", 400, lambda: e.version(PKG) == 19)
+        until("watch app", 400, lambda: e.version(PKG) == 18)
         want = {g.split()[-1] for g in run.GRANTS if g.startswith("pm grant")}
         until("its permissions", 120, lambda: want <= permissions()[0])
         e.app_before = permissions()
@@ -101,9 +108,26 @@ def test(e, a):
 
     def app_kept():
         assert PKG not in new.mdmctl("status", NUMBER)[0]["managed"]
-        assert e.version(PKG) == 19, "the watch app is gone"
+        assert e.version(PKG) == 18, "the watch app is gone"
         granted, fixed = permissions()
         assert granted == e.app_before[0], granted ^ e.app_before[0]
+        return f"{len(granted)} granted, {len(fixed)} fixed"
+
+    def app_update():
+        """`mdmctl install` of the space (../phone_access.py, from the checked APK on): no tap, and nothing granted is lost."""
+        assert "REQUEST_INSTALL_PACKAGES: allow" not in e.shell(f"cmd appops get {PKG} REQUEST_INSTALL_PACKAGES")
+        e.apk(out="update.apk")
+        apk = e.dir / "update.apk"
+        signer = re.search(r"SHA-256 digest: ([0-9a-f]{64})", sh("apksigner", "verify", "--print-certs", apk).stdout)[1]
+        os.environ["MDMCTL_PSQL"] = f"{new.psql} -d hmdm"
+        phone = phone_access.Phone({"number": NUMBER, "configuration": "agent-mode-watch", "managed": [], "reported": [],
+                                    "files": str(new.state / "work/files"), "url": f"{new.url}/files", "checker": "", "reserveMiB": 1})
+        phone.hand_over({"package": PKG, "code": 19, "signer": signer, "version": "0"}, str(apk),
+                        hashlib.sha256(apk.read_bytes()).hexdigest(), apk.stat().st_size)
+        until("the new version", 400, lambda: e.version(PKG) == 19)
+        reports(new, 400)
+        granted, fixed = permissions()
+        assert e.app_before[0] <= granted, e.app_before[0] - granted
         return f"{len(granted)} granted, {len(fixed)} fixed"
 
     def stays(target):
@@ -203,6 +227,7 @@ def test(e, a):
     step("phone restarted", restart)
     step("managed from the new server", managed)
     step("the watch app is still there with its permissions", app_kept)
+    step("its next version from the new server, without a tap", app_update)
     step("the old server is not asked any more and refuses", refused)
     step("old server gone, phone restarted: still managed", old_gone)
     step("and back", back)
@@ -211,7 +236,7 @@ def test(e, a):
 
 def main():
     p = argparse.ArgumentParser()
-    for name in ("units", "agent", "apk", "state"):
+    for name in ("units", "agent", "apk", "old", "state"):
         p.add_argument(f"--{name}", required=True)
     a, _ = p.parse_known_args()  # the runner passes what ./watch.py needs too
     a.agent_before = a.agent  # Env.agent() installs this one

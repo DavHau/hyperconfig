@@ -57,11 +57,16 @@ that you brought. The report is from the phone and can be old: `sync`, then wait
 An update is the same command with the newer APK. Apps from F-Droid or Aurora Store on the phone update there; bring an app
 from here only when it is not in a store, because then its updates are your job, too.
 
+The watch app (`com.davhau.pebblelink`), if this person has one: only from `pebblectl`, never from elsewhere.
+`pebblectl status` shows under `phone` which version runs. While `missing` there lists the install permission,
+`pebblectl release-app` alone asks for a tap; without one: `pebblectl release-app --sign-only --output app.apk`, then
+`mdmctl install app.apk`. The app restarts, and the watch is back after a moment.
+
 Refusals and what they mean:
 
 - "another signer": the file is not from whoever made the installed one. Do not remove the app to get around it; find out
   why first, and tell the person.
-- "managed by the server's configuration": F-Droid, Aurora Store, the watch app and the agent itself come from the server.
+- "managed by the server's configuration": F-Droid, Aurora Store and the agent itself come from the server.
   Whoever runs it changes that.
 - "has not fetched its last configuration update yet": wait until `waiting` is 0, then again.
 - "messages wait for the phone already": it is off or has no internet. Don't send more.

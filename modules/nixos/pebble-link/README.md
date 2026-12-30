@@ -77,7 +77,8 @@ while exactly one pending key came with it. It approves nothing by itself. Other
 
 Updates afterwards: `pebblectl update-app <signed apk>`, no tap. Android allows that because the app updates itself, holds
 `UPDATE_PACKAGES_WITHOUT_USER_ACTION` and targets a current SDK. The very first self-update can still ask once if
-another installer (Obtainium) is the installer of record.
+another installer (Obtainium) is the installer of record. An app that came through the MDM lacks the permission to install
+until the person gives it (`status` lists it under `missing`): `docs/headwind-mdm.md`, "His own server", has the way without a tap.
 
 ## What Android does not guarantee
 

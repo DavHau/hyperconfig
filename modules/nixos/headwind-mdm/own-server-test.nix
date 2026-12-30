@@ -1,11 +1,13 @@
 # checks.headwind-mdm-own-server: the stages of ./own-server.nix with two real MDM servers, this host's and the one in
 # Roman's Agave space, behind the real nginx rules. Covers: his server answers his phone at its own name and nobody
 # without a signature (but the unsigned status report, ./web.nix); no admin UI, no enrolment; other accounts of the host don't reach it; its secrets are not this
-# host's; each stage's effect; his mdmctl before and after; the old server refuses afterwards; the backup.
+# host's; each stage's effect; his mdmctl before and after, an APK from the space to the phone included; the old server
+# refuses afterwards, and still has the agent's file; the backup.
 # Not here: TLS, and a phone (./e2e/move.py).
 {
   pkgs,
   inputs,
+  agentApk,
 }:
 let
   inherit (pkgs) lib;
@@ -17,6 +19,24 @@ let
   };
   fake = name: secret (pkgs.writeText name "test ${name}\n");
   hex = c: secret (pkgs.writeText "hex" (lib.concatStrings (lib.genList (_: c) 40)));
+  sdk = agentApk.ANDROID_HOME;
+  # Under the watch app's name; neither server knows it before.
+  watchApp =
+    pkgs.runCommand "watch-app.apk"
+      {
+        nativeBuildInputs = [
+          pkgs.apksigner
+          pkgs.jdk21_headless
+        ];
+      }
+      ''
+        keytool -genkeypair -keystore k -storetype PKCS12 -storepass testtest -alias a -keyalg EC \
+          -groupname secp256r1 -validity 10000 -dname CN=k
+        echo "<manifest xmlns:android='http://schemas.android.com/apk/res/android' package='com.davhau.pebblelink'><application/></manifest>" > AndroidManifest.xml
+        ${sdk}/build-tools/36.0.0/aapt2 link --manifest AndroidManifest.xml -I ${sdk}/platforms/android-36/android.jar \
+          --version-code 20 --version-name 1 --min-sdk-version 26 -o app.apk
+        apksigner sign --ks k --ks-pass pass:testtest --out $out app.apk
+      '';
   anything =
     default:
     lib.mkOption {
@@ -124,7 +144,13 @@ pkgs.testers.runNixOSTest {
           address = nodes.host.networking.primaryIPv6Address;
           meshInterface = "eth1";
           adminKeys.dave = lib.trim (builtins.readFile (keys + "/admin.pub"));
-          guestModules = [ { services.agave.installerIso = lib.mkForce null; } ];
+          guestModules = [
+            {
+              services.agave.installerIso = lib.mkForce null;
+              hyper.headwindMdm.apkReserveMiB = 512; # of the test's small disk
+              environment.etc."watch.apk".source = watchApp;
+            }
+          ];
         };
 
         clan.core.vars.generators.inference-api-key.files.token = { };
@@ -270,6 +296,18 @@ pkgs.testers.runNixOSTest {
           assert fetch_his() == ["runApp"]
           assert his("SELECT count(*) FROM pushMessages WHERE messageType = 'runApp'") == "1"
           host.fail(root + "runuser -u nobody -- /run/current-system/sw/bin/mdmctl status")
+
+      with subtest("an APK from his space reaches his phone, through his server alone"):
+          assert json.loads(agent("mdmctl install /etc/watch.apk"))["code"] == 20
+          assert "configUpdated" in fetch_his()
+          [app] = [a for a in json.loads(his_server()[1])["data"]["applications"] if a["pkg"] == "com.davhau.pebblelink"]
+          name = app["url"].removeprefix("https://his.example/files/")
+          assert curl(f"his.example/files/{name}", name)[0] == 200
+          assert curl(f"his.example/files/{name}")[0] == 403
+          assert ours("SELECT count(*) FROM applications WHERE pkg = 'com.davhau.pebblelink'") == "0"
+
+      with subtest("the agent's next version still comes from this host"):
+          host.succeed(f"curl -sSf --resolve his.example:80:127.0.0.1 -H 'X-Request-Signature: {sig('/agent.apk')}' http://his.example/files/agent.apk | grep -q signed-here")
 
       with subtest("his server comes back by itself, and the space's start doesn't wait for it"):
           assert "headwind-mdm.service" not in host.succeed(root + "systemctl list-dependencies --plain multi-user.target")

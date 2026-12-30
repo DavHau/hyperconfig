@@ -1,7 +1,7 @@
 # A guest module: the skill `name` of this repository for the agents of the space. In an Agave (./agave) it is linked
 # into the tenant's ~/.omp/agent/skills like upstream's own: an update of this repository updates it, and nothing of
 # the tenant's is overwritten. At /etc/<unit>/skill, linked by <unit>-skill.service.
-# Users: ./pebble-workshop.nix, ../headwind-mdm/phone-access.nix.
+# Users: ./pebble-workshop.nix, ../headwind-mdm/{phone-access,own-server}.nix.
 {
   unit,
   name,

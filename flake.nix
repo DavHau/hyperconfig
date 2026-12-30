@@ -360,6 +360,7 @@
           headwind-mdm-own-server = import ./modules/nixos/headwind-mdm/own-server-test.nix {
             pkgs = checkPkgs;
             inherit inputs;
+            agentApk = self.packages.x86_64-linux.headwind-mdm-agent-apk;
           };
           # som's public design editor: guest accounts without a login, save,
           # export, limits, quotas; desktop and phone browser.

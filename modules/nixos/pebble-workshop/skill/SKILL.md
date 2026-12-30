@@ -21,9 +21,9 @@ This skill is replaced by updates. What you learn about this watch and its owner
 
 ## The first connection of the phone
 
-`pebblectl devices` shows no approved phone? Then the phone app is not set up yet. A phone managed by the fleet's MDM gets
-the app without a cable: whoever manages it does that, and `devices` then shows its key with `"proven": true`, which may be
-approved. Otherwise once, with the phone on a USB cable at
+`pebblectl devices` shows no approved phone? Then the phone app is not set up yet. On a phone managed by the fleet's MDM
+server whoever runs that brings the app without a cable, and `devices` then shows its key with `"proven": true`, which may be
+approved. The person's own `mdmctl` can't prove a key. Otherwise once, with the phone on a USB cable at
 a computer of the fleet (the person says it is plugged in, and has unlocked it):
 
 1. Ask which phone the watch is paired with. Android only: there is no app for an iPhone, so stop there and say so.

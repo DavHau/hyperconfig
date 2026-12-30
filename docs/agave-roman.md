@@ -200,7 +200,8 @@ repository; a directory of that name there is his and stays.
 
 ## His phone
 
-`mdmctl` manages his phone, and no other, through the MDM on som
+`mdmctl` manages his phone, and no other, through an MDM server of his own in
+this container; som has its TLS front and signs the agent
 (`docs/headwind-mdm.md`, "Who can manage papa-pixel10a"); skill
 `phone-management`, linked as `pebble-watch` is.
 

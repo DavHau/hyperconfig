@@ -123,15 +123,17 @@ stay that when the option goes.
 
 ## Who can manage papa-pixel10a
 
-Its owner's own Agave (the space `agave-roman`) has `mdmctl` for this phone
-only: status, sync, start, screen, install an APK, remove, uninstall
-(`devices.<number>.space`, `phone-access.nix` with the boundary;
-`journalctl -t headwind-mdm-phone` on som). The phone has a configuration of
-its own for that, `phone-papa-pixel10a`, a copy of the declared one. Dave's side
-keeps its access for now: root on som, and the admin UI. An app that the owner
-installed is his; Dave's side doesn't change it. Before you declare a new
-package for his phone, look for it in `installedFromHere` of his `mdmctl
-status`: the declared permissions go by name, not by signer.
+Its owner's own Agave (the space `agave-roman`), with a server of its own there
+("His own server" below): `mdmctl` for this phone only, with status, sync, start,
+screen, install an APK, remove, uninstall (the boundary: `phone-service.nix`;
+`journalctl -t headwind-mdm-phone` in the space).
+
+`devices.<number>.space` (`phone-access.nix`) gives a space the same `mdmctl`
+for one phone on som's server; his was there first. The phone then has a
+configuration of its own, `phone-<number>`, a copy of the declared one, and
+Dave's side keeps its access. Before you declare a new package for such a phone,
+look for it in `installedFromHere` of its owner's `mdmctl status`: the declared
+permissions go by name, not by signer.
 
 ### His own server
 
@@ -169,14 +171,23 @@ The move, one deploy each, no factory reset. Go on only when the check is good:
    server refuses the phone.
 
 Way back before step 4: `devices.<number>.moveTo = null` and
-`ownServers.<number>.moveTo = "https://mdm.davhau.com"`, sync in the space,
-restart the phone. After step 3 also, once the phone reports here: `active =
+`ownServers.<number>.moveTo = "https://mdm.davhau.com"`; the deploy tells
+the phone by itself. Then restart the phone. After step 3 also, once the phone reports here: `active =
 false` and `space` as before, or his `mdmctl` talks to the server without the
-phone. After step 4 first declare the device here again and take
+phone. `space` needs `phone-access.nix`, whose import went from som with step 3:
+revert that commit and set the two `moveTo` as above. After step 4 first declare the device here again and take
 its number out of `removedDevices`.
 
-The watch app stays installed with its permissions and updates itself; his
-server doesn't know it. Apps that he installed through `mdmctl` before the move
+The watch app stays installed with its permissions, but nobody updates it by
+itself any more: his server doesn't know it, and the app may not install its own
+updates before its owner allows that (`pebblectl status` in the space then lists
+"install permission" under `missing`). Without a tap, his agent does it:
+`pebblectl release-app --sign-only --output F.apk`, then `mdmctl install F.apk`.
+Or he allows it once (`mdmctl screen com.davhau.pebblelink updates`), then
+`pebblectl release-app` is enough. A permission that a newer version adds is his
+to grant.
+
+Apps that he installed through `mdmctl` before the move
 stay on the phone, too, but `remove` there doesn't know them; `uninstall` does.
 
 Nightly backup: `headwind-mdm-backup-<number>` on som writes
