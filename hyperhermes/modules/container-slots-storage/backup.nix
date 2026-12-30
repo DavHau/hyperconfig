@@ -21,6 +21,11 @@
 # that is cut off keeps what it sent (borg's checkpoints) and the next one goes
 # on from there; starting it before the next night is the host's business.
 #
+# Turns go to the jobs in the order they came. A first upload can take days:
+# after `turnTime` it gives its turn to whoever waits (borg makes a checkpoint)
+# and queues again, in the same run and with the same snapshot, so its unit
+# neither fails nor counts as cut off.
+#
 # Metrics, for the host's monitoring: /var/lib/slot-backup/metrics/*.prom,
 # for each slot that has data.
 #
@@ -74,7 +79,12 @@ in
       parallel = mkOption {
         type = types.ints.positive;
         default = 2;
-        description = "Backups working at the same time, so a small slot does not wait for a big one's first upload.";
+        description = "Backups working at the same time, the others wait for a turn.";
+      };
+      turnTime = mkOption {
+        type = types.ints.positive;
+        default = 3600;
+        description = "Seconds after which a backup gives its turn to one that waits; without one it goes on.";
       };
       uploadLimit = mkOption {
         type = types.ints.positive;
@@ -171,15 +181,65 @@ in
           run
         ];
         preHook = ''
-          # A turn first, then the snapshot. borg inherits the lock.
-          turn=
-          while [ -z "$turn" ]; do
-            for i in $(${pkgs.coreutils}/bin/seq ${toString bcfg.parallel}); do
-              exec 8> ${run}/turn.$i
-              if ${pkgs.util-linux}/bin/flock -n 8; then turn=$i; break; fi
-            done
-            [ -n "$turn" ] || ${pkgs.coreutils}/bin/sleep 5
+          # Opened once: a turn that the subshell around `borg create` takes
+          # is the whole run's.
+          turns=()
+          for i in $(${pkgs.coreutils}/bin/seq ${toString bcfg.parallel}); do
+            exec {fd}> ${run}/turn.$i
+            turns+=("$fd")
           done
+          # The first in the queue holds its lock and looks for a free turn;
+          # the kernel hands the lock on in the order they came.
+          takeTurn() {
+            exec 7> ${run}/queue
+            ${pkgs.util-linux}/bin/flock 7
+            while :; do
+              for turn in "''${turns[@]}"; do
+                if ${pkgs.util-linux}/bin/flock -n "$turn"; then break 2; fi
+              done
+              ${pkgs.coreutils}/bin/sleep 5
+            done
+            exec 7>&-
+          }
+          # what the job's script calls: `create` in turns, the rest as it is
+          borg() {
+            if [ "$1" != create ]; then
+              command borg "$@"
+              return
+            fi
+            local rc watch f=${run}/${name}
+            while :; do
+              ${pkgs.coreutils}/bin/rm -f "$f.yield"
+              (
+                ${pkgs.coreutils}/bin/sleep ${toString bcfg.turnTime}
+                # shared: two that look at the same time don't see each other
+                while ${pkgs.util-linux}/bin/flock -s -n ${run}/queue true; do
+                  ${pkgs.coreutils}/bin/sleep 5
+                done
+                echo > "$f.yield"
+                kill -INT "$(< "$f.pid")"
+                # borg makes its checkpoint at once, but ends only after the
+                # file it is sending, maybe hours later; a second one ends it
+                ${pkgs.coreutils}/bin/sleep ${toString (lib.min 300 bcfg.turnTime)}
+                kill -INT "$(< "$f.pid")"
+              ) &
+              watch=$!
+              (
+                echo "$BASHPID" > "$f.pid"
+                exec borg "$@"
+              ) && rc=0 || rc=$?
+              kill "$watch" 2>/dev/null || true
+              # what borg ends with after one SIGINT, and after two
+              case $rc in 2 | 130) ;; *) return "$rc" ;; esac
+              [ -e "$f.yield" ] || return "$rc"
+              echo "slot-backup: gives its turn to a slot that waits; goes on from its checkpoint after that"
+              ${pkgs.util-linux}/bin/flock -u "$turn"
+              takeTurn
+              echo "slot-backup: goes on"
+            done
+          }
+          # a turn first, then the snapshot
+          takeTurn
           root=$(${exec "prepare" name})
           cd "$root"
         '';

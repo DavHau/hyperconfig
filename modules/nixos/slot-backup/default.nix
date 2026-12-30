@@ -4,7 +4,7 @@
 # hyperhermes' `services.container-slots.slots.<name>.storage.backup`
 # (hyperhermes/modules/container-slots-storage/backup.nix: snapshot, what is
 # left out, load, restore). ../borgbackup-resume starts a run again that was
-# cut off, for 20 h; then the next night's goes on. A new slot is in by
+# cut off, within 20 h; after that the next night's goes on. A new slot is in by
 # itself: generate slot-backup-<slot>, commit, deploy the target (it reads the
 # public key from vars/), then this machine.
 #

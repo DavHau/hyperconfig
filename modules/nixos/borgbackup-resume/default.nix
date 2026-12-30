@@ -20,8 +20,9 @@
     borgbackup-resume-<j>.service, which re-starts the job while a marker
     exists: at once after a reboot (a new boot id), otherwise after
     retryBaseSec, doubling per attempt up to retryMaxSec; at most
-    maxAttempts resumes per marker, and none for a marker older than
-    giveUpSec (the next calendar run starts afresh). Never while the job
+    maxAttempts resumes per marker, and none more than giveUpSec after the
+    run was cut off (the next calendar run starts afresh; a run may itself
+    have taken days until then). Never while the job
     runs (systemd runs a unit once; the check also keeps the attempt
     count honest) and never while the job's own timer is stopped (the
     laptops' chores-on-ac / bandwidth-saver gates: deferred, not
@@ -35,6 +36,9 @@
     Network loss: borg's own checkpoints (every 30 min) and its chunk
     cache. TimeoutStopSec 3 min (the clan service sets infinity, which
     could hold a shutdown forever).
+    After such a stop the job's script ends by SIGTERM instead of borg's
+    exit status 2: a clean end for systemd (no failed unit, no alert), and
+    still a cut run for the marker.
   - restartIfChanged = false: a switch leaves a running backup alone; the
     new unit takes effect at the next run.
   - ssh keepalive (ServerAliveInterval 15 x4) on job machines: a dead
@@ -172,7 +176,7 @@ let
       borgs() {
         local p
         for p in $(cat "/sys/fs/cgroup$cg/cgroup.procs" 2>/dev/null); do
-          tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q '${borgProc}' && echo "$p"
+          tr '\0' ' ' 2>/dev/null < "/proc/$p/cmdline" | grep -q '${borgProc}' && echo "$p"
         done
       }
       pids=$(borgs)
@@ -240,7 +244,7 @@ let
       num() { case $1 in "" | *[!0-9]*) echo "$now" ;; *) echo "$1" ;; esac; }
       since=$(num "$since") attempts=$(num "$attempts") last=$(num "$last")
       [ "$attempts" -le 1000 ] || attempts=0
-      if [ "$attempts" -ge ${toString cfg.maxAttempts} ] || [ $((now - since)) -gt ${toString cfg.giveUpSec} ]; then
+      if [ "$attempts" -ge ${toString cfg.maxAttempts} ] || [ $((now - last)) -gt ${toString cfg.giveUpSec} ]; then
         say "$job: not resumed again ($attempts resumes since $(date -d "@$since" '+%F %T')); the next scheduled run starts afresh"
         echo "gaveup=$now" >> "$m"
         exit 0
@@ -302,7 +306,7 @@ in
     giveUpSec = lib.mkOption {
       type = lib.types.ints.positive;
       default = 72000;
-      description = "No resume for a run started longer ago than this (20 h: the next nightly run is near).";
+      description = "No resume for a run cut off longer ago than this (20 h: the next nightly run is near); after a power cut its start counts.";
     };
     sweepSec = lib.mkOption {
       type = lib.types.ints.positive;
@@ -314,12 +318,24 @@ in
   # Defaults every job gets (a job's own setting wins).
   options.services.borgbackup.jobs = lib.mkOption {
     type = lib.types.attrsOf (
-      lib.types.submodule {
-        config = {
-          persistentTimer = lib.mkDefault true;
-          extraArgs = lib.mkDefault "--lock-wait 600";
-        };
-      }
+      lib.types.submodule (
+        { name, ... }:
+        {
+          config = {
+            persistentTimer = lib.mkDefault true;
+            extraArgs = lib.mkDefault "--lock-wait 600";
+            # runs in the script's EXIT trap; "deactivating" = being stopped,
+            # as this is still the main process
+            postHook = lib.mkAfter ''
+              if [ "$exitStatus" != 0 ] &&
+                [ "$(${systemctl} show -P ActiveState borgbackup-job-${name}.service)" = deactivating ]; then
+                trap - EXIT
+                kill -TERM $$
+              fi
+            '';
+          };
+        }
+      )
     );
   };
 

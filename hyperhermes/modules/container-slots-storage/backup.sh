@@ -4,7 +4,8 @@
 # slot, <dataset>@slot-backup-<slot>; its full name is on disk before it is
 # made, so whatever ends a run, `finish` or the next `check` removes it.
 #
-# has-data  exit 1 (systemd: skip the run) while the slot has no root yet
+# has-data  before every run: exit 1 (systemd: skip it) while the slot has no
+#           root yet
 # prepare   in the job's mount namespace: snapshot, mounted read-only there
 #           (the mount ends with the job); prints the slot's root in it
 # finish    after every run: notes a success, removes the snapshot
@@ -29,7 +30,9 @@ locate() {
   local root=$containers/$slot source fstype target
   [ ! -L "$root" ] || die "$root is a symlink"
   if [ -d "$root" ] && [ -n "$(ls -A "$root")" ]; then
-    read -r source fstype target < <(findmnt -rn -o SOURCE,FSTYPE,TARGET -T "$root" | tail -n 1)
+    # not < <(...): bash doesn't wait for that one, and systemd then finds a
+    # left-over process when it starts the job
+    read -r source fstype target <<<"$(findmnt -rn -o SOURCE,FSTYPE,TARGET -T "$root" | tail -n 1)"
     [ "$fstype" = zfs ] || die "$root is on $fstype: no atomic snapshot, no backup"
     case $source in *"["*) die "$root is on a bind mount ($source)" ;; esac
     ds=$source sub=${root#"${target%/}"}
@@ -128,6 +131,7 @@ check() {
       case $(systemctl show -P ActiveState "borgbackup-job-slot-$slot.service") in
         active | activating | deactivating | reloading) exit 0 ;;
       esac
+      rm -f "$state/$slot/at"
       drop
     ) || failed=1
   done
@@ -135,6 +139,9 @@ check() {
     echo "# TYPE slot_backup_last_success_timestamp_seconds gauge"
     echo "# TYPE slot_backup_last_finish_timestamp_seconds gauge"
     echo "# TYPE slot_backup_data_since_timestamp_seconds gauge"
+    # when the run that is under way took its snapshot; 0: none is, or it
+    # still waits for its first turn
+    echo "# TYPE slot_backup_working_since_timestamp_seconds gauge"
     while [ $# -ge 2 ]; do
       slot=$1 rootDs=$2
       shift 2
@@ -146,6 +153,7 @@ check() {
         echo "slot_backup_last_success_timestamp_seconds{slot=\"$slot\"} $(cat "$state/$slot/ok" 2>/dev/null || echo 0)"
         echo "slot_backup_last_finish_timestamp_seconds{slot=\"$slot\"} $(cat "$state/$slot/finished" 2>/dev/null || echo 0)"
         echo "slot_backup_data_since_timestamp_seconds{slot=\"$slot\"} $(cat "$state/$slot/since")"
+        echo "slot_backup_working_since_timestamp_seconds{slot=\"$slot\"} $(cat "$state/$slot/at" 2>/dev/null || echo 0)"
       else
         # reset: what comes next is another slot's life
         rm -f "$state/$slot/since" "$state/$slot/ok" "$state/$slot/finished"
@@ -163,6 +171,8 @@ case $cmd in
   has-data | prepare | finish)
     slot=${1:?slot} rootDs=${2:?root dataset}
     if [ "$cmd" = has-data ]; then
+      # of a run a power cut ended: this one still has to wait for its turn
+      rm -f "$state/$slot/at"
       locate || exit 1
     else
       "$cmd"

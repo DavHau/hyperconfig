@@ -49,7 +49,10 @@ pkgs.testers.runNixOSTest {
       environment.BORG_RSH = "ssh -i /etc/borg-ssh-key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null";
       # slow enough to be cut off mid-run (~1.5 MB/s), checkpoints often
       extraArgs = "--lock-wait 600 --upload-ratelimit 1500";
-      extraCreateArgs = [ "--checkpoint-interval" "10" ];
+      extraCreateArgs = [
+        "--checkpoint-interval"
+        "10"
+      ];
       compression = "none";
       # a calendar slot that never comes during the test; its timer is
       # what the resume check looks at
@@ -117,6 +120,21 @@ pkgs.testers.runNixOSTest {
         assert any(x.endswith(".checkpoint") for x in a), "no checkpoint archive"
         assert len(archives()) == 1, archives()
 
+    with subtest("1b: a stop by hand: no failed unit, resumed from the checkpoint"):
+        client.succeed("head -c 60M /dev/urandom > /data/b2")
+        client.succeed(f"systemctl start --no-block {job}")
+        wait_progress(25)
+        client.succeed(f"systemctl stop {job}")
+        client.fail(f"systemctl is-failed {job}")
+        client.succeed(f"test -e {marker}")
+        client.fail(f"journalctl -u {job} -o cat | grep 'No such file or directory'")
+        rx = lambda: int(server.succeed("cat /sys/class/net/eth1/statistics/rx_bytes")) >> 20
+        before = rx()
+        wait_done()
+        assert len(archives()) == 2, archives()
+        # what was sent before the stop was not sent again
+        assert rx() - before < 50, rx() - before
+
     with subtest("2: client loses power mid-run: resumed after boot, completes"):
         client.succeed("head -c 60M /dev/urandom > /data/c")
         client.succeed(f"systemctl start --no-block {job}")
@@ -126,7 +144,7 @@ pkgs.testers.runNixOSTest {
         client.wait_for_unit("multi-user.target")
         client.wait_until_succeeds("journalctl -b -u borgbackup-resume-remote -o cat | grep -q 'interrupted by a reboot'", timeout=120)
         wait_done()
-        assert len(archives()) == 2, archives()
+        assert len(archives()) == 3, archives()
 
     with subtest("3: the target loses power mid-run: retried with backoff, completes"):
         client.succeed("head -c 60M /dev/urandom > /data/d")
@@ -142,7 +160,7 @@ pkgs.testers.runNixOSTest {
         server.start()
         server.wait_for_unit("sshd.service")
         wait_done()
-        assert len(archives()) == 3, archives()
+        assert len(archives()) == 4, archives()
         client.succeed("journalctl -b -u borgbackup-resume-remote -o cat | grep 'resume [0-9]/6' >&2")
 
     with subtest("4a: stale repo lock borg refuses to break: the sweep breaks it"):

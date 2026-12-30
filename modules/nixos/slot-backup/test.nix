@@ -10,6 +10,8 @@
 #     PostgreSQL recovers: every row up to the snapshot, none missing;
 #   - a slot's key opens its own repo only; nas has no way to read it;
 #   - a slot without a root is skipped, without a failed unit;
+#   - two big first uploads give their turns to a small slot that waits, in the
+#     same run, and go on from what they sent; turns go in the order asked for;
 #   - the metrics hold the time of the snapshot, and stay when a run fails.
 # The alert rules go through promtool first.
 { pkgs, hyperhermes }:
@@ -69,13 +71,57 @@ let
             (series "last_success" "nightly" "60x143 86400x143 172800x143 259200x143 345600x130")
             (series "last_finish" "nightly" "60x143 86400x143 172800x143 259200x143 345600x130")
             (series "data_since" "nightly" "60x700")
+            # backed up on the first day; since then its runs only wait
+            (series "last_success" "waiting" "3600x1300")
+            (series "last_finish" "waiting" "3600x1300")
+            (series "data_since" "waiting" "60x1300")
+          ]
+          ++ map (s: series "working_since" s "0x1300") [
+            "stale"
+            "new"
+            "nightly"
+            "waiting"
+          ]
+          ++ [
+            (series "working_since" "slow" "60x1300")
+            # cut and started again all the time
+            (series "last_success" "cut" "0x1300")
+            (series "last_finish" "cut" "0x1300")
+            (series "data_since" "cut" "60x1300")
+            (series "working_since" "cut" (lib.concatStringsSep " " (lib.genList (_: "60x4 0x4") 130)))
           ];
           alert_rule_test = [
-            (at "60h" "slot-backup-stale" [ ])
-            (at "64h" "slot-backup-stale" [ "stale" ])
-            (at "110h" "slot-backup-stale" [ "stale" ])
+            (at "35h" "slot-backup-stale" [ ])
+            (at "35h" "slot-backup-slow" [ ])
+            (at "39h" "slot-backup-stale" [
+              "stale"
+              "new"
+              "waiting"
+            ])
+            (at "39h" "slot-backup-slow" [
+              "stale"
+              "slow"
+              "new"
+              "waiting"
+              "cut"
+            ])
+            (at "110h" "slot-backup-stale" [
+              "stale"
+              "new"
+              "waiting"
+            ])
+            (at "110h" "slot-backup-slow" [
+              "stale"
+              "new"
+              "waiting"
+              "cut"
+            ])
             (at "190h" "slot-backup-never" [ ])
-            (at "194h" "slot-backup-never" [ "new" ])
+            (at "195h" "slot-backup-never" [
+              "new"
+              "waiting"
+              "cut"
+            ])
           ];
         }
       ];
@@ -170,6 +216,7 @@ pkgs.testers.runNixOSTest {
   globalTimeout = 1800;
 
   nodes.nas = {
+    virtualisation.diskSize = 6144;
     imports = [
       (clanStub "nas")
       ./server.nix
@@ -222,14 +269,25 @@ pkgs.testers.runNixOSTest {
       environment.etc = {
         "rules-ok".source = rulesOk;
       }
-      // lib.mapAttrs' (n: v: lib.nameValuePair "test-vars/slot-backup-${n}" { text = v; mode = "0600"; }) {
-        "web/passphrase" = "web-secret";
-        "plain/passphrase" = "plain-secret";
-        "empty/passphrase" = "empty-secret";
-        "web/key" = builtins.readFile keys.snakeOilEd25519PrivateKey;
-        "plain/key" = builtins.readFile keys.snakeOilPrivateKey;
-        "empty/key" = builtins.readFile keys.snakeOilPrivateKey;
-      };
+      //
+        lib.mapAttrs'
+          (
+            n: v:
+            lib.nameValuePair "test-vars/slot-backup-${n}" {
+              text = v;
+              mode = "0600";
+            }
+          )
+          {
+            "web/passphrase" = "web-secret";
+            "plain/passphrase" = "plain-secret";
+            "empty/passphrase" = "empty-secret";
+            "big/passphrase" = "big-secret";
+            "big/key" = common.sshKeys.alice.priv;
+            "web/key" = builtins.readFile keys.snakeOilEd25519PrivateKey;
+            "plain/key" = builtins.readFile keys.snakeOilPrivateKey;
+            "empty/key" = builtins.readFile keys.snakeOilPrivateKey;
+          };
 
       services.container-slots = {
         enable = true;
@@ -245,6 +303,7 @@ pkgs.testers.runNixOSTest {
           backup = {
             # slow enough to be cut off
             uploadLimit = 3000;
+            turnTime = 15;
             startAt = "*-01-01 00:00:00";
           };
         };
@@ -257,6 +316,11 @@ pkgs.testers.runNixOSTest {
         };
         slots.plain = {
           id = 5;
+          mode = "isolated";
+          autoStart = false;
+        };
+        slots.big = {
+          id = 7;
           mode = "isolated";
           autoStart = false;
         };
@@ -360,6 +424,64 @@ pkgs.testers.runNixOSTest {
         m = metrics()
         assert m.keys() == {"web", "plain"} and all(t >= begin for t in m.values()), m
         sql("insert into mark values ('after')")
+
+    with subtest("two big uploads don't keep a small slot waiting"):
+        def show(slot, prop):
+            return som.succeed(f"systemctl show -P {prop} {job(slot)}").strip()
+        som.succeed(
+            "mkdir -p ${containers}/big/etc",
+            "head -c 500M /dev/urandom > ${containers}/big/data",
+            f"mkdir {WEB}/data2 && head -c 500M /dev/urandom | split -b 1M -a 3 - {WEB}/data2/f",
+        )
+        som.succeed(f"systemctl start --no-block {job('web')} {job('big')}")
+        for slot in ["web", "big"]:
+            som.wait_until_succeeds(f"test -s /var/lib/slot-backup/{slot}/at", timeout=60)
+        runs = {s: show(s, "InvocationID") for s in ["web", "big"]}
+        before = metrics()["plain"]
+        som.succeed(f"systemctl start --no-block {job('plain')}")
+        # waits: not at work, and the metric says so
+        som.succeed("systemctl start slot-backup-check.service")
+        som.succeed("grep -x 'slot_backup_working_since_timestamp_seconds{slot=\"plain\"} 0' /var/lib/slot-backup/metrics/slot-backup.prom")
+        som.succeed("grep 'working_since_timestamp_seconds{slot=\"big\"} [1-9]' /var/lib/slot-backup/metrics/slot-backup.prom")
+        som.wait_until_succeeds(f"[ $(cat /var/lib/slot-backup/plain/ok) -gt {before} ]", timeout=120)
+        for slot, run in runs.items():
+            assert (show(slot, "ActiveState"), show(slot, "InvocationID")) == ("active", run), slot
+        som.succeed(f"journalctl -u {job('web')} -u {job('big')} | grep 'gives its turn'")
+        for slot, run in runs.items():
+            som.wait_until_succeeds(f"[ $(systemctl show -P ActiveState {job(slot)}) = inactive ]", timeout=600)
+            assert (show(slot, "Result"), show(slot, "InvocationID")) == ("success", run), slot
+        # the last part went on from the checkpoint: what it sent is not all
+        sent = som.succeed(f"journalctl -u {job('big')} -o cat | grep '^This archive:' | tail -1").split()
+        assert sent[-1] == "MB" and 0 < float(sent[-2]) < 515, sent
+        assert "data" in files("big")[1]
+        clean()
+        som.succeed(f"rm -r {WEB}/data2")
+
+    with subtest("turns go in the order they were asked for"):
+        for i in [1, 2]:
+            som.succeed(f"systemd-run --unit=hold{i} flock /run/slot-backup/turn.{i} $(command -v sleep) infinity")
+            som.wait_until_fails(f"flock -n /run/slot-backup/turn.{i} true", timeout=20)
+        order = ["plain", "big", "web"]
+        for slot in order:
+            som.succeed(f"systemctl start --no-block {job(slot)}")
+            som.wait_until_succeeds(f"systemd-cgls -l --no-pager -u {job(slot)} | grep -q 'flock 7\\|sleep 5'", timeout=30)
+        # one stopped while it waits: cut off, neither failed nor done
+        som.succeed(f"systemctl stop {job('web')}")
+        som.fail(f"systemctl is-failed {job('web')}")
+        som.succeed("test -e /var/lib/borgbackup-resume/slot-web")
+        som.succeed(f"systemctl start --no-block {job('web')}")
+        som.wait_until_succeeds(f"systemd-cgls -l --no-pager -u {job('web')} | grep -q 'flock 7'", timeout=30)
+        som.succeed("systemctl stop hold1")
+        for slot in order:
+            som.wait_until_succeeds(f"[ $(systemctl show -P ActiveState {job(slot)}) = inactive ]", timeout=120)
+        som.succeed("systemctl stop hold2")
+        taken = metrics()
+        assert taken["plain"] < taken["big"] < taken["web"], taken
+
+    with subtest("the look before a run leaves no process behind"):
+        look = som.succeed(f"systemctl show -P ExecCondition {job('plain')} | grep -o '/nix/store/[^ ;]*/bin/slot-backup' | head -1").strip()
+        som.succeed(f"for i in $(seq 150); do systemd-run -q --wait -u look -p ExecCondition='{look} has-data plain tpool/slots/plain' true || exit 1; done")
+        som.fail("journalctl -b | grep 'Found left-over process'")
 
     with subtest("a slot without a root is skipped"):
         som.succeed(f"systemctl start --wait {job('empty')}")
