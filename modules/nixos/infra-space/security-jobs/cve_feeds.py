@@ -2,7 +2,7 @@
 """sec-cve-feeds: the nightly CVE watch's mechanical part
 (../cve-watch/SKILL.md). Fetches new and updated advisories of the last
 HOURS from NVD (CVE API 2.0) and GitHub's global advisory database (GHSA,
-reviewed + unreviewed), and matches them against the fleet's inventory:
+its reviewed ones), and matches them against the fleet's inventory:
 the package names and versions in each machine's system closure (files
 from `sec-collect inventory`) plus a watchlist of upstreams that are not
 plain nixpkgs packages (./watchlist.json). For the watchlist's `repos` it
@@ -38,6 +38,9 @@ import urllib.request
 UA = "hyperconfig-sec-cve-watch/1"
 WATCHLIST = "@watchlist@"
 MAX_PAGES = 10
+# 48 h can hold over 1000 advisories (2026-12-31: 10 pages were 21 h). GitHub
+# allows 60 requests an hour, the watchlist's repositories need theirs too.
+GHSA_PAGES = 30
 
 
 def clean(s, n=600):
@@ -48,6 +51,8 @@ def clean(s, n=600):
 
 def norm(name):
     name = name.lower()
+    # cm-pi's cross-built packages: glibc-riscv64-unknown-linux-gnu
+    name = re.sub(r"-(riscv64|aarch64|armv7l|x86_64)-unknown-linux-(gnu|musl)[a-z]*$", "", name)
     name = re.sub(r"^python3\.?\d*-", "", name)
     name = re.sub(r"^(node|perl\d*|ruby|go)-", "", name)
     return re.sub(r"[_.]", "-", name)
@@ -111,11 +116,17 @@ def nvd(start, end):
     return out
 
 
-def ghsa(start):
+def ghsa(start, errors):
     out, url = [], ("https://api.github.com/advisories?" + urllib.parse.urlencode(
         {"per_page": 100, "modified": ">=" + start.strftime("%Y-%m-%dT%H:%M:%SZ"), "sort": "updated"}))
-    for _ in range(MAX_PAGES):
-        d, h = get(url, {"Accept": "application/vnd.github+json"})
+    for _ in range(GHSA_PAGES):
+        try:
+            d, h = get(url, {"Accept": "application/vnd.github+json"})
+        except Exception as e:  # noqa: BLE001 - keep the pages already read
+            if not out:
+                raise
+            errors.append(f"ghsa: read back to {out[-1]['modified']} only: {type(e).__name__}: {e}")
+            break
         for a in d:
             out.append({"id": a["ghsa_id"], "cve": a.get("cve_id"), "source": "ghsa",
                         "severity": a.get("severity"), "score": (a.get("cvss") or {}).get("score"),
@@ -130,6 +141,8 @@ def ghsa(start):
             break
         url = m.group(1)
         time.sleep(2)
+    else:
+        errors.append(f"ghsa: cut off after {GHSA_PAGES} pages, read back to {out[-1]['modified']} only")
     return out
 
 
@@ -203,7 +216,7 @@ def main():
     except Exception as e:  # noqa: BLE001 - a feed down is a finding, not a crash
         errors.append(f"nvd: {type(e).__name__}: {e}")
     try:
-        gh = ghsa(start)
+        gh = ghsa(start, errors)
     except Exception as e:  # noqa: BLE001
         errors.append(f"ghsa: {type(e).__name__}: {e}")
 

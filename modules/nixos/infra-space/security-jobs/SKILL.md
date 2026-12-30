@@ -101,7 +101,9 @@ write those hosts' names or addresses into it, a commit message included.
   sudo/polkit/wheel, ssh keys, stale accounts, TLS expiry, backups,
   monitoring gaps. The other clans' hosts too (ssh from their space):
   `~/.ssh/authorized_keys` files their repo does not declare, ports open
-  from outside, backups off the host. `sec-collect snapshot` before and after: anything
+  from outside, backups off the host. The site routers (`home-networks/sites.nix`):
+  ports open on each site's public address, tried from edi, and whether ssh there
+  takes passwords. `sec-collect snapshot` before and after: anything
   that changed that you did not change is a finding.
 
 ## Decide and act

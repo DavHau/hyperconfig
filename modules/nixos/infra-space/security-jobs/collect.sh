@@ -51,10 +51,13 @@ mkdir -p -- "$out" || die "mkdir $out failed"
 on() { timeout 120 ssh "${ssh_opts[@]}" "$1.d" "$2"; }
 reachable() { timeout 20 ssh "${ssh_opts[@]}" "$1.d" true 2>/dev/null; }
 
-# store path names -> pname<TAB>version (the last -<digit>... is the version)
+# store path names -> pname<TAB>version, the version from the first -<digit>
+# on, as nix splits a name; where the last -<digit> differs, that split too
+# (font-5-free-1.2). Only the last one made glibc-2.44-94 a package
+# "glibc-2.44", which no advisory names (CVE-2026-136270, missed 2026-12-08).
 names() {
   sed -E 's|^/nix/store/[a-z0-9]{32}-||' | grep -Ev '\.(drv|patch|sh|tar\..*|zip)$|-(source|doc|man|dev|info|completions)$' |
-    sed -nE 's/^(.+)-([0-9][^-]*.*)$/\1\t\2/p' | sort -u
+    sed -nE 'h; s/^(.+)-([0-9].*)$/\1\t\2/p; g; s/-([0-9])/\t\1/p' | sort -u
 }
 
 eval_limit=600

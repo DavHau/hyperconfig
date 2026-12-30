@@ -184,6 +184,8 @@ in
         ;
       # The encrypted-DNS forwarder's guard (./dns-guard.sh), or null.
       dnsGuard = if r.dnsGuard or false then { script = ./dns-guard.sh; } else null;
+      # false: the stock dropbear refuses passwords; null: untouched.
+      sshPasswords = r.sshPasswords or null;
       # GL.iNet MediaTek HW NAT offload: true/false converged, null untouched.
       hwNat = r.hwNat or null;
       # [{ to = <LAN ULA>; ports = [ <tcp> ]; }]: the router's own WAN v6

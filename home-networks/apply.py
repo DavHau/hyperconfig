@@ -39,6 +39,10 @@ Per router, in this order:
      ports of the router's own global v6 addresses (any prefix) to a LAN
      host's ULA; kept over upgrades; fails unless the rules are in place.
   8. uhttpd's own /ubus endpoint off, on every router (ensure_no_ubus).
+  9. ICMPv4 errors that belong to no connection dropped, on every router
+     (ensure_icmp_guard).
+ 10. `sshPasswords = false` routers: the stock dropbear takes keys only
+     (ensure_ssh_keys_only).
 
 A revert still pending from an interrupted run fails the router before
 anything else (it would undo this run's result, and arming again would
@@ -692,6 +696,130 @@ def ensure_no_ubus(router, dry_run):
     return ["uhttpd: /ubus off"]
 
 
+ICMP_GUARD_KEEP = "/lib/upgrade/keep.d/icmp-guard"
+ICMP_GUARD_FW3 = "/etc/firewall.icmp-guard"
+ICMP_GUARD_FW4 = "/etc/nftables.d/20-icmp-guard.nft"
+
+ICMP_GUARD_FW3_SCRIPT = """#!/bin/sh
+# Managed by hyperconfig's site-routers-apply (home-networks/apply.py).
+set -- INPUT ! -i lo -p icmp --icmp-type destination-unreachable -m conntrack --ctstate INVALID -j DROP
+iptables -w -C "$@" 2>/dev/null || iptables -w -I "$@"
+"""
+
+# A chain of its own before fw4's input chain; fw4 includes the file inside
+# `table inet fw4`.
+ICMP_GUARD_FW4_CHAIN = """# Managed by hyperconfig's site-routers-apply (home-networks/apply.py).
+chain icmp_guard {
+\ttype filter hook input priority -1; policy accept;
+\tiifname != "lo" icmp type destination-unreachable ct state invalid counter drop
+}
+"""
+
+
+def ensure_icmp_guard(router, dry_run):
+    """Drop ICMPv4 "unreachable" errors that quote no connection of ours.
+
+    ConfusedTCP, CVE-2026-157840: such an error quoting 127.0.0.6 puts an
+    IPv4 route into an IPv6 TCP socket and corrupts kernel memory; a crash
+    PoC is public. The routers' 5.4 and 5.15 kernels have no fix. The WAN
+    zones drop these packets anyway; this closes the LAN and zerotier side.
+    Conntrack finds no connection for the quoted packet, so it is INVALID; a
+    genuine error (path MTU) is RELATED and passes. Drop this once the
+    routers run a fixed kernel.
+    """
+    fw4 = router.run("[ -x /sbin/fw4 ]", check=False).returncode == 0
+    path, data, mode = (
+        (ICMP_GUARD_FW4, ICMP_GUARD_FW4_CHAIN, "644") if fw4 else (ICMP_GUARD_FW3, ICMP_GUARD_FW3_SCRIPT, "755")
+    )
+    if fw4:
+        live = "nft list chain inet fw4 icmp_guard 2>/dev/null | grep -q destination-unreachable"
+    else:
+        live = "iptables -w -S INPUT | grep -q 'icmp-type 3 .*INVALID.*-j DROP'"
+    changes = []
+    if fw4 and not dry_run and remote_file(router, path) != data:
+        # checked before it is installed: a bad file would break fw4's next load
+        router.run("cat > /tmp/icmp-guard.nft && nft -c -f /tmp/icmp-guard.nft; r=$?; rm -f /tmp/icmp-guard.nft; exit $r",
+                   input=f"table inet fw4 {{\n{data}}}\n".encode())
+    for p, want, m in ((path, data, mode), (ICMP_GUARD_KEEP, f"{path}\n{ICMP_GUARD_KEEP}\n", "644")):
+        if remote_file(router, p) != want:
+            changes.append(f"{p}: set")
+            if not dry_run:
+                put_file(router, p, want, m)
+    if not fw4:
+        want = ("include", {"type": "script", "path": path, "reload": "1"})
+        cmds = section_commands("firewall", "icmp_guard", want, uci_show(router, "firewall").get("icmp_guard"))
+        if cmds:
+            changes.append("firewall.icmp_guard: set")
+            if not dry_run:
+                router.run(" && ".join(cmds + ["uci commit firewall"]))
+    if router.run(live, check=False).returncode != 0:
+        changes.append("icmp_guard: rule live")
+        if not dry_run:
+            # without a firewall reload; every later reload brings it back
+            if fw4:
+                router.run(f"{{ echo 'table inet fw4 {{'; cat {path}; echo '}}'; }} > /tmp/icmp-guard.nft && "
+                           "nft -c -f /tmp/icmp-guard.nft && nft -f /tmp/icmp-guard.nft; r=$?; rm -f /tmp/icmp-guard.nft; exit $r")
+            else:
+                router.run(f"sh {path}")
+            if router.run(live, check=False).returncode != 0:
+                raise Failed(f"{router.name}: icmp_guard: no such rule after {path}")
+    return changes
+
+
+SSH_ARMED = "/tmp/dropbear-keys-only.armed"
+SSH_BEFORE = "/tmp/dropbear-keys-only.before"
+SSH_REVERT_AFTER = 60
+
+
+def ensure_ssh_keys_only(router, dry_run):
+    """Password logins off in the stock dropbear (`sshPasswords = false`).
+
+    Only from a run that is itself logged in by key. A detached script on the
+    router puts the old config back after SSH_REVERT_AFTER seconds, unless a
+    fresh key login has removed SSH_ARMED: whoever removes that file decides,
+    so a login that comes too late fails the run. (The script runs in
+    dropbear's procd cgroup: check that a restart still spares it before an
+    OpenWrt upgrade.)
+    """
+    if router.state.get("sshPasswords") is not False:
+        return []
+    if router.password is not None:
+        raise Failed(f"{router.name}: sshPasswords: this run logged in by password; key login first")
+    if router.run(f"[ -e {SSH_ARMED} ]", check=False).returncode == 0:
+        raise Failed(f"{router.name}: sshPasswords: an interrupted run's revert is pending ({SSH_ARMED}); "
+                     f"rerun in {SSH_REVERT_AFTER} s")
+    have = {n: s for n, s in uci_show(router, "dropbear").items() if s.get(".type") == "dropbear"}
+    if not have:
+        raise Failed(f"{router.name}: sshPasswords: no dropbear section")
+    # Every running stock listener, not only the config: -s is "no passwords".
+    live = "n=0; for p in $(pidof dropbear); do c=$(tr '\\0' ' ' < /proc/$p/cmdline); " \
+           "[ -n \"$c\" ] || continue; case \"$c\" in *' -2 '*) ;; *' -s '*) n=1;; *) exit 1;; esac; done; [ $n = 1 ]"
+    todo = [f"dropbear.{n}.{o}" for n, s in have.items() for o in ("PasswordAuth", "RootPasswordAuth") if s.get(o) != ["off"]]
+    if not todo and router.run(live, check=False).returncode == 0:
+        return []
+    if not dry_run:
+        sets = "".join(f"uci set {shlex.quote(t + '=off')} && " for t in todo)
+        script = (
+            f"sleep {SSH_REVERT_AFTER}; rm {SSH_ARMED} 2>/dev/null || exit 0; uci -q revert dropbear; "
+            f"cp -p {SSH_BEFORE} /etc/config/dropbear; /etc/init.d/dropbear restart; "
+            "logger -t site-routers-apply 'no fresh key login: old dropbear config restored'"
+        )
+        router.run(
+            f"( set -C; : > {SSH_ARMED} ) 2>/dev/null && cp -p /etc/config/dropbear {SSH_BEFORE} && "
+            f"{{ start-stop-daemon -S -b -m -p /tmp/dropbear-keys-only.pid -x /bin/sh -- -c {shlex.quote(script)} || "
+            f"{{ rm -f {SSH_ARMED}; false; }}; }} && "
+            f"{sets}uci commit dropbear && /etc/init.d/dropbear restart"
+        )
+        for _ in range(10):
+            time.sleep(1)
+            if router.run(f"{live} && rm {SSH_ARMED}", check=False, timeout=30).returncode == 0:
+                break
+        else:
+            raise Failed(f"{router.name}: sshPasswords: no key login on a keys-only dropbear in time; "
+                         "the router restores the old config")
+    return ["dropbear: passwords off"]
+
+
 def check_pending(router):
     """Fail if an interrupted run left a revert armed.
 
@@ -816,6 +944,8 @@ def apply(state, dry_run, revert_after, log):
     changes += ensure_hw_nat(router, dry_run)
     changes += ensure_ipv6_forwards(router, dry_run)
     changes += ensure_no_ubus(router, dry_run)
+    changes += ensure_icmp_guard(router, dry_run)
+    changes += ensure_ssh_keys_only(router, dry_run)
     return changes
 
 

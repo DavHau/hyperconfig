@@ -146,6 +146,10 @@
         ztIpv4 = "10.194.0.10";
         # OpenWrt 23.05 (fw4); keys only (no passwordVar)
         zerotierSection = "sample_config";
+        # Port 22 answers on the site's public IPv4 (seen from edi
+        # 2026-12-31, a forward in the ISP router) and is brute-forced:
+        # the stock dropbear takes keys only.
+        sshPasswords = false;
         # The post-quantum ssh listener (../pkgs/dropbear-pq) beside the
         # stock dropbear: for roman on som (./default.nix routerState).
         pqSsh.port = 2222;
