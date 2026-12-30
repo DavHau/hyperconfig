@@ -42,13 +42,13 @@ let
   # camoucore pins exactly (../camoufox/python.nix uses this build).
   myuri = buildPythonPackage rec {
     pname = "myuri";
-    version = "5.1.1";
+    version = "5.1.5";
     format = "wheel";
     src = fetchPypi {
       inherit pname version format;
       dist = "py3";
       python = "py3";
-      hash = "sha256-CvdAk/f/iGbzPzQr7ZV5H7ecat7jqcaShW5c6B8vK1Y=";
+      hash = "sha256-yoWEGqmKubyGFwFtwWhR6r82jzB2GL+pePPZNzoGi4Q=";
     };
     dependencies = [ cursory ];
     pythonImportsCheck = [ "myuri" ];

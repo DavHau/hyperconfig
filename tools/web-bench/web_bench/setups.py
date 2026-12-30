@@ -303,7 +303,7 @@ def _chromium(headless: bool) -> Callable[[], dict]:
 
 def _camoufox(headless: bool, disable_coop: bool = False) -> Callable[[], dict]:
     """Camoucat launch options (formerly Camoufox; the setups keep that name, so results stay
-    comparable); every call draws a fresh fpgen identity."""
+    comparable); every call draws a fresh browserforge identity."""
     def options() -> dict:
         from camoucat import DefaultAddons
         from camoucat.utils import STOCK_MEDIA_DEFAULTS, launch_options, spoofs_window_dimensions

@@ -606,7 +606,7 @@ def render(url, deadline):
         block_webrtc=True,
         # The default (None) adds canvas/WebGL readback noise when the
         # identity's GPU differs from the host's; off. The host GPU is still
-        # probed (a short extra launch on about:blank) and claimed when fpgen
+        # probed (a short extra launch on about:blank) and claimed when browserforge
         # knows it, a software renderer (llvmpipe) included.
         canvas_noise=False,
         firefox_user_prefs={
@@ -624,7 +624,10 @@ def render(url, deadline):
         # humanize belongs here, not in launch_options: since 0.5.12 this
         # process draws the mouse paths, the browser none. telemetry is off
         # in our build whatever is passed (pkgs/camoufox/python.nix).
-        browser = NewBrowser(pw, from_options=options, humanize=True, telemetry=False)
+        # pin_cpu_cores again: since 0.5.13 NewBrowser pins by default, whatever
+        # launch_options was told. Unpinned, a page sees the drawn identity's core
+        # count (up to 0.5.12 the host's), which a page that times workers can doubt.
+        browser = NewBrowser(pw, from_options=options, humanize=True, telemetry=False, pin_cpu_cores=False)
         try:
             page = browser.new_page()
 

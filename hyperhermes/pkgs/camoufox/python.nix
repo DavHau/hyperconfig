@@ -7,29 +7,26 @@
 #
 # Nothing in it uses the network (./offline.py, proven at build time by
 # ./offline_check.py): the browser comes from ./browser.nix via
-# executable_path, fpgen's model is a fixed-output fetch baked into fpgen,
+# executable_path, the fingerprint model is inside the browserforge package,
 # there is no GeoIP lookup, and the anti-bot telemetry that upstream sends by
 # default (outcome counts and the proxy provider's domain, to
-# api.camoufox.com) is off for every caller, whatever it passes.
+# api.camoubrowser.com) is off for every caller, whatever it passes. Camoucat
+# Pro (0.10: leases, managed proxies, profile sync, its own builds, all through
+# that API) refuses as well, with a key in the environment too.
 {
   lib,
   python,
   buildPythonPackage,
   fetchPypi,
-  fetchurl,
   pkgs,
-  unzip,
+  hatchling,
   poetry-core,
   setuptools,
-  click,
   greenlet,
-  httpx,
-  indexed-zstd,
   inquirer,
   language-tags,
   nodejs,
   numpy,
-  orjson,
   platformdirs,
   pyee,
   pysocks,
@@ -40,44 +37,20 @@
   screeninfo,
   typing-extensions,
   ua-parser,
-  zstandard,
 }:
 let
-  # The model camoucore 0.8.3 pins in core/src/fpgen-model.json.
-  fpgenModel = fetchurl {
-    url = "https://github.com/scrapfly/fingerprint-generator/releases/download/model-2/2026/model-release.zip";
-    sha256 = "6530b8322cdaa4ec042921c8d9a0369a0e6e0269ba636c01a7203e4a2f109936";
-  };
-
-  fpgen = buildPythonPackage rec {
-    pname = "fpgen";
-    version = "1.3.0";
+  # The fingerprint model camoucore pins (fpgen's until 0.8), its data inside
+  # the package. The sdist, which carries the same data files as the wheel.
+  browserforge = buildPythonPackage rec {
+    pname = "browserforge";
+    version = "2.0.1";
     pyproject = true;
     src = fetchPypi {
       inherit pname version;
-      hash = "sha256-AXzBXq83PswEEEvI49QX1KJIqcPD6TcW+UrF62QqU0w=";
+      hash = "sha256-oALrMfR6IPiXEjkX/lFHppVSZPQ/HFn6xq4m7ww9w7Q=";
     };
-    build-system = [ poetry-core ];
-    dependencies = [
-      click
-      httpx
-      indexed-zstd
-      numpy
-      orjson
-      zstandard
-    ];
-    # fpgen re-downloads (TLS verification off) when its model is older than
-    # five weeks; store files are always "old", and the model is pinned here.
-    postPatch = ''
-      substituteInPlace fpgen/pkgman.py --replace-fail \
-        'return all(datetime.fromtimestamp(f.stat().st_mtime) >= cutoff for f in file_list)' \
-        'return True'
-    '';
-    nativeBuildInputs = [ unzip ];
-    postInstall = ''
-      unzip -d $out/${python.sitePackages}/fpgen/data ${fpgenModel}
-    '';
-    pythonImportsCheck = [ "fpgen" ];
+    build-system = [ hatchling ];
+    pythonImportsCheck = [ "browserforge" ];
   };
 
   # The newest Playwright inside camoucore's range (<1.63). nixpkgs' is newer
@@ -122,15 +95,15 @@ let
 
   camoucore = buildPythonPackage rec {
     pname = "camoucore";
-    version = "0.8.3";
+    version = "0.10.0";
     pyproject = true;
     src = fetchPypi {
       inherit pname version;
-      hash = "sha256-bKGX4uw5EUPSyqCTkpvfaAdguf1bxtpLGq9QeuUJEZs=";
+      hash = "sha256-eHJyRG0SOzzzFlnLI2GPlpvh4SeaCd3f8+Bv0VMn/3k=";
     };
     build-system = [ setuptools ];
     dependencies = [
-      fpgen
+      browserforge
       inquirer
       language-tags
       myuri
@@ -149,13 +122,14 @@ let
     postPatch = ''
       cp ${./offline.py} core/src/_offline.py
       for f in core/src/{ip,download,launcher/pkgman,launcher/cli}.py \
-        camoucat/src/{ip,pkgman}.py camouwolf/src/pkgman.py; do
+        camoucat/src/{__main__,ip,pkgman,pro,pro_profile,pro_update}.py \
+        camouwolf/src/pkgman.py; do
         substituteInPlace $f --replace-fail \
           'import requests' 'from camoucore._offline import requests'
       done
       substituteInPlace core/src/telemetry.py \
         --replace-fail 'import urllib.request' 'from camoucore._offline import urllib' \
-        --replace-fail 'https://api.camoufox.com/v1/telemetry/antibot' "" \
+        --replace-fail 'https://api.camoubrowser.com/v1/telemetry/antibot' "" \
         --replace-fail '    if setting is False:' '    if True:  # Nix: never'
       substituteInPlace camoucat/src/camoucat.defaults.json camouwolf/src/camouwolf.defaults.json \
         --replace-fail $'"telemetry": {\n    "default": true' $'"telemetry": {\n    "default": false'
@@ -163,11 +137,6 @@ let
       # exit IP and download a GeoIP database.
       substituteInPlace core/src/geolocation.py --replace-fail \
         'ALLOW_GEOIP = True' 'ALLOW_GEOIP = False  # Nix'
-      # The pinned model is already inside fpgen (read-only store); skip the
-      # installer, which would download it or try to re-date the files.
-      substituteInPlace core/src/fpgen_model.py --replace-fail \
-        '    if os.getenv(CUSTOM_MODEL_ENV):' \
-        '    if True:  # Nix: fpgen ships the pinned model'
       # The host-GPU probe runs in a child interpreter, which in a wrapped
       # application (web-bench) finds no library but by this path.
       substituteInPlace core/src/launcher/host_rendering.py --replace-fail \
@@ -196,11 +165,11 @@ let
 
   camoucat = buildPythonPackage rec {
     pname = "camoucat";
-    version = "0.5.12";
+    version = "0.5.13";
     pyproject = true;
     src = fetchPypi {
       inherit pname version;
-      hash = "sha256-ZzgiaQyZKvz6gCjWLFOsKouwK/COD18PkPn7dtFw0QU=";
+      hash = "sha256-lGvjcnfbcj5q/zmc5Q1I6bV4boLfi5ix7Qdrh0tQ7a0=";
     };
     build-system = [ poetry-core ];
     dependencies = [ camoucore ];
@@ -217,9 +186,9 @@ let
     '';
     passthru = {
       inherit
+        browserforge
         camoucore
         camoufox
-        fpgen
         playwright
         ;
     };

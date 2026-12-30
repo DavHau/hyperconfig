@@ -4,7 +4,7 @@
 # fontconfig/, fonts/, properties.json and version.json beside the
 # executable they are given.
 #
-# The default is the build camoucat 0.5.12 pins (camoucat_pin/browser-pin.json);
+# The default is the build camoucat 0.5.13 pins (camoucat_pin/browser-pin.json);
 # consumers pinned to another build override version and hash, and for one
 # from before the rename (up to 158) name = "camoufox": the repository, zip,
 # executable and lib/<name>/ directory are called that.
@@ -24,8 +24,8 @@
   libxtst,
   pciutils,
   name ? "camoucat",
-  version ? "159.0-beta.48",
-  hash ? "sha256-cS5rHHSF4ECsErN0RHMMWWI7eSdiYLmbt8dylaxtFws=",
+  version ? "159.0-beta.54",
+  hash ? "sha256-EgwL4Ac/tpGP1K+LDGQ8xDRUFG45VGxZubKuQYgeQzY=",
 }:
 let
   # "159.0-beta.48" -> 159.0, beta.48

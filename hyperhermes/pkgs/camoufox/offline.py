@@ -1,6 +1,7 @@
 """camoucore/_offline.py: what the Nix build (./python.nix) puts in place of
 `requests` and `urllib.request` in camoucore, so that nothing in it reaches the
-network: no telemetry, browser, GeoIP or model download, no exit-IP lookup.
+network: no telemetry, browser, GeoIP or model download, no exit-IP lookup, no Camoucat
+Pro API.
 A call raises instead of being skipped, so a feature that needs one is noticed.
 """
 
@@ -20,6 +21,8 @@ def _refuse(*args, **kwargs):
 
 requests = SimpleNamespace(
     get=_refuse,
+    request=_refuse,
+    Response=_requests.Response,
     exceptions=_requests.exceptions,
     RequestException=_requests.RequestException,
     HTTPError=_requests.HTTPError,
