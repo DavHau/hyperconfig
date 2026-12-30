@@ -19,6 +19,9 @@ BARE_SYMS_RE = re.compile(r"\[([^\]]*)\]")
 # `    Mod+Shift+Slash repeat=false { show-hotkey-overlay; }`
 BIND_RE = re.compile(r"^(\s*)(\S+)(\s.*)$")
 
+# What may hold a brace that is not structure.
+STRING_OR_COMMENT_RE = re.compile(r'"(?:[^"\\]|\\.)*"|//.*')
+
 # The US level-1 keysyms translated by physical position. A compiled keymap
 # spells punctuation by keysym NAME (`minus`), and letters and digits as bare
 # characters (`q`, `1`). Letters and digits are absent on purpose: they keep
@@ -132,9 +135,19 @@ def lower_chord(chord: str, by_name: dict[str, str]) -> str:
     return "+".join(parts)
 
 
+def depth_change(line: str) -> int:
+    """Opened minus closed braces, ignoring strings and `//` comments."""
+    code = STRING_OR_COMMENT_RE.sub("", line)
+    if "/*" in code:
+        die(f"block comments are not supported in the binds: {line!r}")
+    return code.count("{") - code.count("}")
+
+
 def render_bind(chord: str, spec: dict) -> str:
     title = spec.get("title")
     props = f' hotkey-overlay-title="{title}"' if title else ""
+    if spec.get("repeat") is False:
+        props += " repeat=false"
     spawn, action = spec.get("spawn"), spec.get("action")
     if (spawn is None) == (action is None):
         die(f"bind {chord!r} must set exactly one of spawn/action")
@@ -178,7 +191,8 @@ def main() -> None:
         die("could not locate the `binds {` block; upstream's kdl changed shape")
 
     out: list[str] = []
-    for line in lines[start + 1 : end]:
+    body = iter(lines[start + 1 : end])
+    for line in body:
         stripped = line.strip()
         if not stripped or stripped.startswith("//"):
             out.append(line)
@@ -187,10 +201,15 @@ def main() -> None:
         if not match:
             die(f"unparseable bind line: {line!r}")
         indent, chord, rest = match.groups()
-        if "{" in stripped and not stripped.endswith("}"):
-            die(
-                f"bind {chord!r} spans multiple lines; the renderer assumes one line per bind"
-            )
+        # A bind with press/release blocks spans lines, up to its closing brace.
+        more: list[str] = []
+        depth = depth_change(line)
+        while depth > 0:
+            follow = next(body, None)
+            if follow is None:
+                die(f"bind {chord!r} is never closed")
+            more.append(follow)
+            depth += depth_change(follow)
 
         if chord in pending:
             spec = pending.pop(chord)
@@ -199,6 +218,7 @@ def main() -> None:
             out.append(render_bind(lower_chord(chord, by_name), spec))
             continue
         out.append(f"{indent}{lower_chord(chord, by_name)}{rest}")
+        out.extend(more)
 
     # Anything left did not exist upstream: append it. Deleting an absent chord
     # is a config error, not a no-op -- it means the chord was misspelled.

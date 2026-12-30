@@ -34,6 +34,22 @@ let
     else
       spawn;
 
+  # Upstream's default config opens the overview on a tap of Mod alone. Keep it
+  # on Mod+O, where it was before: a stray tap of Super must not open it.
+  overviewBinds = [
+    [
+      "Mod"
+      null
+    ]
+    [
+      "Mod+O"
+      {
+        action = "toggle-overview";
+        repeat = false;
+      }
+    ]
+  ];
+
   modelBinds = map (bind: [
     (niriChord bind.chord)
     {
@@ -60,7 +76,7 @@ let
           pkgs.libxkbcommon
           pkgs.niri
         ];
-        binds = builtins.toJSON (modelBinds ++ userBinds);
+        binds = builtins.toJSON (overviewBinds ++ modelBinds ++ userBinds);
         passAsFile = [ "binds" ];
       }
       ''
