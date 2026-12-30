@@ -74,10 +74,21 @@ def load():
         return json.load(f)
 
 
+def render(pinned):
+    """The file as it is kept: one server per line, so a diff shows what moved."""
+    fields = []
+    for k, v in pinned.items():
+        if k == "servers":
+            rows = ",\n".join("    { " + json.dumps(s, ensure_ascii=False)[1:-1] + " }" for s in v)
+            fields.append(f'  "servers": [\n{rows}\n  ]')
+        else:
+            fields.append(f"  {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)}")
+    return "{\n" + ",\n".join(fields) + "\n}\n"
+
+
 def save(pinned):
     with open(PINNED + ".tmp", "w") as f:
-        json.dump(pinned, f, indent=2)
-        f.write("\n")
+        f.write(render(pinned))
     os.replace(PINNED + ".tmp", PINNED)
 
 
