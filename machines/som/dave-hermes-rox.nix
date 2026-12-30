@@ -13,6 +13,8 @@ let
     # go (before 73-seat-late.rules): systemd's uaccess would reset the ACL
     # to the user of the active seat at every event and login.
     ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{manufacturer}=="Sigma", ATTR{product}=="ROX*", TAG-="uaccess", TAG-="xaccess-debug-appliance", TAG-="seat", RUN+="${pkgs.acl}/bin/setfacl -m u:${uid}:rw $env{DEVNAME}"
+    # The same device in U-Boot's fastboot mode, where it reports other names.
+    ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0525", ATTR{idProduct}=="a4a5", ATTR{manufacturer}=="SIGMA", TAG-="uaccess", TAG-="xaccess-debug-appliance", TAG-="seat", RUN+="${pkgs.acl}/bin/setfacl -m u:${uid}:rw $env{DEVNAME}"
   '';
 in
 {
