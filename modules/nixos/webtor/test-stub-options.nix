@@ -69,6 +69,5 @@
         services.hyperhermes.skillDirs = lib.mkOption { type = lib.types.anything; };
         services.hyperhermes.agents = lib.mkOption { type = lib.types.anything; };
         hyper.lanFront.sites = lib.mkOption { type = lib.types.anything; };
-        boot.zfs.package = lib.mkOption { default = pkgs.coreutils; };
       };
     }

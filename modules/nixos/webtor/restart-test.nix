@@ -1,8 +1,8 @@
 # The podman Webtor (./default.nix, container mode, som's shape) in a VM
 # (checks.x86_64-linux.webtor-restart): the pinned self-hosted image as a
 # fixed-output tarball, rootless podman as uid webtor with pasta, the
-# database in `pgDataset` (ZFS stood in by directories), clan vars made by
-# their generator scripts, mullvad-egress/lan-front stubbed
+# database in `pgDataset` (the storage units on a real ZFS pool), clan vars
+# made by their generator scripts, mullvad-egress/lan-front stubbed
 # (./test-stub-options.nix). No internet: no torrent is fetched.
 # Covered: first start answers 200 on the backend port and provision
 # writes its rows; a cluster at the old place (stateDir/pgdata) moves into
@@ -12,14 +12,18 @@
 # answers 200 again within 60 s; a start whose READY from podman gets lost
 # does not fail with 'protocol'; the vault's share (./vault-remote.nix, an NFS
 # server "bam") dies while mounted: Webtor restarts without it, and the
-# running container has it again once the server is back. 4K in the browser: inside the image the
-# mounted content-transcoder (pkgs/webtor, FFmpeg 7+ on its PATH) runs with
-# MAX_TRANSCODE_HEIGHT; a 2160p HEVC Main10 PQ sample served from the
-# container's /data gets POST /session passed through to a browser that
-# declares UHD HEVC/PQ (the source probe answers: -data_dump_format), and
-# the 1080p H.264 encode (writes segments) for one that declares nothing
-# (no VAAPI in the VM: the software path).
-# Not covered (live only): the tunnel, the port forward, real ZFS quotas,
+# running container has it again once the server is back; uid webtor cannot
+# turn root's storage units, nor `zfs mount -a` at boot, against another
+# directory by a symlink; a home, directories and datasets from before the
+# home was root's are taken over without an unmount; what cannot be repaired
+# is refused with the repair; Webtor comes back after a reboot. 4K in the
+# browser: inside the image the mounted content-transcoder (pkgs/webtor,
+# FFmpeg 7+ on its PATH) runs with MAX_TRANSCODE_HEIGHT; a 2160p HEVC Main10
+# PQ sample served from the container's /data gets POST /session passed
+# through to a browser that declares UHD HEVC/PQ (the source probe answers:
+# -data_dump_format), and the 1080p H.264 encode (writes segments) for one
+# that declares nothing (no VAAPI in the VM: the software path).
+# Not covered (live only): the tunnel, the port forward,
 # how long a switch keeps Webtor down (stopIfChanged=false is plain NixOS
 # semantics).
 { pkgs }:
@@ -43,13 +47,6 @@ let
       -x265-params log-level=error:keyint=24:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc \
       -c:a aac -ac 2 $out
   '';
-  stub = script: lib.mkForce {
-    serviceConfig = {
-      Type = "oneshot";
-      RemainAfterExit = true;
-    };
-    inherit script;
-  };
   # Run inside the container (the image's busybox sh, curl): the
   # transcoder's environment and FFmpeg, then two sessions on the sample,
   # which a store python serves in place of torrent-http-proxy.
@@ -127,15 +124,17 @@ pkgs.testers.runNixOSTest {
         memorySize = 4096;
         diskSize = 8192;
         cores = 4;
+        emptyDiskImages = [ 4096 ];
         # replaces fileSystems in a test VM
         fileSystems.${config.hyper.webtor.vaultRemote.mountPoint} = config.hyper.webtor.vaultRemote.fileSystem;
       };
       hyper.webtor = {
         enable = true;
         publicHost = "webtor.example";
-        dataDataset = "test/webtor-data";
-        stateDataset = "test/webtor";
-        pgDataset = "test/webtor-pg";
+        dataDataset = "tpool/data";
+        stateDataset = "tpool/state";
+        pgDataset = "tpool/pg";
+        dataQuota = "2G";
         vaultRemote = {
           enable = true;
           server = "bam";
@@ -149,13 +148,31 @@ pkgs.testers.runNixOSTest {
       # podman sends systemd nothing: as if its message were lost
       specialisation.ready-lost.configuration.virtualisation.oci-containers.containers.webtor.extraOptions =
         [ "--sdnotify=ignore" ];
-      # ZFS stand-ins: the storage units only provide the mountpoints
-      systemd.services.webtor-storage-data = stub "install -d -o webtor -g webtor -m 0700 /var/lib/webtor/data";
-      systemd.services.webtor-storage-state = stub ''
-        install -d -o webtor -g webtor -m 0700 /var/lib/webtor/state
-        install -d -o webtor -g webtor -m 0700 /var/lib/webtor/state/storage /var/lib/webtor/state/dump
-      '';
-      systemd.services.webtor-storage-pg = stub "install -d -o webtor -g webtor -m 0700 /var/lib/webtor/pg";
+      boot.supportedFilesystems = [ "zfs" ];
+      boot.kernelParams = [ "zfs.zfs_arc_max=268435456" ];
+      networking.hostId = "8425e349";
+      # as som's pool: imported (nothing mounted yet) before zfs-mount.service
+      systemd.services.test-pool = {
+        wantedBy = [ "zfs-import.target" ];
+        before = [
+          "zfs-import.target"
+          "zfs-mount.service"
+        ];
+        requiredBy = map (n: "webtor-storage-${n}.service") [ "data" "state" "pg" ];
+        # this early nothing else waits for the zfs module and /dev/vdb
+        after = [
+          "systemd-modules-load.service"
+          "systemd-udev-settle.service"
+        ];
+        wants = [ "systemd-udev-settle.service" ];
+        unitConfig.DefaultDependencies = false;
+        path = [ pkgs.zfs ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        script = "zpool list tpool || zpool import -N -f tpool || zpool create -O mountpoint=none tpool /dev/vdb";
+      };
       systemd.services.test-vars = {
         wantedBy = [ "multi-user.target" ];
         before = [ "podman-webtor.service" ];
@@ -288,6 +305,158 @@ pkgs.testers.runNixOSTest {
             "podman exec webtor test -e /storage/vault/film"
         )
         assert som.succeed("systemctl show -P MainPID podman-webtor.service").strip() == main
+
+    with subtest("storage: datasets mounted with their quotas, webtor's own"):
+        for d, q in [("data", 2), ("state", 100), ("pg", 20)]:
+            assert som.succeed(f"findmnt -n -o SOURCE --mountpoint /var/lib/webtor/{d}").strip() == f"tpool/{d}"
+            assert som.succeed(f"stat -c '%U %G %a' /var/lib/webtor/{d}").strip() == "webtor webtor 700"
+            assert som.succeed(f"zfs get -H -p -o value quota tpool/{d}").strip() == str(q * 2**30)
+        assert som.succeed("stat -c '%U %a' /var/lib/webtor/state/storage /var/lib/webtor/state/dump").split() == ["webtor", "700"] * 2
+
+    with subtest("uid webtor cannot turn root's storage units against another directory"):
+        def as_webtor(cmd):
+            rc, out = som.execute(f"runuser -u webtor -- sh -c '{cmd}' 2>&1")
+            print(cmd, "->", rc, out)
+        def untouched(why):
+            got = som.succeed("stat -c '%U %a' /var/lib/victim; cat /var/lib/victim/f; findmnt -n --mountpoint /var/lib/victim || true").split()
+            assert got == ["nobody", "750", "keep"], f"{why}: root changed the symlink's target: {got}"
+        som.succeed("install -d -o nobody -g nogroup -m 0750 /var/lib/victim; echo keep > /var/lib/victim/f")
+        som.succeed("systemctl stop podman-webtor.service")
+        # in the state dataset, webtor's own
+        as_webtor("cd /var/lib/webtor/state && mv dump dump.x && ln -s /var/lib/victim dump")
+        som.execute("systemctl restart webtor-storage-state.service")
+        untouched("state/dump")
+        som.succeed("rm /var/lib/webtor/state/dump; mv /var/lib/webtor/state/dump.x /var/lib/webtor/state/dump")
+        # a mountpoint: also while mounted, from a mount namespace without it
+        som.succeed("systemctl stop webtor-storage-data.service; zfs unmount tpool/data")
+        som.succeed(
+            "systemd-run --uid=webtor --unit=old-ns ${pkgs.util-linux}/bin/unshare -Urm --propagation private ${pkgs.runtimeShell} -c "
+            "'PATH=${pkgs.coreutils}/bin; cd /var/lib/webtor; until [ -e /run/go ]; do sleep 0.2; done; mv data data.x && ln -s /var/lib/victim data; touch /tmp/old-ns-done'"
+        )
+        som.wait_until_succeeds("pgrep -u webtor -x sleep", timeout=30)
+        som.succeed("systemctl start webtor-storage-data.service; touch /run/go")
+        som.wait_until_succeeds("test -e /tmp/old-ns-done", timeout=30)
+        som.execute("zfs unmount tpool/data; systemctl restart webtor-storage-data.service")
+        untouched("data, replaced while mounted")
+        som.execute("systemctl stop webtor-storage-data.service; zfs unmount tpool/data")
+        as_webtor("cd /var/lib/webtor && rmdir data; ln -sT /var/lib/victim data")
+        som.execute("systemctl start webtor-storage-data.service")
+        untouched("data")
+        # what a boot does
+        som.execute("zfs unmount tpool/data; zfs mount -a")
+        untouched("data, zfs mount -a")
+        # a name that root has not made yet
+        # (zfs mount -a above mounted nothing: noauto)
+        som.fail("findmnt --mountpoint /var/lib/webtor/data")
+        som.succeed("systemctl stop webtor-storage-data.service; rmdir /var/lib/webtor/data")
+        as_webtor("ln -sT /var/lib/victim /var/lib/webtor/data")
+        som.fail("systemctl start webtor-storage-data.service")
+        untouched("data, not there before")
+        som.succeed("rm /var/lib/webtor/data; systemctl reset-failed; systemctl start podman-webtor.service")
+        wait_200(120)
+        assert som.succeed("findmnt -n -o SOURCE --mountpoint /var/lib/webtor/data").strip() == "tpool/data"
+
+    H = "/var/lib/webtor"
+
+    def under_mounts(cmd):
+        # webtor's home without what is mounted in it
+        return som.succeed(f"unshare -m sh -c 'mount --bind {H} {H}; cd {H}; {cmd}'").strip()
+
+    def mount_ids():
+        return som.succeed(f"awk '$5 ~ \"^{H}/(data|state|pg)$\" {{ print $1, $5 }}' /proc/self/mountinfo | sort -k 2").strip()
+
+    def canmount():
+        return som.succeed("zfs get -H -o value canmount tpool/data tpool/state tpool/pg").split()
+
+    def refused(why):
+        som.execute("systemctl reset-failed webtor-storage-data.service")
+        at = som.succeed("journalctl -n 0 --show-cursor -o cat | sed -n 's/^-- cursor: //p'").strip()
+        som.fail("systemctl start webtor-storage-data.service")
+        log = som.succeed(f"journalctl -u webtor-storage-data --after-cursor='{at}' -o cat")
+        print(log)
+        assert "REFUSED: " in log and why in log and "repair as root: " in log, log
+
+    def data_unmounted():
+        som.succeed(f"systemctl stop podman-webtor.service webtor-storage-data.service; zfs unmount tpool/data; rmdir {H}/data")
+
+    with subtest("upgrade from webtor's own 0700 home: the datasets stay mounted, noauto, root's directories under them"):
+        som.succeed("systemctl stop podman-webtor.service webtor-storage-{data,state,pg}.service")
+        som.succeed("zfs set canmount=on tpool/data tpool/state tpool/pg")
+        under_mounts("chown webtor:webtor data pg; chmod 0700 data pg; touch data/planted")
+        som.succeed(f"chown webtor:webtor {H}; chmod 0700 {H}")
+        ids = mount_ids()
+        assert len(ids.splitlines()) == 3, ids
+        som.succeed(f"systemd-tmpfiles --create --prefix={H}; systemctl start podman-webtor.service")
+        wait_200(120)
+        assert mount_ids() == ids, mount_ids()
+        assert canmount() == ["noauto"] * 3
+        assert under_mounts("stat -c \"%u %a\" data state pg").split() == ["0", "755"] * 3
+        under_mounts("test -e data/planted")
+        som.succeed("journalctl -u webtor-storage-data -o cat | grep 'holds files that the mount hides'")
+        under_mounts("rm data/planted")
+
+    with subtest("webtor's own directory at a mountpoint: replaced when empty, refused when not"):
+        data_unmounted()
+        som.succeed(f"runuser -u webtor -- mkdir {H}/data")
+        som.succeed("systemctl start webtor-storage-data.service")
+        assert under_mounts("stat -c \"%u %a\" data") == "0 755"
+        data_unmounted()
+        som.succeed(f"runuser -u webtor -- sh -c 'mkdir {H}/data; echo mine > {H}/data/f'")
+        refused("not empty")
+        assert som.succeed(f"cat {H}/data/f").strip() == "mine"
+        # the repair it names
+        som.succeed(f"mv -T {H}/data {H}/data.old; systemctl start podman-webtor.service")
+        wait_200(120)
+        som.succeed(f"test -e {H}/data.old/f; rm -r {H}/data.old")
+
+    with subtest("something else mounted at a mountpoint, or a mount that only names it as its source"):
+        data_unmounted()
+        som.succeed(f"mkdir {H}/data; mount -t tmpfs tpool/data {H}/data")
+        refused("something else is mounted")
+        som.succeed(f"umount {H}/data; rmdir {H}/data")
+        # the source is free text, in a user's FUSE mount too
+        som.succeed(f"mkdir -p /mnt/spoof; mount -t tmpfs {H}/data /mnt/spoof; grep -qF ' {H}/data ' /proc/self/mountinfo")
+        som.succeed(f"runuser -u webtor -- ln -sT /var/lib/victim {H}/data")
+        refused("is not a directory")
+        untouched("data, spoofed mountinfo")
+        som.succeed("umount /mnt/spoof")
+
+    with subtest("a symlink planted at a mountpoint: neither zfs mount -a nor a reboot follows it"):
+        # a boot before the unit has set noauto does: found, refused, noauto now
+        som.succeed("zfs set canmount=on tpool/data; zfs mount -a")
+        assert som.succeed("findmnt -n -o SOURCE --mountpoint /var/lib/victim").strip() == "tpool/data"
+        refused("is mounted at /var/lib/victim")
+        assert canmount() == ["noauto"] * 3
+        som.succeed("zfs unmount tpool/data")
+        untouched("data, mounted there and unmounted")
+        som.succeed("zfs mount -a")
+        untouched("data, zfs mount -a, noauto")
+        som.succeed("rm -f /run/go; sync")
+        som.shutdown()
+        som.start()
+        som.wait_for_unit("zfs-mount.service")
+        som.wait_until_succeeds("systemctl is-failed webtor-storage-data.service", timeout=300)
+        som.wait_for_unit("webtor-storage-state.service")
+        som.wait_for_unit("webtor-storage-pg.service")
+        untouched("data, reboot")
+        assert som.succeed("zfs get -H -o value mounted tpool/data tpool/state tpool/pg").split() == ["no", "yes", "yes"]
+        refused("is not a directory")
+        som.succeed(f"rm {H}/data; systemctl reset-failed; systemctl start podman-webtor.service")
+        wait_200(120)
+
+    with subtest("Webtor comes back after a reboot, its database too; as if from the generation before the home was root's"):
+        som.succeed("systemctl stop podman-webtor.service; zfs set canmount=on tpool/data tpool/state tpool/pg")
+        under_mounts("chown webtor:webtor data state pg")
+        som.succeed(f"chown webtor:webtor {H}; chmod 0700 {H}; rm -f /run/go; sync")
+        som.shutdown()
+        som.start()
+        wait_200(600)
+        assert psql("SELECT count(*) FROM access_token") == "2"
+        assert som.succeed("stat -c '%U %G %a' /var/lib/webtor").strip() == "root webtor 1770"
+        assert canmount() == ["noauto"] * 3
+        assert under_mounts("stat -c \"%u %a\" data state pg").split() == ["0", "755"] * 3
+        for d in ["data", "state", "pg"]:
+            assert som.succeed(f"findmnt -n -o SOURCE --mountpoint {H}/{d}").strip() == f"tpool/{d}"
 
     with subtest("podman's READY gets lost (a busy systemd at boot): the start succeeds all the same"):
         som.succeed("/run/current-system/specialisation/ready-lost/bin/switch-to-configuration test")

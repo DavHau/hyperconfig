@@ -50,6 +50,9 @@
 let
   cfg = config.hyper.webtor.vaultRemote;
   mountUnit = "${utils.escapeSystemdPath cfg.mountPoint}.mount";
+  # Something is mounted at mountPoint: field 5 of the kernel's table.
+  # mountpoint(1) asks the server, which may be dead.
+  isMounted = "${lib.getExe pkgs.gawk} -v mp=${lib.escapeShellArg cfg.mountPoint} '$5 == mp { found = 1 } END { exit !found }' /proc/self/mountinfo";
 in
 {
   options.hyper.webtor.vaultRemote = {
@@ -91,6 +94,9 @@ in
           "timeo=50" # 5 s
           "retrans=2"
           "noatime"
+          # the server's own mount flags do not hold here
+          "nosuid"
+          "nodev"
           "nofail"
           "_netdev"
           "x-systemd.mount-timeout=30s"
@@ -118,25 +124,26 @@ in
       path = [
         pkgs.util-linux
         pkgs.coreutils
-        pkgs.gnugrep
       ];
       # not RemainAfterExit: again before each start of Webtor
       serviceConfig.Type = "oneshot";
+      # Webtor waits for this unit. Only the stat below asks the server (45 s
+      # at most); the rest is local, slow at most on a busy boot.
+      serviceConfig.TimeoutStartSec = "5min";
       # stopped by a switch it would take Webtor down for the whole switch
       stopIfChanged = false;
       # bam went away while its share was mounted: podman asks each volume for
       # its mount flags (statfs), gets an I/O error and does not start (som
       # 2026-12-31: 402 failed starts in 2 h, and what is ordered after Webtor
-      # waited as long). Read from the kernel's table: mountpoint(1) asks the
-      # dead server. webtor-vault-remount brings the share back.
+      # waited as long). webtor-vault-remount brings the share back.
       script = ''
-        if grep -qF ${lib.escapeShellArg " ${cfg.mountPoint} "} /proc/self/mountinfo &&
+        if ${isMounted} &&
           ! timeout -k 5 40 stat -f ${lib.escapeShellArg cfg.mountPoint} >/dev/null; then
           echo "webtor-vault: ${cfg.server}:${cfg.export} does not answer: detached until it does" >&2
           # a failure here must not hold Webtor back: podman tries for itself
           umount -l ${lib.escapeShellArg cfg.mountPoint} || true
         fi
-        if mountpoint -q ${lib.escapeShellArg cfg.mountPoint}; then
+        if ${isMounted}; then
           echo "webtor-vault: ${cfg.server}:${cfg.export} is mounted at ${cfg.mountPoint}"
         else
           install -d -o root -g root -m 0755 ${lib.escapeShellArg cfg.mountPoint} || true
@@ -151,13 +158,13 @@ in
       # not between that unit's look and its install, which would then change
       # the owner of the share itself
       after = [ "webtor-vault-mountpoint.service" ];
-      path = [
-        pkgs.util-linux
-        config.systemd.package
-      ];
+      path = [ config.systemd.package ];
       serviceConfig.Type = "oneshot";
+      # the mount gives up after 30 s by itself (x-systemd.mount-timeout);
+      # soon after a boot its job may first wait for the network
+      serviceConfig.TimeoutStartSec = "15min";
       script = ''
-        mountpoint -q ${lib.escapeShellArg cfg.mountPoint} || systemctl start ${lib.escapeShellArg mountUnit} || true
+        ${isMounted} || systemctl start ${lib.escapeShellArg mountUnit} || true
       '';
     };
     systemd.timers.webtor-vault-remount = {

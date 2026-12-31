@@ -28,7 +28,7 @@
 #     seconds to minutes; and upload directories nothing was written to
 #     for `staleUploadDays` (the vault resumes a live upload within
 #     minutes; one this old is abandoned, and if not, the vault starts it
-#     again from part 1).
+#     again from part 1). It runs as uid webtor, whose files they are.
 {
   config,
   lib,
@@ -38,6 +38,41 @@
 let
   cfg = config.hyper.webtorVaultServer;
   uid = 1227; # webtor, ../vault-ids.nix
+  # A directory that cannot be removed does not keep the others: the sweep
+  # goes on and fails at its end.
+  sweep = ''
+    set -eu
+    mp=${lib.escapeShellArg "${cfg.mountPoint}/.sgwtmp/multipart"}
+    mountpoint -q ${lib.escapeShellArg cfg.mountPoint}
+    [ -d "$mp" ] || exit 0
+    failed=0
+    remove() { # WHAT DIR
+      echo "webtor-vault-sweep: $1 $(du -sh "$2" | cut -f1) ''${2#"$mp"/}"
+      if ! rm -rf -- "$2"; then
+        echo "webtor-vault-sweep: could not remove $2" >&2
+        failed=1
+      fi
+    }
+    # <sha256 of the key>/<uploadId>[.<etag>.inprogress]; uploads come and go
+    # meanwhile (-ignore_readdir_race)
+    while IFS= read -r -d "" d; do
+      remove "orphaned completion" "$d"
+    done < <(find "$mp" -ignore_readdir_race -mindepth 2 -maxdepth 2 -type d -name '*.inprogress' -cmin +1440 -print0)
+    wait "$!" || failed=1
+    while IFS= read -r -d "" d; do
+      # newest part inside, not only the directory's own mtime
+      if ! new=$(find "$d" -ignore_readdir_race -mindepth 1 -mtime -${toString cfg.staleUploadDays} -print -quit); then
+        echo "webtor-vault-sweep: could not look into $d: left" >&2
+        failed=1
+      elif [ -z "$new" ]; then
+        remove "abandoned upload" "$d"
+      fi
+    done < <(find "$mp" -ignore_readdir_race -mindepth 2 -maxdepth 2 -type d ! -name '*.inprogress' \
+      -mtime +${toString cfg.staleUploadDays} -print0)
+    wait "$!" || failed=1
+    find "$mp" -ignore_readdir_race -mindepth 1 -maxdepth 1 -type d -empty -mmin +60 -delete || failed=1
+    exit "$failed"
+  '';
 in
 {
   options.hyper.webtorVaultServer = {
@@ -137,27 +172,12 @@ in
         Nice = 19;
         IOSchedulingClass = "idle";
       };
+      # not root: every path here is webtor's, a symlink in one would make
+      # root delete elsewhere. setpriv, not User=: this host has no such
+      # account, and systemd refuses a uid without one.
       script = ''
-        set -eu
-        mp=${lib.escapeShellArg "${cfg.mountPoint}/.sgwtmp/multipart"}
-        mountpoint -q ${lib.escapeShellArg cfg.mountPoint}
-        [ -d "$mp" ] || exit 0
-        # <sha256 of the key>/<uploadId>[.<etag>.inprogress]
-        find "$mp" -mindepth 2 -maxdepth 2 -type d -name '*.inprogress' -cmin +1440 -print0 |
-          while IFS= read -r -d "" d; do
-            echo "webtor-vault-sweep: orphaned completion $(du -sh "$d" | cut -f1) ''${d#"$mp"/}"
-            rm -rf -- "$d"
-          done
-        find "$mp" -mindepth 2 -maxdepth 2 -type d ! -name '*.inprogress' \
-          -mtime +${toString cfg.staleUploadDays} -print0 |
-          while IFS= read -r -d "" d; do
-            # newest part inside, not only the directory's own mtime
-            if [ -z "$(find "$d" -mindepth 1 -mtime -${toString cfg.staleUploadDays} -print -quit)" ]; then
-              echo "webtor-vault-sweep: abandoned upload $(du -sh "$d" | cut -f1) ''${d#"$mp"/}"
-              rm -rf -- "$d"
-            fi
-          done
-        find "$mp" -mindepth 1 -maxdepth 1 -type d -empty -mmin +60 -delete
+        exec setpriv --reuid=${toString uid} --regid=${toString uid} --clear-groups --no-new-privs -- \
+          ${pkgs.writeShellScript "webtor-vault-sweep" sweep}
       '';
     };
     systemd.timers.webtor-vault-sweep = {

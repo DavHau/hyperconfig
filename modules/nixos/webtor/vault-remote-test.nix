@@ -14,7 +14,9 @@
 # cannot put a symlink in its place either (root's unit would follow it);
 # the mount comes back by the remount timer; a dead server makes calls
 # fail (soft) instead of hanging; the orphan sweep removes old .inprogress
-# and stale upload dirs and keeps fresh ones.
+# and stale upload dirs and keeps fresh ones, goes on past one it cannot
+# delete (and fails), and deletes nothing of others through a symlink of
+# uid webtor's.
 # Not covered: Webtor's container itself (./restart-test.nix), wg-vault.
 { pkgs }:
 let
@@ -32,15 +34,12 @@ let
     ldflags = [ "-X main.Version=v1.7.0" ];
     doInstallCheck = false;
   });
+  # the account ./default.nix makes on som
   webtorUser = {
     users.users.webtor = {
       uid = 1227;
       group = "webtor";
       isSystemUser = true;
-      # as ./default.nix: webtor may rename and replace what is in here
-      home = "/var/lib/webtor";
-      createHome = true;
-      homeMode = "0700";
     };
     users.groups.webtor.gid = 1227;
   };
@@ -53,8 +52,8 @@ pkgs.testers.runNixOSTest {
     { ... }:
     {
       imports = [
+        # as on bam: no account webtor
         ./vault-server.nix
-        webtorUser
       ];
       boot.supportedFilesystems = [ "zfs" ];
       networking.hostId = "8425e349";
@@ -232,7 +231,7 @@ pkgs.testers.runNixOSTest {
         mp = "/vault/webtor/.sgwtmp/multipart"
         # the .inprogress age is its rename (ctime), which cannot be set
         # back: make the old ones, then move the clock 2 days on
-        bam.succeed(f"install -d -o 1227 {mp}/aa/old.etag-3.inprogress {mp}/bb/stale {mp}/bb/live")
+        bam.succeed(f"install -d -o 1227 {mp}/aa {mp}/bb {mp}/aa/old.etag-3.inprogress {mp}/bb/stale {mp}/bb/live")
         bam.succeed(f"head -c 1M /dev/zero > {mp}/aa/old.etag-3.inprogress/1 && head -c 1M /dev/zero > {mp}/bb/stale/1 && head -c 1M /dev/zero > {mp}/bb/live/1")
         bam.succeed(f"touch -d '-9 days' {mp}/bb/stale/1 {mp}/bb/stale {mp}/bb/live")
         bam.succeed("systemctl stop systemd-timesyncd.service || true; date -s '+2 days'")
@@ -244,5 +243,23 @@ pkgs.testers.runNixOSTest {
         bam.succeed(f"test -d {mp}/bb/live")
         bam.succeed("test -f /vault/webtor/c798bb3a")
         print(bam.succeed("journalctl -u webtor-vault-sweep -o cat"))
+
+    with subtest("orphan sweep: a directory it cannot delete does not keep the others, and fails it"):
+        # root's directories with a file: uid webtor cannot empty them
+        bam.succeed(f"for d in aa/a.stuck.inprogress bb/a.stuck; do install -d -o 0 {mp}/$d; touch {mp}/$d/1; install -d -o 1227 {mp}/''${{d%%/*}}/z.''${{d#*/a.}}; done")
+        bam.succeed(f"touch -d '-9 days' {mp}/bb/a.stuck/1 {mp}/bb/a.stuck {mp}/bb/z.stuck")
+        bam.succeed("date -s '+2 days'")
+        bam.fail("systemctl start webtor-vault-sweep.service")
+        bam.succeed(f"test -e {mp}/aa/a.stuck.inprogress/1 && test -e {mp}/bb/a.stuck/1")
+        bam.succeed(f"test ! -e {mp}/aa/z.stuck.inprogress && test ! -e {mp}/bb/z.stuck")
+        assert bam.succeed("journalctl -u webtor-vault-sweep -o cat").count("could not remove") == 2
+        bam.succeed(f"rm -r {mp}/aa/a.stuck.inprogress {mp}/bb/a.stuck; systemctl start webtor-vault-sweep.service")
+
+    with subtest("orphan sweep: a symlink of uid webtor's does not lead it to others' files"):
+        bam.succeed("mkdir -p /srv/other/multipart/x/y.inprogress; echo keep > /srv/other/multipart/x/y.inprogress/f")
+        bam.succeed("setpriv --reuid 1227 --regid 1227 --clear-groups sh -c 'cd /vault/webtor && mv .sgwtmp sgwtmp.x && ln -s /srv/other .sgwtmp'")
+        bam.succeed("date -s '+2 days'")
+        print(bam.execute("systemctl start webtor-vault-sweep.service")[0])
+        bam.succeed("grep -qx keep /srv/other/multipart/x/y.inprogress/f")
   '';
 }

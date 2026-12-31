@@ -43,6 +43,11 @@ som mounts it at /var/lib/webtor-vault (modules/nixos/webtor/vault-remote.nix,
 `hyper.webtor.vaultRemote`) and the container gets it as /storage/vault.
 Not in webtor's home /var/lib/webtor, where it was until 2026-12-31: root
 would follow a symlink that webtor put in its place.
+If the container held a file on the share during the switch that moved it,
+the old mount stays (the switch exits 4). Once Webtor was restarted, on som:
+`systemctl stop var-lib-webtor-vault.mount` (the old path's unit; the new
+one is `var-lib-webtor\x2dvault.mount`), then
+`rmdir /var/lib/webtor/vault`.
 Parts of 50 MiB (AWS_UPLOAD_PART_SIZE=52428800): whole 1M records, so the
 assemble on bam is a block clone (bam's pool has block_cloning on): the
 complete costs seconds and no second copy on the pool. The dataset's quota

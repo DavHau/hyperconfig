@@ -38,6 +38,14 @@
 #     full /storage stopped the database twice on som (PANIC on the quota,
 #     then the image's start script, which chowns /pgdata, failed until
 #     space came back: Webtor answered 502 for minutes).
+#   - Root and webtor's home: root mounts the datasets in there and would
+#     follow a symlink in a mountpoint's place. So the home is root's and
+#     sticky (1770, group webtor): webtor still creates what it likes in it,
+#     but cannot rename or replace the mountpoints, which are root's. Only
+#     the storage units mount them, after checking that (canmount=noauto:
+#     not `zfs mount -a` at boot); whatever uses the datasets is ordered
+#     after those units. Inside the datasets, webtor's own, root changes
+#     nothing by path (./restart-test.nix).
 #   - Restarts: podman-webtor's stop first stops web-ui and vault in the
 #     container, then postgres with pg_ctl's fast shutdown (s6 alone left
 #     postgres to its final kill round), then podman's stop; it orders
@@ -286,43 +294,134 @@ let
       fi
     ' || echo "webtor: stopping postgres in the container failed; podman stop follows" >&2
   '';
+  # The backups that read the datasets (borg jobs of the clan state below).
+  backupUnits = map (n: "borgbackup-job-${n}.service") (
+    lib.attrNames (lib.filterAttrs (_: j: j.paths != null && lib.elem stateDir j.paths) config.services.borgbackup.jobs)
+  );
+  # HOME DIR: the directory under the dataset mounted at DIR, seen through a
+  # bind mount of HOME (without what is mounted in it) that only this process
+  # has: nothing live is unmounted. Not root's, webtor could rename it away
+  # from a mount namespace without the dataset, which detaches the dataset
+  # here; so it becomes root's. First its owner (never through a symlink):
+  # from then on webtor cannot exchange it.
+  hiddenDir = pkgs.writeShellScript "webtor-storage-hidden" ''
+    set -eu
+    mount --bind "$1" "$1"
+    [ "$(stat -c '%F %u' "$2")" != "directory 0" ] || exit 0
+    chown -h 0:0 "$2"
+    if [ "$(stat -c '%F %u' "$2")" != "directory 0" ]; then
+      echo "webtor-storage: what is under the mount at $2 is no directory" >&2
+      exit 1
+    fi
+    chmod 0755 "$2"
+    echo "webtor-storage: the directory under the mount at $2 was not root's: it is now"
+    if [ -n "$(ls -A "$2")" ]; then
+      echo "webtor-storage: it holds files that the mount hides (left there; to see them: mount --bind $1 /mnt)"
+    fi
+  '';
   storageUnit =
     name: ds: dir: quota:
     {
       description = "Webtor's ZFS dataset ${name}";
       stopIfChanged = false;
       after = [ "zfs-mount.service" ];
+      # they need the datasets, which only this unit mounts (noauto below)
+      before = backupUnits;
       path = [
         config.boot.zfs.package
         pkgs.util-linux
         pkgs.coreutils
+        pkgs.gawk
       ];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
+        # Against a hung zfs call, which would hold Webtor and the boot for
+        # good. A slow start is one or two waits for a transaction group and
+        # the replay of the dataset's log after a crash: a minute or two on a
+        # busy pool.
+        TimeoutStartSec = "15min";
       };
       script = ''
         set -eu
         ds=${lib.escapeShellArg ds}
         dir=${lib.escapeShellArg dir}
-        if ! zfs list -H -o name "$ds" >/dev/null 2>&1; then
-          zfs create -o mountpoint="$dir" -o xattr=sa -o setuid=off -o devices=off \
-            ${lib.optionalString (quota != null) "-o quota=${lib.escapeShellArg quota}"} "$ds"
-        fi
-        if [ "$(zfs get -H -o value mountpoint "$ds")" != "$dir" ]; then
-          echo "webtor-storage: $ds is not mounted at $dir (mountpoint)" >&2
+        home=${lib.escapeShellArg cfg.home}
+        # WHAT REPAIR
+        refuse() {
+          echo "webtor-storage: REFUSED: $1" >&2
+          echo "webtor-storage: repair as root: $2; then: systemctl start ${unit}.service" >&2
           exit 1
+        }
+        # "TYPE SOURCE ROOT" of each mount at $dir itself. From the kernel's
+        # table by field: mountpoint(1) follows a symlink, and the source is
+        # free text in a user's FUSE mount (its type is not).
+        mounts() {
+          awk -v dir="$dir" '$5 == dir { for (i = 7; $i != "-"; i++); print $(i + 1), $(i + 2), $4 }' \
+            /proc/self/mountinfo | sort -u
+        }
+
+        # Before anything can fail: `zfs mount -a` at boot mounts by path,
+        # through a symlink of webtor's from before the home was root's. With
+        # noauto only this unit mounts it, after the checks below. Setting it
+        # never unmounts, and an explicit `zfs mount` (an older generation's
+        # unit too) still works.
+        exists=
+        if zfs list -H -o name "$ds" >/dev/null 2>&1; then
+          exists=1
+          [ "$(zfs get -H -o value canmount "$ds")" = noauto ] || zfs set canmount=noauto "$ds"
         fi
+
+        # webtor cannot replace root's directory in root's sticky home
+        if [ "$(stat -c '%F %u %a' "$home")" != "directory 0 1770" ]; then
+          refuse "$home is not a directory of root's with mode 1770" \
+            "systemd-tmpfiles --create --prefix=$home (a symlink there: remove it first)"
+        fi
+        if [ -n "$exists" ] && [ "$(zfs get -H -o value mountpoint "$ds")" != "$dir" ]; then
+          refuse "the mountpoint of $ds is not $dir" "zfs set -u mountpoint=$dir $ds (-u: without mounting it there)"
+        fi
+
+        at=$(mounts)
+        case "$at" in
+          "zfs $ds /")
+            unshare --mount --propagation private ${hiddenDir} "$home" "$dir" ||
+              refuse "the directory under the mount at $dir is not root's and could not be made so" \
+                "mount --bind $home /mnt, look at /mnt/''${dir##*/}, move it away (mv -T; no chown, it follows a symlink), umount /mnt"
+            ;;
+          "")
+            other=$(awk -v ds="$ds" '{ for (i = 7; $i != "-"; i++); if ($(i + 1) == "zfs" && $(i + 2) == ds) { print $5; exit } }' /proc/self/mountinfo)
+            if [ -n "$other" ]; then
+              refuse "$ds is mounted at $other, not at $dir" "zfs unmount $ds, and rm $dir if that is a symlink"
+            fi
+            case "$(stat -c '%F %u' "$dir" 2>/dev/null)" in
+              "directory 0") ;;
+              "") mkdir -m 0755 "$dir" ;;
+              "directory "*)
+                rmdir "$dir" 2>/dev/null ||
+                  refuse "$dir is not root's and not empty; $ds would hide what is in it" "mv -T $dir $dir.old (and look through it)"
+                mkdir -m 0755 "$dir"
+                ;;
+              *) refuse "$dir is not a directory: $(stat -c '%F of %U' "$dir")" "rm $dir" ;;
+            esac
+            if [ -z "$exists" ]; then
+              zfs create -o canmount=noauto -o mountpoint="$dir" -o xattr=sa -o setuid=off -o devices=off \
+                ${lib.optionalString (quota != null) "-o quota=${lib.escapeShellArg quota}"} "$ds"
+            fi
+            zfs mount "$ds"
+            ;;
+          *) refuse "something else is mounted at $dir: $at" "umount $dir" ;;
+        esac
+        # still or now: from here on the directory under it is root's
+        [ "$(mounts)" = "zfs $ds /" ] || refuse "$ds is not mounted at $dir" "ls -ld $dir, and zfs unmount $ds if it is mounted elsewhere"
+
+        # mounted by now: a quota below the dataset's use fails the unit, but
+        # leaves the backup its data
         [ "$(zfs get -H -o value xattr "$ds")" = sa ] || zfs set xattr=sa "$ds"
         ${lib.optionalString (quota != null) ''
           if [ "$(zfs get -H -p -o value quota "$ds")" != "$(numfmt --from=iec ${lib.escapeShellArg quota})" ]; then
             zfs set quota=${lib.escapeShellArg quota} "$ds"
           fi
         ''}
-        if [ "$(zfs get -H -o value mounted "$ds")" != yes ]; then
-          zfs mount "$ds"
-        fi
-        mountpoint -q "$dir"
         chown ${user}:${user} "$dir"
         chmod 0700 "$dir"
       '';
@@ -371,7 +470,7 @@ in
     home = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/webtor";
-      description = "Home of `webtor` (podman's image store) and parent of the datasets' mountpoints.";
+      description = "Home of `webtor` (podman's image store) and parent of the datasets' mountpoints; root's, sticky and writable for `webtor`. Its own parents must be root's.";
     };
     dataDataset = lib.mkOption {
       type = lib.types.str;
@@ -594,9 +693,8 @@ in
       inherit uid;
       isSystemUser = true;
       group = user;
+      # made by tmpfiles below (createHome would give it to webtor)
       home = cfg.home;
-      createHome = true;
-      homeMode = "0700";
     }
     // lib.optionalAttrs (!cfg.native) {
       # rootless podman needs a user manager and /run/user/<uid>
@@ -615,6 +713,12 @@ in
       ];
     };
     users.groups.${user}.gid = uid;
+    # root's and sticky: webtor cannot replace the mountpoints in it (header)
+    systemd.tmpfiles.settings.webtor.${cfg.home}.d = {
+      user = "root";
+      group = user;
+      mode = "1770";
+    };
 
     # Dave's login (after pocket-id) and the container's env file.
     clan.core.vars.generators.webtor-admin = {
@@ -679,9 +783,12 @@ in
     # container with it, Requires=), not stopped for the whole switch.
     systemd.services.webtor-storage-data = storageUnit "data" cfg.dataDataset dataDir cfg.dataQuota;
     systemd.services.webtor-storage-state = (storageUnit "state" cfg.stateDataset stateDir cfg.stateQuota) // {
+      # as webtor, whose directory it is: root would follow its symlinks.
+      # Only what is missing: the image gives pgdata to its postgres.
       postStart = ''
-        install -d -o ${user} -g ${user} -m 0700 ${stateDir}/storage ${stateDir}/dump
-        ${lib.optionalString (!pgSplit) "install -d -o ${user} -g ${user} -m 0700 ${stateDir}/pgdata"}
+        setpriv --reuid=${user} --regid=${user} --clear-groups --no-new-privs -- \
+          ${pkgs.runtimeShell} -euc 'for d; do [ -d "$d" ] || mkdir -m 0700 "$d"; done' - \
+          ${stateDir}/storage ${stateDir}/dump ${lib.optionalString (!pgSplit) "${stateDir}/pgdata"}
       '';
     };
     systemd.services.webtor-storage-pg = lib.mkIf pgSplit (storageUnit "pg" cfg.pgDataset pgMount cfg.pgQuota);
@@ -959,6 +1066,8 @@ in
     };
     systemd.services.webtor-pgdump = lib.mkIf (!cfg.native) {
       description = "Webtor: database dump for the backup";
+      requires = [ "webtor-storage-state.service" ];
+      after = [ "webtor-storage-state.service" ];
       environment = podmanEnv;
       serviceConfig = {
         Type = "oneshot";
