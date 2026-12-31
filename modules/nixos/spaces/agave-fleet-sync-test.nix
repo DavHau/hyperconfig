@@ -192,6 +192,7 @@ $said2"
       '  *sha256sum*) cd "$d/vars" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256sum | cut -d" " -f1 ;;' \
       '  *same-boot-parts*) cat "$d/cb" ;;' \
       '  *--why*) [ -e "$d/boot-same" ] && exit 1; echo kernel ;;' \
+      '  *runs-its-main*) cat "$d/runs" ;;' \
       '  *status*) cat "$d/status" ;;' \
       '  *) echo "UNEXPECTED WRITE on $m" >> "$TMPDIR/writes"; exit 1 ;;' \
       'esac' > bin/ssh
@@ -203,6 +204,8 @@ $said2"
       printf 'current=%s\nbooted=%s\nprofile=%s\nkernel=x\nboot_id=1\nstate=running\nfailed=\n' "$3" "$4" "''${5:-$3}" > $TMPDIR/m-$1/facts
       echo "secret of $1 v1" > $TMPDIR/m-$1/vars/key
       echo "$3 $4" > $TMPDIR/m-$1/cb
+      # whether it runs what was claimed for its high-water mark
+      if [ "$3" = $top ]; then echo runs; else echo other; fi > $TMPDIR/m-$1/runs
     }
     mach sgp "$newer" $top $top          # runs main, booted it
     mach bam "$newer" $top /nix/store/old # runs main, booted an older one
@@ -217,6 +220,11 @@ $said2"
     said=$(AUTO_DEPLOY_REV=$old ad sgp switch); rc=$?
     [ $rc = 10 ] && echo "$said" | grep -q "SKIPPED-NEWER sgp" || fail "older rev than the machine's: rc=$rc $said"
     echo "$said" | grep -q "^rev " && fail "SKIPPED-NEWER after the worktree, not before the lock: $said"
+    # a newer main that was only claimed there is no success: later (75)
+    echo other > $TMPDIR/m-sgp/runs
+    said=$(AUTO_DEPLOY_REV=$old ad sgp switch); rc=$?
+    [ $rc = 75 ] && [ ! -e $TMPDIR/writes ] || fail "a newer main that is only claimed: rc=$rc $said"
+    echo runs > $TMPDIR/m-sgp/runs
     said=$(ad edi switch); [ $? = 10 ] || fail "switch of a machine running main, same boot parts: $said"
     # not a no-op: a reboot owed (switch or reboot), a rotated secret, a
     # machine behind, one unreachable, a forced repair (each goes on to
