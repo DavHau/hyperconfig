@@ -70,4 +70,7 @@
         services.hyperhermes.agents = lib.mkOption { type = lib.types.anything; };
         hyper.lanFront.sites = lib.mkOption { type = lib.types.anything; };
       };
+      # as on the machines: a unit script that shellcheck refuses fails here,
+      # not first in som's system build
+      config.systemd.enableStrictShellChecks = true;
     }
