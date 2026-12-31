@@ -45,7 +45,7 @@ let
     ps.curl-cffi
     ps.trafilatura
   ]);
-  fetchPy = ../../../hyperhermes/modules/browser/web-extract/fetch.py;
+  fetchPy = "${../../../hyperhermes/modules/browser/web-extract}/fetch.py";
 
   # Raw requests to the gateway as sg:, which curl cannot send verbatim:
   #   connect <host:port>  CONNECT exactly that, print the status line

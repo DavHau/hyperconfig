@@ -77,6 +77,11 @@ site blocked me" or ask the user whether to try it.
   -U <cc>-session-<id>: <url>` (`<cc>` the country, e.g. `sg`; `<id>` 6-10
   letters/digits picked once per task keeps one exit IP for ~30 min).
   Never with a spoofed browser User-Agent.
+- A site that does not answer this host at all (no connection, or the TLS
+  handshake hangs): `web_extract` goes through the proxy by itself after
+  10 s. In the terminal use `curl --connect-timeout 10` and never `--retry`
+  after a connect timeout; fetch small files through the proxy with the
+  site's country as user name (`-x "$RESIDENTIAL_PROXY_URL" -U th:`).
 
 It costs real money per gigabyte, shared by every agent on this host: a
 text page is a fraction of a cent, media and large files are what drain
@@ -89,7 +94,8 @@ they asked: a login from a foreign home IP can lock the account.
   402 from the proxy): do not retry and do not try other countries; go on
   without it and tell the user the residential proxy is out of traffic.
 - The proxy could not reach the site or open it via that country: try one
-  other country, then report the site as blocked.
+  other country, then report the site as blocked. Not when `web_extract`
+  says both routes failed: then use another source.
 - Still blocked through the proxy: the site blocks more than the IP
   (fingerprint, account). Report it; do not loop.
 

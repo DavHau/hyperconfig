@@ -5,7 +5,8 @@
 #
 # Never the first try. Where it is used:
 #   - web_extract (the web-local-extract plugin, ./web-extract): a page
-#     blocked from this host's IP is fetched once more through the proxy
+#     blocked from this host's IP, or whose site does not answer it at
+#     all (no connection or TLS handshake), is fetched once more through the proxy
 #     by itself, exit in the URL's country (autoFallback below; capped per
 #     agent process and hour, off for an hour after a 402, never for
 #     search-engine result pages); its `country` parameter (core patch
@@ -68,7 +69,7 @@ in
       default = true;
       description = ''
         Whether the agents' tools use the proxy by themselves when a site
-        blocks this host (web_extract retries a blocked page through it once;
+        blocks this host (web_extract retries once through it what is blocked or does not answer directly;
         a subagent's or cron run's browser switches for a host whose page
         stays a block page). Rendered as HERMES_RESIDENTIAL_AUTO ("1"/"0",
         mkDefault: an agent can override it in its `environment`). Off: only

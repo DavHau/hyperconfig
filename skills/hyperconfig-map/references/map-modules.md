@@ -965,7 +965,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/browser/ocr-skill/SKILL.md — Read text from scanned PDFs, photos and screenshots of documents (English and Thai) with the `ocr` CLI, which runs on th <- hyperhermes/modules/browser/ocr.nix
 - hyperhermes/modules/browser/web-access-skill/SKILL.md — Find, read and download things on the web from this host. Use whenever a task fetches or reads a web page or file, or a  <- hyperhermes/modules/browser/web-access-skill.nix
 - hyperhermes/modules/browser/web-extract/__init__.py — - <- hyperhermes/modules/browser/web-extract.nix
-- hyperhermes/modules/browser/web-extract/fetch.py — - <- hyperhermes/modules/browser/web-extract.nix, m/residential-proxy/test.nix
+- hyperhermes/modules/browser/web-extract/fetch.py — - <- hyperhermes/modules/browser/web-extract.nix
+- hyperhermes/modules/browser/web-extract/serp.py — - <- hyperhermes/modules/browser/web-extract.nix
 - hyperhermes/modules/claude-auth/_hermes_claude_auth_bootstrap.py — Vendored from https://github.com/kristianvast/hermes-claude-auth commit 6525928e13a2771ca0fcf0539ea286150e83c421 (2026-… <- hyperhermes/modules/claude-auth/default.nix
 - hyperhermes/modules/claude-auth/anthropic_billing_bypass.py — Vendored from https://github.com/kristianvast/hermes-claude-auth commit 6525928e13a2771ca0fcf0539ea286150e83c421 (2026-… <- hyperhermes/modules/claude-auth/default.nix, m/hycanvas/default.nix
 - hyperhermes/modules/claude-auth/default.nix — hermes-claude-auth (github.com/kristianvast/hermes-claude-auth) for every hermes agent on this host (`services.hyperher…

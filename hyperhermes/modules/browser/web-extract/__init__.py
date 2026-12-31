@@ -18,11 +18,18 @@ web_extract (and so in execute_code's hermes_tools.web_extract too):
 
   - automatically: a page blocked from this host's IP (fetch.py kind
     "blocked": a bot wall, challenge page, HTTP 403/451; or "dropped": the
-    connection closed mid-response) is fetched once more through the
-    proxy, its exit in the URL's country (ccTLD, else the proxy's
-    default), in the same worker slot and within the same TIMEOUT. Never
-    for search-engine result pages (their errors point at web_search),
-    404/410, DNS, private addresses, 429, timeouts or 5xx. Bounded per
+    connection closed mid-response), or one whose site does not answer
+    this host at all ("no_answer": no TCP connection or TLS handshake
+    within fetch.py's CONNECT_TIMEOUT; some sites silently drop a VPN
+    exit), is fetched once more through the proxy, its exit in the URL's
+    country (ccTLD, else the proxy's default), in the same worker slot and
+    within the same TIMEOUT. A host that answered only through the proxy
+    goes there at once for SILENT_TTL. Never for search-engine result
+    pages (their errors point at web_search), 404/410, DNS, private
+    addresses, 429, 5xx or a site that connects and is then slow: the
+    proxy does not make it faster. A site that is simply down looks like
+    one that ignores us and costs one retry with next to no traffic.
+    Bounded per
     agent process: AUTO_PER_HOUR retries per rolling hour, none for an
     hour after the proxy answered 402 (traffic used up), none at all with
     HERMES_RESIDENTIAL_AUTO=0 (browser.residentialProxy.autoFallback);
@@ -52,10 +59,12 @@ import signal
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from agent.web_search_provider import WebSearchProvider
+
+from .serp import is_serp
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +94,13 @@ EXHAUSTED_LATCH = 3600  # seconds without the proxy after a 402
 _auto_lock = threading.Lock()
 _auto_times: collections.deque = collections.deque()
 _exhausted_until = 0.0
+# Hosts that did not answer this host directly but did through the proxy
+# (host -> until when), so their next URL does not wait for the direct
+# attempt again. Not prolonged by use: after SILENT_TTL the direct way is
+# tried once more. Past SILENT_MAX hosts the oldest entry goes.
+SILENT_TTL = 3600
+SILENT_MAX = 256
+_silent: Dict[str, float] = {}
 # Per-process fallback session when no task id reaches the provider.
 _PROCESS_TASK = f"pid{os.getpid()}"
 
@@ -140,33 +156,6 @@ def auto_country(url: str) -> str:
     return _default_country()
 
 
-# Search engines' result pages: fetching them is scraping (429s, JS walls),
-# and never worth paid traffic. web_search is the tool for them.
-_SERP_HOSTS = ("duckduckgo.com", "search.brave.com", "startpage.com", "mojeek.com", "search.yahoo.com",
-               "ecosia.org", "search.naver.com", "qwant.com", "searx.be")
-_SERP_PATHS = {"bing.com": ("/search",), "google": ("/search",), "yandex": ("/search", "/yandsearch"),
-               "baidu.com": ("/s",), "sogou.com": ("/web",), "so.com": ("/s",), "ask.com": ("/web",)}
-
-
-def is_serp(url: str) -> bool:
-    parts = urlsplit(url)
-    host = (parts.hostname or "").rstrip(".").lower()
-    if host.startswith("www."):
-        host = host[4:]
-    if any(host == h or host.endswith("." + h) for h in _SERP_HOSTS):
-        return True
-    path = parts.path.rstrip("/") or "/"
-    labels = host.split(".")
-    for name, paths in _SERP_PATHS.items():
-        if "." in name:
-            match = host == name or host.endswith("." + name)
-        else:  # (www.)google.<tld>, google.co.<cc>, not docs.google.com
-            match = labels[0] == name and len(labels) in (2, 3) and (len(labels) == 2 or len(labels[-1]) == 2)
-        if match and path in paths:
-            return True
-    return False
-
-
 def serp_text(url: str) -> str:
     host = urlsplit(url).hostname or url
     return (f"Search engines rate-limit and wall page fetches of their result pages ({host}). "
@@ -202,6 +191,37 @@ def _take_auto_slot() -> bool:
             return False
         _auto_times.append(now)
         return True
+
+
+def _host(url: str) -> str:
+    return (urlsplit(url).hostname or "").rstrip(".").lower()
+
+
+def _known_silent(host: str) -> bool:
+    with _auto_lock:
+        if _silent.get(host, 0.0) > time.monotonic():
+            return True
+        _silent.pop(host, None)
+        return False
+
+
+def _remember_silent(host: str) -> None:
+    with _auto_lock:
+        _silent.pop(host, None)
+        while len(_silent) >= SILENT_MAX:
+            del _silent[next(iter(_silent))]
+        _silent[host] = time.monotonic() + SILENT_TTL
+
+
+def _forget_silent(host: str) -> None:
+    with _auto_lock:
+        _silent.pop(host, None)
+
+
+def _curl_hint(cc: str) -> str:
+    """What to do in the terminal about a site that does not answer this host."""
+    return ("In the terminal use curl --connect-timeout 10 and no --retry after a connect timeout; a small file comes "
+            f'through the proxy with -x "$RESIDENTIAL_PROXY_URL" -U {cc.lower()}: (paid, no large files).')
 
 
 def _failed(url: str, error: str) -> Dict[str, Any]:
@@ -260,6 +280,8 @@ async def _extract_through_proxy(url: str, fmt: str, cc: str, task_id: Optional[
     if result.get("kind") == "proxy_exhausted":
         _latch_exhausted()
         return _failed(url, result["error"])
+    if result.get("kind") == "serp":
+        return _failed(url, serp_text(result.get("at") or url))
     if _is_block(result):
         return _failed(url, (f"{_reason(result)}, through the residential proxy ({cc}). Next: {BROWSER_NEXT}, "
                              "another country, or another source."))
@@ -269,34 +291,59 @@ async def _extract_through_proxy(url: str, fmt: str, cc: str, task_id: Optional[
 async def _extract_direct(url: str, fmt: str, task_id: Optional[str], deadline: float) -> Dict[str, Any]:
     proxy = _residential_available()
     auto = proxy and _auto_enabled()
+    host = _host(url)
+    proxy_failed = None  # why, when this call already tried the proxy for a remembered host
+    if (auto and _known_silent(host) and not is_serp(url) and not _latched()
+            and deadline - time.monotonic() >= AUTO_MIN_LEFT and _take_auto_slot()):
+        answer, proxy_failed = await _extract_silent(
+            url, fmt, host, auto_country(url), f"{host} did not answer this host directly within the last hour",
+            task_id, deadline, remember=False)
+        if answer:
+            return answer
     left = deadline - time.monotonic()
     # Leave room for the automatic retry when one could follow.
     budget = left - AUTO_RESERVE if auto and left - AUTO_RESERVE >= AUTO_MIN_LEFT else left - WORKER_GRACE
     result = await _extract_in_worker(url, fmt, deadline, budget=budget)
     if not result.get("error"):
         return _ok(url, result)
-    serp = is_serp(url)
-    if serp and (_is_block(result) or result.get("kind") in ("rate_limited", "js_required")):
-        return _failed(url, serp_text(url))
-    if not _is_block(result) or serp:
+    silent = result.get("kind") == "no_answer"
+    at = result.get("at") or url  # where redirects led
+    serp = is_serp(url) or is_serp(at)
+    if serp and (silent or _is_block(result) or result.get("kind") in ("rate_limited", "js_required")):
+        return _failed(url, serp_text(at if is_serp(at) else url))
+    if not (silent or _is_block(result)) or serp:
         return _failed(url, result["error"])
 
-    reason, cc = _reason(result), auto_country(url)
+    reason, cc = _reason(result), auto_country(at if silent else url)
+    # The browser leaves through the same address: no help when a site does not answer it.
+    other = f"another source. {_curl_hint(cc)}" if silent else f"{BROWSER_NEXT}."
     retry = f'web_extract(urls, country="{cc}") (through the host\'s residential proxy, paid)'
     if not proxy:
+        if silent:
+            return _failed(url, (f"{reason}. Next: another source; do not resend the URL. In the terminal use "
+                                 "curl --connect-timeout 10 and no --retry after a connect timeout."))
         return _failed(url, (f"{reason}. Next: {BROWSER_NEXT}; if the browser also gets a block page, "
                              "report the site as blocked, or use another source."))
     if not auto:
-        return _failed(url, f"{reason}. Next: {retry}, or {BROWSER_NEXT}.")
+        return _failed(url, f"{reason}. Next: {retry}, or {other}")
     if _latched():
-        return _failed(url, f"{reason}. {EXHAUSTED_TEXT} Next: {BROWSER_NEXT}, or another source.")
+        return _failed(url, f"{reason}. {EXHAUSTED_TEXT} Next: " +
+                       ("another source." if silent else f"{BROWSER_NEXT}, or another source."))
+    if proxy_failed:
+        if silent:
+            return _failed(url, _both_failed(reason, cc, proxy_failed))
+        return _failed(url, f"{reason}. The residential proxy ({cc}) failed just before: {proxy_failed}. Next: {BROWSER_NEXT}, "
+                            "or another source.")
     left = deadline - time.monotonic()
     if left < AUTO_MIN_LEFT:
         return _failed(url, (f"{reason}. Too little of the {TIMEOUT}s was left to retry through the residential "
-                             f"proxy by itself; next: {retry}, or {BROWSER_NEXT}."))
+                             f"proxy by itself; next: {retry}, or {other}"))
     if not _take_auto_slot():
         return _failed(url, (f"{reason}. The automatic residential retries of this agent are used up for this hour "
-                             f"({AUTO_PER_HOUR}); to spend more, call {retry}, or use {BROWSER_NEXT}."))
+                             f"({AUTO_PER_HOUR}); to spend more, call {retry}, or use {other}"))
+    if silent:
+        answer, proxy_failed = await _extract_silent(url, fmt, _host(at), cc, reason, task_id, deadline)
+        return answer or _failed(url, _both_failed(reason, cc, proxy_failed))
 
     second = await _extract_in_worker(url, fmt, deadline, cc, residential_session(task_id or _PROCESS_TASK, cc),
                                       budget=left - WORKER_GRACE)
@@ -307,6 +354,8 @@ async def _extract_direct(url: str, fmt: str, task_id: Optional[str], deadline: 
         _latch_exhausted()
         return _failed(url, f"{reason}. The retry through the residential proxy failed: {second['error']} "
                             f"Next: {BROWSER_NEXT}, or another source.")
+    if second.get("kind") == "serp":
+        return _failed(url, serp_text(second.get("at") or url))
     if _is_block(second):
         return _failed(url, (f"{_reason(second)}, from this host's IP and through the residential proxy ({cc}). "
                              f"The site blocks more than the IP: open it with {BROWSER_NEXT}, or use another "
@@ -316,6 +365,50 @@ async def _extract_direct(url: str, fmt: str, task_id: Optional[str], deadline: 
                              f"{_reason(second)}. Next: {BROWSER_NEXT}, web_extract with another country, "
                              "or another source."))
     return _failed(url, f"{reason}. Through the residential proxy ({cc}): {second['error']}")
+
+
+def _both_failed(reason: str, cc: str, proxy_failed: Optional[str]) -> str:
+    return (f"{reason}. Through the residential proxy ({cc}) it failed too: {proxy_failed}. Both routes failed: do not "
+            "resend the URL, not with curl, the browser or another country either; use another source.")
+
+
+async def _extract_silent(url: str, fmt: str, host: str, cc: str, reason: str, task_id: Optional[str], deadline: float,
+                          remember: bool = True) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The one proxied run for a URL whose `host` does not answer this host
+    directly; `remember` it when the direct way was just tried. Returns
+    (answer, None), or (None, why) when the proxy did not reach the site."""
+    result = await _extract_in_worker(url, fmt, deadline, cc, residential_session(task_id or _PROCESS_TASK, cc),
+                                      budget=deadline - time.monotonic() - WORKER_GRACE)
+    _log_proxied(url, cc, result, "auto")
+    kind = result.get("kind")
+    if kind == "private_address" or (kind == "network" and _reason(result).startswith("DNS lookup")):
+        return _failed(url, result["error"]), None  # found here, before that hop went to the proxy
+    if kind == "serp":
+        return _failed(url, serp_text(result.get("at") or url)), None
+    if kind in ("proxy_error", "no_answer", "network", "dropped"):
+        _forget_silent(host)
+        return None, _reason(result)
+    if kind == "proxy_exhausted":
+        _latch_exhausted()
+        return _failed(url, f"{reason}. The retry through the residential proxy failed: {result['error']} "
+                            "Next: another source."), None
+    if remember and (not result.get("error") or result.get("status")):  # the site answered, be it with a 404
+        _remember_silent(host)
+    if not result.get("error"):
+        return _ok(url, result, (f"(This site does not answer this host directly; fetched through the residential proxy, "
+                                 f"exit {cc}. {_curl_hint(cc)})")), None
+    if kind == "timeout":
+        return _failed(url, (f"{reason}. Through the residential proxy ({cc}) the page did not arrive in time either. "
+                             "Next: another source; do not resend the URL.")), None
+    if kind in ("blocked", "js_required"):  # the browser has to take the proxy too
+        return _failed(url, (f"{reason}. Through the residential proxy ({cc}) it answers, but: {_reason(result)}. "
+                             f'Next: browser_navigate(url, country="{cc}"), or another source.')), None
+    if kind in ("unsupported", "unreadable"):  # their own advice is a direct curl, which gets no answer
+        return _failed(url, f"{reason}. Through the residential proxy ({cc}): {_reason(result)}. {_curl_hint(cc)}"), None
+    if kind == "too_large":
+        return _failed(url, (f"{reason}. Through the residential proxy ({cc}): {_reason(result)}. That proxy is paid and "
+                             "not for large files, and a direct curl gets no answer: use another source, or tell the user.")), None
+    return _failed(url, f"{reason}. Through the residential proxy ({cc}): {result['error']}"), None
 
 
 def _log_proxied(url: str, cc: str, result: Dict[str, Any], why: str) -> None:

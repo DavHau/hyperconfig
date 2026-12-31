@@ -6,7 +6,7 @@
 # fetch finds blocked or JavaScript-only is rendered once more in a
 # headless Camoucat (formerly Camoufox), the build the camoucat library
 # pins. On hosts with a residential proxy (./residential-proxy.nix) a page blocked from this
-# host's IP is fetched once more through it by itself, and web_extract's
+# host's IP, or whose site does not answer this host, is fetched once more through it by itself, and web_extract's
 # `country` (core patch hermes-web-extract-country.patch) asks for it;
 # ./web-extract/__init__.py has the rules and caps.
 {
@@ -34,6 +34,7 @@ let
       ./web-extract/plugin.yaml
       ./web-extract/__init__.py
       ./web-extract/fetch.py
+      ./web-extract/serp.py
     ];
   };
   plugin = pkgs.runCommand "hermes-web-local-extract" { } ''

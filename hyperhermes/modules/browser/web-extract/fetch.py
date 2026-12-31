@@ -7,7 +7,9 @@ every connection, the browser retry's included, goes through the host's
 residential proxy, its exit in that country (the proxy username, with
 SESSION for a sticky exit; the proxy holds the provider's credentials).
 The plugin (./__init__.py) passes both for web_extract's `country` and
-for its automatic retry of a page blocked from this host's IP. Through
+for its automatic retry of a page blocked from this host's IP or of a
+site that does not answer this host. Search-result pages are refused then,
+behind a redirect too (./serp.py). Through
 the proxy (paid traffic) the plain fetch's response is capped at
 RESIDENTIAL_MAX_BYTES, and the browser retry loads no images, media or
 fonts and stops once the run has received RESIDENTIAL_RENDER_MAX_BYTES
@@ -17,7 +19,8 @@ take: the plugin shortens it so a proxied retry still fits its timeout.
 
 Output: {"url", "title", "content"} or
 {"url", "error", "kind", "status", "reason"}: `reason` is the error
-without its advice, for the plugin to name the next step itself.
+without its advice, for the plugin to name the next step itself; "at" is
+the URL that failed, after redirects.
 The fetch impersonates Chrome's TLS/HTTP2 fingerprint (curl_cffi);
 trafilatura keeps the main content of HTML, pymupdf reads PDFs. A page
 that comes back blocked or JavaScript-only is loaded once more in a
@@ -29,6 +32,7 @@ the agent can pick the next step instead of retrying.
 
 import asyncio
 import base64
+import importlib.util
 import ipaddress
 import json
 import os
@@ -40,11 +44,27 @@ import threading
 import time
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-from curl_cffi import requests
+from curl_cffi import CurlOpt, requests
 from curl_cffi.requests.exceptions import RequestException
+
+# By path: the script's directory is not on sys.path (PYTHONSAFEPATH).
+_spec = importlib.util.spec_from_file_location("serp", os.path.join(os.path.dirname(os.path.abspath(__file__)), "serp.py"))
+_serp = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_serp)
+is_serp = _serp.is_serp
 
 IMPERSONATE = "chrome"
 TIMEOUT = 30  # seconds per request
+# The part of TIMEOUT that connecting (TCP and TLS) may take. A site that
+# answers does so in well under a second; 10 s leaves room for several
+# resends of a lost packet on a bad line. Past it the site does not answer
+# this host at all (kind "no_answer"), which the plugin may retry through
+# the residential proxy. Through that proxy connecting includes the way to
+# an exit (whole pages took 2.4 to 4.8 s), hence more; http is tunnelled
+# there like https, so that this counts as connecting too. Both together
+# stay under 30 s for a site that is down.
+CONNECT_TIMEOUT = 10
+RESIDENTIAL_CONNECT_TIMEOUT = 15
 MAX_REDIRECTS = 8
 MAX_BYTES = 25 * 1024 * 1024
 # Through the residential proxy every byte is paid.
@@ -64,6 +84,8 @@ RESIDENTIAL = None  # (proxy host, port, proxy username)
 # Bytes received from sites in this run (bodies of the plain fetch, all
 # of the browser's traffic), reported as "bytes" for the proxy's accounting.
 RECEIVED = 0
+# The URL being fetched, after redirects ("at" of a failure).
+CURRENT = None
 
 
 def residential_from(country, session=None):
@@ -218,7 +240,15 @@ def network_failure(url, exc):
     text = str(exc)
     code = getattr(exc, "code", None)
     code = int(code) if code is not None else None
-    # libcurl error codes (CURLcode).
+    # libcurl error codes (CURLcode). A timeout while connecting reads
+    # "Connection timed out" or "SSL connection timeout"; one after that
+    # "Operation too slow" or "Operation timed out" (the site is slow).
+    if code == 28 and "resolving timed out" in text.lower():
+        return Failure("network", f"DNS lookup timed out for {host}", None, "Try again later.")
+    if code == 28 and re.search(r"connection time(d )?out|failed to connect|CONNECT aborted", text, re.I):
+        limit = RESIDENTIAL_CONNECT_TIMEOUT if RESIDENTIAL else CONNECT_TIMEOUT
+        return Failure("no_answer", f"{host} did not answer within {limit}s (no TCP connection or no TLS handshake): "
+                       "it is down or ignores this address", None, "Use another source; do not resend the same URL.")
     if code == 28 or "timed out" in text.lower():
         return Failure("timeout", f"Timed out after {TIMEOUT}s fetching {host}: the site is slow or stalls automated clients", None,
                        "Next: browser_navigate once, or another source; do not resend the same URL.")
@@ -235,32 +265,45 @@ def network_failure(url, exc):
     return Failure("network", f"Network error fetching {host}: {text}")
 
 
+def serp_failure(url):
+    global CURRENT
+    CURRENT = url
+    return Failure("serp", f"{urlsplit(url).hostname} is a search engine's result page, which is not fetched through the "
+                   "residential proxy", None, "Use web_search.")
+
+
 def fetch(url):
     """GET with Chrome impersonation, redirects checked hop by hop. Returns
     (final_url, status, headers, body)."""
-    proxy = {}
+    global CURRENT, RECEIVED
+    proxy, options = {}, {}
     if RESIDENTIAL:
         # The proxy dials the site; the private-address check still runs on
         # the name here, so a URL naming an internal host is refused first.
         proxy = {"proxy": f"http://{RESIDENTIAL[0]}:{RESIDENTIAL[1]}",
                  "proxy_auth": (RESIDENTIAL[2], "x")}
-    with requests.Session(impersonate=IMPERSONATE) as session:
+        options = {"curl_options": {CurlOpt.HTTPPROXYTUNNEL: 1}}
+    # curl_cffi: (limit to connect, rest); their sum is the longest silence afterwards.
+    connect = RESIDENTIAL_CONNECT_TIMEOUT if RESIDENTIAL else CONNECT_TIMEOUT
+    timeout = (connect, TIMEOUT - connect)
+    with requests.Session(impersonate=IMPERSONATE, **options) as session:
         for _ in range(MAX_REDIRECTS + 1):
+            CURRENT = url
             check_public(url)
+            if RESIDENTIAL and is_serp(url):
+                raise serp_failure(url)
             try:
-                response = session.get(url, allow_redirects=False, timeout=TIMEOUT, stream=True, **proxy)
+                response = session.get(url, allow_redirects=False, timeout=timeout, stream=True, **proxy)
             except RequestException as exc:
                 if RESIDENTIAL:
                     m = re.search(r"CONNECT tunnel failed, response (\d+)", str(exc))
                     if m:
-                        raise proxy_failure(int(m.group(1)), "")
+                        refusal = getattr(exc.response, "headers", None) or {}
+                        raise proxy_failure(int(m.group(1)), refusal.get("x-residential-proxy-error", ""))
                 raise network_failure(url, exc)
             try:
                 headers = {k.lower(): v for k, v in response.headers.items()}
                 status = response.status_code
-                if RESIDENTIAL and "x-residential-proxy-error" in headers:
-                    # the proxy's own refusal of a plain-http request
-                    raise proxy_failure(status, headers["x-residential-proxy-error"])
                 location = headers.get("location")
                 if status in (301, 302, 303, 307, 308) and location:
                     url = urljoin(url, location)
@@ -269,7 +312,6 @@ def fetch(url):
                 if declared.isdigit() and int(declared) > MAX_BYTES:
                     raise Failure("too_large", f"Response is {int(declared) // 1048576} MB, over the {MAX_BYTES // 1048576} MB limit", status, "Download it with the terminal (curl -o) instead.")
                 chunks, size = [], 0
-                global RECEIVED
                 try:
                     for chunk in response.iter_content():
                         size += len(chunk)
@@ -440,6 +482,12 @@ class GuardProxy:
         try:
             addr = await self.loop.run_in_executor(None, public_addr, host, port)
             if RESIDENTIAL:
+                # A tunnel names only the host: refused here when all of it is
+                # a search engine. Others (www.google.com serves reCAPTCHA
+                # too) are left to render()'s look at the main frame.
+                asked = f"https://{host}/" if method == "CONNECT" else target
+                if is_serp(asked):
+                    raise serp_failure(asked)
                 upstream_reader, upstream = await self.residential_connect(host, port)
             else:
                 upstream_reader, upstream = await asyncio.open_connection(addr, port)
@@ -546,7 +594,7 @@ def render(url, deadline):
     # Draw in software, as before 0.5.12: by itself the library now picks the
     # host's GPU for a headless launch, and fails on a host with several.
     os.environ["CAMOUCAT_GPU"] = "software"
-    guard, statuses, documents = GuardProxy(), [], set()
+    guard, statuses, documents, serps = GuardProxy(), [], set(), []
     options = launch_options(
         executable_path=CAMOUCAT, headless=True, os="linux", locale="en-US",
         # A mouse click reaches Turnstile's cross-origin frame only with
@@ -583,12 +631,19 @@ def render(url, deadline):
             def request(req):
                 if req.is_navigation_request() and req.frame == page.main_frame:
                     documents.add(urlsplit(req.url).hostname)
+                    # Redirect hops come by here, not by paid() below. Such a
+                    # request may be on its way already: the load is ended and
+                    # its page never returned.
+                    if RESIDENTIAL and is_serp(req.url):
+                        serps.append(req.url)
 
             def response(resp):
                 if resp.request.is_navigation_request() and resp.frame == page.main_frame:
                     statuses.append(resp.status)
 
             def refusal():
+                if serps:
+                    return serp_failure(serps[0])
                 return next((guard.refused[h] for h in documents if h in guard.refused), None)
 
             page.on("request", request)
@@ -596,20 +651,32 @@ def render(url, deadline):
             if RESIDENTIAL:
                 # Paid traffic: the text needs no images, media or fonts;
                 # challenge scripts and styles still load.
-                page.route("**/*", lambda route: route.abort() if route.request.resource_type in (
-                    "image", "media", "font") else route.continue_())
+                # A page's script may also move on to a search-result page.
+                def paid(route):
+                    req = route.request
+                    if req.is_navigation_request() and req.frame == page.main_frame and is_serp(req.url):
+                        serps.append(req.url)
+                        route.abort()
+                    elif req.resource_type in ("image", "media", "font"):
+                        route.abort()
+                    else:
+                        route.continue_()
+
+                page.route("**/*", paid)
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=left_ms())
             except PlaywrightError:
                 if refusal():
                     raise refusal()
                 raise
+            if refusal():
+                raise refusal()
             # Challenge interstitials reload into the real page, or the block
             # page, by themselves, or once their Turnstile box is ticked.
             challenge_by = min(deadline, time.monotonic() + CHALLENGE_WAIT)
             html = read_page(page)
             clicks, last_click = 0, 0.0
-            while challenge_in(html[:200_000].lower()) and challenge_by - time.monotonic() > 1:
+            while not serps and challenge_in(html[:200_000].lower()) and challenge_by - time.monotonic() > 1:
                 time.sleep(1)
                 if clicks < TURNSTILE_MAX_CLICKS and time.monotonic() - last_click > TURNSTILE_CLICK_GAP \
                         and turnstile_box(page):
@@ -619,11 +686,21 @@ def render(url, deadline):
                         click_turnstile(page, box)
                         clicks, last_click = clicks + 1, time.monotonic()
                 html = read_page(page)
-            try:
-                page.wait_for_load_state("networkidle", timeout=min(NETWORKIDLE * 1000, left_ms()))
-            except PlaywrightError:  # beacons keep some pages busy forever
-                pass
-            time.sleep(max(0, min(SETTLE, deadline - time.monotonic())))
+            # Both waits in short steps, to end at once when the page moves on
+            # to a search-result page (paid traffic).
+            idle_by = min(deadline, time.monotonic() + NETWORKIDLE)
+            while not serps and (left := idle_by - time.monotonic()) > 0:
+                try:
+                    page.wait_for_load_state("networkidle", timeout=max(1, min(500, left * 1000)))
+                    break
+                except PlaywrightError:  # beacons keep some pages busy forever
+                    time.sleep(0.05)  # (a closed page fails at once)
+            settle_by = min(deadline, time.monotonic() + SETTLE)
+            while not serps and (left := settle_by - time.monotonic()) > 0:
+                try:
+                    page.wait_for_timeout(min(500, left * 1000))  # unlike time.sleep, it lets events in
+                except PlaywrightError:
+                    time.sleep(0.05)
             html = read_page(page)
             if refusal():
                 raise refusal()
@@ -652,7 +729,7 @@ def both_failed(first, second):
     one sentence when they failed alike, the proxy's refusal when that
     stopped the browser, else both reasons, with the first's advice."""
     if isinstance(second, Failure):
-        if second.kind in ("proxy_exhausted", "proxy_error") or (second.kind == "too_large" and RESIDENTIAL):
+        if second.kind in ("proxy_exhausted", "proxy_error", "serp") or (second.kind == "too_large" and RESIDENTIAL):
             return second
         if second.kind == first.kind:
             return Failure(first.kind, f"{first.reason} (plain fetch and headless browser)", first.status, first.advice)
@@ -700,7 +777,8 @@ def main():
             MAX_BYTES = RESIDENTIAL_MAX_BYTES
         result = run(url, fmt)
     except Failure as exc:
-        result = {"url": url, "error": str(exc), "kind": exc.kind, "status": exc.status, "reason": exc.reason}
+        result = {"url": url, "error": str(exc), "kind": exc.kind, "status": exc.status, "reason": exc.reason,
+                  "at": CURRENT or url}
     result["bytes"] = RECEIVED
     json.dump(result, sys.stdout, ensure_ascii=False)
 

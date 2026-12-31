@@ -21,13 +21,16 @@ pkgs.runCommand "hyperhermes-web-extract-check" { } ''
   port=18931
   cat > worker <<EOF
   #!${pkgs.runtimeShell}
-  exec ${extractPython}/bin/python3 ${./shim.py} $port "\$@"
+  exec ${extractPython}/bin/python3 ${./shim.py} $port $TMPDIR/stub.log "\$@"
   EOF
   chmod +x worker
   cp -r ${pluginSrc} plugin
   chmod -R u+w plugin
   substituteInPlace plugin/__init__.py --replace-fail '@python@' "$TMPDIR/worker"
-  ${extractPython}/bin/python3 ${./stub.py} $port $TMPDIR/stub.log &
+  ${pkgs.openssl}/bin/openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=stub -days 3650 \
+    -keyout key.pem -out cert.pem 2>/dev/null
+  cat key.pem cert.pem > stub.pem
+  ${extractPython}/bin/python3 ${./stub.py} $port $TMPDIR/stub.log $TMPDIR/stub.pem &
   for _ in $(seq 100); do
     ${pkgs.curl}/bin/curl -s -o /dev/null -x http://127.0.0.1:$port http://open.example.org/ && break
     sleep 0.1

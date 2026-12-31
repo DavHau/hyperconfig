@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import sys
+import time
 
 plugin_dir, wrapper, port, stub_log = sys.argv[1:5]
 PROXY = f"http://127.0.0.1:{port}"
@@ -26,6 +27,7 @@ spec.loader.exec_module(le)
 assert le.PYTHON == wrapper, le.PYTHON
 
 records = []
+silent = getattr(le, "_silent", {})  # host -> until: the sites that answer only through the proxy
 
 
 class Keep(logging.Handler):
@@ -67,6 +69,7 @@ def env(proxy=True, auto=None):
 def reset():
     le._auto_times.clear()
     le._exhausted_until = 0.0
+    silent.clear()
     requests_log()
     records.clear()
 
@@ -153,7 +156,7 @@ reset()
 r = extract("http://fenced.example.com/")
 log = requests_log()
 check("auto retry, proxy answers 403 itself: names the proxy, not the site",
-      any(l.startswith("proxy ") for l in log) and "residential proxy" in r["error"]
+      any(l.startswith(("connect sg-", "proxy sg-")) for l in log) and "residential proxy" in r["error"]
       and "Target Not Allowed" in r["error"] and "blocks more than the IP" not in r["error"], (log, r))
 r = extract("http://open.example.org:8080/", country="JP")
 check("country, proxy 403 (port): names the proxy",
@@ -239,6 +242,119 @@ check("no proxy on the host: next step browser_navigate, no country",
           l.startswith("proxy") for l in requests_log()), r)
 r = extract("http://open.example.org/", country="JP")
 check("no proxy on the host: country refused", "no residential proxy" in r["error"], r)
+env(proxy=True)
+
+# ---- a site that does not answer this host at all ----
+
+
+def timed(url, **kw):
+    t0 = time.monotonic()
+    r = extract(url, **kw)
+    return r, requests_log(), time.monotonic() - t0
+
+
+reset()
+th = le.residential_session("t-s", "TH")
+r, log, took = timed("https://mute.co.th/a", task_id="t-s")
+check("silent: no TLS handshake: retried through the proxy, exit TH",
+      log == ["direct mute.co.th/a", "connect th-session-%s mute.co.th:443" % th, f"proxy th-session-{th} mute.co.th/a"]
+      and f"via residential th-session-{th}" in r["content"], (log, r))
+check("silent: the whole call stays well under 30 s", took < 20, took)
+check("silent: the note says why, and what to do in the terminal",
+      r["content"].startswith("(This site does not answer this host directly") and "--connect-timeout 10" in r["content"]
+      and "no --retry" in r["content"] and "-U th:" in r["content"], r["content"][:400])
+r, log, took = timed("https://mute.co.th/b", task_id="t-s")
+check("silent: the host's next URL goes to the proxy at once",
+      took < 8 and not any(l.startswith("direct") for l in log) and log[-1].endswith(" mute.co.th/b")
+      and not r.get("error"), (took, log, r))
+check("silent: both runs count against the hourly cap", len(le._auto_times) == 2, le._auto_times)
+until = silent.get("mute.co.th", 0)
+check("silent: use does not prolong the memory", 3540 < until - time.monotonic() < 3600 - took, until)
+os.environ["HERMES_RESIDENTIAL_AUTO"] = "0"
+r, log, took = timed("https://mute.co.th/c")
+check("silent, off switch: no proxy, not for a remembered host either", log == ["direct mute.co.th/c"], log)
+check("silent, off switch: the error names country=, curl's limits and not the browser",
+      'country="TH"' in r["error"] and "--connect-timeout 10" in r["error"] and "browser_navigate" not in r["error"], r)
+os.environ.pop("HERMES_RESIDENTIAL_AUTO")
+le.AUTO_PER_HOUR = 2
+r, log, took = timed("https://mute.co.th/d")
+check("silent, hourly cap: no proxy, said so",
+      log == ["direct mute.co.th/d"] and "used up for this hour" in r["error"], (log, r))
+le.AUTO_PER_HOUR = 60
+silent["mute.co.th"] = time.monotonic() - 1
+r, log, took = timed("https://mute.co.th/e")
+check("silent: the memory expires, the direct way is tried again",
+      log[0] == "direct mute.co.th/e" and log[-1].startswith("proxy th-") and "mute.co.th" in silent, log)
+
+reset()
+r, log, took = timed("http://unreachable.co.th/a", task_id="t-s")
+check("silent: no TCP connection: retried through the proxy, exit TH, quickly",
+      log == ["direct unreachable.co.th/a", f"proxy th-session-{th} unreachable.co.th/a"] and not r.get("error")
+      and took < 20, (took, log, r))
+r, log, took = timed("http://unreachable-dead.co.th/")
+check("silent, both routes dead: clear error, nothing remembered",
+      len(log) == 2 and log[1].startswith("connect th-") and "Both routes failed" in r["error"]
+      and "do not resend" in r["error"] and "unreachable-dead.co.th" not in silent, (log, r))
+for u in ("http://unreachable-hang.co.th/", "https://mute-hang.co.th/"):
+    r, log, took = timed(u)
+    check(f"silent, the proxy hangs too ({u}): clear error in under 30 s",
+          took < 28 and log[-1].startswith("connect th-") and "Both routes failed" in r["error"]
+          and "-hang" not in str(list(silent)), (took, log, r))
+silent["unreachable-dead.co.th"] = silent["back.co.th"] = time.monotonic() + 100
+r, log, took = timed("http://back.co.th/")
+check("remembered, but the proxy fails: the direct way is tried after all, and the host forgotten",
+      [l.split()[0] for l in log] == ["connect", "direct"] and not r.get("error") and "back.co.th" not in silent, (log, r))
+r, log, took = timed("http://unreachable-dead.co.th/")
+check("remembered, both routes dead: each tried once, says so",
+      [l.split()[0] for l in log] == ["connect", "direct"] and "Both routes failed" in r["error"]
+      and "unreachable-dead.co.th" not in silent, (log, r))
+r, log, took = timed("http://unreachable-zip.co.th/a.zip")
+check("silent, a file: the advice is the proxy, not a direct curl",
+      "Unsupported content type" in r["error"] and "curl -o" not in r["error"] and "-U th:" in r["error"], r)
+for u in ("http://unreachable-serp.co.th/", "http://toserp.example.com/"):
+    r, log, took = timed(u)
+    check(f"a redirect to a search page ({u}): not through the proxy, web_search hint",
+          not any(l.startswith(("proxy", "connect")) and "google" in l for l in log) and "Use web_search" in r["error"]
+          and "www.google.com" in r["error"], (log, r))
+r, log, took = timed("https://mute-gone.co.th/")
+check("silent, 404 through the proxy: says so, remembered (the site answered)",
+      "Not found (HTTP 404)" in r["error"] and "mute-gone.co.th" in silent, (log, r))
+r, log, took = timed("https://mute-big.co.th/")
+check("silent: the 5 MB cap holds, no advice to curl it directly",
+      "5 MB limit" in r["error"] and "curl -o" not in r["error"], r)
+r, log, took = timed("http://moved.example.com/")
+check("silent behind a redirect: the silent host's country, that host remembered",
+      log[:2] == ["direct moved.example.com/", "direct mute-moved.co.th/"] and any(l.startswith("proxy th-") for l in log)
+      and "exit TH" in r["content"], (log, r))
+check("silent behind a redirect: the redirecting host is not remembered",
+      "moved.example.com" not in silent and "mute-moved.co.th" in silent, list(silent))
+
+silent["mute.co.th"], saved, le.TIMEOUT = time.monotonic() + 100, le.TIMEOUT, le.AUTO_MIN_LEFT - 5
+r, log, took = timed("https://mute.co.th/g")
+le.TIMEOUT = saved
+check("remembered, too little time left: no paid run", not any(l.startswith(("proxy", "connect")) for l in log), (log, r))
+
+reset()
+r, log, took = timed("http://slow.co.th/a")
+check("slow: a site that connects and sends its page late is not retried",
+      log == ["direct slow.co.th/a"] and not r.get("error") and took > 13 and not silent, (took, log, r))
+
+reset()
+remember = getattr(le, "_remember_silent", lambda host: None)
+saved, le.SILENT_MAX = getattr(le, "SILENT_MAX", 0), 2
+for h in ("a.th", "b.th", "c.th"):
+    remember(h)
+check("silent: the memory is bounded, the oldest goes", list(silent) == ["b.th", "c.th"], list(silent))
+le.SILENT_MAX = saved
+remember("www.google.com")
+r, log, took = timed("http://www.google.com/search?q=x")
+check("silent: a search page never goes through the proxy", "Use web_search" in r["error"]
+      and not any(l.startswith("proxy") for l in log), (log, r))
+env(proxy=False)
+r, log, took = timed("https://mute.co.th/f")
+check("silent, no proxy on the host: next step without country or browser",
+      log == ["direct mute.co.th/f"] and "country" not in r["error"] and "browser_navigate" not in r["error"]
+      and "--connect-timeout 10" in r["error"], (log, r))
 env(proxy=True)
 
 # ---- country forces the proxy, caps ----

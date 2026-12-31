@@ -23,10 +23,13 @@ pkgs.runCommand "hyperhermes-camoucat-check" { nativeBuildInputs = [ pkgs.strace
     echo "open('$PWD/imported', 'a').write('$m\n'); raise ImportError('planted')" > planted/$m.py
   done
   top=$PWD
+  ${pkgs.openssl}/bin/openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=stub -days 3650 \
+    -keyout key.pem -out cert.pem 2>/dev/null
+  cat key.pem cert.pem > stub.pem
   cd planted
   timeout 300 strace -f -qq -s 80 -e trace=connect,sendto,sendmsg,sendmmsg -o $top/net.strace \
     ${python}/bin/python3 ${./render.py} \
-    ${../../modules/browser/web-extract/fetch.py} ${camoucat}/lib/camoucat/camoucat 2>&1 | tee $top/log
+    ${../../modules/browser/web-extract}/fetch.py ${camoucat}/lib/camoucat/camoucat $top/stub.pem 2>&1 | tee $top/log
   [ "''${PIPESTATUS[0]}" = 0 ]
   cd $top
   if [ -e imported ]; then
