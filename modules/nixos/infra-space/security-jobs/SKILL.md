@@ -140,6 +140,17 @@ and a deadline that alarms by itself:
   /var/lib/hermes/infra/home/skills/infra-space/fleet-change-delegation/scripts/promise.py
   add --what "<host: CVE>" --by <+Nh> --done "<command proving the fix>"`.
 
+**Waiting for a package is waiting, and "not checked" is not a result**
+(2027-01-01: a public forum waited ten days for nixpkgs to take upstream's
+security release; holes in the login server stood in the notes as "not
+checked" for six). An upstream security release for something we run that is
+affected and reachable from outside, and nixpkgs lacks it: package it now, in
+the repository that deploys the host (override the existing package; source
+from its own upstream repo, hash computed by nix, neither from the advisory;
+drop it once nixpkgs has caught up). Compare every fix with our running
+version the same night; only if that is impossible, `promise.py add` with a
+deadline.
+
 **A miss is a bug in the process.** When Dave, the check or a later night
 finds a host that was affected and known-fixable longer than the limits
 (48 h; same day with a public exploit), write five lines into the notes
