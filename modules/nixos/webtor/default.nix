@@ -786,6 +786,7 @@ in
       # as webtor, whose directory it is: root would follow its symlinks.
       # Only what is missing: the image gives pgdata to its postgres.
       postStart = ''
+        # shellcheck disable=SC2016 # expands in the inner shell
         setpriv --reuid=${user} --regid=${user} --clear-groups --no-new-privs -- \
           ${pkgs.runtimeShell} -euc 'for d; do [ -d "$d" ] || mkdir -m 0700 "$d"; done' - \
           ${stateDir}/storage ${stateDir}/dump ${lib.optionalString (!pgSplit) "${stateDir}/pgdata"}
