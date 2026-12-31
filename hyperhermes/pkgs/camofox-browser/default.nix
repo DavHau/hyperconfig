@@ -35,6 +35,8 @@
 # ./launch-failure.patch: a browser that cannot start says why (/health 503
 # launch_failed, routes 503 browser_launch_failed with the error), and with
 # CAMOFOX_LAUNCH_FAILURE_EXIT_MS the server exits 3 once it kept failing.
+# ./no-answer.patch: a site that takes no connection or never answers the TLS
+# handshake says so (network_error no_answer), apart from a slow page.
 {
   lib,
   buildNpmPackage,
@@ -67,6 +69,7 @@ buildNpmPackage (finalAttrs: {
     ./downloads.patch
     ./external-cache.patch
     ./launch-failure.patch
+    ./no-answer.patch
   ];
 
   # Crash reports go to a public relay unless opted out: off unless opted

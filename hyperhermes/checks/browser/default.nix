@@ -88,7 +88,9 @@
 # chosen country, direct again after `off`. On a block page the shared
 # profile gets `blocked`/`next`; a child's own context switches by itself
 # (the ccTLD's country, else SG; once per host, for that host only; not with
-# HERMES_RESIDENTIAL_AUTO=0). ./residential-unit.py: the same logic and the
+# HERMES_RESIDENTIAL_AUTO=0). The same for a site that does not answer this
+# host (no TCP connection, or no TLS handshake: no-answer.patch of
+# camofox-browser), not for one that connects and is slow. ./residential-unit.py: the same logic and the
 # error/captcha texts without a browser (fast, runs first).
 #
 # Parallel subagents (./concurrency.py, task-contexts.patch of the plugin):
@@ -384,6 +386,12 @@ pkgs.testers.runNixOSTest {
         out = machine.succeed("${residentialDriver "alice" "residential http://residential-site.example:8768 http://shop.residential-site.co.th:8768"}")
         print(out)
         assert "ALL PASSED" in out
+
+    with subtest("a site that does not answer this host: next or the proxy; a slow one: neither"):
+        out = machine.succeed("${residentialDriver "alice" "silent shop.residential-site.co.th:8769 shop.residential-site.co.th:8770 http://shop.residential-site.co.th:8768"}")
+        print(out)
+        assert "ALL PASSED" in out
+        assert re.search(r"connect th-session-\w+ shop.residential-site.co.th:8769", machine.succeed("journalctl -u residential-stub --no-pager -o cat"))
 
     with subtest("three parallel children: own contexts, own refs, own residential exits"):
         out = machine.succeed("${concurrencyDriver "alice" "concurrency http://residential-site.example:8768"}")

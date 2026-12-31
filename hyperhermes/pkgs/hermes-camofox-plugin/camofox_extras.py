@@ -367,14 +367,15 @@ def handle_solve_captcha(args: dict, **kw: Any) -> str:
 # found (a deferred tool) even after a site had blocked them.
 #
 # Block pages: after every navigation the result is checked for an anti-bot or IP block (title and
-# snapshot markers, an HTTP 403/451 main document, or a connection this host's IP got reset on). A
+# snapshot markers, an HTTP 403/451 main document, or a connection this host's IP got reset on or
+# no answer to: no TCP connection, no TLS handshake). A
 # task in a context of its own (a subagent or cron run: no saved logins) on the direct egress then
 # switches to the proxy by itself, once per host, with the country of the URL's ccTLD (else
 # RESIDENTIAL_PROXY_COUNTRY, else SG), and navigates once more. That switch is per HOST: only that
 # host is loaded through the proxy afterwards; a navigation to another host goes back to the
 # direct context, whose cookies and tab are kept meanwhile. Never for a task that filled a vault
 # secret (it is logged in somewhere; a foreign residential IP risks the account), never on a site
-# outage (5xx, timeouts, refused connections, DNS), a reset only for a public name, at most
+# outage (5xx, slow pages, refused connections, DNS), a reset or silence only for a public name, at most
 # HERMES_RESIDENTIAL_AUTO_PER_HOUR (60) times per agent process and rolling hour, and not for an hour
 # after the proxy said its traffic is used up (402), as web_extract's automatic retry.
 # HERMES_RESIDENTIAL_AUTO=0 (the browser.residentialProxy.autoFallback option) turns it off. A retry
@@ -394,9 +395,10 @@ _COUNTRY_RE = re.compile(r"[a-z]{2}")
 # The same set and mapping as web_extract's (modules/browser/web-extract).
 _GENERIC_TLDS = frozenset("io co ai me tv cc ly fm gg to sh so ws eu su ac".split())
 _TLD_COUNTRY = {"uk": "gb"}
-# Names that never leave this host's networks: single-label, local/mesh/test suffixes, IP literals.
+# Names that never leave this host's networks: single-label, local/mesh/test suffixes, IP literals
+# (a machine of ours that is off is silent, not blocking).
 _PRIVATE_HOST = re.compile(r"localhost|[0-9.]+|[0-9a-f:]+|[^.]+"
-                           r"|.*\.(local|lan|internal|home\.arpa|ts\.net|onion|test|localhost)", re.I)
+                           r"|.*\.(local|lan|internal|home|arpa|d|containers|wg-vault|ts\.net|onion|test|localhost)", re.I)
 _TASKS: dict[tuple[str, str], dict[str, Any]] = {}
 _TASKS_MAX = 1024
 
@@ -568,6 +570,18 @@ def _get_session(task_id: Optional[str]) -> dict[str, Any]:
 
 client.get_session = _get_session
 
+_client_cold_start = client._is_cold_start_tab_create_error
+
+
+def _cold_start_tab_error(exc: requests.RequestException) -> bool:
+    """client.create_tab posts any 5xx again as a cold start; a site that did not answer (camofox
+    no-answer.patch) would cost its 30 s twice before the proxy is tried."""
+    response = getattr(exc, "response", None)
+    return _client_cold_start(exc) and not (response is not None and "(no_answer)" in response.text)
+
+
+client._is_cold_start_tab_create_error = _cold_start_tab_error
+
 # browser_vault's page backend (./camofox_vault.py): a secret-bearing script (a password or card
 # fill, or core's value-free check before one) marks the task as logged in somewhere, so it never
 # switches egress by itself (the login would be lost, and logging in again from a foreign
@@ -643,11 +657,15 @@ def detect_block(result: dict[str, Any], status: Any = None) -> Optional[str]:
     return None
 
 
-def _reset_by_site(error: str) -> bool:
-    """A navigation error that can be this host's IP being refused: the site reset or closed the
-    connection (camofox popups.patch: network_error "the connection failed (net_reset|net_interrupt)").
-    Not a 5xx, a timeout, a refused connection or DNS: those are outages."""
-    return "network_error" in error and bool(re.search(r"connection failed \((net_reset|net_interrupt)\)", error))
+def _refused_by_site(error: str) -> Optional[str]:
+    """What a navigation error says when it can be this host's IP being refused, else None: the site
+    reset or closed the connection (camofox popups.patch: network_error "the connection failed
+    (net_reset|net_interrupt)"), or never answered it (no-answer.patch: no TCP connection or TLS
+    handshake, "(no_answer)"). Not a 5xx, a slow page, a refused connection or DNS: those are outages."""
+    m = re.search(r"connection failed \((net_reset|net_interrupt|no_answer)\)", error)
+    if not m or "network_error" not in error:
+        return None
+    return "no answer from the site" if m[1] == "no_answer" else "a connection reset"
 
 
 def _cold_start_500(error: str) -> bool:
@@ -772,8 +790,9 @@ def navigate(orig: Callable[..., str], args: dict, **kw: Any) -> str:
     # A connection error to a local name or an IP literal is that server, not an IP block.
     # Neither goes to the proxy for a local name: its URL would leave for the provider.
     public = bool(host) and not _PRIVATE_HOST.fullmatch(host)
-    failed = result.get("success") is False and public and _reset_by_site(error)
-    block = detect_block(result, status) if result.get("success") else ("a connection reset" if failed else None)
+    refused = _refused_by_site(error) if result.get("success") is False and public else None
+    failed = refused is not None
+    block = detect_block(result, status) if result.get("success") else refused
 
     auto = (block and residential_available() and auto_fallback_enabled() and not want and not state["sticky"]
             and _session_egress(session) == "direct" and _own_context(session) and not state["vault_used"]
@@ -787,7 +806,7 @@ def navigate(orig: Callable[..., str], args: dict, **kw: Any) -> str:
         except Exception as e:  # health: allow BLE001 -- report the block as it is
             logger.debug("residential switch failed: %s", e)
         else:
-            what = f"a block page ({block})" if not failed else f"a connection reset ({error[:160]})"
+            what = f"a block page ({block})" if not failed else f"{refused} ({error[:160]})"
             again = _navigate_once(orig, url, kw)
             again_status = again.pop("http_status", None)
             if again.get("success") is False:

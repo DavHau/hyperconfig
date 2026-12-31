@@ -1,0 +1,160 @@
+A site that does not answer this host at all (no TCP connection, or a TLS
+handshake that hangs: some sites silently drop the VPN exit) is told apart
+from a slow one: a 502 network_error "the connection failed (no_answer)", which
+hermes' browser_navigate treats like a reset (residential proxy, the plugin's
+../hermes-camofox-plugin/camofox_extras.py). It was the opaque 500 of any
+timeout, which hermes took for a cold start and repeated.
+
+For the last 10 s of a navigation's timeout (NAVIGATE_TIMEOUT_MS; 30 s for a
+new tab's first page) the server dials the same host itself (each address). Only a
+navigation that timed out AND whose dial got no answer is no_answer: nothing
+ends earlier than before, a page that is slow after connecting stays a
+timeout. Not for a context behind a proxy, whose sites are not dialled from
+here. It is a second connection: a server so busy with the first that it
+leaves the second's handshake waiting for 10 s reads as silent too. Silence
+does not count towards the failed navigations after which the server drops
+the whole session with its open tabs.
+
+Not with Firefox's network.http.connection-timeout and tls-handshake-timeout:
+it tries again by itself before it reports NS_ERROR_NET_TIMEOUT. Measured with
+both at 10 s (Camoufox 158): 21 s without a TCP connection, 79 s without a TLS
+answer, past the navigation's timeout; and they would hold for proxied
+contexts too.
+Not upstream.
+--- a/server.js
++++ b/server.js
+@@ -78,6 +78,9 @@
+ 
+ // --- Crash reporter (opt-in, anonymized GitHub issues) ---
+ import { readFileSync } from 'fs';
++import dns from 'dns';
++import net from 'net';
++import tls from 'tls';
+ const _pkgVersion = (() => { try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version; } catch { return 'unknown'; } })();
+ 
+ // --- Sentry error tracking ---
+@@ -1908,6 +1911,7 @@
+       }
+       await pluginEvents.emitAsync('session:creating', { userId: key, contextOptions });
+       const context = await b.newContext(contextOptions);
++      if (contextOptions.proxy) proxiedContexts.add(context); // hyperhermes (no-answer.patch)
+ 
+       let tracePath = null;
+       if (trace) {
+@@ -2467,6 +2471,15 @@
+ // browser fault. Only without a rotating proxy pool: with one, handleRouteError's proxy rotation runs.
+ function netErrorResponse(err, res, outcome) {
+   if (proxyPool?.canRotateSessions) return false;
++  // hyperhermes (no-answer.patch)
++  if (err?.noAnswer) {
++    res.status(502).json({
++      error: `The site could not be reached: the connection failed (no_answer): it accepted no connection or did not answer the TLS handshake. ${outcome} It is down, or drops this host's IP.`,
++      code: 'network_error',
++      retryable: true,
++    });
++    return true;
++  }
+   const m = /NS_ERROR_(UNKNOWN_HOST|CONNECTION_REFUSED|NET_RESET|NET_TIMEOUT|NET_INTERRUPT|PROXY_[A-Z_]+|UNKNOWN_PROXY_HOST|OFFLINE)/.exec(err?.message || '');
+   if (!m) return false;
+   const what = m[1] === 'UNKNOWN_HOST' ? 'its host name did not resolve (DNS)'
+@@ -2774,8 +2787,72 @@
+   }
+ }
+ 
++// hyperhermes (no-answer.patch): dials the URL's host as the browser does (every address; TCP, for https
++// the TLS handshake too). `silent()`: some address has not answered yet and none did. An address that
++// fails at once (no IPv6 here, refused) leaves it to the others; whatever comes after the TCP
++// connection (a TLS error, a close) is an answer.
++const proxiedContexts = new WeakSet();
++const NO_ANSWER_MS = 10000;
++function dialSite(url) {
++  const sockets = new Set();
++  let answered = false;
++  let closed = false;
++  const u = new URL(url);
++  const secure = u.protocol === 'https:';
++  const host = u.hostname.replace(/^\[|\]$/g, '');
++  const port = Number(u.port) || (secure ? 443 : 80);
++  const dial = (address) => {
++    let connected = false;
++    const socket = net.connect({ host: address, port });
++    const end = () => { sockets.delete(socket); socket.destroy(); };
++    sockets.add(socket);
++    socket.on('error', () => { answered ||= connected; end(); });
++    socket.on('close', () => { answered ||= connected; end(); });
++    socket.on('connect', () => {
++      connected = true;
++      if (!secure) { answered = true; end(); return; }
++      // (the certificate is the browser's to judge; nothing is sent after the handshake)
++      const over = tls.connect({ socket, servername: net.isIP(host) ? undefined : host, rejectUnauthorized: false });
++      over.on('secureConnect', () => { answered = true; over.destroy(); end(); });
++      over.on('error', () => { answered = true; end(); });
++    });
++  };
++  if (secure || u.protocol === 'http:') {
++    dns.lookup(host, { all: true }, (err, found) => {
++      if (!err && !closed) for (const { address } of found) dial(address);
++    });
++  }
++  return {
++    silent: () => !answered && sockets.size > 0,
++    close() { closed = true; for (const socket of sockets) socket.destroy(); },
++  };
++}
++
++// hyperhermes (no-answer.patch): page.goto; when it times out, err.noAnswer says whether the site was
++// silent: the host the navigation had got to (after redirects) is dialled for its last NO_ANSWER_MS.
++async function gotoOrNoAnswer(page, url, timeout) {
++  if (proxyPool || proxiedContexts.has(page.context())) return page.goto(url, { waitUntil: 'commit', timeout });
++  let current = url;
++  let dial = null;
++  const onRequest = (request) => {
++    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) current = request.url();
++  };
++  page.on('request', onRequest);
++  const timer = setTimeout(() => { dial = dialSite(current); }, Math.max(0, timeout - NO_ANSWER_MS));
++  try {
++    return await page.goto(url, { waitUntil: 'commit', timeout });
++  } catch (err) {
++    if (isTimeoutError(err) && dial?.silent()) err.noAnswer = true;
++    throw err;
++  } finally {
++    clearTimeout(timer);
++    dial?.close();
++    page.off('request', onRequest);
++  }
++}
++
+ async function navigatePage(page, url, { timeout = 30000 } = {}) {
+-  const response = await page.goto(url, { waitUntil: 'commit', timeout });
++  const response = await gotoOrNoAnswer(page, url, timeout);
+   const contentType = response?.headers()?.['content-type']?.toLowerCase() || '';
+   if (!contentType.startsWith('image/')) {
+     await page.waitForLoadState('domcontentloaded', { timeout });
+@@ -4206,7 +4283,7 @@
+             tabState.lastNavigationHttpStatus = typeof navigationResponse?.status === 'function' ? navigationResponse.status() : null;
+             recordNavSuccess(userId);
+           } else {
+-            if (recordNavFailure(userId)) {
++            if (!navErr.noAnswer && recordNavFailure(userId)) { // hyperhermes (no-answer.patch): the site's silence, not this session's fault
+               await recoverUserSession(userId, 'tab_create_nav_failure');
+             }
+             throw navErr;
+@@ -4657,7 +4734,7 @@
+             // The Google request failed upstream; a successful fallback is the
+             // existing search behavior and is the only success reported here.
+           } else {
+-            if (recordNavFailure(userId)) {
++            if (!navErr.noAnswer && recordNavFailure(userId)) { // hyperhermes (no-answer.patch): the site's silence, not this session's fault
+               await recoverUserSession(userId, 'navigate_failure');
+             }
+             throw navErr;
+@@ -8658,7 +8735,7 @@
+         await withPageLoadDuration('open_url', () => navigatePage(page, url));
+         recordNavSuccess(userId);
+       } else {
+-        if (recordNavFailure(userId)) {
++        if (!navErr.noAnswer && recordNavFailure(userId)) { // hyperhermes (no-answer.patch): the site's silence, not this session's fault
+           await recoverUserSession(userId, 'tab_open_nav_failure');
+         }
+         throw navErr;

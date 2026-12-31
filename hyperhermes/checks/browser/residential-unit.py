@@ -9,8 +9,8 @@ phrases only, body markers on small pages only, 403/451), navigate(country) on a
 a bad country, the automatic switch of a task's own context (once per host, ccTLD and default
 country, per host: other hosts go back to the direct context and its tab, HERMES_RESIDENTIAL_AUTO=0,
 the hourly cap), no switch for the shared profile (also a child after browser_context shared), an
-explicit country, a vault-filled task, a site's 5xx, a reset on a local name; a reset on a public
-name switches; a failed retry goes back to direct (402: out of traffic, no further switches);
+explicit country, a vault-filled task, a site's 5xx, a reset on a local name; a reset on or no
+answer from a public name switches; a failed retry goes back to direct (402: out of traffic, no further switches);
 an unmanaged throwaway identity switches; the cold-start 500 retry, the error texts with the last
 URL, the captcha texts (IP distrusted, solver crash without store paths), and the schema with/without
 the proxy.
@@ -86,6 +86,12 @@ def fake_navigate(args, task_id=None, **_):
     if "/reset" in url and not residential:
         return json.dumps({"success": False, "error": "Navigation failed: HTTP 502: The site could not be reached: the "
                            "connection failed (net_reset). Nothing loaded; ...; code: network_error"})
+    if "/silent" in url and not residential:
+        return json.dumps({"success": False, "error": "Navigation failed: HTTP 502: The site could not be reached: the "
+                           "connection failed (no_answer): it accepted no connection ...; code: network_error"})
+    if "/slow" in url and not residential:
+        return json.dumps({"success": False, "error": "Navigation failed: HTTP 502: The site could not be reached: the "
+                           "connection failed (net_timeout). ...; code: network_error"})
     if "/refused" in url and not residential:
         return json.dumps({"success": False, "error": "Navigation failed: HTTP 502: The site could not be reached: the "
                            "connection failed (connection_refused). ...; code: network_error"})
@@ -206,6 +212,43 @@ check(r["egress"] == "direct" and r.get("blocked") and "note" not in r,
 r = nav(C2, url="https://example.com/reset")
 check(r["egress"] == "residential SG" and r.get("success") is True and "connection reset" in r.get("note", ""),
       "child: a reset on a public name -> switched to SG (default)")
+r = nav("child-silent", url="https://info.example.go.th/silent")
+check(r["egress"] == "residential TH" and r.get("success") is True and "no answer from the site" in r.get("note", ""),
+      "child: a public site that never answers -> switched to its country")
+r = nav("child-silent-lan", url="http://printer.lan/silent")
+check(r["egress"] == "direct" and "note" not in r and "next" not in r, "child: no answer from a .lan name: no switch")
+r = nav("child-slow", url="https://slow.example.go.th/slow")
+check(r["egress"] == "direct" and "note" not in r and "next" not in r, "child: a timeout: no switch")
+isolated["on"] = False
+r = nav("top-silent", url="https://info.example.go.th/silent")
+check(r["egress"] == "direct" and 'country="TH"' in r["next"] and "note" not in r,
+      "shared profile: a site that never answers: no switch, next names country=TH")
+isolated["on"] = True
+r = nav("child-silent-fleet", url="http://machine.d/silent")
+check(r["egress"] == "direct" and "note" not in r and "next" not in r, "child: a machine of ours that is off: no switch")
+posts = []
+
+
+def failing_post(text):
+    def post(path, body=None, timeout=None):
+        posts.append(path)
+        resp = x.requests.Response()
+        resp.status_code, resp._content = 502, text
+        raise x.requests.HTTPError("502", response=resp)
+    return post
+
+
+real_post = client.post
+for text, want in ((b'{"error": "the connection failed (no_answer): ...", "code": "network_error"}', 1),
+                   (b'{"error": "tab create timed out after 30000ms"}', 2)):
+    posts.clear()
+    client.post = failing_post(text)
+    try:
+        client.create_tab({})
+    except x.requests.HTTPError:
+        pass
+    check(len(posts) == want, f"a new tab's failed POST is sent {want}x: {text.decode()[:50]}")
+client.post = real_post
 # A failed auto retry on one .co.th host keeps the TH context another auto-routed .co.th host uses.
 CK = "child-keep"
 r = nav(CK, url="https://b.example.co.th/blocked")

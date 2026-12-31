@@ -67,9 +67,9 @@ site blocked me" or ask the user whether to try it.
   `country="XX"` forces it, e.g. to see a site as a visitor from that
   country or to retry a block from another country.
 - The browser switches by itself only in a context of its own (a
-  subagent, a scheduled job) when a page stays a block page; the result
-  says so. Otherwise a block page comes back with `blocked` and `next`
-  fields: do what `next` says, usually
+  subagent, a scheduled job) when a page stays a block page or the site
+  does not answer this host; the result says so. Otherwise the result has
+  a `next` field (a block page also `blocked`): do what it says, usually
   `browser_navigate(url, country="XX")`. The task's browser then stays on
   that exit (one IP, its own cookies, none of the saved logins) until
   `browser_navigate(url, country="off")`.

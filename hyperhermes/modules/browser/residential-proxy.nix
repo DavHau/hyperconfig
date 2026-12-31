@@ -19,7 +19,7 @@
 #     on a sticky exit (the server's residential plugin,
 #     ../../pkgs/camofox-browser/residential-plugin); a subagent or cron
 #     run in a context of its own switches by itself for a host whose
-#     page stays a block page, everyone else gets a `next` naming the
+#     page stays a block page or that does not answer, everyone else gets a `next` naming the
 #     call. It replaced the separate browser_residential tool;
 #   - the `web-access` skill (./web-access-skill.nix) tells the agent all
 #     of this: the proxy is its next step after a block, never the user's
@@ -71,7 +71,7 @@ in
         Whether the agents' tools use the proxy by themselves when a site
         blocks this host (web_extract retries once through it what is blocked or does not answer directly;
         a subagent's or cron run's browser switches for a host whose page
-        stays a block page). Rendered as HERMES_RESIDENTIAL_AUTO ("1"/"0",
+        stays a block page or that does not answer). Rendered as HERMES_RESIDENTIAL_AUTO ("1"/"0",
         mkDefault: an agent can override it in its `environment`). Off: only
         explicit requests (web_extract's and browser_navigate's `country`)
         use the proxy.

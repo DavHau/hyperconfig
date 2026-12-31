@@ -14,6 +14,13 @@ profile, a delegate_task child in a context of its own.
         th) or the default (sg), and the page loads through the proxy; only that host: another
         host goes back to the direct context;
       - HERMES_RESIDENTIAL_AUTO=0: a child does not switch either.
+  silent <mute-host:port> <full-host:port> <site>
+      sites that do not answer this host (.co.th; the first never answers the TLS hello, the
+      second takes no connection):
+      - the shared profile gets `next` with country=TH, in a new tab and in an open one, which
+        keeps its page however many sites are silent;
+      - a child switches to TH by itself, and the page loads through the proxy;
+      - a site that connects and is slow (plain http on the first) is a timeout: no switch, no next.
 
 Exits 1 on the first failed check; every check prints a PASS/FAIL line.
 """
@@ -131,6 +138,34 @@ def residential(site, cc_site):
     registry.dispatch("browser_navigate", {"url": site + "/end", "country": "off"}, task_id=T)
 
 
+def silent(mute, full, site):
+    T = "silent-open"
+    check(call(T, "browser_navigate", url=site + "/plain").get("success") is True, "a tab with a page")
+    for task, url in (("silent-new", f"https://{mute}/"), (T, f"https://{mute}/"), (T, f"http://{full}/"),
+                      (T, f"https://{mute}/again")):
+        r = call(task, "browser_navigate", url=url)
+        check(r.get("success") is False and "(no_answer)" in r["error"], f"{url}: the error says the site did not answer")
+        check(r.get("egress") == "direct" and 'country="TH"' in (r.get("next") or ""),
+              "the shared profile stays direct; next names country=TH")
+    check("page /plain" in body(T), "the open tab still has its page")
+    with delegated_child_context("child-session-silent"):
+        C = "silent-child"
+        r = call(C, "browser_navigate", url=f"http://{full}/page")
+        check(r.get("success") is True and r.get("egress") == "residential TH",
+              "no connection: a child switches to TH by itself")
+        check("no answer from the site" in r.get("note", ""), "the note says why")
+        check("via residential th-session-" in body(C), "the page came through the proxy as th")
+        r = call("silent-child-2", "browser_navigate", url=f"https://{mute}/")
+        check("tried the residential proxy by itself (exit TH)" in r.get("note", ""),
+              "no TLS answer: a child tries the proxy as TH by itself (the stand-in refuses https)")
+        r = call("silent-child-3", "browser_navigate", url=f"http://{mute}/slow")
+        check(r.get("success") is False and r.get("egress") == "direct" and "note" not in r and "next" not in r
+              and "no_answer" not in r["error"], "connected but slow: no switch, no next")
+    tools = importlib.import_module("hermes_plugins.camofox.camofox_tools")
+    for task in ("silent-child", "silent-child-2", "silent-child-3"):
+        tools.cleanup_task(task)
+
+
 if __name__ == "__main__":
-    residential(sys.argv[2], sys.argv[3])
+    {"residential": residential, "silent": silent}[sys.argv[1]](*sys.argv[2:])
     print("ALL PASSED", flush=True)
