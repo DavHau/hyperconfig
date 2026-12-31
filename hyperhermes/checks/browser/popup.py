@@ -218,6 +218,7 @@ def popup(shop, processor):
     check("Order confirmed" in call_json("browser_snapshot").get("snapshot", ""), "the task is on the shop again")
 
     # Another task of the same agent sees none of this task's windows.
+    time.sleep(10.5)  # (the windows above used up the burst budget, 3 per 10 s, on a fast run)
     call_json("browser_console", expression="(() => { window.open('/bank-3ds', 'w2'); return 1; })()")
     mine = call_json("browser_tabs")
     other = json.loads(registry.dispatch("browser_navigate", {"url": shop + "/checkout-3ds"}, task_id="popup-b"))
