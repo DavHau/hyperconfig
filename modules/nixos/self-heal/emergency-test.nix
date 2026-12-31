@@ -98,7 +98,12 @@ pkgs.testers.runNixOSTest {
             " > /run/systemd/system/local-fs.target.d/broken.conf",
             "systemctl daemon-reload",
         )
-        machine.execute("systemctl start --no-block local-fs.target")
+        # From a timer: started directly, it could stop the backdoor before
+        # that has answered.
+        machine.succeed(
+            "systemd-run --on-active=2 --timer-property=AccuracySec=100ms"
+            " systemctl start --no-block local-fs.target"
+        )
         machine.connected = False
 
     def stays_up(secs):

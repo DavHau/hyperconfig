@@ -346,6 +346,27 @@ class Decide(unittest.TestCase):
         self.assertFalse(os.path.exists(sh.peer_seen_path()))
 
 
+class EmergencyActive(unittest.TestCase):
+    def ask(self, units, rc=0):
+        def run(cmd, **kw):
+            state, job = units.get(cmd[-1], ("inactive", ""))
+            out = f"ActiveState={state}\n" + (f"Job={job}\n" if job else "")
+            return mock.Mock(returncode=rc, stdout=out if rc == 0 else "")
+        with mock.patch.object(sh, "run", run):
+            return sh.emergency_active()
+
+    def test_queued_behind_the_units_it_stops(self):
+        self.assertIs(self.ask({"emergency.target": ("inactive", "1234")}), True)
+        self.assertIs(self.ask({"rescue.target": ("inactive", "7")}), True)
+
+    def test_reached_left_unknown(self):
+        self.assertIs(self.ask({"emergency.service": ("active", "")}), True)
+        self.assertIs(self.ask({"emergency.target": ("activating", "3")}), True)
+        self.assertIs(self.ask({}), False)
+        self.assertIs(self.ask({"emergency.target": ("deactivating", "9")}), False)
+        self.assertIsNone(self.ask({}, rc=1))
+
+
 class BootGate(unittest.TestCase):
     """The boot gate's reachability items and decisions (part 3), with the
     probes stubbed: health("boot"), check_reach, upstream_boot,

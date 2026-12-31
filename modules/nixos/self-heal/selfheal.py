@@ -1950,15 +1950,20 @@ def console_login():
 
 
 def emergency_active():
-    """emergency/rescue still wanted: its target or shell active or starting
-    (this unit isn't ordered after them, so they may still be starting).
+    """emergency/rescue still wanted: its target or shell active, starting,
+    or inactive with a job queued. This unit isn't ordered after them: until
+    the units they conflict with have stopped they are only queued, and
+    taking that for "left" would leave the machine in emergency mode for ever.
     None when systemctl can't tell (the caller retries)."""
     unknown = False
     for u in ("emergency.target", "rescue.target", "emergency.service", "rescue.service"):
-        r = run(["systemctl", "show", "-P", "ActiveState", u], timeout=10)
-        if r.returncode != 0:
+        r = run(["systemctl", "show", "-p", "ActiveState", "-p", "Job", u], timeout=10)
+        props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+        if r.returncode != 0 or "ActiveState" not in props:
             unknown = True
-        elif r.stdout.strip() in ("active", "activating", "reloading"):
+        elif props["ActiveState"] in ("active", "activating", "reloading"):
+            return True
+        elif props["ActiveState"] == "inactive" and props.get("Job", "") not in ("", "0"):
             return True
     return None if unknown else False
 
