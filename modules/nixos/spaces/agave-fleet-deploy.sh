@@ -9,14 +9,17 @@
 #    Agave's sync merge first, then deploy again.
 # 2. Each machine through `auto-deploy apply` (the same tool as Hermes'):
 #    switch; a server whose boot parts change: reboot when its root unlocks
-#    on its own, else REBOOT-NEEDED-MANUAL; laptops (amy, joy) only switch;
+#    on its own, else REBOOT-NEEDED-MANUAL; laptops (amy, joy) switch, or
+#    get main as their next start when the live switch is refused (`boot`:
+#    nothing activated or rebooted, Dave restarts them);
 #    som last, detached (its activation restarts this container).
 #    A machine another deployer holds right now waits (up to 1 h); one that
 #    already runs this main or got a newer one is skipped (auto-deploy's
 #    exit 10, before any lock, build or write) and counts as done: a stale
 #    confirm card or a deploy of commits Hermes' nightly run already
 #    shipped is a clean no-op.
-# Exit: 0 every machine done (or skipped as newer), else the first
+# Exit: 0 every machine done (or skipped as newer, or a laptop that has main
+# as its next start), else the first
 # failure's code. Machine names: any of the fleet's, in any order.
 fleet=${AGAVE_FLEET_DIR:-$HOME/fleet}
 cd "$fleet" || { echo "agave-fleet-deploy: no fleet at $fleet" >&2; exit 2; }
@@ -117,6 +120,11 @@ for m in "${ordered[@]}"; do
       action=reboot
       continue
     fi
+    if [ "$rc" = 3 ] && [ "$action" = switch ]; then
+      echo "agave-fleet-deploy: $m is a laptop and can't take this change while it runs: setting main as its next start"
+      action=boot
+      continue
+    fi
     [ "$rc" = 75 ] || break
     [ -n "$said" ] || { echo "agave-fleet-deploy: $m is being deployed by another deployer; waiting (up to 1 h)"; said=1; }
     while [ "$(date +%s)" -lt "$end" ] &&
@@ -131,14 +139,17 @@ for m in "${ordered[@]}"; do
     # which may need no reboot
     action=switch
   done
-  if [ "$rc" = 3 ]; then
-    case $m in
-      amy | joy) echo "agave-fleet-deploy: $m is a laptop and needs a restart for this change: never rebooted by a deploy; held. Tell Dave." ;;
+  if [ "$action" = boot ]; then
+    case $rc in
+      0 | 10) echo "agave-fleet-deploy: $m RESTART-PENDING: a laptop is never rebooted by a deploy; main (or a newer one) is set as its next start and it runs the old system until Dave restarts it. Tell Dave."; rc=0 ;;
+      *) echo "agave-fleet-deploy: $m held: a laptop that needs a restart for this change, but main could not be confirmed as its next start (auto-deploy exit $rc, see above), so a restart may not bring it. Tell Dave." ;;
     esac
+    [ "$first" != 0 ] || first=$rc
+    continue
   fi
   case $rc in
     0) echo "agave-fleet-deploy: $m done" ;;
-    10) echo "agave-fleet-deploy: $m already runs this main or a newer one (deployed by Agave or Hermes' nightly deploy): nothing to do, nothing changed"; rc=0 ;;
+    10) echo "agave-fleet-deploy: $m already runs this main or a newer one (deployed by Agave or Hermes' nightly deploy; a laptop may have it as its next start, see above): nothing to do, nothing changed"; rc=0 ;;
     7) echo "agave-fleet-deploy: $m REBOOT-NEEDED-MANUAL: its disk would wait for a passphrase or its Tang peer is busy; nothing changed. Tell Dave." ;;
     *) echo "agave-fleet-deploy: $m failed (auto-deploy exit $rc: 4 not back, 5 other generation, 6 new failed units, 9 corrupt store paths, 11 its guard rolled a deploy back, 75 still busy)" ;;
   esac

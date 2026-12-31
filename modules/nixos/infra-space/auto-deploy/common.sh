@@ -145,7 +145,7 @@ run_alone() {
 # The lock is only looked up: taking it, even shared, would fail a switch.
 # shellcheck disable=SC2016 # expands on the target
 activating_q='# still-activating
-for u in auto-deploy-switch auto-deploy-reboot; do for k in service timer; do
+for u in auto-deploy-switch auto-deploy-reboot auto-deploy-boot; do for k in service timer; do
   case $(systemctl is-active "$u.$k" 2>/dev/null) in active | activating | deactivating) echo "$u.$k"; exit 3 ;; "") exit 255 ;; esac
 done; done
 case $(systemctl is-system-running 2>/dev/null) in stopping) echo "it is going down"; exit 3 ;; "") exit 255 ;; esac
@@ -316,11 +316,12 @@ with_source() {
   return "$rc"
 }
 
-# vars_same MACHINE: MACHINE's secret vars are exactly what this run would
+# vars_same MACHINE [next]: MACHINE's secret vars are exactly what this run would
 # upload (clan's own `vars upload --directory` output vs the target's
 # secret location, by names and contents), and its system was activated
 # since they came (else that activation still restarts their units,
-# ../../clan-vars-restart-units.nix). 1: they differ, 2: can't tell (why:
+# ../../clan-vars-restart-units.nix; with `next` that may be still to come:
+# the next boot does it). 1: they differ, 2: can't tell (why:
 # stderr). Read-only on the target. The
 # caller's EXIT trap removes $vd (a run killed midway).
 vars_same() {
@@ -351,6 +352,7 @@ now=$(find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256su
 used=$(cat /run/clan-vars-restart-units/.activated 2>/dev/null)
 [ -z "$used" ] || [ "$used" = "$now" ] || echo "not activated"
 ') || { echo "no answer from $m about its secrets" >&2; return 2; }
+  [ "${2:-}" != next ] || theirs=${theirs%%$'\n'*}
   [ "$mine" = "$theirs" ]
 }
 

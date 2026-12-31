@@ -5,7 +5,8 @@
   ../restart-needed's one rule) gets `boot` + a clean reboot on servers
   that unlock on their own, one machine at a time, som last; laptops are switched
   only, never rebooted (disk passphrase at boot; ../restart-needed shows
-  "Restart Needed" in their taskbar instead); whatever breaks, the
+  "Restart Needed" in their taskbar instead), and what a live switch
+  refuses becomes their next boot (`apply <laptop> boot`); whatever breaks, the
   agent fixes, rolls back or disables, and only tells Dave what it stopped or left broken, as brief
   notices). Dave 2026-12-06: simple and agentic like the bump, no
   pipeline. A guest module of ./hermes.nix (som only); the unit is
@@ -15,7 +16,7 @@
   are agent-editable state).
 
   `auto-deploy` (./auto-deploy/auto-deploy.sh) does the mechanics the
-  same way each time (plan, apply switch|reboot, the reboot wait, health
+  same way each time (plan, apply switch|reboot|boot, the reboot wait, health
   diff, selfheal confirm); each apply builds and copies first, then holds
   the fleet deploy lock ${lock}. The same lock is taken by the interactive sessions'
   deploy-parallel.sh (the fleet-change-delegation skill), which the

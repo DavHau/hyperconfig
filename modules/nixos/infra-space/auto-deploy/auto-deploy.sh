@@ -8,6 +8,13 @@
 #                                        rebooted, see `laptops` below;
 #                                        refused with exit 7 when the root
 #                                        would not unlock on its own)
+#   auto-deploy apply MACHINE boot      laptops only (servers have `reboot`):
+#                                        everything up to the activation, then
+#                                        only the boot entry. Nothing is
+#                                        activated or rebooted: main runs from
+#                                        Dave's next restart on. For what a
+#                                        live switch refuses (exit 3). Set
+#                                        already: exit 10, RESTART-PENDING
 # Every apply first verifies the new closure's store paths on the target
 # (../../self-heal/verify-closure.sh): corrupt and not repairable = exit 9,
 # REBOOT-REFUSED-CORRUPT, nothing changed.
@@ -84,8 +91,9 @@ machines=" @machines@ "
 
 die() { echo "auto-deploy: $*" >&2; exit 2; }
 r() { local m=$1; shift; timeout "${T:-60}" ssh "${ssh_opts[@]}" "$m$hs" bash -s -- "$@"; }
-# Dave's laptops: switched only, never rebooted (their disk asks for a
-# passphrase at boot, so an unattended reboot leaves them at the prompt).
+# Dave's laptops: switched, or given main as their next boot (`boot`), never
+# rebooted (their disk asks for a passphrase at boot, so an unattended
+# reboot leaves them at the prompt).
 # A pending kernel shows as a red "Restart Needed" in their taskbar
 # (../../restart-needed) and Dave reboots when it suits him.
 laptops=" amy joy "
@@ -123,6 +131,23 @@ cleanup() {
   [ -z "$wt" ] || { git -C "$repo" worktree remove --force "$wt" >/dev/null 2>&1; git -C "$repo" worktree prune; }
 }
 trap cleanup EXIT
+# newer_waits MACHINE: a laptop whose newest claimed main is set as its next
+# boot (`boot`): that deploy is done, an older main has nothing to do there.
+# Laptops only: a server in that state waits for a reboot or fell back from
+# one, which is not done. Then $waits is what to say of it.
+waits=''
+newer_waits() {
+  local top
+  is_laptop "$1" || return 1
+  top=$(T=30 r "$1" <<<'# waits-for-boot
+s=$(/run/current-system/sw/bin/fleet-deploy-guard status) || exit 1
+p=$(readlink -f /nix/var/nix/profiles/system)
+! grep -qF "intent ${p##*/} $(sed -n "s/^high-water=//p" <<<"$s") " <<<"$s" || echo "$p"' 2>/dev/null) || return 1
+  [ -n "$top" ] && [ "$(next_boot "$1" | head -n 1)" = "next=$top" ] || return 1
+  # shellcheck disable=SC2154 # ./common.sh
+  T=20 r "$1" <<<"$activating_q" >/dev/null 2>&1 || return 1
+  waits="; that one is set for its next boot and runs from Dave's next restart on"
+}
 # newer_there MACHINE: exit 10 (the caller's "nothing to do"), before the
 # lock, a build or any write, when MACHINE's guard high-water mark is a
 # revision on main that contains, and is newer than, the one this run
@@ -145,8 +170,8 @@ newer_there() {
   git -C "$repo" merge-base --is-ancestor "$hw" "refs/remotes/$gitremote/main" 2>/dev/null || return 0
   git -C "$repo" merge-base --is-ancestor "$want" "$hw" 2>/dev/null || return 0
   # (that deploy goes on or failed; the next try takes the newest main)
-  claimed_runs "$m" "$hw" || { echo "auto-deploy: BUSY $m: the newer main ${hw:0:12} was claimed there, but it does not run it (yet); nothing changed on $m, try again later" >&2; exit 75; }
-  echo "auto-deploy: SKIPPED-NEWER $m: a deploy of main ${hw:0:12} (which contains ${want:0:12}) was claimed there already; nothing to deploy, nothing changed on $m" >&2
+  claimed_runs "$m" "$hw" || newer_waits "$m" || { echo "auto-deploy: BUSY $m: the newer main ${hw:0:12} was claimed there, but it does not run it (yet); nothing changed on $m, try again later" >&2; exit 75; }
+  echo "auto-deploy: SKIPPED-NEWER $m: a deploy of main ${hw:0:12} (which contains ${want:0:12}) was claimed there already; nothing to deploy, nothing changed on $m$waits" >&2
   exit 10
 }
 # (no background maintenance in a fetch: it would keep this run's locks)
@@ -354,7 +379,9 @@ som_secrets_new() {
 }
 may_switch() { # MACHINE CHANGES: exit 3 when a live switch is not allowed
   if grep -qE '^CHANGE (mount-unit|switch-inhibitors)|^would stop .*(sshd|NetworkManager|wpa_supplicant|zerotierone|yggdrasil|systemd-networkd)' <<<"$2"; then
-    echo "auto-deploy: a live switch of $1 would stop network/ssh/mounts or is inhibited: use reboot (or hold $1)" >&2
+    local use=reboot
+    ! is_laptop "$1" || use="\`apply $1 boot\` (main from Dave's next restart on)"
+    echo "auto-deploy: a live switch of $1 would stop network/ssh/mounts or is inhibited: use $use" >&2
     exit 3
   fi
   # boot-part changes (kernel, initrd, kernel-modules e.g. NVIDIA,
@@ -469,6 +496,127 @@ verify_after() {
   [ -z "$new_failed" ] || return 6
   case $stale in *hermes-runtime=*) ;; *) echo "auto-deploy: $m runs hermes processes of another package (above): systemctl restart them" >&2; return 8 ;; esac
   return 0
+}
+
+# next_boot MACHINE: what its boot loader starts next (systemd-boot, which
+# the laptops have): next=<toplevel> (or the entry's name, when it is no
+# NixOS), or bad=<toplevel> when loader.conf's entry has no tries left
+# (../../self-heal/boot-counting.nix: an older one boots then). A second line
+# by=<variable> when an EFI variable decides, not loader.conf. As systemd
+# 262 picks (src/boot/boot.c, config_select_default_entry): the variables
+# LoaderEntryOneShot (tries left or not) and LoaderEntryPreferred, then
+# loader.conf's `preferred`; each is a pattern, and one that matches no entry
+# counts for nothing. LoaderEntryDefault (self-heal's) and `default` come only
+# after these, so without a `preferred` that matches it is next=unknown; so it
+# is when several systems match, or systemd-boot's variables are not there.
+# (bootctl's "Default Entry" leaves out loader.conf's `preferred`.)
+# Nonzero: no answer.
+next_boot() {
+  T=30 ask "$1" <<<'# next-boot
+E=$(bootctl --print-esp-path 2>/dev/null) || E=/boot
+V=/sys/firmware/efi/efivars G=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+[ -e "$V/LoaderInfo-$G" ] || { echo next=unknown; exit 0; }
+# its strings, one per line: UTF-16LE after 4 bytes of attributes
+var() { [ ! -e "$V/$1-$G" ] || tail -c +5 "$V/$1-$G" | LC_ALL=C sed "s/\(.\)\x00/\1/g" | tr "\0" "\n"; }
+# the entries: name without the boot counter, tries left, what it starts
+ids=() left=() what=()
+for f in "$E"/loader/entries/*.conf "$E"/EFI/Linux/*.efi; do
+  [ -f "$f" ] || continue
+  n=${f##*/} l=-
+  if [[ $n =~ ^(.+)[+]([0-9]+)(-[0-9]+)?([.][a-z]+)$ ]]; then n=${BASH_REMATCH[1]}${BASH_REMATCH[4]} l=$((10#${BASH_REMATCH[2]})); fi
+  o=$n
+  case $n in *.conf) for w in $(sed -n "s/^options //p" "$f"); do
+    case $w in init=*/init) o=${w#init=} o=${o%/init} ;; esac
+  done ;; esac
+  ids+=("$n") left+=("$l") what+=("$o")
+done
+# (Windows and the like have no file here)
+while read -r n; do case $n in auto-*) ids+=("$n") left+=(-) what+=("$n") ;; esac; done < <(var LoaderEntries)
+shopt -s nocasematch
+# pick PATTERN [any]: $got is what it starts; 1: nothing (with tries left)
+pick() {
+  got=""
+  for i in "${!ids[@]}"; do
+    [[ ${ids[i]} == $1 ]] || continue
+    [ "${2:-}" = any ] || [ "${left[i]}" != 0 ] || continue
+    [ -z "$got" ] || [ "$got" = "${what[i]}" ] || { got=unknown; return 0; }
+    got=${what[i]}
+  done
+  [ -n "$got" ]
+}
+once=$(var LoaderEntryOneShot | head -n 1)
+pref=$(var LoaderEntryPreferred | head -n 1)
+[ "$pref" != @saved ] || pref=$(var LoaderEntryLastBooted | head -n 1)
+conf=$(sed -n "s/^preferred  *//p" "$E/loader/loader.conf" | tail -n 1)
+if pick "$once" any; then echo "next=$got"; echo by=LoaderEntryOneShot
+elif pick "$pref"; then echo "next=$got"; echo by=LoaderEntryPreferred
+elif pick "$conf"; then echo "next=$got"
+elif pick "$conf" any; then echo "bad=$got"
+else echo next=unknown; fi'
+}
+
+# next_boot_set MACHINE OUT REV FACTS: `boot` has nothing to do: OUT is the
+# next boot's already, with the secrets this run would upload. Then $said is
+# the message. (up_to_date, ./common.sh, is for a machine that runs OUT.)
+next_boot_set() {
+  [ "${AUTO_DEPLOY_FORCE:-}" != 1 ] || return 1
+  [ "$(sed -n 's/^profile=//p' <<<"$4")" = "$2" ] || return 1
+  [ "$(next_boot "$1" | head -n 1)" = "next=$2" ] || return 1
+  settled "$1" || return 1
+  vars_same "$1" next || return 1
+  said="RESTART-PENDING $1: main ${3:0:12} ($2) is set for its next boot already, with the same secrets; until Dave restarts it, it runs $(sed -n 's/^current=//p' <<<"$4"); nothing changed on $1"
+}
+
+# write_next_boot MACHINE OUT BEFORE: the last step of `boot` (the profile is
+# OUT by now): its boot entry, then the look that nothing else changed. A
+# failure sets the profile back to what it was, which is what boots next: the
+# running system, or an earlier `boot`'s. But an install that failed after it
+# wrote loader.conf (its last steps) has main as the next boot: then the
+# profile stays main, too, and that counts (0, the error is told). Returns
+# apply's exit codes: 0, 4 no answer, 5 it would boot (or runs) another
+# system; a failed install dies (2).
+write_next_boot() {
+  local m=$1 out=$2 old cur rc now next by lost=''
+  old=$(sed -n 's/^profile=//p' <<<"$3")
+  cur=$(sed -n 's/^current=//p' <<<"$3")
+  # 2400: as for the reboot below
+  T=2400 r "$m" "$out" <<<'systemd-run --wait --collect --quiet --unit=auto-deploy-boot -E LOCALE_ARCHIVE "$1/bin/switch-to-configuration" boot'
+  rc=$?
+  # a lost connection says nothing: the unit goes on without us
+  case $rc in 255 | 124) lost=1 rc=0 ;; esac
+  if { [ -n "$lost" ] && ! activation_over "$m" "${DEPLOY_ACTIVATION_WAIT:-1200}"; } ||
+    ! now=$(T=30 ask "$m" <<<"$facts") || ! next=$(next_boot "$m"); then
+    # it may still be at it: the lease stays until it runs out
+    claimed=''
+    echo "auto-deploy: $m gave no answer after its boot entry: not known whether its next restart brings main; nothing was activated there, run it again" >&2
+    return 4
+  fi
+  by=$(sed -n 's/^by=//p' <<<"$next")
+  next=${next%%$'\n'*}
+  if [ -n "$lost" ] && [ "${next#*=}" != "$out" ]; then rc=1; fi
+  if [ "$rc" != 0 ] && [ "$next" != "next=$out" ]; then
+    now="profile set back to $old"
+    T=60 ask "$m" "$old" <<<'nix-env -p /nix/var/nix/profiles/system --set "$1"' >/dev/null 2>&1 || now="setting the profile back to $old FAILED, too"
+    die "switch-to-configuration boot failed on $m ($now; nothing activated; boot loader: $next; why: journalctl -u auto-deploy-boot there)"
+  fi
+  echo "$now" | grep -E '^(current|booted|profile)='
+  echo "next-boot: $next${by:+ (by the EFI variable $by)}"
+  [ "$rc" = 0 ] || echo "auto-deploy: switch-to-configuration boot failed on $m (rc=$rc), but the boot loader has main as the next boot all the same, which stands (profile kept); why: journalctl -u auto-deploy-boot there" >&2
+  if [ "$next" = "bad=$out" ]; then
+    echo "auto-deploy: $m failed to come up with this very main before: its boot entry has no tries left, so an older one boots; look at that boot (a newer main gets an entry of its own)" >&2
+    return 5
+  fi
+  if [ "$next" != "next=$out" ] || [ "$(sed -n 's/^profile=//p' <<<"$now")" != "$out" ]; then
+    echo "auto-deploy: $m would not boot $out next${by:+: its EFI variable $by overrides loader.conf and picks ${next#*=}}" >&2
+    return 5
+  fi
+  now=$(sed -n 's/^current=//p' <<<"$now")
+  if [ "$now" != "$cur" ]; then
+    [ "$now" = "$out" ] || { echo "auto-deploy: $m runs $now, neither what it ran before ($cur) nor $out" >&2; return 5; }
+    echo "$m: restarted meanwhile, it runs main ${rev:0:12} now"
+    return 0
+  fi
+  echo "$m: main ${rev:0:12} is set for its next boot and takes effect at Dave's next restart; nothing activated, not restarted, it still runs $cur"
 }
 
 # A detached (som) apply's record, for `collect` after the switch or reboot
@@ -735,6 +883,15 @@ case "$cmd" in
         fi
         continue
       fi
+      # a laptop with main as its next boot (`apply <m> boot`)
+      if is_laptop "$m" && [ "$(sed -n 's/^profile=//p' <<<"$got")" = "$out" ]; then
+        nb=$(next_boot "$m") || nb='no answer'
+        case ${nb%%$'\n'*} in
+          "next=$out") echo "restart-pending (laptop: main is set for its next boot and takes effect when Dave restarts it; until then it runs ${cb%% *})"; continue ;;
+          "bad=$out") echo "boot-entry-bad (laptop: it failed to come up with this main, so an older system boots: look at that boot)" ;;
+          *) echo "next-boot-other (laptop: its profile is main, its boot loader's next entry is not: ${nb//$'\n'/ })" ;;
+        esac
+      fi
       # present on the target already (an earlier copy): the full comparison
       if T=30 r "$m" "$out" <<<'test -e "$1/nixos-version"' 2>/dev/null; then
         boot_changes "$m" "$out"
@@ -749,10 +906,13 @@ case "$cmd" in
   apply)
     m=${1:-}; action=${2:-}; detach=${3:-}
     check_machine "$m"
-    case "$action" in switch | reboot) ;; *) die "usage: auto-deploy apply MACHINE switch|reboot [--detach]" ;; esac
+    case "$action" in switch | reboot | boot) ;; *) die "usage: auto-deploy apply MACHINE switch|reboot [--detach] | apply LAPTOP boot" ;; esac
     case "$detach" in "" ) ;; --detach) [ "$m" = som ] || die "--detach is for som only" ;; *) die "unknown flag $detach" ;; esac
     if [ "$action" = reboot ] && is_laptop "$m"; then
-      die "$m is a laptop: never rebooted (disk passphrase at boot); use switch, its taskbar shows Restart Needed"
+      die "$m is a laptop: never rebooted (disk passphrase at boot); use switch, its taskbar shows Restart Needed (or boot, when the switch is refused)"
+    fi
+    if [ "$action" = boot ] && ! is_laptop "$m"; then
+      die "$m is a server: \`boot\` alone would leave its boot entry waiting for a restart nobody does; use reboot"
     fi
     # A newer main already there (newer_there): exit 10 at once.
     newer_there "$m"
@@ -787,6 +947,7 @@ case "$cmd" in
     # confirm card, a deploy of commits the nightly run already shipped)
     # is a clean no-op.
     if up_to_date "$m" "$out" "$rev" "$before" "$action"; then echo "auto-deploy: $said" >&2; exit 10; fi
+    if [ "$action" = boot ] && next_boot_set "$m" "$out" "$rev" "$before"; then echo "auto-deploy: $said" >&2; exit 10; fi
     place_done
     # A new value of a secret may restart infra-space (restartUnits), which
     # the plan can't show before the upload. Not told apart from som's other
@@ -835,6 +996,7 @@ case "$cmd" in
     [ $brc != 3 ] || { echo "auto-deploy: BLOCKED-ROLLED-BACK $m: ${said#selfheal: }; nothing changed on $m (after looking: selfheal clear there)" >&2; exit 11; }
     now=$(T=30 ask "$m" <<<"$facts") || die "$m offline (no answer): nothing changed"
     if up_to_date "$m" "$out" "$rev" "$now" "$action"; then echo "auto-deploy: $said" >&2; exit 10; fi
+    if [ "$action" = boot ] && next_boot_set "$m" "$out" "$rev" "$now"; then echo "auto-deploy: $said" >&2; exit 10; fi
     again=''
     if [ "$(grep -E '^(current|booted|profile)=' <<<"$now")" != "$(grep -E '^(current|booted|profile)=' <<<"$before")" ]; then
       echo "$m changed while this deploy was prepared:"
@@ -845,7 +1007,7 @@ case "$cmd" in
       for _ in 1 2; do
         changes=$(boot_changes "$m" "$out"; T=300 r "$m" "$out" <<<"$compare")
         echo "$changes"
-        # (a reboot doesn't go by it)
+        # (a reboot or a boot entry doesn't go by it)
         if [ "$action" != switch ] || planned "$changes"; then break; fi
       done
       if [ "$action" = switch ]; then
@@ -888,8 +1050,8 @@ case "$cmd" in
       0) claimed=$m ;;
       3)
         # claimed is not switched: that deploy may have failed
-        newer_runs "$m" || { echo "auto-deploy: BUSY $m: a newer main was claimed there, but it does not run it (yet); nothing changed on $m, try again later" >&2; exit 75; }
-        echo "auto-deploy: SKIPPED-NEWER $m: it already runs or was given a newer main than $rev (another deployer came first); nothing changed on $m" >&2; exit 10 ;;
+        newer_runs "$m" || newer_waits "$m" || { echo "auto-deploy: BUSY $m: a newer main was claimed there, but it does not run it (yet); nothing changed on $m, try again later" >&2; exit 75; }
+        echo "auto-deploy: SKIPPED-NEWER $m: it already runs or was given a newer main than $rev (another deployer came first); nothing changed on $m$waits" >&2; exit 10 ;;
       75) echo "auto-deploy: BUSY $m: another deployer holds it right now; nothing changed on $m, try again later" >&2; exit 75 ;;
       255 | 124)
         claimed=$m
@@ -910,6 +1072,10 @@ case "$cmd" in
     T=60 ask "$m" "$out" "$action" <<<'a=$2; [ "$a" = reboot ] && a=boot; g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || exit 0; "$g" check "$1" "$a"' ||
       die "the deploy guard on $m refuses $out now (claimed by a newer deploy meanwhile?); nothing changed on $m"
     T=60 ask "$m" "$out" <<<'nix-env -p /nix/var/nix/profiles/system --set "$1"' || die "setting $m's profile failed"
+    if [ "$action" = boot ]; then
+      write_next_boot "$m" "$out" "$before"
+      exit $?
+    fi
     if [ "$action" = reboot ]; then
       # boot entry first, then a clean reboot a few seconds after ssh returns
       # 2400: the pre-switch store check may hash a big closure again
@@ -981,5 +1147,5 @@ case "$cmd" in
     collect_one "$1"
     exit $?
     ;;
-  *) die "usage: auto-deploy plan [MACHINE...] | apply MACHINE switch|reboot [--detach] | collect RECORD|--pending | lock CMD... (apply exits 10 SKIPPED-NEWER, 11 BLOCKED-ROLLED-BACK, 75 BUSY: another deploy has the machine, or the deploy lock stayed held)" ;;
+  *) die "usage: auto-deploy plan [MACHINE...] | apply MACHINE switch|reboot [--detach] | apply LAPTOP boot | collect RECORD|--pending | lock CMD... (apply exits 10 SKIPPED-NEWER, UP-TO-DATE or RESTART-PENDING, 11 BLOCKED-ROLLED-BACK, 75 BUSY: another deploy has the machine, or the deploy lock stayed held)" ;;
 esac

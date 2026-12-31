@@ -126,7 +126,8 @@ built for Agave with its checkout, remote and the tunnels' host names).
 So both deploy main the same way: build, copy, verify the closure,
 claim, vars, switch; servers whose kernel/initrd/modules/params change
 get a clean reboot only when their disk unlocks on its own; laptops
-(amy, joy) are only switched, never rebooted; the Tang pair vit <-> som
+(amy, joy) are switched, or get main as their next start when a live
+switch is refused (`auto-deploy apply <m> boot`), never rebooted; the Tang pair vit <-> som
 is never down together (the rebooting deployer holds the peer's lease
 for 3 h, so the other one can't reboot it meanwhile); som last and
 detached. Hermes deploys through `deploy-parallel.sh` (claims each

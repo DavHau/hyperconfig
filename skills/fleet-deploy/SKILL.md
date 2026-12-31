@@ -34,8 +34,9 @@ background: `docs/agave.md` ("Two deployers").
 4. **Laptops (`amy`, `joy`) are never rebooted** by a deploy or by you:
    their disks ask Dave for a passphrase at boot. They are only switched;
    a new kernel shows "Restart Needed" in Dave's taskbar and he reboots.
-   A laptop switch the deploy refuses (it would cut the network) is held:
-   tell Dave in one line.
+   When a live switch is refused (it would cut the network or change
+   mounts), the deploy sets main as the laptop's next start instead and
+   changes nothing else: tell Dave in one line that a restart brings it.
 5. **Servers whose kernel, initrd, kernel modules (NVIDIA on vit) or
    kernel parameters change are rebooted, never live-switched.** The
    deploy does that itself, one machine at a time, only when the
@@ -70,7 +71,8 @@ Per machine, from `auto-deploy` (the platform shows the same):
 | `already runs this main or a newer one` | that machine already has it (the other agent or the nightly deploy was first); nothing was touched | nothing: it is fine |
 | `is being deployed by another deployer` | Hermes holds it right now | the deploy waits up to 1 h, then fails: try later |
 | `REBOOT-NEEDED-MANUAL` | needs a reboot but would wait for a passphrase, or its Tang peer is busy | tell Dave; never force |
-| `laptop ... held` | a laptop change that needs Dave's restart | tell Dave |
+| `RESTART-PENDING` | a laptop that can't take the change while it runs: main is its next start, it runs the old system until then | tell Dave: restart it when it suits |
+| `held: a laptop ...` | the same, but main is not confirmed as its next start | tell Dave it is held and why; never say a restart brings it |
 | `exit 4/5/6/9` | not back / other generation / new failed units / corrupt store | read the log, fix forward (a new commit), deploy again |
 
 Never retry the same failing change unchanged; never work around the

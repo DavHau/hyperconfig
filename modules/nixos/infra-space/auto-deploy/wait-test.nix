@@ -5,7 +5,8 @@
 #    machine got this very main meanwhile = exit 10, no claim, no write, and
 #    the lock is free at once; a newer main = exit 10; the wait for the lock
 #    is in the status file with the holder's command line; one place in the
-#    deploys' line, given back after the build.
+#    deploys' line, given back after the build. `apply <laptop> boot`: what
+#    a live switch refuses becomes the next boot, nothing else changes.
 # 2. with a real nix store and real collections (nix's own and, given it,
 #    fast-nix-gc as the hosts run it): the fetched source and the built
 #    system survive a collection between two nix calls while the deploy
@@ -62,10 +63,16 @@ pkgs.runCommand "auto-deploy-wait-test"
       '  *--unit=auto-deploy-reboot*) echo reboot >> $work/calls; touch $work/going-down ;;' \
       '  *still-activating*) [ ! -e $work/activation-silent ] || exit 255; [ ! -e $work/activating ] || { echo auto-deploy-switch.service; exit 3; }; [ ! -e $work/unconfirmed ] || exit 4 ;;' \
       '  *runs-its-main*) cat $work/runs 2>/dev/null || echo runs ;;' \
+      '  *waits-for-boot*) cat $work/waits 2>/dev/null ;;' \
+      '  *next-boot*) [ ! -e $work/boot-mute ] || exit 255; bash -c "''${script//"/sys/firmware/efi/efivars"/$work/efi}" ;;' \
+      '  *--unit=auto-deploy-boot*) echo boot-entry >> $work/calls; [ ! -e $work/boot-fails ] || exit 1; [ -e $work/boot-lost-early ] || loader "''${!#}" +2; [ ! -e $work/boot-lost ] || exit 255; [ ! -e $work/boot-fails-late ] || exit 1 ;;' \
+      '  *"nix-env -p"*) echo "profile ''${!#}" >> $work/calls; sed -i "s|^profile=.*|profile=''${!#}|" $work/facts ;;' \
+      '  *" release "*) echo release >> $work/released ;;' \
       '  *boot_id*) if [ -s $work/miss-facts ]; then sed -i 1d $work/miss-facts; exit 255; fi; cat $work/facts ;;' \
       '  *sha256sum*) bash -c "''${script//"/run/clan-vars-restart-units"/$work/units}" - $work/vars ;;' \
       '  *--why*) [ ! -e $work/why-silent ] || exit 255; [ ! -e $work/why-fails ] || { rm $work/why-fails; exit 255; }; exit 1 ;;' \
       '  *dry-activate*) echo checked >> $work/calls; [ ! -e $work/activating ] || { echo "Could not acquire lock"; echo "dry-activate failed (rc=11)"; exit 0; }; T=$work/new-system bash -c "$(sed -n "/^P=/,\$p" <<<"$script")" ;;' \
+      '  *systemctl\ reboot* | *switch-to-configuration*\ switch*) echo touched >> $work/calls ;;' \
       '  *newest-there*) echo "high-water=$(cat $work/hw)" ;;' \
       '  *claim*) echo claim >> $work/calls; [ ! -e $work/claim-newer ] || exit 3; [ ! -e $work/claim-mute ] || exit 255; [ ! -e $work/claim-ok ] || exit 0; echo refused; exit 4 ;;' \
       '  *status*) echo "high-water=$(cat $work/hw)" ;;' \
@@ -89,7 +96,7 @@ pkgs.runCommand "auto-deploy-wait-test"
     mkdir vars units; echo secret > vars/key
     touch lock empty
     sed -e "s|@repo@|$PWD/repo|; s|@remote@|origin|; s|@hostSuffix@||; s|@holder@|hermes|; s|@lock@|$PWD/lock|" \
-      -e "s|@nix@|$PWD/bin/nix|; s|@machines@|sgp som|; s|@steps@|$PWD/steps|; s|@clan@|$PWD/bin/clan|; s|@common@|$common|" \
+      -e "s|@nix@|$PWD/bin/nix|; s|@machines@|sgp som amy|; s|@steps@|$PWD/steps|; s|@clan@|$PWD/bin/clan|; s|@common@|$common|" \
       -e "s|@restartNeeded@|$PWD/empty|; s|@canAutoUnlock@|$PWD/empty|; s|@verifyClosure@|$PWD/empty|" $script > ad.sh
     facts() { printf 'current=%s\nbooted=%s\nprofile=%s\nkernel=x\nboot_id=1\nstate=running\nfailed=\n' "$1" "$1" "$1" > facts; }
     begin() { : > calls; : > status; : > out; facts $other; echo "$old" > hw; }
@@ -363,6 +370,132 @@ pkgs.runCommand "auto-deploy-wait-test"
     wait $a; rc=$?
     [ $rc = 10 ] && grep -q "SKIPPED-NEWER sgp" out && ! grep -q claim calls || { cat out; fail "a stale build went on: rc=$rc"; }
     echo "ok: a build that main left behind is not deployed"
+
+    # a laptop takes what a live switch refuses as its next boot (`boot`)
+    printf '%s\n' '#!${pkgs.runtimeShell}' 'echo $work/esp' > bin/bootctl
+    # loader TOPLEVEL COUNTER: systemd-boot prefers TOPLEVEL's entry
+    printf '%s\n' '#!${pkgs.runtimeShell}' 'e=$work/esp/loader; mkdir -p $e/entries; id=nixos-$(basename "$1"); rm -f $e/entries/$id*' \
+      'printf "title x\noptions init=%s/init quiet\n" "$1" > "$e/entries/$id$2.conf"' \
+      'printf "timeout 5\npreferred %s.conf\ndefault nixos-*\n" "$id" > $e/loader.conf' > bin/loader
+    chmod +x bin/bootctl bin/loader
+    # efi NAME STRING...: an EFI variable of systemd-boot as efivarfs has it
+    mkdir efi
+    efi() { python3 -c 'import sys; sys.stdout.buffer.write(b"\7\0\0\0" + "".join(s + "\0" for s in sys.argv[1:]).encode("utf-16-le"))' "''${@:2}" > efi/$1-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f; }
+    unset_efi() { rm -f efi/LoaderEntr*; }
+    efi LoaderInfo "systemd-boot 262"
+    entry() { echo "nixos-$(basename $1).conf"; }
+    ap() { AUTO_DEPLOY_STATUS=$PWD/status bash ad.sh apply "$@" >> out 2>&1; }
+    fact() { sed -n "s/^$1=//p" facts; }
+    untouched() { ! grep -qxE 'touched|reboot' calls && [ "$(fact current)" = $other ] && [ "$(fact booted)" = $other ]; }
+    touch claim-ok
+    start() { begin; loader $other ""; : > released; }
+    plan stop NetworkManager.service
+    start; ap amy switch; rc=$?
+    [ $rc = 3 ] && grep -q 'use `apply amy boot`' out && ! grep -q claim calls || { cat out; fail "a laptop's refused switch: rc=$rc"; }
+    start; ap amy boot; rc=$?
+    [ $rc = 0 ] && grep -q "^amy: main .* takes effect at Dave's next restart" out && untouched || { cat calls out; fail "boot of a laptop: rc=$rc"; }
+    [ "$(grep -v '^place' calls | tr '\n' ' ')" = "build copy checked claim profile $top boot-entry " ] || { cat calls; fail "not build, copy, check, claim, profile, boot entry"; }
+    [ -s released ] || fail "boot keeps the machine's lease"
+    # again: nothing to do, also while the uploaded secrets wait for that
+    # boot; the plan says whose turn it is
+    echo older > units/.activated
+    : > calls; : > out; ap amy boot; rc=$?
+    [ $rc = 10 ] && grep -q "RESTART-PENDING amy" out && ! grep -qE 'copy|claim|profile|boot-entry' calls || { cat calls out; fail "a repeated boot: rc=$rc"; }
+    bash ad.sh plan amy > planned 2>&1
+    grep -q "^restart-pending (laptop: main is set for its next boot" planned && ! grep -q "^up-to-date" planned || { cat planned; fail "the plan of a laptop that waits for its restart"; }
+    # a new secret is no repeat
+    echo older > vars/key
+    : > calls; ap amy boot; rc=$?
+    [ $rc = 0 ] && grep -qx boot-entry calls || { cat out; fail "a new secret for the next boot: rc=$rc"; }
+    echo secret > vars/key; rm units/.activated
+    # a switch is still refused, not called done; one that is allowed goes on
+    : > calls; ap amy switch; rc=$?
+    [ $rc = 3 ] || { cat out; fail "a switch of a laptop that waits for its restart: rc=$rc"; }
+    : > plan; : > calls; ap amy switch
+    grep -qx claim calls && grep -qx touched calls || { cat calls out; fail "an allowed switch after a boot"; }
+    # it failed to come up with this main and fell back: said, not repeated as good
+    start; facts $other; sed -i "s|^profile=.*|profile=$top|" facts; loader $top +0-2
+    bash ad.sh plan amy > planned 2>&1
+    grep -q "^boot-entry-bad" planned && ! grep -q "^restart-pending" planned || { cat planned; fail "the plan of a laptop that fell back"; }
+    # a server has reboot
+    start; ap sgp boot; rc=$?
+    [ $rc = 2 ] && grep -q "sgp is a server" out && [ ! -s calls ] || { cat calls out; fail "boot of a server: rc=$rc"; }
+    # a failed install: the profile is again what boots next, be it the
+    # running system or an earlier boot's
+    touch boot-fails
+    for was in $other /nix/store/earlier; do
+      start; sed -i "s|^profile=.*|profile=$was|" facts; loader $was +2
+      ap amy boot; rc=$?
+      [ $rc = 2 ] && [ "$(fact profile)" = $was ] && untouched && [ "$(grep -c '^profile' calls)" = 2 ] && ! grep -q "takes effect" out || { cat calls out facts; fail "a failed boot entry (profile $was): rc=$rc"; }
+    done
+    rm boot-fails
+    # one that failed after loader.conf was written: main boots next, so the
+    # profile stays main and nothing else is said
+    touch boot-fails-late
+    start; ap amy boot; rc=$?
+    [ $rc = 0 ] && [ "$(fact profile)" = $top ] && [ "$(grep -c '^profile' calls)" = 1 ] && untouched && grep -q "boot failed on amy .*which stands" out && grep -q "takes effect at Dave's next restart" out || { cat calls out facts; fail "an install that failed after loader.conf: rc=$rc"; }
+    # unless something else boots
+    efi LoaderEntryPreferred "$(entry $other)"
+    start; ap amy boot; rc=$?; rm boot-fails-late; unset_efi
+    [ $rc = 2 ] && [ "$(fact profile)" = $other ] || { cat out; fail "a late failure with another next boot: rc=$rc"; }
+    # EFI variables that rank above loader.conf decide what boots
+    for v in LoaderEntryOneShot LoaderEntryPreferred; do
+      for tries in "" +2 +1-1; do
+        start; loader $other "$tries"; efi $v "$(entry $other)"
+        ap amy boot; rc=$?
+        [ $rc = 5 ] && grep -qF "next-boot: next=$other (by the EFI variable $v)" out && ! grep -q "takes effect" out || { cat out; fail "$v picks another entry (tries '$tries'): rc=$rc"; }
+        : > out; ap amy boot; rc=$?
+        [ $rc = 5 ] || { cat out; fail "$v, repeated: rc=$rc"; }
+        bash ad.sh plan amy > planned 2>&1
+        grep -q "^next-boot-other .*$other by=$v" planned && ! grep -q "^restart-pending" planned || { cat planned; fail "the plan with $v"; }
+        unset_efi
+      done
+      # one that names main itself, or no entry there is, changes nothing
+      for e in "$(entry $top)" nixos-gone.conf; do
+        start; efi $v "$e"; ap amy boot; rc=$?; unset_efi
+        [ $rc = 0 ] && grep -q "takes effect" out || { cat out; fail "$v = $e: rc=$rc"; }
+      done
+    done
+    # an entry without tries left: the one-shot starts it, `preferred` not
+    start; loader $other +0-2; efi LoaderEntryPreferred "$(entry $other)"; ap amy boot; rc=$?
+    [ $rc = 0 ] || { cat out; fail "a preferred entry without tries left: rc=$rc"; }
+    efi LoaderEntryOneShot "$(entry $other)"; : > out; ap amy boot; rc=$?; unset_efi
+    [ $rc = 5 ] || { cat out; fail "a one-shot entry without tries left: rc=$rc"; }
+    # the one-shot goes first; no file of its own: known from the last boot
+    start; efi LoaderEntryPreferred "$(entry $other)"; efi LoaderEntryOneShot "$(entry $top)"; ap amy boot; rc=$?; unset_efi
+    [ $rc = 0 ] || { cat out; fail "the one-shot does not go first: rc=$rc"; }
+    start; efi LoaderEntries "$(entry $other)" auto-windows; efi LoaderEntryOneShot auto-windows; ap amy boot; rc=$?; unset_efi
+    [ $rc = 5 ] && grep -q "next=auto-windows" out || { cat out; fail "a one-shot Windows: rc=$rc"; }
+    # self-heal's LoaderEntryDefault ranks below `preferred`
+    start; efi LoaderEntryDefault "$(entry $other)"; ap amy boot; rc=$?; unset_efi
+    [ $rc = 0 ] || { cat out; fail "LoaderEntryDefault counts: rc=$rc"; }
+    # not known what decides: no promise
+    mv efi noefi; start; ap amy boot; rc=$?; mv noefi efi
+    [ $rc = 5 ] && ! grep -q "takes effect" out || { cat out; fail "without systemd-boot's variables: rc=$rc"; }
+    # an older main, asked for while a newer one waits for the restart: done
+    # (10), not later (75), unless that one does not boot next
+    start; git -C repo rev-parse HEAD > hw; echo other > runs; echo $top > waits; loader $top +2
+    AUTO_DEPLOY_REV=$cur ap amy boot; rc=$?
+    [ $rc = 10 ] && grep -q "SKIPPED-NEWER amy.*set for its next boot" out && ! grep -q claim calls || { cat out; fail "a newer main waits for its restart: rc=$rc"; }
+    loader $other ""; AUTO_DEPLOY_REV=$cur ap amy boot; rc=$?
+    [ $rc = 75 ] || { cat out; fail "a newer main that does not boot next: rc=$rc"; }
+    # never for a server
+    loader $top +2; AUTO_DEPLOY_REV=$cur ap sgp switch; rc=$?; rm runs waits
+    [ $rc = 75 ] || { cat out; fail "a server that waits for its reboot: rc=$rc"; }
+    echo "ok: what the boot loader really starts next"
+    # the connection lost: judged by what the boot loader has
+    touch boot-lost
+    start; ap amy boot; rc=$?
+    [ $rc = 0 ] && [ "$(fact profile)" = $top ] || { cat out; fail "a boot entry written without us: rc=$rc"; }
+    touch boot-lost-early
+    start; ap amy boot; rc=$?; rm boot-lost boot-lost-early
+    [ $rc = 2 ] && [ "$(fact profile)" = $other ] || { cat out; fail "a boot entry that never came: rc=$rc"; }
+    # no answer is no promise
+    touch boot-mute
+    start; DEPLOY_LOOK_WAIT=1 ap amy boot; rc=$?; rm boot-mute
+    [ $rc = 4 ] && ! grep -q "takes effect" out && [ ! -s released ] || { cat out; fail "no answer after the boot entry: rc=$rc"; }
+    rm claim-ok
+    echo "ok: a laptop gets main as its next boot, and nothing else"
     rm -rf bin; hash -r
 
     # --- 2. collections, in a store of our own

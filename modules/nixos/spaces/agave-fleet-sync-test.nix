@@ -135,6 +135,21 @@ $said2"
     said=$(bash $deploy sgp 2>&1)
     echo "$said" | grep -q "blocked by switch inhibitors" && fail "the inhibitor phrase reached Agave's recipes: $said"
     printf '#!/bin/sh\necho "auto-deploy $* rev=$AUTO_DEPLOY_REV"\n' > bin/auto-deploy
+    # a laptop whose live switch is refused gets main as its next start,
+    # never a reboot; a server the reboot, never `boot`
+    printf '%s\n' '#!/bin/sh' 'echo "auto-deploy $*"' 'case $3 in switch) exit 3 ;; boot) exit $(cat $TMPDIR/boot-rc) ;; esac' > bin/auto-deploy
+    for rc in 0 10; do
+      echo $rc > $TMPDIR/boot-rc
+      said=$(bash $deploy amy 2>&1) || fail "a laptop's next start ($rc): $said"
+      echo "$said" | grep -qx "auto-deploy apply amy boot" && echo "$said" | grep -q "amy RESTART-PENDING" || fail "a laptop's refused switch ($rc): $said"
+      echo "$said" | grep -qE "apply amy reboot|amy done|amy already runs" && fail "a laptop rebooted or called done: $said"
+    done
+    echo 5 > $TMPDIR/boot-rc
+    said=$(bash $deploy joy 2>&1); rc=$?
+    [ $rc = 5 ] && echo "$said" | grep -q "joy held" && ! echo "$said" | grep -q RESTART-PENDING || fail "main is not a laptop's next start: rc=$rc $said"
+    said=$(bash $deploy sgp 2>&1) || fail "a server's reboot: $said"
+    echo "$said" | grep -qx "auto-deploy apply sgp reboot" && ! echo "$said" | grep -q "sgp boot" || fail "a server's refused switch: $said"
+    printf '#!/bin/sh\necho "auto-deploy $* rev=$AUTO_DEPLOY_REV"\n' > bin/auto-deploy
     touch $f/dirty-not-tracked; echo z >> $f/README 2>/dev/null; git -C $f add README 2>/dev/null
     said=$(bash $deploy sgp 2>&1) && fail "deployed with uncommitted changes"
     git -C $f reset -q --hard
