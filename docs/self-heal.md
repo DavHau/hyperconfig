@@ -251,7 +251,8 @@ How systemd-boot counts (nixpkgs `bootCounting`, systemd 262):
 1. The boot loader installer writes every NEW entry file as
    `nixos-<hash of its contents>+2.conf`. An entry whose contents already
    exist on the ESP keeps its file name, counter or not: a blessed entry
-   stays blessed, a counting one keeps counting.
+   stays blessed, a counting one keeps counting. "Contents" leaves out the
+   `built on <date>` in the title (`boot-entries.patch`, below).
 2. systemd-boot renames the entry it picks BEFORE it loads the kernel
    (`+2` -> `+1-1` -> `+0-2`) and sets `LoaderBootCountPath`. `loader.conf`
    says `preferred <the profile's entry>` and `default nixos-*`: an entry
@@ -293,12 +294,26 @@ How systemd-boot counts (nixpkgs `bootCounting`, systemd 262):
    back, or someone picked an older entry). Warning "Booted an older
    generation" in the digest after 30 min. `selfheal_boot_health_ok` holds
    the last gate result.
-6. A live `switch` to the system profile whose entry is bad gives that
-   entry fresh tries: the pre-switch check renames `nixos-<h>+0-N.conf` to
-   `nixos-<h>+2.conf` (event `boot-entry-retry`). The operator just chose
-   that system again; without the rename the builder keeps the bad name
-   (same contents), and the next boot would silently take the older entry.
-   The new name comes only from the entry's own file name.
+6. A `switch` or `boot` of the system profile whose entry is bad gives
+   that entry fresh tries: the pre-switch check renames
+   `nixos-<h>+0-N.conf` to `nixos-<h>+2.conf` (event `boot-entry-retry`).
+   Someone just chose that system again; without the rename the builder
+   keeps the bad name (same contents), and the next boot would silently
+   take the older entry. The new name comes only from the entry's own file
+   name. An entry that keeps failing never gets there by itself: nothing
+   that runs at boot does, and the deploy guard's rollback skips the
+   pre-switch checks. A deploy job is nobody's choice either: `auto-deploy`
+   (the nightly run, Agave's deploys, the reboots of `deploy-parallel.sh`)
+   runs `boot` with `SELFHEAL_NO_FRESH_TRIES=1`, which leaves a bad entry
+   bad. It also stops before any write when all entries of that system are
+   bad: a server is not rebooted into its fallback (exit 7,
+   `REBOOT-NEEDED-MANUAL`), a laptop's next boot is not called main (exit
+   5). A person who wants the 2 tries: `AUTO_DEPLOY_FORCE=1 auto-deploy
+   apply <m> reboot` (a laptop: `boot`), or `switch-to-configuration boot`
+   on the machine. A live switch gives fresh tries whoever runs it, also
+   through clan (`deploy-parallel.sh`), which runs `boot` before `switch`.
+   No fresh tries while the running boot is that entry's last try and may
+   still be blessed.
 
 7. Reachability, not just "it booted" (since 2026-12-16). On that day vit
    booted a generation whose D-Bus config was empty (part 7): no D-Bus, so
@@ -357,6 +372,52 @@ hardware watchdog does not fire either; only a power-cycle spends the next
 try. The `link` item counts any interface that is up (on som the
 container veths always are); the real signal is the gateway check.
 
+### Entries keep their name (amy, 2026-12-31)
+
+nixpkgs' installer puts `built on <date>` in each title: the ctime of the
+system's store path. The daily `nix-optimise` moves that ctime, so the
+first install on a later day gave the generation another hash, wrote it as
+a new `+2` entry and removed the old file, blessing, spent tries and all.
+`LoaderEntryDefault` then named a file that was gone. amy, vit and som run
+`nix-optimise` and lost entries this way; nas does not run it.
+
+`modules/nixos/self-heal/boot-entries.patch` (applied to the built
+installer in `boot-counting.nix`; `boot_entries_test.py` runs in that build):
+
+- An entry on the ESP that differs from the generation's only in that date
+  IS the generation's entry: it keeps name, old date and counter. All else
+  counts (generation number, specialisation, kernel, initrd, options), so
+  two entries never share a file. Of several, a blessed one wins, else the
+  one with the fewest tries left.
+- The entry this boot came from and the one `LoaderEntryDefault` names stay,
+  with their kernel and initrd, also when their generation is no longer
+  listed, as long as their system is still in the store. One that can't be
+  read (a disk error) stays too, with every kernel and initrd. Any other
+  unreadable entry is no match and no reason to stop the install.
+- `/nix/var/nix/gcroots/selfheal-boot-default` keeps the system of
+  `LoaderEntryDefault`'s entry in the store: that entry has no counter, so
+  without its system it would fail at every boot. The pre-switch check
+  and `selfheal-boot-default.service` make it and move it with the default;
+  meanwhile `selfheal-boot-default.new` holds the next one. The GC root
+  sweep (`hyper.guestGcroots.hostRoots`) counts it as in use while the EFI
+  variable exists. A default whose system is gone all the same, or whose
+  entry can't be read, is replaced by the running blessed entry.
+- An entry whose contents no longer match its name is written again.
+
+Entries renamed before that: the pre-switch check (`boot` and `switch`)
+looks for the running boot's entry under its new name, which it proves by
+putting earlier dates into the title until the hash is the booted entry's
+name. If this boot was blessed, it drops the counter (event
+`boot-entry-reblessed`) and makes it the default. Only the entry that
+booted: a system that was only switched to live has not shown that it
+boots, and keeps its tries until the next boot. Other generations that were
+blessed in earlier boots stay `+2`.
+
+Activating a generation from before this fix (a rollback, by hand or by the
+deploy guard) runs that generation's own installer, which can rename entries
+again and drops the fallback's once its generation is gone. The next deploy
+of a newer system blesses the running entry again, and only that one.
+
 ### With clan and the deploy guard
 
 - clan runs `nix-env --set <new>` (a new generation number, so new entry
@@ -393,8 +454,8 @@ container veths always are); the real signal is the gateway check.
   boot takes the previous entry. That does not matter: the older
   generation needs the same key, so it waits at the same prompt, and once
   unlocked it is blessed. The bad entry stays bad: a deploy of a new
-  generation writes a fresh `+2` entry; a redeploy of the same system
-  gets fresh tries through the rename in 6. A blessed entry is never
+  generation writes a fresh `+2` entry; the same system gets fresh tries
+  only when a person chooses it again (6). A blessed entry is never
   affected. The test covers exactly this.
 - vit and som hold each other's Tang key (Dave's rule: never both down in
   the same window). If both restarted together (same bad generation
@@ -485,7 +546,13 @@ Tang wait is blessed on the same boot, before the returning peer could
 trigger a restart; a generation
 with the uplink down fails on "no default route" and restarts; a running
 `clan-switch-*` unit blocks the restart (`why=a switch is running`); a
-`switch` to the profile renames its bad entry back to `+2`.
+`switch` to the profile renames its bad entry back to `+2`, and so does a
+`boot`, but not a deploy job's; a store path
+with a later ctime keeps its entry through a reinstall, blessed or with
+its tries spent; an entry renamed by the old installer is good again; the
+running entry outlives its deleted generation; with the fallback's
+generation deleted, its system survives a restart into another one, a GC
+and 400 days of GC root sweeps, and boots when the new one has failed.
 
 ## Part 7: store integrity
 

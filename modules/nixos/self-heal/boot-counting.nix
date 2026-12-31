@@ -3,7 +3,9 @@
 # never boots healthy falls back to the last good boot entry on its own.
 #
 # systemd-boot's Automatic Boot Assessment, through nixpkgs'
-# boot.loader.systemd-boot.bootCounting: every NEW entry file is written as
+# boot.loader.systemd-boot.bootCounting (its installer with
+# ./boot-entries.patch: an unchanged generation keeps its entry, whatever
+# date its store path has): every NEW entry file is written as
 # nixos-<hash>+2.conf; systemd-boot renames it +1-1, +0-2 as it picks it
 # (before the kernel loads) and sets LoaderBootCountPath; in stage 2
 # systemd-bless-boot-generator (only on such a counted boot) pulls in
@@ -26,10 +28,10 @@
 # answers (two-phase: own tangd.socket stopped first, peer checked again
 # 15 s later; the peer is polled for up to 1 h), so the two never wait at
 # their unlock for each other. A blessed
-# or uncounted entry never reboots from here: no loop. A live switch to
-# the system profile renames its bad (+0-N) entry back to +<tries>
+# or uncounted entry never reboots from here: no loop. A `switch` or
+# `boot` of the system profile renames its bad (+0-N) entry back to +<tries>
 # (selfheal.py retry_profile_entry, from the deploy guard's pre-switch
-# check).
+# check), but not auto-deploy's `boot`.
 # Because the unit only exists in the transaction of a counted boot (the
 # generator pulls boot-complete.target in), uncounted boots never run it.
 #
@@ -41,6 +43,7 @@
 {
   config,
   lib,
+  pkgs,
   ...
 }:
 let
@@ -48,8 +51,47 @@ let
   bcfg = cfg.bootCounting;
   hcfg = cfg.bootHealth;
   sdboot = config.boot.loader.systemd-boot.enable;
+
+  # nixpkgs' installer names an entry by a hash of its contents, and those
+  # hold a "built on" date, the ctime of the system's store path. The daily
+  # nix-optimise moves that ctime, so the next install wrote each such
+  # generation as a new +2 entry and removed the blessed one (amy,
+  # 2026-12-31: no blessed entry left). Patched after the build, because the
+  # module offers no option for its script. If the patch stops applying
+  # after a nixpkgs bump: port it, or drop it once the installer keeps such
+  # entries itself (./boot_entries_test.py says, it runs in this build).
+  keepEntries =
+    installer:
+    pkgs.runCommand "install-systemd-boot-keep-entries"
+      {
+        nativeBuildInputs = [ pkgs.python3 ];
+        preferLocalBuild = true;
+      }
+      ''
+        builder=$(grep -oE '${builtins.storeDir}/[^/ ]+-systemd-boot/bin/systemd-boot' ${installer})
+        mkdir -p $out/bin $out/libexec
+        cp $builder $out/libexec/systemd-boot
+        chmod u+w $out/libexec/systemd-boot
+        patch --fuzz=0 --no-backup-if-mismatch $out/libexec/systemd-boot ${./boot-entries.patch}
+        python3 -B -P ${./boot_entries_test.py} $out/libexec/systemd-boot
+        substitute ${installer} $out/bin/install-systemd-boot \
+          --replace-fail "$builder" $out/libexec/systemd-boot
+        chmod +x $out/bin/install-systemd-boot
+      ''
+    + "/bin/install-systemd-boot";
+
+  # holds the system LoaderEntryDefault's entry boots (selfheal.py, check_root)
+  defaultRoot = "selfheal-boot-default";
 in
 {
+  # hostRoots, below
+  imports = [ ../guest-gcroots ];
+
+  # only adds `apply` to nixpkgs' option
+  options.system.build.installBootLoader = lib.mkOption {
+    apply = installer: if cfg.enable && bcfg.enable && sdboot then keepEntries installer else installer;
+  };
+
   options.hyper.selfHeal = {
     bootCounting = {
       enable = lib.mkOption {
@@ -179,6 +221,18 @@ in
         message = "hyper.selfHeal.bootHealth.tangPeers is meant for mutual Tang peers: this machine must run hyper.tangServer too.";
       }
     ];
+
+    hyper.selfHeal.extraCliConfig.bootDefaultRoot = "/nix/var/nix/gcroots/${defaultRoot}";
+    # in use for as long as there is a default to fall back to, however old
+    hyper.guestGcroots.hostRoots.selfheal-boot-default = {
+      paths = [
+        defaultRoot
+        "${defaultRoot}.new"
+      ];
+      inUseWhile = "/sys/firmware/efi/efivars/LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+      # a whole system, like the older generations
+      maxClosure = config.hyper.guestGcroots.systemMaxClosure;
+    };
 
     boot.loader.systemd-boot.bootCounting = {
       enable = true;

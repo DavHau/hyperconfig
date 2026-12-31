@@ -69,8 +69,14 @@ when one gets stuck. Your last message is the report.
      then reboot. `apply ... reboot` refuses a server whose root would
      wait for a passphrase (exit 7, `REBOOT-NEEDED-MANUAL`: encrypted
      root and no Tang peer answering; vit and som unlock each other, so
-     never both down at once): file a notice
-     ("<m>: REBOOT-NEEDED-MANUAL, <why>") and go on.
+     never both down at once; or this very main `failed to come up there
+     before`, its boot entry has no tries left, and a reboot would only
+     end in the older system it runs): file a notice
+     ("<m>: REBOOT-NEEDED-MANUAL, <why>") and go on. For a main that
+     failed to come up also look at that boot (`selfheal status` and
+     `journalctl --list-boots` there) and fix it in the repo: a newer main
+     gets tries of its own. Never force this one: `AUTO_DEPLOY_FORCE=1`
+     gives it 2 more failed boots, which only a person may choose.
    - Any `apply` exits 9 (`REBOOT-REFUSED-CORRUPT`) when the new
      closure's store paths are damaged on the target and could not be
      repaired: nothing changed. Never work around it (no
@@ -92,7 +98,8 @@ when one gets stuck. Your last message is the report.
      before it filed that notice: file it now. Skip it, in both cases, only
      when it was filed for this rev already: `grep "amy: main <rev>"
      ~/decisions/log.jsonl*` (it has the sent ones, too). Any other exit: a restart may not
-     bring main, so never say it does: "amy: held, <why>". The next main
+     bring main, so never say it does: "amy: held, <why>" (5 with `failed
+     to come up`: as for a server above, look at that boot, never force). The next main
      starts with `switch` again. Servers refuse `boot` (exit 2).
    - **cm-pi**: only when `plan` says `built=yes` (Saturday's bump built
      it); never start its ~6 h cross build.
@@ -111,7 +118,8 @@ when one gets stuck. Your last message is the report.
    back / unreachable, 5 runs another generation (self-heal fell back; after
    `boot`: it would not boot main next; the line names the EFI variable
    when one overrides the boot entry),
-   6 new failed units, 7 would not unlock on its own (nothing changed),
+   6 new failed units, 7 would not unlock on its own, or this main failed
+   to boot there before (nothing changed),
    10 `SKIPPED-NEWER` / `UP-TO-DATE` / `RESTART-PENDING`: nothing to
    deploy, done, not a failure (Dave's Agave, the fleet's second deployer, hyperconfig
    docs/agave.md, already put a newer main there; or the machine already

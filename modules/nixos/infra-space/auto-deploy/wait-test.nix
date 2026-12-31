@@ -64,8 +64,8 @@ pkgs.runCommand "auto-deploy-wait-test"
       '  *still-activating*) [ ! -e $work/activation-silent ] || exit 255; [ ! -e $work/activating ] || { echo auto-deploy-switch.service; exit 3; }; [ ! -e $work/unconfirmed ] || exit 4 ;;' \
       '  *runs-its-main*) cat $work/runs 2>/dev/null || echo runs ;;' \
       '  *waits-for-boot*) cat $work/waits 2>/dev/null ;;' \
-      '  *next-boot*) [ ! -e $work/boot-mute ] || exit 255; bash -c "''${script//"/sys/firmware/efi/efivars"/$work/efi}" ;;' \
-      '  *--unit=auto-deploy-boot*) echo boot-entry >> $work/calls; [ ! -e $work/boot-fails ] || exit 1; [ -e $work/boot-lost-early ] || loader "''${!#}" +2; [ ! -e $work/boot-lost ] || exit 255; [ ! -e $work/boot-fails-late ] || exit 1 ;;' \
+      '  *next-boot*) [ ! -e $work/boot-mute-early ] || exit 255; [ ! -e $work/boot-mute ] || ! grep -qx boot-entry $work/calls || exit 255; bash -c "''${script//"/sys/firmware/efi/efivars"/$work/efi}" "''${@:3}" ;;' \
+      '  *--unit=auto-deploy-boot*) echo boot-entry >> $work/calls; bash -c "$script" "''${@:3}"; [ ! -e $work/boot-fails ] || exit 1; [ -e $work/boot-lost-early ] || loader "$4" +2; [ ! -e $work/boot-lost ] || exit 255; [ ! -e $work/boot-fails-late ] || exit 1 ;;' \
       '  *"nix-env -p"*) echo "profile ''${!#}" >> $work/calls; sed -i "s|^profile=.*|profile=''${!#}|" $work/facts ;;' \
       '  *" release "*) echo release >> $work/released ;;' \
       '  *boot_id*) if [ -s $work/miss-facts ]; then sed -i 1d $work/miss-facts; exit 255; fi; cat $work/facts ;;' \
@@ -91,6 +91,8 @@ pkgs.runCommand "auto-deploy-wait-test"
     printf '%s\n' '#!${pkgs.runtimeShell}' 'echo "place $*" >> $work/calls' \
       '[ "$1" != --done ] || exit 0' 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"' > bin/nix-slot
     printf '%s\n' '#!${pkgs.runtimeShell}' > bin/nix-store
+    # the boot entry's unit: what it is asked to run, and in what environment
+    printf '%s\n' '#!${pkgs.runtimeShell}' 'echo "$*" > $work/entry-unit' > bin/systemd-run
     chmod +x bin/*
     export PATH=$PWD/bin:$PATH
     mkdir vars units; echo secret > vars/key
@@ -424,7 +426,8 @@ pkgs.runCommand "auto-deploy-wait-test"
     fact() { sed -n "s/^$1=//p" facts; }
     untouched() { ! grep -qxE 'touched|reboot' calls && [ "$(fact current)" = $other ] && [ "$(fact booted)" = $other ]; }
     touch claim-ok
-    start() { begin; loader $other ""; : > released; }
+    start() { begin; rm -rf esp entry-unit; loader $other ""; : > released; }
+    entry_unit="--wait --collect --quiet --unit=auto-deploy-boot -E LOCALE_ARCHIVE"
     plan stop NetworkManager.service
     start; ap amy switch; rc=$?
     [ $rc = 3 ] && grep -q 'use `apply amy boot`' out && ! grep -q claim calls || { cat out; fail "a laptop's refused switch: rc=$rc"; }
@@ -432,6 +435,8 @@ pkgs.runCommand "auto-deploy-wait-test"
     [ $rc = 0 ] && grep -q "^amy: main .* takes effect at Dave's next restart" out && untouched || { cat calls out; fail "boot of a laptop: rc=$rc"; }
     [ "$(grep -v '^place' calls | tr '\n' ' ')" = "build copy checked claim profile $top boot-entry " ] || { cat calls; fail "not build, copy, check, claim, profile, boot entry"; }
     [ -s released ] || fail "boot keeps the machine's lease"
+    # its entry gets no fresh tries from a job (selfheal.py, cmd_pre_switch)
+    [ "$(cat entry-unit)" = "$entry_unit -E SELFHEAL_NO_FRESH_TRIES=1 $top/bin/switch-to-configuration boot" ] || { cat entry-unit; fail "a laptop's boot entry may get fresh tries"; }
     # again: nothing to do, also while the uploaded secrets wait for that
     # boot; the plan says whose turn it is
     echo older > units/.activated
@@ -453,6 +458,43 @@ pkgs.runCommand "auto-deploy-wait-test"
     start; facts $other; sed -i "s|^profile=.*|profile=$top|" facts; loader $top +0-2
     bash ad.sh plan amy > planned 2>&1
     grep -q "^boot-entry-bad" planned && ! grep -q "^restart-pending" planned || { cat planned; fail "the plan of a laptop that fell back"; }
+    # nor is it armed again: nothing is written, night after night
+    for _ in 1 2; do
+      : > calls; : > out; ap amy boot; rc=$?
+      [ $rc = 5 ] && grep -q "amy failed to come up with this very main before.*nothing changed" out && ! grep -qxE 'claim|profile.*|boot-entry' calls && [ -e esp/loader/entries/nixos-$(basename $top)+0-2.conf ] || { cat calls out; fail "a laptop that fell back is armed again: rc=$rc"; }
+    done
+    # but a person may
+    : > calls; : > out; AUTO_DEPLOY_FORCE=1 ap amy boot; rc=$?
+    [ $rc = 0 ] && [ "$(cat entry-unit)" = "$entry_unit $top/bin/switch-to-configuration boot" ] || { cat entry-unit out; fail "a forced boot of a laptop that fell back: rc=$rc"; }
+    # a server: no reboot into the fallback, also when the profile was set
+    # back since (main would be a new generation, with an entry of its own)
+    for was in $top $other; do
+      start; sed -i "s|^profile=.*|profile=$was|" facts; loader $top +0-2; [ $was = $top ] || loader $other ""
+      ap som reboot --detach; rc=$?
+      [ $rc = 7 ] && grep -q "^auto-deploy: REBOOT-NEEDED-MANUAL som: this very main failed to come up there before" out && ! grep -qxE 'claim|profile.*|boot-entry|reboot' calls || { cat calls out; fail "a server that fell back is rebooted (profile $was): rc=$rc"; }
+      : > calls; : > out; AUTO_DEPLOY_FORCE=1 ap som reboot --detach; rc=$?; rm -f going-down
+      [ $rc = 0 ] && grep -qx reboot calls && [ "$(cat entry-unit)" = "$entry_unit $top/bin/switch-to-configuration boot" ] || { cat entry-unit calls out; fail "a forced reboot of a server that fell back: rc=$rc"; }
+    done
+    # nor when another generation of the same system still has tries: the
+    # loader's own choice is the spent one
+    start; sed -i "s|^profile=.*|profile=$top|" facts; loader $top +0-2
+    spent=$(basename $top)
+    sed "s/^title .*/title another generation/" esp/loader/entries/nixos-$spent+0-2.conf > esp/loader/entries/nixos-twin+2.conf
+    ap som reboot --detach; rc=$?
+    [ $rc = 7 ] && grep -q "REBOOT-NEEDED-MANUAL som" out && ! grep -qxE 'claim|profile.*|boot-entry|reboot' calls || { cat calls out; fail "a spent entry with a twin that has tries: rc=$rc"; }
+    rm esp/loader/entries/nixos-twin+2.conf
+    # with tries left, or when only an older main is bad: the reboot, still
+    # without fresh tries
+    for bad in "$top +1-1" "/nix/store/older +0-2"; do
+      start; loader $bad
+      ap som reboot --detach; rc=$?; rm -f going-down
+      [ $rc = 0 ] && grep -qx reboot calls && [ "$(cat entry-unit)" = "$entry_unit -E SELFHEAL_NO_FRESH_TRIES=1 $top/bin/switch-to-configuration boot" ] || { cat entry-unit calls out; fail "a server's reboot ($bad): rc=$rc"; }
+    done
+    # no answer about the entries is not "none failed"
+    touch boot-mute-early
+    start; DEPLOY_LOOK_WAIT=1 ap som reboot --detach; rc=$?; rm boot-mute-early
+    [ $rc = 75 ] && ! grep -qxE 'claim|reboot' calls || { cat calls out; fail "no answer about the boot entries: rc=$rc"; }
+    echo "ok: a main that failed to boot is not armed again by a job"
     # a server has reboot
     start; ap sgp boot; rc=$?
     [ $rc = 2 ] && grep -q "sgp is a server" out && [ ! -s calls ] || { cat calls out; fail "boot of a server: rc=$rc"; }

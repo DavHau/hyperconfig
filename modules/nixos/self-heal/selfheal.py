@@ -16,6 +16,7 @@ import argparse
 import datetime
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
@@ -96,6 +97,25 @@ def remove(src):
         os.remove(src)
     except FileNotFoundError:
         pass
+
+
+def sync_dir(d):
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def missing(p):
+    """Known not to be there; an error of the disk says nothing."""
+    try:
+        os.stat(p)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
 
 
 class Lock:
@@ -638,14 +658,11 @@ def cmd_pre_switch(args):
     if fl and action in ("switch", "boot"):
         print(block_line(fl), file=sys.stderr)
         return BLOCKED_EXIT
-    if action != "switch":
-        if action == "boot":
-            try:
-                pin_running_default()
-            except Exception as e:  # noqa: BLE001 -- never block a deploy on our bug
-                event("boot-default-failed", error=str(e))
+    if action not in ("switch", "boot"):
         return 0
-    if CFG.get("bootCounting") and realpath(args.toplevel) == realpath("/nix/var/nix/profiles/system"):
+    # a deploy job's `boot` is nobody's choice (auto-deploy.sh, install_entry)
+    job = action == "boot" and os.environ.get("SELFHEAL_NO_FRESH_TRIES") == "1"
+    if CFG.get("bootCounting") and not job and realpath(args.toplevel) == realpath("/nix/var/nix/profiles/system"):
         try:
             retry_profile_entry()
         except Exception as e:  # noqa: BLE001 -- never block a deploy on our bug
@@ -654,6 +671,8 @@ def cmd_pre_switch(args):
         pin_running_default()
     except Exception as e:  # noqa: BLE001
         event("boot-default-failed", error=str(e))
+    if action == "boot":
+        return 0
     boot_fallback(at_boot=False)
     try:
         arm(realpath(args.toplevel))
@@ -1325,14 +1344,93 @@ def bless(counter, **extra):
 LOADER_VARS = "/sys/firmware/efi/efivars"
 
 
-def efivar_str(name):
-    """A systemd-boot loader variable (UTF-16LE after 4 attribute bytes), or None."""
+def efivar_read(name):
+    """A systemd-boot loader variable (UTF-16LE after 4 attribute bytes);
+    None only if there is none, OSError if it can't be read."""
     try:
         with open(f"{LOADER_VARS}/{name}-{LOADER_GUID}", "rb") as f:
             raw = f.read()[4:]
+    except FileNotFoundError:
+        return None
+    return raw.decode("utf-16-le", errors="replace").rstrip("\0")
+
+
+def efivar_str(name):
+    """efivar_read, None also if it is empty or can't be read."""
+    try:
+        return efivar_read(name) or None
     except OSError:
         return None
-    return raw.decode("utf-16-le", errors="replace").rstrip("\0") or None
+
+
+# ---- the GC root of the fallback's system
+#
+# The installer keeps the entry LoaderEntryDefault names even when its
+# generation is gone (./boot-entries.patch), and that entry has no counter:
+# without its system it would fail at every boot, with nothing left to fall
+# back to. So one link, CFG["bootDefaultRoot"], holds that system. While the
+# default moves, `<link>.new` holds the next one too. How the GC root sweep
+# counts them: ./boot-counting.nix.
+
+STORE_DIR = "/nix/store"
+
+
+def entry_system(entry_id):
+    """The store path the entry boots (init=), or None if that isn't known."""
+    try:
+        with open(os.path.join(CFG["bootMountPoint"], "loader", "entries", entry_id), errors="replace") as f:
+            words = [w for x in f.read().splitlines() if x.startswith("options ") for w in x.split()]
+    except OSError:
+        return None
+    for w in words:
+        m = re.match(rf"init=({re.escape(STORE_DIR)}/[^/]+)/", w)
+        if m:
+            return m[1]
+    return None
+
+
+def link_target(p):
+    return os.readlink(p) if os.path.islink(p) else None
+
+
+def stage_root(entry_id):
+    """`<link>.new` -> the entry's system, if that is there."""
+    top = entry_system(entry_id)
+    if not top or missing(top):
+        return False
+    new = CFG["bootDefaultRoot"] + ".new"
+    if link_target(new) != top:
+        remove(new)
+        os.symlink(top, new)
+    if missing(top):  # collected right before
+        remove(new)
+        return False
+    sync_dir(os.path.dirname(new))
+    return True
+
+
+def commit_root():
+    root = CFG["bootDefaultRoot"]
+    os.replace(root + ".new", root)
+    sync_dir(os.path.dirname(root))
+
+
+def check_root():
+    """The link names the system of LoaderEntryDefault's entry. If that
+    can't be told, it stays as it is, unless it names nothing."""
+    root = CFG["bootDefaultRoot"]
+    try:
+        held = link_target(root)
+        cur = efivar_str("LoaderEntryDefault")
+        top = entry_system(cur) if cur else None
+        if top and top == held and not missing(top):
+            remove(root + ".new")
+        elif cur and stage_root(cur):
+            commit_root()
+        elif held and missing(held):
+            remove(root)
+    except OSError as e:
+        event("boot-default-root-failed", error=str(e))
 
 
 def set_loader_default(entry_id, why):
@@ -1343,11 +1441,26 @@ def set_loader_default(entry_id, why):
     BLESSED one, not to the newest leftover entry that never booted."""
     if efivar_str("LoaderEntryDefault") == entry_id:
         return
+    # both systems are rooted until the variable has moved
+    staged = False
+    try:
+        staged = stage_root(entry_id)
+    except OSError as e:
+        event("boot-default-root-failed", entry=entry_id, error=str(e))
     r = run(["bootctl", "set-default", entry_id], timeout=30)
     if r.returncode == 0:
         event("boot-default", entry=entry_id, why=why)
     else:
         event("boot-default-failed", entry=entry_id, error=(r.stderr or "").strip()[:200])
+    if staged:
+        try:
+            # a bootctl that failed or timed out may have written it
+            if r.returncode == 0 or efivar_str("LoaderEntryDefault") == entry_id:
+                commit_root()
+            else:
+                remove(CFG["bootDefaultRoot"] + ".new")
+        except OSError as e:
+            event("boot-default-root-failed", entry=entry_id, error=str(e))
 
 
 def pin_running_default(after_bless=False):
@@ -1357,19 +1470,86 @@ def pin_running_default(after_bless=False):
     after_bless (selfheal-boot-default.service, after systemd-bless-boot):
     always move it to this boot's entry. Otherwise (every `boot`/`switch`
     pre-check, the first rollout): only when it is unset or names an entry
-    that is gone (configurationLimit removed it)."""
+    that is gone (configurationLimit removed it, or an installer without
+    ./boot-entries.patch renamed it: rebless_renamed_entry), whose system is
+    gone, or that can't be read or names no system: the installer keeps every
+    kernel for an unreadable default, which fills the ESP. In any case the
+    default's system gets its GC root (check_root)."""
     if not CFG.get("bootCounting"):
         return
-    if not after_bless:
-        cur = efivar_str("LoaderEntryDefault")
-        if cur and entry_exists(cur):
-            return
+    check_root()
     sel = efivar_str("LoaderEntrySelected")
+    if not after_bless:
+        renamed = rebless_renamed_entry(sel)
+        cur = efivar_str("LoaderEntryDefault")
+        top = entry_system(cur) if cur else None
+        # (an entry that isn't NixOS' is someone's own choice)
+        if cur and entry_exists(cur) and (not missing(top) if top else not cur.startswith("nixos-")):
+            return
+        if renamed:
+            set_loader_default(renamed, "running blessed entry, under its new name")
+            return
     if not (sel and sel.startswith("nixos-") and entry_exists(sel)):
         return
     st = bless_status()
     if st in ("clean", "good"):
         set_loader_default(sel, "blessed" if after_bless else "running blessed entry (no usable default yet)")
+
+
+ENTRY_TITLE_DATE = re.compile(rb"\A(title [^\n]*, built on )([0-9]{4}-[0-9]{2}-[0-9]{2})(?=\)(?:\n|\Z))")
+
+
+def same_entry_but_date(contents, entry_id):
+    """Whether these contents, with another build date in the title, are
+    those of `entry_id` (nixos-<sha256 of the contents>.conf): then both
+    boot the same kernel, initrd, options and system."""
+    m = ENTRY_TITLE_DATE.match(contents)
+    if not m:
+        return False
+    day = datetime.date.fromisoformat(m[2].decode())
+    for back in range(-2, 1000):
+        date = (day - datetime.timedelta(days=back)).isoformat().encode()
+        if f"nixos-{hashlib.sha256(m[1] + date + contents[m.end():]).hexdigest()}.conf" == entry_id:
+            return True
+    return False
+
+
+def rebless_renamed_entry(sel):
+    """Until ./boot-entries.patch every install after a store optimise gave
+    a generation's entry a new name (the build date in its title moved) and
+    fresh tries, so the entry this boot was blessed under is gone. Find it
+    under its new name and drop the counter, as systemd-bless-boot did:
+    only for the entry that booted, and only if this boot was blessed or
+    needed no blessing (no LoaderBootCountPath; one that can't be read is
+    no such boot). Returns its id, or None."""
+    if not sel or entry_exists(sel):
+        return None
+    try:
+        counted = efivar_read("LoaderBootCountPath") is not None
+    except OSError:
+        counted = True
+    if counted and not (
+            unit_active("systemd-bless-boot.service") and unit_active("selfheal-boot-healthy.service")):
+        return None
+    edir = os.path.join(CFG["bootMountPoint"], "loader", "entries")
+    for name in sorted(os.listdir(edir)):
+        m = re.fullmatch(r"(nixos-([0-9a-f]{64}))(\+[0-9]+(?:-[0-9]+)?)?\.conf", name)
+        if not m or f"{m[1]}.conf" == sel:
+            continue
+        try:
+            with open(os.path.join(edir, name), "rb") as f:
+                contents = f.read()
+        except OSError:
+            continue
+        if hashlib.sha256(contents).hexdigest() != m[2] or not same_entry_but_date(contents, sel):
+            continue
+        new = f"{m[1]}.conf"
+        if m[3] and not entry_exists(new):
+            os.rename(os.path.join(edir, name), os.path.join(edir, new))
+            sync_dir(edir)
+            event("boot-entry-reblessed", entry=new, was=name, booted_as=sel)
+        return new
+    return None
 
 
 def entry_exists(entry_id):
@@ -1587,7 +1767,7 @@ def profile_entry():
         if not (name.startswith("nixos-") and name.endswith(".conf")):
             continue
         try:
-            with open(os.path.join(edir, name)) as f:
+            with open(os.path.join(edir, name), errors="replace") as f:
                 lines = f.read().splitlines()
         except OSError:
             continue
@@ -1600,24 +1780,42 @@ def profile_entry():
     return None
 
 
+def boot_undecided(entry):
+    """This boot is a try of `entry` that may still be blessed."""
+    try:
+        cpath = efivar_read("LoaderBootCountPath")
+    except OSError:
+        return True
+    counter = parse_counter(cpath) if cpath else None
+    if not counter or counter[0] != entry:
+        return False
+    state = run(["systemctl", "show", "-P", "ActiveState", "selfheal-boot-healthy.service"], timeout=10).stdout.strip()
+    return state != "failed"
+
+
 def retry_profile_entry():
-    """Before a live switch to the system profile: if its entry was marked
-    bad (+0-N, by a failed boot or an outage), the operator just chose it
+    """Before a `switch` or `boot` of the system profile: if its entry was
+    marked bad (+0-N, by a failed boot or an outage), someone just chose it
     again, so give it fresh tries (+<tries>). Without this the builder keeps
     the bad name (same contents) and the next boot silently takes an older
-    entry. The new name comes only from the entry's own file name."""
+    entry. The new name comes only from the entry's own file name.
+    An entry that keeps failing doesn't get here by itself: nothing that
+    runs at boot does, the deploy guard's rollback skips the pre-switch
+    checks, and auto-deploy's `boot` (every night the same system, perhaps)
+    sets SELFHEAL_NO_FRESH_TRIES=1, unless a person forces it. Each choice is
+    worth <tries> boots. Not while this boot is the entry's last try and
+    undecided: systemd-bless-boot looks for the old name."""
     pe = profile_entry()
     if not pe or not pe[1] or pe[1][1] != 0:
         return
     path_, (entry, _left, done) = pe
+    if boot_undecided(entry):
+        log(f"{entry} is on its last try right now: no fresh tries before that is decided")
+        return
     stem = os.path.basename(path_).rsplit("+", 1)[0]
     new = os.path.join(os.path.dirname(path_), f"{stem}+{CFG['bootTries']}.conf")
     os.rename(path_, new)
-    fd = os.open(os.path.dirname(path_), os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    sync_dir(os.path.dirname(path_))
     event("boot-entry-retry", entry=entry, was=f"+0-{done}", now=f"+{CFG['bootTries']}")
 
 

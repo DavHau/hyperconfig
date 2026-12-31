@@ -9,7 +9,8 @@
 #    Agave's sync merge first, then deploy again.
 # 2. Each machine through `auto-deploy apply` (the same tool as Hermes'):
 #    switch; a server whose boot parts change: reboot when its root unlocks
-#    on its own, else REBOOT-NEEDED-MANUAL; laptops (amy, joy) switch, or
+#    on its own and this main did not fail to boot there before, else
+#    REBOOT-NEEDED-MANUAL; laptops (amy, joy) switch, or
 #    get main as their next start when the live switch is refused (`boot`:
 #    nothing activated or rebooted, Dave restarts them);
 #    som last, detached (its activation restarts this container).
@@ -150,7 +151,7 @@ for m in "${ordered[@]}"; do
   case $rc in
     0) echo "agave-fleet-deploy: $m done" ;;
     10) echo "agave-fleet-deploy: $m already runs this main or a newer one (deployed by Agave or Hermes' nightly deploy; a laptop may have it as its next start, see above): nothing to do, nothing changed"; rc=0 ;;
-    7) echo "agave-fleet-deploy: $m REBOOT-NEEDED-MANUAL: its disk would wait for a passphrase or its Tang peer is busy; nothing changed. Tell Dave." ;;
+    7) echo "agave-fleet-deploy: $m REBOOT-NEEDED-MANUAL: its disk would wait for a passphrase, its Tang peer is busy, or this main failed to boot there before (which: see above); nothing changed. Tell Dave." ;;
     *) echo "agave-fleet-deploy: $m failed (auto-deploy exit $rc: 4 not back, 5 other generation, 6 new failed units, 9 corrupt store paths, 11 its guard rolled a deploy back, 75 still busy)" ;;
   esac
   [ "$first" != 0 ] || first=$rc

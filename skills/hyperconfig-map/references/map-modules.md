@@ -290,7 +290,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/fleet-deploy-guard/test.nix — ./fleet-deploy-guard.sh with a local repository standing in for GitHub: <- flake.nix
 - modules/nixos/framework-fan/fan_floor.py — - <- m/framework-fan/test.nix
 - modules/nixos/framework-fan/test.nix — checks.x86_64-linux.framework-fan: <- flake.nix
-- modules/nixos/guest-gcroots/default.nix — GC roots that containers register with this host's nix-daemon (imported by ../fast-nix-gc, so every machine has it; <- m/bandwidth-saver/default.nix, m/fast-nix-gc/default.nix, m/guest-gcroots/sweep.nix, m/infra-space/flake-inputs.nix, m/infra-space/gcroots.nix, m/spaces/pebble-workshop.nix
+- modules/nixos/guest-gcroots/default.nix — GC roots that containers register with this host's nix-daemon (imported by ../fast-nix-gc, so every machine has it; <- m/bandwidth-saver/default.nix, m/fast-nix-gc/default.nix, m/guest-gcroots/sweep.nix, m/infra-space/flake-inputs.nix, m/infra-space/gcroots.nix, m/self-heal/boot-counting.nix, m/spaces/pebble-workshop.nix
 - modules/nixos/guest-gcroots/guest-gcroots.py — - <- m/guest-gcroots/default.nix
 - modules/nixos/guest-gcroots/sweep.nix — No GC root of this machine lasts for ever (imported by ./default.nix, on every machine). <- m/guest-gcroots/default.nix, m/infra-space/gcroots.nix
 - modules/nixos/guest-gcroots/sweep.py — - <- m/guest-gcroots/default.nix, m/guest-gcroots/sweep.nix
@@ -630,6 +630,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/self-heal/boot-counting.nix — Self-heal part 3: boot counting on the systemd-boot machines (amy joy nas som vit; docs/self-heal.md has the full walk-… <- m/self-heal/default.nix
 - modules/nixos/self-heal/boot-report-test.nix — VM test of ./boot-report.nix (check self-heal-boot-report): <- flake.nix
 - modules/nixos/self-heal/boot-report.nix — Self-heal part 10: every boot reports how the one before it ended (docs/self-heal.md): planned, through a kernel panic… <- m/self-heal/default.nix
+- modules/nixos/self-heal/boot_entries_test.py — - <- m/self-heal/boot-counting.nix
 - modules/nixos/self-heal/default.nix — Self-heal: machines that drop off the network get themselves back, without a person at the console. One module family,… <- m/common.nix, m/self-heal/boot-counting-test.nix, m/self-heal/boot-report-test.nix, m/self-heal/emergency-test.nix, m/self-heal/hang-test.nix, m/self-heal/hardware-watchdog-test.nix, m/self-heal/reach-gate-test.nix, m/self-heal/root-errors-test.nix, +2
 - modules/nixos/self-heal/deploy-guard.nix — Deploy guard: every live switch must prove the machine is still reachable, or it is rolled back: the machine reboots in… <- m/self-heal/default.nix
 - modules/nixos/self-heal/emergency-test.nix — VM test of ./emergency.nix (check self-heal-emergency). <- flake.nix

@@ -70,7 +70,7 @@ Per machine, from `auto-deploy` (the platform shows the same):
 | `done` | switched (or rebooted) to main | nothing |
 | `already runs this main or a newer one` | that machine already has it (the other agent or the nightly deploy was first); nothing was touched | nothing: it is fine |
 | `is being deployed by another deployer` | Hermes holds it right now | the deploy waits up to 1 h, then fails: try later |
-| `REBOOT-NEEDED-MANUAL` | needs a reboot but would wait for a passphrase, or its Tang peer is busy | tell Dave; never force |
+| `REBOOT-NEEDED-MANUAL` | needs a reboot but would wait for a passphrase, its Tang peer is busy, or this very main failed to boot there before | tell Dave; never force; a main that failed to boot: fix forward (a new commit) |
 | `RESTART-PENDING` | a laptop that can't take the change while it runs: main is its next start, it runs the old system until then | tell Dave: restart it when it suits |
 | `held: a laptop ...` | the same, but main is not confirmed as its next start | tell Dave it is held and why; never say a restart brings it |
 | `exit 4/5/6/9` | not back / other generation / new failed units / corrupt store | read the log, fix forward (a new commit), deploy again |

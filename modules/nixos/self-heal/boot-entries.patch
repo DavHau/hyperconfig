@@ -1,0 +1,166 @@
+--- a/systemd-boot-builder.py
++++ b/systemd-boot-builder.py
+@@ -129,12 +129,49 @@
+             os.rename(tmp.name, path)
+ 
+ 
++# nixos-<sha256 of the contents>[+<tries left>[-<tries done>]].conf
++ENTRY_NAME = re.compile(r"(nixos-([0-9a-f]{64}))(?:\+([0-9]+)(?:-[0-9]+)?)?\.conf")
++BUILD_DATE = re.compile(
++    rb"\A(title [^\n]*), built on [0-9]{4}-[0-9]{2}-[0-9]{2}\)(?=\n|\Z)"
++)
++
++
++def without_build_date(contents: bytes) -> bytes:
++    """What makes an entry the same entry: everything but the date in its
++    title. That is the ctime of the store path, which moves when the store
++    is optimised or repaired, printed in the local time zone."""
++    return BUILD_DATE.sub(rb"\1)", contents, count=1)
++
++
++def intact_entry(path: Path) -> bytes | None:
++    """The entry's contents, if they are what the hash in its name says."""
++    m = ENTRY_NAME.fullmatch(path.name)
++    try:
++        contents = path.read_bytes() if m else b""
++    except OSError:  # just renamed by systemd-bless-boot, or damaged
++        return None
++    if m is None or hashlib.sha256(contents).hexdigest() != m[2]:
++        return None
++    return contents
++
++
++def blessed_since(path: Path) -> Path | None:
++    """The file systemd-bless-boot made of the entry at `path` (it drops the
++    counter), if it did."""
++    m = ENTRY_NAME.fullmatch(path.name)
++    if m is None or m[3] is None:
++        return None
++    blessed = path.with_name(f"{m[1]}.conf")
++    return blessed if intact_entry(blessed) is not None else None
++
++
+ @dataclass
+ class ContentsWriter:
+     contents: bytes
+ 
+     def write_boot_file(self, path: Path, *, critical: bool) -> None:
+-        if path.exists():
++        # A damaged one is replaced. Blessed since we looked: no counted copy.
++        if intact_entry(path) is not None or blessed_since(path) is not None:
+             return
+         with tempfile.NamedTemporaryFile(
+             mode="wb",
+@@ -203,17 +240,24 @@
+     def from_entry(contents: bytes) -> tuple["BootFile", str]:
+         contents_hash = hashlib.sha256(contents).hexdigest()
+         path_prefix = f"nixos-{contents_hash}"
+-        pat = re.compile(rf"{re.escape(path_prefix)}(\+[0-9]+(-[0-9]+)?)?\.conf")
+         path = None
++        found = []
+         for e in os.scandir(path=BOOT_MOUNT_POINT / "loader" / "entries"):
+-            if pat.fullmatch(e.name) is None:
++            m = ENTRY_NAME.fullmatch(e.name)
++            if m is None:
+                 continue
+             # Ignore files whose content does not match the hash in their
+             # name so GC removes them and a fresh entry is written.
+-            if hashlib.sha256(Path(e.path).read_bytes()).hexdigest() != contents_hash:
++            present = intact_entry(Path(e.path))
++            if present is None:
+                 continue
+-            path = Path("loader/entries") / e.name
+-            break
++            if without_build_date(present) == without_build_date(contents):
++                found.append((m[3] is not None, int(m[3] or 0), e.name, m[1], present))
++        if found:
++            # The entry keeps the name, date and counter it has. Of several,
++            # a blessed one, else the one with the fewest tries left.
++            _, _, name, path_prefix, contents = min(found)
++            path = Path("loader/entries") / name
+         if path is None:
+             counters = f"+{BOOT_COUNTING_TRIES}" if BOOT_COUNTING else ""
+             path = Path(f"loader/entries/{path_prefix}{counters}.conf")
+@@ -626,12 +670,80 @@
+     extra_files_dir.mkdir(parents=True, exist_ok=True)
+ 
+ 
++EFIVARS = Path("/sys/firmware/efi/efivars")
++
++
++def loader_variable(name: str) -> str | None:
++    path = EFIVARS / f"{name}-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
++    try:
++        raw = path.read_bytes()[4:]  # after the attributes
++    except OSError:
++        return None
++    return raw.decode("utf-16-le", errors="replace").rstrip("\0") or None
++
++
++def gone(path: Path) -> bool:
++    """Known to be missing; one that can't be looked up may be there."""
++    try:
++        path.stat()
++    except (FileNotFoundError, NotADirectoryError):
++        return True
++    except OSError:
++        pass
++    return False
++
++
++def fallback_paths() -> set[Path]:
++    """The entry this boot came from and the one LoaderEntryDefault names,
++    with the files they load: kept also when their generation is no longer
++    listed (configurationLimit, deleted), as long as they can still boot.
++    One that can't be read now stays, with every kernel and initrd: which
++    of them it loads isn't known."""
++    ids = {loader_variable("LoaderEntrySelected"), loader_variable("LoaderEntryDefault")}
++    keep: set[Path] = set()
++    for e in os.scandir(BOOT_MOUNT_POINT / "loader" / "entries"):
++        m = ENTRY_NAME.fullmatch(e.name)
++        if m is None or f"{m[1]}.conf" not in ids:
++            continue
++        try:
++            contents = Path(e.path).read_bytes()
++        except FileNotFoundError:
++            continue
++        except OSError as err:
++            print(f"warning: kept, but can't be read: {e.path}: {err}", file=sys.stderr)
++            keep.add(Path(e.path))
++            keep.update(Path(f.path) for f in os.scandir(BOOT_MOUNT_POINT / NIXOS_DIR))
++            continue
++        if hashlib.sha256(contents).hexdigest() != m[2]:
++            continue
++        needs = {Path(e.path)}
++        for line in contents.decode("utf-8").splitlines():
++            key, _, value = line.partition(" ")
++            if key in ("linux", "initrd", "devicetree"):
++                needs.add(BOOT_MOUNT_POINT / value.lstrip("/"))
++            elif key == "options":
++                needs.update(
++                    Path(word.removeprefix("init="))
++                    for word in value.split()
++                    if word.startswith("init=")
++                )
++        if not any(gone(path) for path in needs):
++            keep |= needs
++    return keep
++
++
+ def garbage_collect(gc_roots: BootFileList) -> None:
+     keep = {BOOT_MOUNT_POINT / gc_root.path for gc_root in gc_roots}
++    # systemd-bless-boot may have dropped a counter since we looked
++    keep |= {blessed for path in keep if (blessed := blessed_since(path)) is not None}
++    keep |= fallback_paths()
+ 
+     def delete_path(e: os.DirEntry) -> None:
+-        if e.is_file(follow_symlinks=True) and Path(e.path) not in keep:
+-            os.remove(e.path)
++        try:
++            if e.is_file(follow_symlinks=True) and Path(e.path) not in keep:
++                os.remove(e.path)
++        except OSError as err:  # one bad file must not stop the install
++            print(f"warning: can't remove {e.path}: {err}", file=sys.stderr)
+ 
+     for e in os.scandir(BOOT_MOUNT_POINT / NIXOS_DIR):
+         delete_path(e)

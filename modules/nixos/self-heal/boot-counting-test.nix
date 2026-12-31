@@ -157,8 +157,10 @@ pkgs.testers.runNixOSTest {
     { nodes, ... }:
     ''
       import datetime
+      import hashlib
       import json
       import re
+      import shlex
 
       A = "${nodes.machine.system.build.toplevel}"
       B = "${nodes.bad.system.build.toplevel}"
@@ -229,6 +231,22 @@ pkgs.testers.runNixOSTest {
           machine.wait_until_succeeds("test $(cut -d. -f1 /proc/uptime) -ge 50", timeout=120)
           assert boot_id() == b0, "rebooted"
 
+      def loader_var(name):
+          return machine.succeed(
+              f"tail -c +5 /sys/firmware/efi/efivars/{name}-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f | tr -d '\\000'"
+          ).strip()
+
+      def move_ctime(top, days):
+          """What nix-optimise does to a store path (its directory made
+          writable and read-only again), `days` later. Returns the new date."""
+          machine.succeed(f"date -s '+{days} days'")
+          machine.succeed(
+              f"unshare -m sh -c 'mount -o remount,rw,bind /nix/store && chmod u+w {top} && chmod u-w {top}'"
+          )
+          built = machine.succeed(f"date -d @$(stat -c %Z {top}) +%F").strip()
+          machine.succeed(f"date -s '-{days} days'")
+          return built
+
       machine.start()
       up()
 
@@ -241,6 +259,18 @@ pkgs.testers.runNixOSTest {
           machine.wait_for_unit("selfheal-boot.service")
           machine.succeed("grep -x 'selfheal_boot_fallback 0' /run/selfheal/boot-fallback.prom")
           machine.succeed("grep -x 'selfheal_boot_health_ok 1' /run/selfheal/boot.prom")
+
+      with subtest("a store path with a new ctime keeps its entry, blessed and the default"):
+          good = entry(1)
+          machine.wait_for_unit("selfheal-boot-default.service")
+          assert loader_var("LoaderEntryDefault") == good, loader_var("LoaderEntryDefault")
+          built = move_ctime(A, 3)
+          text = machine.succeed(f"cat /boot/loader/entries/{good}")
+          assert f"built on {built})" not in text, f"the date did not change: {built}"
+          machine.succeed(f"{A}/bin/switch-to-configuration boot")
+          assert entry(1) == good, f"{good} became {entry(1)}"
+          machine.succeed(f"grep -x 'preferred {good}' /boot/loader/loader.conf")
+          assert loader_var("LoaderEntryDefault") == good
 
       with subtest("(b) an unhealthy generation reboots itself twice, then A boots and stays"):
           set_profile(B)
@@ -283,6 +313,26 @@ pkgs.testers.runNixOSTest {
           machine.wait_for_unit("selfheal-boot.service")
           machine.succeed("grep -x 'selfheal_boot_fallback 0' /run/selfheal/boot-fallback.prom")
 
+      with subtest("an entry the old installer renamed: the running, blessed one is good again"):
+          # generation 3, not 1: the image's first entry is dated 1970
+          machine.wait_for_unit("selfheal-boot-default.service")
+          good = entry(3)
+          text = machine.succeed(f"cat /boot/loader/entries/{good}")
+          day = re.search(r"built on ([0-9-]+)", text)
+          assert day, text
+          later = (datetime.date.fromisoformat(day[1]) + datetime.timedelta(days=2)).isoformat()
+          renamed = text.replace(f"built on {day[1]}", f"built on {later}")
+          twin = f"nixos-{hashlib.sha256(renamed.encode()).hexdigest()}"
+          machine.succeed(
+              f"sed -i 's/built on [0-9-]*/built on {later}/' /boot/loader/entries/{good}",
+              f"mv /boot/loader/entries/{good} /boot/loader/entries/{twin}+2.conf",
+          )
+          check(3, "+2")
+          machine.succeed(f"{A}/bin/switch-to-configuration boot")
+          assert entry(3) == f"{twin}.conf", entry(3)
+          assert loader_var("LoaderEntryDefault") == f"{twin}.conf"
+          assert events("boot-entry-reblessed"), "no boot-entry-reblessed event"
+
       with subtest("selfheal hold: an unhealthy boot does not reboot"):
           machine.succeed("selfheal hold 60")
           set_profile(B)
@@ -302,6 +352,11 @@ pkgs.testers.runNixOSTest {
           assert boot_id() == b0
           check(4, "+1-1")
           machine.succeed("selfheal release")
+          # a reinstall gives no fresh tries, whatever the store path's date
+          spent = entry(4)
+          move_ctime(B, 5)
+          machine.succeed(f"{B}/bin/switch-to-configuration boot")
+          assert entry(4) == spent, f"{spent} became {entry(4)}"
           # the next try is not held: it reboots itself, then falls back
           reboot()
           up()
@@ -330,6 +385,16 @@ pkgs.testers.runNixOSTest {
           assert current() == A, current()
           check(5, "+0-2")
           no_more_reboots()
+          # the profile still names C: a deploy job's `boot` gives no fresh
+          # tries (the very command of auto-deploy.sh, install_entry) ...
+          machine.succeed(
+              "systemd-run --wait --collect --quiet --unit=auto-deploy-boot -E LOCALE_ARCHIVE "
+              f"-E SELFHEAL_NO_FRESH_TRIES=1 {C}/bin/switch-to-configuration boot"
+          )
+          check(5, "+0-2")
+          # ... a person's does: chosen again, for the next boot
+          machine.succeed(f"{C}/bin/switch-to-configuration boot")
+          check(5, "+2")
 
       with subtest("(c) a long unlock wait costs nothing: one try, blessed"):
           # the profile already points at C (generation 5): a new generation
@@ -479,5 +544,61 @@ pkgs.testers.runNixOSTest {
           check(10, "")
           machine.succeed("systemctl is-active tangd.socket")
           peer.crash()
+
+      with subtest("the running blessed entry outlives its generation"):
+          running = entry(10)
+          machine.wait_for_unit("selfheal-boot-default.service")
+          machine.succeed(f"nix-env -p /nix/var/nix/profiles/system --set {A}")  # generation 11
+          machine.succeed("nix-env -p /nix/var/nix/profiles/system --delete-generations 10")
+          machine.succeed(f"{A}/bin/switch-to-configuration boot")
+          check(11, "+2")
+          assert entry(10) == running
+          files = re.findall(r"^(?:linux|initrd) (\S+)$", machine.succeed(f"cat /boot/loader/entries/{running}"), re.M)
+          assert len(files) >= 2, files
+          for f in files:
+              machine.succeed(f"test -s /boot{f}")
+
+      with subtest("the fallback's system outlives its generation, a restart, the GC and the GC root sweep"):
+          assert loader_var("LoaderEntryDefault") == running
+          machine.succeed("selfheal hold 60")
+          machine.succeed(f"nix-env -p /nix/var/nix/profiles/system --set {B}")  # generation 12
+          machine.succeed("nix-env -p /nix/var/nix/profiles/system --delete-generations old")
+          machine.succeed(f"{B}/bin/switch-to-configuration boot")
+          assert entry(10) == running
+          reboot()
+          up()
+          assert current() == B
+          # T is no generation and doesn't run; A goes, so the GC does its work
+          machine.succeed("nix-store --gc >&2")
+          machine.fail(f"test -e {A}")
+          machine.succeed(f"test -e {T}/init && nix-store --check-validity {T}")
+
+          G = "/nix/var/nix/gcroots"
+          root = f"{G}/selfheal-boot-default"
+          assert machine.succeed(f"ls {G} | grep selfheal").split() == ["selfheal-boot-default"]
+          assert machine.succeed(f"readlink {root}").strip() == T
+          # 400 days of sweeps; a link that no module claims shows that they work
+          machine.succeed(f"ln -s {B} {G}/nobodys")
+          machine.succeed("systemctl start gcroots-sweep.service")
+          state = json.loads(machine.succeed("cat /var/lib/guest-gcroots/sweep.json"))
+          state["watched"] += 400 * 86400
+          for p in (root, f"{G}/nobodys"):
+              state["ages"][p]["age"] += 400 * 86400
+          machine.succeed(f"printf %s {shlex.quote(json.dumps(state))} > /var/lib/guest-gcroots/sweep.json")
+          machine.succeed("systemctl start gcroots-sweep.service")
+          machine.fail(f"test -L {G}/nobodys")
+          assert machine.succeed(f"readlink {root}").strip() == T
+          line = [x for x in machine.succeed("guest-gcroots all").splitlines() if root in x]
+          assert len(line) == 1 and line[0].startswith("selfheal-boot-default\t") and "in use" in line[0], line
+
+          # and it is what boots once B has failed for good
+          machine.wait_until_succeeds("systemctl is-failed selfheal-boot-healthy.service", timeout=120)
+          machine.succeed("selfheal release")
+          reboot()
+          up()
+          assert current() == B
+          rebooted_itself()
+          up()
+          assert current() == T, current()
     '';
 }

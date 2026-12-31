@@ -240,6 +240,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - storage: hyperhermes/modules/container-slots-storage/default.nix
 - storage.backup: hyperhermes/modules/container-slots-storage/backup.nix
 - symlinks: modules/nixos/houses-grmpf.nix
+- system.build.installBootLoader: modules/nixos/self-heal/boot-counting.nix
 - teamclaude: hyperhermes/modules/teamclaude.nix
 - tempfail-on-error: hyperhermes/modules/mail/default.nix
 - test: modules/nixos/zfs-mount-guard/test.nix

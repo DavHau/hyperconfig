@@ -7,7 +7,8 @@
 #                                        (servers only: laptops are never
 #                                        rebooted, see `laptops` below;
 #                                        refused with exit 7 when the root
-#                                        would not unlock on its own)
+#                                        would not unlock on its own, or main
+#                                        failed to boot there before)
 #   auto-deploy apply MACHINE boot      laptops only (servers have `reboot`):
 #                                        everything up to the activation, then
 #                                        only the boot entry. Nothing is
@@ -472,11 +473,13 @@ verify_after() {
   return 0
 }
 
-# next_boot MACHINE: what its boot loader starts next (systemd-boot, which
-# the laptops have): next=<toplevel> (or the entry's name, when it is no
+# next_boot MACHINE [TOPLEVEL]: what its boot loader starts next
+# (systemd-boot, which the laptops have): next=<toplevel> (or the entry's name, when it is no
 # NixOS), or bad=<toplevel> when loader.conf's entry has no tries left
 # (../../self-heal/boot-counting.nix: an older one boots then). A second line
-# by=<variable> when an EFI variable decides, not loader.conf. As systemd
+# by=<variable> when an EFI variable decides, not loader.conf. Asked with a
+# TOPLEVEL also spent=<it>, when it has entries (of whatever generation) and
+# none has tries left: it failed to come up there. As systemd
 # 262 picks (src/boot/boot.c, config_select_default_entry): the variables
 # LoaderEntryOneShot (tries left or not) and LoaderEntryPreferred, then
 # loader.conf's `preferred`; each is a pattern, and one that matches no entry
@@ -486,7 +489,7 @@ verify_after() {
 # (bootctl's "Default Entry" leaves out loader.conf's `preferred`.)
 # Nonzero: no answer.
 next_boot() {
-  T=30 ask "$1" <<<'# next-boot
+  T=30 ask "$@" <<<'# next-boot
 E=$(bootctl --print-esp-path 2>/dev/null) || E=/boot
 V=/sys/firmware/efi/efivars G=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
 [ -e "$V/LoaderInfo-$G" ] || { echo next=unknown; exit 0; }
@@ -526,7 +529,45 @@ if pick "$once" any; then echo "next=$got"; echo by=LoaderEntryOneShot
 elif pick "$pref"; then echo "next=$got"; echo by=LoaderEntryPreferred
 elif pick "$conf"; then echo "next=$got"
 elif pick "$conf" any; then echo "bad=$got"
-else echo next=unknown; fi'
+else echo next=unknown; fi
+spent=""
+for i in "${!ids[@]}"; do
+  [ "${what[i]}" = "${1:-}" ] || continue
+  [ "${left[i]}" = 0 ] || exit 0
+  spent=1
+done
+[ -z "$spent" ] || echo "spent=$1"'
+}
+
+# install_entry MACHINE OUT: OUT's boot entry (the profile is OUT). One whose
+# tries are spent keeps its name, so an older system boots: this tool runs
+# every night, and fresh tries would let it take down again a machine that
+# someone just rescued. AUTO_DEPLOY_FORCE=1 is a person's choice: then OUT
+# gets fresh tries (../../self-heal/selfheal.py, retry_profile_entry).
+# 2400: the pre-switch store check may hash a big closure again
+install_entry() {
+  local keep_spent=(-E SELFHEAL_NO_FRESH_TRIES=1)
+  [ "${AUTO_DEPLOY_FORCE:-}" != 1 ] || keep_spent=()
+  T=2400 r "$1" "$2" "${keep_spent[@]}" <<<'t=$1; shift; systemd-run --wait --collect --quiet --unit=auto-deploy-boot -E LOCALE_ARCHIVE "$@" "$t/bin/switch-to-configuration" boot'
+}
+
+# not_failed_before MACHINE OUT ACTION: ends the run, before any write, when
+# OUT failed to come up on MACHINE: a server would reboot into its fallback
+# every night (7), a laptop would not start main (5). A newer main has an
+# entry of its own and is not held up.
+not_failed_before() {
+  local nb
+  [ "${AUTO_DEPLOY_FORCE:-}" != 1 ] || return 0
+  nb=$(next_boot "$1" "$2") || { echo "auto-deploy: BUSY $1: no answer about its boot entries; nothing changed on $1, try again later" >&2; exit 75; }
+  # (bad: the entry it would boot is spent, though another generation of the
+  # same system still has tries)
+  grep -qxF -e "spent=$2" -e "bad=$2" <<<"$nb" || return 0
+  if [ "$3" = boot ]; then
+    echo "auto-deploy: $1 failed to come up with this very main before, or never confirmed it: its boot entry has no tries left, so an older one boots; look at that boot (a newer main gets an entry of its own); nothing changed on $1" >&2
+    exit 5
+  fi
+  echo "auto-deploy: REBOOT-NEEDED-MANUAL $1: this very main failed to come up there before, or was never confirmed (its boot entry has no tries left), so a reboot would only end in an older system; look at that boot (a newer main gets an entry of its own); nothing changed on $1" >&2
+  exit 7
 }
 
 # next_boot_set MACHINE OUT REV FACTS: `boot` has nothing to do: OUT is the
@@ -553,8 +594,7 @@ write_next_boot() {
   local m=$1 out=$2 old cur rc now next by lost=''
   old=$(sed -n 's/^profile=//p' <<<"$3")
   cur=$(sed -n 's/^current=//p' <<<"$3")
-  # 2400: as for the reboot below
-  T=2400 r "$m" "$out" <<<'systemd-run --wait --collect --quiet --unit=auto-deploy-boot -E LOCALE_ARCHIVE "$1/bin/switch-to-configuration" boot'
+  install_entry "$m" "$out"
   rc=$?
   # a lost connection says nothing: the unit goes on without us
   case $rc in 255 | 124) lost=1 rc=0 ;; esac
@@ -999,6 +1039,7 @@ case "$cmd" in
       exit 75
     fi
     before=$now
+    [ "$action" = switch ] || not_failed_before "$m" "$out" "$action"
     if [ "$action" = reboot ]; then
       # self-heal's flag for "may reboot unattended" (off on laptops) wins too
       ur=$(eval_raw "$wt#nixosConfigurations.$m.config.hyper.selfHeal.unattendedReboot" --apply 'b: if b then "1" else "0"')
@@ -1051,8 +1092,7 @@ case "$cmd" in
     fi
     if [ "$action" = reboot ]; then
       # boot entry first, then a clean reboot a few seconds after ssh returns
-      # 2400: the pre-switch store check may hash a big closure again
-      T=2400 r "$m" "$out" <<<'systemd-run --wait --collect --quiet --unit=auto-deploy-boot -E LOCALE_ARCHIVE "$1/bin/switch-to-configuration" boot' || {
+      install_entry "$m" "$out" || {
         T=60 r "$m" <<<'nix-env -p /nix/var/nix/profiles/system --set "$(readlink -f /run/current-system)"' >/dev/null 2>&1
         die "switch-to-configuration boot failed on $m (profile set back to the running system; nothing activated)"
       }

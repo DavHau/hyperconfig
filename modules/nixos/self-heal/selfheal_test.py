@@ -5,6 +5,8 @@ selfheal.py next to this file. No root, no network: query_peer and the
 clocks are stubbed, state lives in a temporary directory.
 """
 
+import errno
+import hashlib
 import io
 import json
 import os
@@ -362,9 +364,13 @@ class BootGate(unittest.TestCase):
             "bootCounting": True, "bootTries": 2, "bootRequireGateway": False, "bootRequireReach": True,
             "bootCoreUnits": ["dbus.service", "systemd-logind.service", "NetworkManager.service"],
             "bootMountPoint": os.path.join(d, "boot"), "bootTangPeers": [],
+            "bootDefaultRoot": os.path.join(d, "gcroots", "selfheal-boot-default"),
             "watchdog": {"tangPeer": "som", "peerSeenWindow": 3600},
         })
         os.makedirs(sh.CFG["stateDir"])
+        self.store = os.path.join(d, "store")
+        os.makedirs(self.store)
+        os.makedirs(os.path.join(d, "gcroots"))
         self.units = {u: True for u in sh.CFG["bootCoreUnits"] + ["sshd.service", "yggdrasil.service"]}
         self.anchors = set()
         self.inet = False
@@ -378,6 +384,7 @@ class BootGate(unittest.TestCase):
             mock.patch.object(sh, "default_gateways", lambda: self.gws),
             mock.patch.object(sh, "gateway_answers", lambda g, d: True),
             mock.patch.object(sh, "boot_id", lambda: self.boot),
+            mock.patch.object(sh, "STORE_DIR", self.store),
         ]
         for p in self.patches:
             p.start()
@@ -567,8 +574,10 @@ class BootGate(unittest.TestCase):
 
     def test_pin_keeps_existing_default(self):
         self.entry("nixos-old.conf")
-        self.entry("nixos-older.conf")
-        self.assertEqual(self.run_pin({"LoaderEntrySelected": "nixos-old.conf", "LoaderEntryDefault": "nixos-older.conf"}, "good"), [])
+        self.booting("nixos-older.conf", "older")
+        self.entry("memtest.conf")  # not NixOS: someone's own choice
+        for cur in ("nixos-older.conf", "memtest.conf"):
+            self.assertEqual(self.run_pin({"LoaderEntrySelected": "nixos-old.conf", "LoaderEntryDefault": cur}, "good"), [])
 
     def test_after_bless_moves_default(self):
         self.entry("nixos-new.conf")
@@ -581,6 +590,191 @@ class BootGate(unittest.TestCase):
         self.assertEqual(self.run_pin({"LoaderEntrySelected": "nixos-old.conf", "LoaderEntryDefault": "nixos-gc.conf"}, "good"),
                          [["bootctl", "set-default", "nixos-old.conf"]])
 
+    def dated_entry(self, date, counter="", gen=7):
+        """An entry file as the installer writes it (counter None: only its
+        id); returns its id."""
+        text = f"title X (Generation {gen} L, built on {date})\nversion {gen}\noptions init=/s/init quiet\nsort-key nixos"
+        stem = f"nixos-{hashlib.sha256(text.encode()).hexdigest()}"
+        if counter is not None:
+            with open(os.path.join(sh.CFG["bootMountPoint"], "loader", "entries", f"{stem}{counter}.conf"), "w") as f:
+                f.write(text)
+        return f"{stem}.conf"
+
+    def entry_names(self):
+        return sorted(os.listdir(os.path.join(sh.CFG["bootMountPoint"], "loader", "entries")))
+
+    def renamed(self, counted=True):
+        """amy, 2026-12-31: booted and blessed as `gone`, now there as new+2."""
+        gone = self.dated_entry("2026-12-30", None)
+        new = self.dated_entry("2026-12-31", "+2")
+        other = self.dated_entry("2026-12-31", "+2", gen=8)
+        efi = {"LoaderEntrySelected": gone, "LoaderEntryDefault": gone}
+        if counted:
+            efi["LoaderBootCountPath"] = "\\loader\\entries\\" + gone.replace(".conf", "+0-2.conf")
+        return efi, new, other.replace(".conf", "+2.conf")
+
+    def test_renamed_running_entry_is_good_again(self):
+        self.units["systemd-bless-boot.service"] = self.units["selfheal-boot-healthy.service"] = True
+        efi, new, other = self.renamed()
+        self.assertEqual(self.run_pin(efi, "unknown"), [["bootctl", "set-default", new]])
+        self.assertEqual(self.entry_names(), sorted([new, other]))
+
+    def test_renamed_entry_of_an_uncounted_boot(self):
+        efi, new, other = self.renamed(counted=False)
+        self.assertEqual(self.run_pin(efi, "unknown"), [["bootctl", "set-default", new]])
+        self.assertEqual(self.entry_names(), sorted([new, other]))
+
+    def test_renamed_entry_of_an_unblessed_boot_keeps_its_tries(self):
+        efi, new, other = self.renamed()
+        self.assertEqual(self.run_pin(efi, "unknown"), [])
+        self.assertEqual(self.entry_names(), sorted([new.replace(".conf", "+2.conf"), other]))
+
+    def test_never_booted_entry_is_not_blessed(self):
+        gone = self.dated_entry("2026-12-30", None)
+        other = self.dated_entry("2026-12-31", "+2", gen=8)
+        self.assertEqual(self.run_pin({"LoaderEntrySelected": gone}, "unknown"), [])
+        self.assertEqual(self.entry_names(), [other.replace(".conf", "+2.conf")])
+
+    def test_unreadable_count_path_is_no_uncounted_boot(self):
+        efi, new, other = self.renamed(counted=False)
+        real_open = open
+
+        def fake_open(p, *a, **kw):
+            if "LoaderBootCountPath" in str(p):
+                raise OSError(errno.EIO, "Input/output error")
+            return real_open(p, *a, **kw)
+        with mock.patch("builtins.open", fake_open):
+            self.assertEqual(self.run_pin(efi, "unknown"), [])
+            self.assertEqual(self.entry_names(), sorted([new.replace(".conf", "+2.conf"), other]))
+            # the units say that it was blessed: that is enough
+            self.units["systemd-bless-boot.service"] = self.units["selfheal-boot-healthy.service"] = True
+            self.assertEqual(self.run_pin(efi, "unknown"), [["bootctl", "set-default", new]])
+
+    # the GC root of the default's system
+    ROOT = "selfheal-boot-default"
+
+    def booting(self, name, system, there=True):
+        """An entry that boots `system`; returns its store path."""
+        top = os.path.join(self.store, system)
+        if there:
+            os.makedirs(top, exist_ok=True)
+        with open(os.path.join(sh.CFG["bootMountPoint"], "loader", "entries", name), "w") as f:
+            f.write(f"title t\nversion 7\noptions init={top}/init quiet\n")
+        return top
+
+    def roots(self):
+        d = os.path.dirname(sh.CFG["bootDefaultRoot"])
+        return {n: os.readlink(os.path.join(d, n)) for n in os.listdir(d)}
+
+    def test_default_that_stays_is_rooted(self):
+        old = self.booting("nixos-old.conf", "old")
+        self.booting("nixos-run.conf", "run")
+        efi = {"LoaderEntrySelected": "nixos-run.conf", "LoaderEntryDefault": "nixos-old.conf"}
+        # on the paths that return early too
+        for status, after in (("good", False), ("indeterminate", True)):
+            self.assertEqual(self.run_pin(efi, status, after), [])
+            self.assertEqual(self.roots(), {self.ROOT: old})
+            os.remove(sh.CFG["bootDefaultRoot"])
+
+    def test_root_moves_with_the_default_and_both_are_held_meanwhile(self):
+        old, new = self.booting("nixos-old.conf", "old"), self.booting("nixos-new.conf", "new")
+        seen = []
+        for rc, after in ((1, {self.ROOT: old}), (0, {self.ROOT: new})):
+            with self.efivars({"LoaderEntrySelected": "nixos-new.conf", "LoaderEntryDefault": "nixos-old.conf"}), \
+                 mock.patch.object(sh, "bless_status", lambda: "good"), \
+                 mock.patch.object(sh, "run", lambda cmd, **kw: seen.append(self.roots()) or mock.Mock(returncode=rc, stderr="")):
+                sh.pin_running_default(after_bless=True)
+            self.assertEqual(seen.pop(), {self.ROOT: old, self.ROOT + ".new": new})
+            self.assertEqual(self.roots(), after)
+
+    def test_root_left_over_from_a_crash(self):
+        old = self.booting("nixos-old.conf", "old")
+        for n in ("", ".new"):
+            os.symlink(os.path.join(self.store, "other"), sh.CFG["bootDefaultRoot"] + n)
+        for _ in range(2):
+            self.run_pin({"LoaderEntrySelected": "nixos-old.conf", "LoaderEntryDefault": "nixos-old.conf"}, "good")
+            self.assertEqual(self.roots(), {self.ROOT: old})
+            os.symlink(old, sh.CFG["bootDefaultRoot"] + ".new")
+
+    def test_root_never_names_nothing(self):
+        # nor does a default stay that can't boot
+        self.booting("nixos-old.conf", "old", there=False)
+        run = self.booting("nixos-run.conf", "run")
+        os.symlink(os.path.join(self.store, "old"), sh.CFG["bootDefaultRoot"])
+        efi = {"LoaderEntrySelected": "nixos-run.conf", "LoaderEntryDefault": "nixos-old.conf"}
+        self.assertEqual(self.run_pin(efi, "indeterminate"), [])
+        self.assertEqual(self.roots(), {})
+        self.assertEqual(self.run_pin(efi, "good"), [["bootctl", "set-default", "nixos-run.conf"]])
+        self.assertEqual(self.roots(), {self.ROOT: run})
+
+    def test_unreadable_default_is_replaced_by_the_running_blessed_entry(self):
+        old, run = self.booting("nixos-old.conf", "old"), self.booting("nixos-run.conf", "run")
+        os.symlink(old, sh.CFG["bootDefaultRoot"])
+        efi = {"LoaderEntrySelected": "nixos-run.conf", "LoaderEntryDefault": "nixos-old.conf"}
+        real_open = open
+
+        def fake_open(p, *a, **kw):
+            if str(p).endswith("nixos-old.conf"):
+                raise OSError(errno.EIO, "Input/output error")
+            return real_open(p, *a, **kw)
+        with mock.patch("builtins.open", fake_open):
+            # not by an unblessed one: then it and its root stay
+            self.assertEqual(self.run_pin(efi, "indeterminate"), [])
+            self.assertEqual(self.roots(), {self.ROOT: old})
+            self.assertEqual(self.run_pin(efi, "good"), [["bootctl", "set-default", "nixos-run.conf"]])
+            self.assertEqual(self.roots(), {self.ROOT: run})
+
+    def test_damaged_default_is_replaced(self):
+        self.entry("nixos-old.conf")  # empty
+        self.booting("nixos-run.conf", "run")
+        efi = {"LoaderEntrySelected": "nixos-run.conf", "LoaderEntryDefault": "nixos-old.conf"}
+        self.assertEqual(self.run_pin(efi, "good"), [["bootctl", "set-default", "nixos-run.conf"]])
+
+    def test_root_that_cannot_be_made_does_not_stop_the_default(self):
+        self.booting("nixos-run.conf", "run")
+        with mock.patch.object(sh.os, "symlink", side_effect=OSError(errno.ENOSPC, "full")):
+            self.assertEqual(self.run_pin({"LoaderEntrySelected": "nixos-run.conf"}, "good"),
+                             [["bootctl", "set-default", "nixos-run.conf"]])
+
+    # fresh tries for the profile's entry
+    def pre_switch(self, action, counter, top="/profile", booted="nixos-other+1-1.conf", gate="failed"):
+        """Its entry's name after the pre-switch check of `top`."""
+        d = os.path.join(sh.CFG["bootMountPoint"], "loader", "entries")
+        for n in os.listdir(d):
+            os.remove(os.path.join(d, n))
+        self.entry(f"nixos-p{counter}.conf")
+        path = os.path.join(d, f"nixos-p{counter}.conf")
+        with self.efivars({"LoaderBootCountPath": f"\\loader\\entries\\{booted}"}), \
+             mock.patch.object(sh, "profile_entry", lambda: (path, sh.parse_counter(path))), \
+             mock.patch.object(sh, "realpath", lambda p: "/profile" if p == "/nix/var/nix/profiles/system" else p), \
+             mock.patch.object(sh, "pin_running_default"), mock.patch.object(sh, "boot_fallback"), \
+             mock.patch.object(sh, "arm") as arm, \
+             mock.patch.object(sh, "run", lambda cmd, **kw: mock.Mock(returncode=0, stdout=gate + "\n", stderr="")):
+            self.assertEqual(sh.cmd_pre_switch(mock.Mock(action=action, toplevel=top)), 0)
+        self.assertEqual(arm.called, action == "switch")
+        return self.entry_names()[0]
+
+    def test_chosen_again_gives_fresh_tries(self):
+        for action in ("switch", "boot"):
+            self.assertEqual(self.pre_switch(action, "+0-2"), "nixos-p+2.conf")
+            # tries left: nothing to give; another system: not chosen
+            self.assertEqual(self.pre_switch(action, "+1-1"), "nixos-p+1-1.conf")
+            self.assertEqual(self.pre_switch(action, "+0-2", top="/other"), "nixos-p+0-2.conf")
+        for action in ("test", "dry-activate"):
+            self.assertEqual(self.pre_switch(action, "+0-2"), "nixos-p+0-2.conf")
+
+    def test_a_deploy_job_gives_no_fresh_tries(self):
+        for value, boot in (("1", "+0-2"), ("0", "+2"), ("", "+2")):
+            with mock.patch.dict(os.environ, {"SELFHEAL_NO_FRESH_TRIES": value}):
+                self.assertEqual(self.pre_switch("boot", "+0-2"), f"nixos-p{boot}.conf")
+                # a live switch is judged by the deploy guard
+                self.assertEqual(self.pre_switch("switch", "+0-2"), "nixos-p+2.conf")
+
+    def test_no_fresh_tries_while_the_last_one_is_undecided(self):
+        for action in ("switch", "boot"):
+            for gate, want in (("activating", "+0-2"), ("inactive", "+0-2"), ("active", "+0-2"), ("", "+0-2"), ("failed", "+2")):
+                self.assertEqual(self.pre_switch(action, "+0-2", booted="nixos-p+0-2.conf", gate=gate), f"nixos-p{want}.conf")
+
     def test_profile_entry_both_version_formats(self):
         d = os.path.join(self.tmp.name, "prof")
         os.makedirs(d)
@@ -591,6 +785,9 @@ class BootGate(unittest.TestCase):
         for name, ver in (("nixos-new+1-1.conf", "version 7"), ("nixos-old.conf", "version Generation 6 x")):
             with open(os.path.join(sh.CFG["bootMountPoint"], "loader", "entries", name), "w") as f:
                 f.write(f"title t\n{ver}\noptions init={top}/init quiet\n")
+        # a damaged entry, looked at before the right one, does not end the search
+        with open(os.path.join(sh.CFG["bootMountPoint"], "loader", "entries", "nixos-a.conf"), "wb") as f:
+            f.write(b"title \xff\xfe\nversion 7\n")
         real_readlink, real_realpath = os.readlink, sh.realpath
         with mock.patch.object(sh.os, "readlink", lambda p: real_readlink(os.path.join(d, "system")) if p == "/nix/var/nix/profiles/system" else real_readlink(p)), \
              mock.patch.object(sh, "realpath", lambda p: top if p == "/nix/var/nix/profiles/system" else real_realpath(p)):
