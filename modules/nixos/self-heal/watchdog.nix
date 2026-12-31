@@ -413,8 +413,11 @@ in
       })
 
       (lib.mkIf (peerActive && wcfg.peerPublicKey != null) {
+        # No store path: root's keys are also the initrd's (remote unlock), so
+        # with one every edit of selfheal.py made a new initrd, and its deploy
+        # restarted som and vit.
         users.users.root.openssh.authorizedKeys.keys = [
-          ''command="${cfg.package}/bin/selfheal watchdog peer-info",from="${lib.concatStringsSep "," wcfg.peerFrom}",restrict ${wcfg.peerPublicKey}''
+          ''command="/run/current-system/sw/bin/selfheal watchdog peer-info",from="${lib.concatStringsSep "," wcfg.peerFrom}",restrict ${wcfg.peerPublicKey}''
         ];
       })
 
