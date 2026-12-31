@@ -164,7 +164,7 @@ pkgs.testers.runNixOSTest {
         som.wait_until_succeeds(in_slot("cat /vault/parquet/before"), timeout=120)
         som.succeed(in_slot("touch /vault/parquet/by-slot"))
         assert bam.succeed("stat -c %u /vault/parquet/by-slot").strip() == "1201"
-        som.succeed("systemctl start var-lib-webtor-vault.mount")
+        som.succeed("systemctl start /var/lib/webtor-vault")
         opts = som.succeed("findmnt -rn -t nfs4 -o OPTIONS --mountpoint /vault/parquet").strip()
         assert "hard" in opts.split(","), opts
 

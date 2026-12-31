@@ -29,6 +29,9 @@
 #   - while the share is not mounted the mountpoint is root's 0755, so
 #     the container (uid webtor on the host) cannot write there: the vault
 #     fails its stores instead of silently filling som's disk again;
+#   - the mountpoint is beside webtor's home, not in it: root's install,
+#     mount, umount and stat follow a symlink that webtor could put in its
+#     place there (default.nix asserts it);
 #   - a timer retries the mount every minute while it is missing;
 #   - parts of 50 MiB (AWS_UPLOAD_PART_SIZE) instead of the vault's
 #     50,000,000 B: aligned to the 1M records, so versitygw's final
@@ -63,8 +66,8 @@ in
     };
     mountPoint = lib.mkOption {
       type = lib.types.str;
-      default = "/var/lib/webtor/vault";
-      description = "Where som mounts it; outside the state dataset so neither snapshots nor borg see it.";
+      default = "/var/lib/webtor-vault";
+      description = "Where som mounts it: every parent root's (root creates, mounts and unmounts it), and outside the state dataset so neither snapshots nor borg see it.";
     };
     partSize = lib.mkOption {
       type = lib.types.ints.positive;
@@ -154,7 +157,7 @@ in
       ];
       serviceConfig.Type = "oneshot";
       script = ''
-        mountpoint -q ${lib.escapeShellArg cfg.mountPoint} || systemctl start ${mountUnit} || true
+        mountpoint -q ${lib.escapeShellArg cfg.mountPoint} || systemctl start ${lib.escapeShellArg mountUnit} || true
       '';
     };
     systemd.timers.webtor-vault-remount = {

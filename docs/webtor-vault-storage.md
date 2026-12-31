@@ -39,8 +39,10 @@ com.sun:auto-snapshot=false, owner uid webtor (1227) 0700
 (modules/nixos/webtor/vault-server.nix, `hyper.webtorVaultServer`).
 Exported by the existing NFSv4.2 export of /vault (wg-vault only).
 
-som mounts it at /var/lib/webtor/vault (modules/nixos/webtor/vault-remote.nix,
+som mounts it at /var/lib/webtor-vault (modules/nixos/webtor/vault-remote.nix,
 `hyper.webtor.vaultRemote`) and the container gets it as /storage/vault.
+Not in webtor's home /var/lib/webtor, where it was until 2026-12-31: root
+would follow a symlink that webtor put in its place.
 Parts of 50 MiB (AWS_UPLOAD_PART_SIZE=52428800): whole 1M records, so the
 assemble on bam is a block clone (bam's pool has block_cloning on): the
 complete costs seconds and no second copy on the pool. The dataset's quota
@@ -207,7 +209,7 @@ rsync over no_root_squash fills bam's XFS root instead.
 | 0 | `hyper.webtorVaultServer.enable = true` in machines/bam, deploy bam at a quiet time | nfsd on bam restarts (its unit gains an ordering): every /vault client stalls through the NFS grace period, up to ~90 s | `zfs get recordsize,compression,quota,com.sun:auto-snapshot vault/webtor`; `stat -c '%u %a' /vault/webtor` = `1227 700`; `cat /sys/module/zfs/parameters/zfs_bclone_enabled` = 1 (it was on 2026-12-14); from som `ls -ld /vault/webtor` | disable; `zfs destroy vault/webtor` while empty |
 | 1 | first copy while Webtor runs, on som: `rsync -aHX --exclude=.sgwtmp /var/lib/webtor/state/storage/vault/ /vault/webtor/` (~181 GB at ~200 MB/s: 15-20 min) | none | `du -sb --apparent-size` both sides | `rm -rf /vault/webtor/*` |
 | 2 | stop only the vault service (`podman exec webtor /command/s6-svc -d /run/service/vault`, as uid webtor); rsync again with `--delete`; on bam `chmod 0700 /vault/webtor` (the rsync copies the source dir's 0755 onto it); sha256 of every object, on som locally and on bam locally (HDD raidz2: ~20-30 min). Pledges made meanwhile queue up and are stored on bam after step 3 | vault stores pause; playback unaffected | the sha256 lists of som and bam are equal; the object names and sizes match `SELECT hash, total_size FROM file WHERE status = 2` (file.hash is the object's key, a hash of size + first and last 500 KiB, not its sha256); `stat -c '%u %a' /vault/webtor` = `1227 700` | `s6-svc -u /run/service/vault` |
-| 3 | `hyper.webtor.vaultRemote.enable = true` in machines/som/webtor.nix, deploy som (one container restart) | ~10 s Webtor | `findmnt /var/lib/webtor/vault`; `podman exec webtor findmnt /storage/vault`; journal `[s3]`/`[vault]` without errors; play 3 vault films | set false, deploy; som's copy is as of step 2: rsync newer objects back from bam first (or re-pledge them), the vault db marks them stored |
+| 3 | `hyper.webtor.vaultRemote.enable = true` in machines/som/webtor.nix, deploy som (one container restart) | ~10 s Webtor | `findmnt /var/lib/webtor-vault`; `podman exec webtor findmnt /storage/vault`; journal `[s3]`/`[vault]` without errors; play 3 vault films | set false, deploy; som's copy is as of step 2: rsync newer objects back from bam first (or re-pledge them), the vault db marks them stored |
 | 4 | after 3 films played and one new pledge stored: its parts on bam were 52428800 B while it uploaded, and its complete in the journal (`[s3] ... POST /vault/<key>?uploadId=`) took seconds, not minutes (a real copy: ~9 min for 62 GB); then on som `rm -rf /var/lib/webtor/state/storage/vault` (the whole dir, .sgwtmp included) | none | zroot/root/webtor drops by ~181G | none: bam holds the only copy (the films are re-downloadable) |
 | 5 | lower `stateQuota` in machines/som/webtor.nix to ~20G (above the dataset's use then, or its storage unit fails and Webtor does not start) | none | `webtor-storage-state` active | raise again |
 

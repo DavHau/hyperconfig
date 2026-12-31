@@ -10,7 +10,8 @@
 # link all across the mount), the object's checksum on the server, the
 # final assemble as a ZFS block clone (bcloneused grows, the dataset not
 # by a second copy); xattrs over the mount (versitygw's probe); a plain
-# rename across the mount; the unmounted mountpoint refuses uid webtor;
+# rename across the mount; the unmounted mountpoint refuses uid webtor, who
+# cannot put a symlink in its place either (root's unit would follow it);
 # the mount comes back by the remount timer; a dead server makes calls
 # fail (soft) instead of hanging; the orphan sweep removes old .inprogress
 # and stale upload dirs and keeps fresh ones.
@@ -36,6 +37,10 @@ let
       uid = 1227;
       group = "webtor";
       isSystemUser = true;
+      # as ./default.nix: webtor may rename and replace what is in here
+      home = "/var/lib/webtor";
+      createHome = true;
+      homeMode = "0700";
     };
     users.groups.webtor.gid = 1227;
   };
@@ -128,7 +133,7 @@ pkgs.testers.runNixOSTest {
             User = "webtor";
             StateDirectory = "s3";
             # as ./default.nix's podman volume over /storage/vault
-            BindPaths = [ "/var/lib/webtor/vault:/var/lib/s3/vault" ];
+            BindPaths = [ "${config.hyper.webtor.vaultRemote.mountPoint}:/var/lib/s3/vault" ];
             ExecStart = "${versitygw}/bin/versitygw --port 127.0.0.1:8099 posix /var/lib/s3";
           };
         };
@@ -144,7 +149,12 @@ pkgs.testers.runNixOSTest {
       };
     };
 
-  testScript = ''
+  testScript =
+    { nodes, ... }:
+    let
+      mp = nodes.som.hyper.webtor.vaultRemote.mountPoint;
+    in
+    ''
     start_all()
     bam.wait_for_unit("webtor-vault-dataset.service")
     bam.wait_for_unit("nfs-server.service")
@@ -157,20 +167,20 @@ pkgs.testers.runNixOSTest {
         assert bam.succeed("stat -c '%u %a' /vault/webtor").strip() == "1227 700"
 
     som.wait_for_unit("multi-user.target")
-    som.wait_until_succeeds("systemctl start var-lib-webtor-vault.mount && mountpoint -q /var/lib/webtor/vault", timeout=120)
+    som.wait_until_succeeds("systemctl start ${mp} && mountpoint -q ${mp}", timeout=120)
     som.succeed("systemctl restart webtor-vault-mountpoint.service versitygw.service")
     som.wait_for_open_port(8099)
     S3 = "aws --endpoint-url http://127.0.0.1:8099 "
 
     with subtest("xattrs and a rename across the mount, as uid webtor"):
-        som.succeed("runuser -u webtor -- setfattr -n user.webtor -v probe /var/lib/webtor/vault/.xattr-probe 2>&1 || (runuser -u webtor -- touch /var/lib/webtor/vault/.xattr-probe && runuser -u webtor -- setfattr -n user.webtor -v probe /var/lib/webtor/vault/.xattr-probe)")
-        assert "probe" in som.succeed("runuser -u webtor -- getfattr -n user.webtor --only-values /var/lib/webtor/vault/.xattr-probe")
-        som.succeed("runuser -u webtor -- mkdir -p /var/lib/webtor/vault/a /var/lib/webtor/vault/b")
-        som.succeed("runuser -u webtor -- mv /var/lib/webtor/vault/.xattr-probe /var/lib/webtor/vault/b/moved")
+        som.succeed("runuser -u webtor -- setfattr -n user.webtor -v probe ${mp}/.xattr-probe 2>&1 || (runuser -u webtor -- touch ${mp}/.xattr-probe && runuser -u webtor -- setfattr -n user.webtor -v probe ${mp}/.xattr-probe)")
+        assert "probe" in som.succeed("runuser -u webtor -- getfattr -n user.webtor --only-values ${mp}/.xattr-probe")
+        som.succeed("runuser -u webtor -- mkdir -p ${mp}/a ${mp}/b")
+        som.succeed("runuser -u webtor -- mv ${mp}/.xattr-probe ${mp}/b/moved")
         bam.succeed("test -f /vault/webtor/b/moved")
-        som.succeed("runuser -u webtor -- rm -rf /var/lib/webtor/vault/a /var/lib/webtor/vault/b")
+        som.succeed("runuser -u webtor -- rm -rf ${mp}/a ${mp}/b")
         # 0700 uid webtor: no other uid writes there
-        som.fail("runuser -u nobody -- touch /var/lib/webtor/vault/x")
+        som.fail("runuser -u nobody -- touch ${mp}/x")
 
     with subtest("2 GB multipart upload in 50 MiB parts lands on bam as a block clone"):
         som.succeed("head -c 2147483648 /dev/urandom > /root/film && sha256sum /root/film | cut -d' ' -f1 > /root/film.sha")
@@ -190,21 +200,33 @@ pkgs.testers.runNixOSTest {
 
     with subtest("unmounted: the mountpoint is root's and refuses uid webtor"):
         som.succeed("systemctl stop versitygw.service")
-        som.succeed("umount /var/lib/webtor/vault")
+        som.succeed("umount ${mp}")
         som.succeed("systemctl stop webtor-vault-remount.timer")
         som.succeed("systemctl restart webtor-vault-mountpoint.service")
-        assert som.succeed("stat -c '%u %a' /var/lib/webtor/vault").strip() == "0 755"
-        som.fail("runuser -u webtor -- mkdir /var/lib/webtor/vault/.sgwtmp-x")
+        assert som.succeed("stat -c '%u %a' ${mp}").strip() == "0 755"
+        som.fail("runuser -u webtor -- mkdir ${mp}/.sgwtmp-x")
+
+    with subtest("uid webtor cannot turn root's mountpoint unit against another directory"):
+        som.succeed("install -d -o nobody -g nogroup -m 0700 /var/lib/victim")
+        print(som.execute("runuser -u webtor -- sh -c 'rmdir ${mp}; ln -sT /var/lib/victim ${mp}' 2>&1")[1])
+        som.succeed("systemctl restart webtor-vault-mountpoint.service")
+        got = som.succeed("stat -c '%U %a' /var/lib/victim").strip()
+        assert got == "nobody 700", f"root changed the symlink's target to: {got}"
+        assert som.succeed("stat -c '%F %u %a' ${mp}").strip() == "directory 0 755"
+        # nor anybody else: root's mount, umount and stat use the path too
+        som.succeed("d=${mp}; while [ $d != / ]; do d=$(dirname $d); [ $(stat -c %u $d) = 0 ] && [ -z \"$(find $d -maxdepth 0 -perm /022)\" ] || exit 1; done")
+
+    with subtest("the remount timer brings the share back"):
         som.succeed("systemctl start webtor-vault-remount.timer")
-        som.wait_until_succeeds("mountpoint -q /var/lib/webtor/vault", timeout=180)
-        som.succeed("test -f /var/lib/webtor/vault/c798bb3a")
+        som.wait_until_succeeds("mountpoint -q ${mp}", timeout=180)
+        som.succeed("test -f ${mp}/c798bb3a")
 
     with subtest("server gone: a call fails within a minute instead of hanging"):
         bam.succeed("nft add table inet t; nft add chain inet t in '{ type filter hook input priority -10; }'; nft add rule inet t in tcp dport 2049 drop")
-        rc = som.execute("timeout 120 runuser -u webtor -- dd if=/var/lib/webtor/vault/c798bb3a of=/dev/null bs=1M count=8 skip=1500 iflag=direct")[0]
+        rc = som.execute("timeout 120 runuser -u webtor -- dd if=${mp}/c798bb3a of=/dev/null bs=1M count=8 skip=1500 iflag=direct")[0]
         assert rc not in (0, 124), rc
         bam.succeed("nft delete table inet t")
-        som.wait_until_succeeds("runuser -u webtor -- stat /var/lib/webtor/vault/c798bb3a", timeout=180)
+        som.wait_until_succeeds("runuser -u webtor -- stat ${mp}/c798bb3a", timeout=180)
 
     with subtest("orphan sweep"):
         mp = "/vault/webtor/.sgwtmp/multipart"

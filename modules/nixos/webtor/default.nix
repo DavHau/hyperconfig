@@ -581,8 +581,8 @@ in
         message = "hyper.webtor.vaultRemote: container only (the native store's bucket path is ./native.nix's storageDir).";
       }
       {
-        assertion = !(cfg.vaultRemote.enable && lib.hasPrefix "${stateDir}/" "${cfg.vaultRemote.mountPoint}/");
-        message = "hyper.webtor.vaultRemote.mountPoint: outside the state dataset (it is snapshotted and backed up).";
+        assertion = !(cfg.vaultRemote.enable && lib.hasPrefix "${cfg.home}/" "${cfg.vaultRemote.mountPoint}/");
+        message = "hyper.webtor.vaultRemote.mountPoint: outside webtor's home (root works on that path and would follow webtor's symlink; the state dataset in it is snapshotted and backed up).";
       }
       {
         assertion = cfg.native || lib.hasSuffix "@${webUi.forImage}" cfg.image;
