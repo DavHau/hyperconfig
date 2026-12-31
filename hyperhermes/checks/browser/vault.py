@@ -107,6 +107,11 @@ def field(expression):
     return call("browser_console", expression=expression).get("result")
 
 
+def phone_empty():
+    """The page's phone box holds nothing, read from the page (its reports leave that box out)."""
+    return field("document.getElementById('phone').value.length") == 0
+
+
 def password_length():
     return field("document.getElementById('pw').value.length")
 
@@ -395,7 +400,7 @@ def generic(site, processor):
         check(got.get("n") == digits and got.get("e") == exp and got.get("c") == 3 and got.get("h") == len(CARD["cardholder_name"]),
               f"the page's controlled-input state saw every value ({got})")
         check(got.get("n:blur") == 1, "and the fields were left (blur) for validation")
-        check("phone" not in got, "the phone field stays empty")
+        check(phone_empty(), "the phone field stays empty")
         out, prompts = fill(fields={"number": "#phone"})
         check(out.get("error_type") == "bad_target" and prompts == 0, "naming the phone box as the number is refused")
         # hermes-vault-fill-write-ladder.patch: naming the input the vault found itself is accepted, not refused.
@@ -417,7 +422,7 @@ def generic(site, processor):
         out, prompts = fill()
         got = seen(site)
         check(out.get("success") is True and [got.get(f"p{i}") for i in range(4)] == [4, 4, 4, 4]
-              and got.get("c") == 3 and "phone" not in got, f"the number is split over the four boxes ({got})")
+              and got.get("c") == 3 and phone_empty(), f"the number is split over the four boxes ({got})")
 
         check(call("browser_navigate", url=site + "/pay-shadow").get("success") is True, "/pay-shadow loads")
         out, prompts = fill()
@@ -530,7 +535,7 @@ def corpus(site, processor):
         check(got.get("n") == grouped and got.get("e") == 5 and got.get("c") == 3 and got.get("h") == len(CARD["cardholder_name"])
               and got.get("ok") == 1, f"/pay-shopee: the page's own state holds them and Submit is enabled ({got})")
         check(got.get("keys") == 0, f"/pay-shopee: filled by the settled script write, no key typed (as live) ({got})")
-        check("phone" not in got or got.get("phone") == 0, "the phone field stays empty")
+        check(phone_empty(), "the phone field stays empty")
         # Naming the inputs the vault detected itself is no error (the ShopeePay session's second failure).
         out, got = fill("/pay-shopee", fields={"number": '[data-k="n"]', "name": '[data-k="h"]'})
         check(out.get("success") is True and "fields_ignored" not in out and got.get("ok") == 1,
