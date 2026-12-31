@@ -46,7 +46,7 @@ first focus settled), /pay-masked (inputs that keep only trusted key input), /pa
 (embeds /card-masked from the processor origin: a key-only hosted card frame), /pay-thief (moves the focus to
 a gift-message box after the first key). Each keeps its own state, formats what it shows (groups of four,
 MM/YY) and enables its Submit only when every field is valid; it beacons {field: state length, ok: Submit
-enabled, keys: trusted keydowns seen} to /seen.
+enabled, keys: trusted keydowns seen, seq: the report's number, as they arrive out of order} to /seen.
 
 Files are deterministic bytes; `site.py --sha <name>` prints a file's sha256.
 """
@@ -384,9 +384,9 @@ CARD_PLAIN = ("<!doctype html><html><head><meta charset=\"utf-8\"><title>card</t
 # MMYY (maxlength 4), CVC digits (password, maxlength 3).
 _CORPUS_JS = """<script>
 const state = {}, valid = {};
-let keys = 0;
+let keys = 0, seq = 0;
 document.addEventListener('keydown', (e) => { if (e.isTrusted) keys += 1; }, true);
-const report = () => { const i = new Image(); const d = Object.assign({}, state); d.keys = keys;
+const report = () => { const i = new Image(); const d = Object.assign({}, state); d.keys = keys; d.seq = ++seq;
   d.ok = document.getElementById('submit').disabled ? 0 : 1; i.src = '/seen?d=' + encodeURIComponent(JSON.stringify(d)); };
 const FMT = {
   num: (v) => (v.replace(/\\D/g, '').slice(0, 16).match(/.{1,4}/g) || []).join(' '),

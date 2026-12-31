@@ -507,8 +507,8 @@ def corpus(site, processor):
         while time.monotonic() < deadline:
             for r in requests.get(origin + "/fields", timeout=10).json():
                 d = json.loads(r)
-                d["keys"] = max(d.get("keys", 0), merged.get("keys", 0))  # beacons arrive out of order
-                merged.update(d)
+                if d["seq"] > merged.get("seq", 0):  # beacons arrive out of order: the page's last one counts
+                    merged = d
             if merged.get("ok") == 1:
                 break
             time.sleep(0.25)
