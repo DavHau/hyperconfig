@@ -20,9 +20,10 @@
 #     stops; the torrent itself still plays;
 #   - binds it over the container's /storage/vault (the `vault` bucket of
 #     versitygw's posix store, upload temp .sgwtmp included), `rslave`:
-#     a mount that arrives after the container started should show up
-#     inside (untested with rootless podman: after a remount check
-#     `podman exec webtor findmnt /storage/vault`, else restart Webtor);
+#     a mount that arrives after the container started shows up inside
+#     (./restart-test.nix);
+#   - a share that is mounted but dead when Webtor starts is detached first
+#     (webtor-vault-mountpoint): podman does not start on it;
 #   - outside `stateDataset`: no snapshots, no borg (the films are
 #     re-downloadable torrents, 6-80 GB each; nothing ships them to nas);
 #   - while the share is not mounted the mountpoint is root's 0755, so
@@ -109,21 +110,33 @@ in
     # Before the container binds it: an unmounted mountpoint is root's,
     # 0755, on som's own disk, so nothing in the container writes there.
     systemd.services.webtor-vault-mountpoint = {
-      description = "Webtor vault: the share's mountpoint refuses writes while unmounted";
+      description = "Webtor vault: no dead share, and no writes while unmounted";
       after = [ mountUnit ];
       path = [
         pkgs.util-linux
         pkgs.coreutils
+        pkgs.gnugrep
       ];
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-      };
+      # not RemainAfterExit: again before each start of Webtor
+      serviceConfig.Type = "oneshot";
+      # stopped by a switch it would take Webtor down for the whole switch
+      stopIfChanged = false;
+      # bam went away while its share was mounted: podman asks each volume for
+      # its mount flags (statfs), gets an I/O error and does not start (som
+      # 2026-12-31: 402 failed starts in 2 h, and what is ordered after Webtor
+      # waited as long). Read from the kernel's table: mountpoint(1) asks the
+      # dead server. webtor-vault-remount brings the share back.
       script = ''
+        if grep -qF ${lib.escapeShellArg " ${cfg.mountPoint} "} /proc/self/mountinfo &&
+          ! timeout -k 5 40 stat -f ${lib.escapeShellArg cfg.mountPoint} >/dev/null; then
+          echo "webtor-vault: ${cfg.server}:${cfg.export} does not answer: detached until it does" >&2
+          # a failure here must not hold Webtor back: podman tries for itself
+          umount -l ${lib.escapeShellArg cfg.mountPoint} || true
+        fi
         if mountpoint -q ${lib.escapeShellArg cfg.mountPoint}; then
           echo "webtor-vault: ${cfg.server}:${cfg.export} is mounted at ${cfg.mountPoint}"
         else
-          install -d -o root -g root -m 0755 ${lib.escapeShellArg cfg.mountPoint}
+          install -d -o root -g root -m 0755 ${lib.escapeShellArg cfg.mountPoint} || true
           echo "webtor-vault: ${cfg.mountPoint} is NOT mounted; the vault cannot store or serve until it is" >&2
         fi
       '';
@@ -132,6 +145,9 @@ in
     # bam was down at boot or went away: mount again once it answers.
     systemd.services.webtor-vault-remount = {
       description = "Webtor vault: mount the share again if it is missing";
+      # not between that unit's look and its install, which would then change
+      # the owner of the share itself
+      after = [ "webtor-vault-mountpoint.service" ];
       path = [
         pkgs.util-linux
         config.systemd.package

@@ -58,9 +58,11 @@ posters, thumbnails, .torrent files). A write that times out is an error
 at the part's close and the part is uploaded again; nothing re-reads the
 stored bytes, so the cutover checks every moved film's sha256. Webtor keeps playing torrents; a
 vault store fails and is retried later; a vault stream stops (the add-on
-also lists the torrent itself). Webtor starts without the share; while it
-is not mounted the mountpoint is root's 0755 and nothing can write to
-som's disk there. A timer remounts every minute.
+also lists the torrent itself). Webtor starts without the share, and
+detaches one that is mounted but does not answer (podman would not start on
+it); while it is not mounted the mountpoint is root's 0755 and nothing can
+write to som's disk there. A timer remounts every minute; the running
+container sees the share again without a restart.
 
 Orphans: bam's `webtor-vault-sweep` (daily) removes `.inprogress`
 directories older than a day and upload directories with no write for

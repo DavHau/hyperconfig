@@ -10,7 +10,9 @@
 # database's users and postgres cleanly first ("database system was shut
 # down", never "not properly shut down"), takes seconds to stop, and Webtor
 # answers 200 again within 60 s; a start whose READY from podman gets lost
-# does not fail with 'protocol'. 4K in the browser: inside the image the
+# does not fail with 'protocol'; the vault's share (./vault-remote.nix, an NFS
+# server "bam") dies while mounted: Webtor restarts without it, and the
+# running container has it again once the server is back. 4K in the browser: inside the image the
 # mounted content-transcoder (pkgs/webtor, FFmpeg 7+ on its PATH) runs with
 # MAX_TRANSCODE_HEIGHT; a 2160p HEVC Main10 PQ sample served from the
 # container's /data gets POST /session passed through to a browser that
@@ -85,6 +87,16 @@ pkgs.testers.runNixOSTest {
   name = "webtor-restart";
   globalTimeout = 1800;
   node.specialArgs.inputs.hyperhermes.lib.mkAgentSkill = import ../../../hyperhermes/lib/agent-skill.nix;
+  # stand-in for ./vault-server.nix and ../vault-nfs-server.nix
+  nodes.bam = {
+    systemd.tmpfiles.rules = [ "d /vault/webtor 0700 1227 1227" ];
+    services.nfs.server = {
+      enable = true;
+      exports = "/vault/webtor 192.168.1.0/24(rw,no_subtree_check,no_root_squash)";
+    };
+    networking.nftables.enable = true;
+    networking.firewall.allowedTCPPorts = [ 2049 ];
+  };
   nodes.som =
     { config, ... }:
     let
@@ -115,6 +127,8 @@ pkgs.testers.runNixOSTest {
         memorySize = 4096;
         diskSize = 8192;
         cores = 4;
+        # replaces fileSystems in a test VM
+        fileSystems.${config.hyper.webtor.vaultRemote.mountPoint} = config.hyper.webtor.vaultRemote.fileSystem;
       };
       hyper.webtor = {
         enable = true;
@@ -122,6 +136,10 @@ pkgs.testers.runNixOSTest {
         dataDataset = "test/webtor-data";
         stateDataset = "test/webtor";
         pgDataset = "test/webtor-pg";
+        vaultRemote = {
+          enable = true;
+          server = "bam";
+        };
       };
       # the tarball's tag (som pulls the pinned digest)
       virtualisation.oci-containers.containers.webtor = {
@@ -186,6 +204,8 @@ pkgs.testers.runNixOSTest {
     def cursor():
         return som.succeed("journalctl -u podman-webtor -n 0 --show-cursor -o cat | sed -n 's/^-- cursor: //p'").strip()
 
+    start_all()
+    bam.wait_for_unit("nfs-server.service")
     som.wait_for_unit("test-vars.service")
     som.wait_for_unit("podman-webtor.service", timeout=600)
     wait_200(600)
@@ -239,6 +259,35 @@ pkgs.testers.runNixOSTest {
             assert "database system was shut down at" in log, log[-4000:]
             assert "stopping postgres in the container failed" not in log, log[-4000:]
             assert stop_start < 60, stop_start
+
+    with subtest("the vault's share dies while mounted: Webtor restarts without it, and gets it back"):
+        # the last mount on the path, as the container's processes see it
+        inside = (
+            "runuser -u webtor -- env HOME=/var/lib/webtor XDG_RUNTIME_DIR=/run/user/1227 "
+            "podman exec webtor sh -c \"grep ' /storage/vault ' /proc/self/mountinfo | tail -1\""
+        )
+        som.wait_until_succeeds("mountpoint -q /var/lib/webtor/vault", timeout=180)
+        som.wait_until_succeeds(f"{inside} | grep -q nfs4", timeout=30)
+        bam.succeed("touch /vault/webtor/film")
+        bam.succeed("nft add table inet t; nft add chain inet t in '{ type filter hook input priority -10; }'; nft add rule inet t in tcp dport 2049 drop")
+        som.fail("timeout 60 stat -f /var/lib/webtor/vault")
+        c = cursor()
+        som.succeed("systemctl restart podman-webtor.service", timeout=300)
+        wait_200(120)
+        log = since(c)
+        som.succeed("journalctl -u webtor-vault-mountpoint -o cat | grep 'does not answer: detached'")
+        assert "Failed with result" not in log, log[-4000:]
+        som.fail("grep -q ' /var/lib/webtor/vault ' /proc/self/mountinfo")
+        assert "nfs4" not in som.succeed(inside)
+        som.fail("runuser -u webtor -- touch /var/lib/webtor/vault/x")
+        main = som.succeed("systemctl show -P MainPID podman-webtor.service").strip()
+        bam.succeed("nft delete table inet t")
+        som.wait_until_succeeds(f"{inside} | grep -q nfs4", timeout=240)
+        som.succeed(
+            "runuser -u webtor -- env HOME=/var/lib/webtor XDG_RUNTIME_DIR=/run/user/1227 "
+            "podman exec webtor test -e /storage/vault/film"
+        )
+        assert som.succeed("systemctl show -P MainPID podman-webtor.service").strip() == main
 
     with subtest("podman's READY gets lost (a busy systemd at boot): the start succeeds all the same"):
         som.succeed("/run/current-system/specialisation/ready-lost/bin/switch-to-configuration test")
