@@ -1,0 +1,1155 @@
+diff --git a/frontend/frontend_included.go b/frontend/frontend_included.go
+index 0a0d9de6..9eea1bbb 100644
+--- a/frontend/frontend_included.go
++++ b/frontend/frontend_included.go
+@@ -99,7 +99,7 @@ func RegisterFrontend(router *gin.Engine) error {
+ 			c.Header("Content-Type", "text/html; charset=utf-8")
+ 			c.Header("Cache-Control", "no-store")
+ 			c.Status(http.StatusOK)
+-			err = writeIndexFn(c.Writer, nonce)
++			err := writeIndexFn(c.Writer, nonce)
+ 			if err != nil {
+ 				_ = c.Error(fmt.Errorf("failed to write index.html file: %w", err))
+ 			}
+diff --git a/frontend/frontend_included_test.go b/frontend/frontend_included_test.go
+index 4b8bb737..f77f6f9a 100644
+--- a/frontend/frontend_included_test.go
++++ b/frontend/frontend_included_test.go
+@@ -5,12 +5,32 @@ package frontend
+ import (
+ 	"net/http"
+ 	"net/http/httptest"
++	"sync"
+ 	"testing"
+ 	"testing/fstest"
+ 
++	"github.com/gin-gonic/gin"
+ 	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
+ )
+ 
++// Only the race detector can see state that page loads share, which let failed writes of two requests crash the process
++func TestConcurrentPageLoadsShareNoState(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	router := gin.New()
++	require.NoError(t, RegisterFrontend(router))
++
++	var wg sync.WaitGroup
++	for range 4 {
++		wg.Go(func() {
++			for range 100 {
++				router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/settings", nil))
++			}
++		})
++	}
++	wg.Wait()
++}
++
+ func TestIsSPARequest(t *testing.T) {
+ 	distFS := fstest.MapFS{
+ 		"assets/app.js": &fstest.MapFile{Data: []byte("console.log('test')")},
+diff --git a/internal/bootstrap/actors_bootstrap.go b/internal/bootstrap/actors_bootstrap.go
+index 0fb09f59..74ae6bb0 100644
+--- a/internal/bootstrap/actors_bootstrap.go
++++ b/internal/bootstrap/actors_bootstrap.go
+@@ -355,6 +355,8 @@ func (o *NewActorsOpts) registerRateLimiters(host francishost.Host) (actors map[
+ 			ratelimit.WithRate(p.Rate),
+ 			ratelimit.WithPer(p.Per),
+ 			ratelimit.WithBurst(p.Burst),
++			// A limiter that forgets an idle client starts it over with a full burst, so it must remember the client until an empty bucket has refilled
++			ratelimit.WithIdleTimeout(max(time.Duration(p.Burst)*p.Per/time.Duration(p.Rate), time.Minute)),
+ 		)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("error creating rate limiter %q: %w", p.Name, err)
+diff --git a/internal/bootstrap/actors_bootstrap_test.go b/internal/bootstrap/actors_bootstrap_test.go
+index c92419ef..f3e6378d 100644
+--- a/internal/bootstrap/actors_bootstrap_test.go
++++ b/internal/bootstrap/actors_bootstrap_test.go
+@@ -16,6 +16,7 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"github.com/italypaleale/francis/components/standalone"
+ 	francishost "github.com/italypaleale/francis/host"
+ 	"github.com/italypaleale/francis/host/local"
+ 	"github.com/italypaleale/francis/host/remote"
+@@ -24,6 +25,7 @@ import (
+ 	"gorm.io/gorm"
+ 
+ 	"github.com/pocket-id/pocket-id/backend/internal/common"
++	"github.com/pocket-id/pocket-id/backend/internal/middleware"
+ )
+ 
+ func TestNewActorsOptsGetPSKUsesStableValue(t *testing.T) {
+@@ -250,3 +252,21 @@ func testCAPEM(t *testing.T) []byte {
+ 
+ 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+ }
++
++func TestRateLimitersRememberClientsUntilTheirBurstRefills(t *testing.T) {
++	// Never started, it only takes the registrations
++	h, err := local.NewHost(
++		local.WithAddress("127.0.0.1:1414"),
++		local.WithRuntimePSKs(bytes.Repeat([]byte("k"), 32)),
++		local.WithStandaloneMemoryProvider(standalone.StandaloneMemoryOptions{}),
++	)
++	require.NoError(t, err)
++
++	actors, err := (&NewActorsOpts{}).registerRateLimiters(h)
++	require.NoError(t, err)
++
++	for _, p := range middleware.RateLimitPolicies() {
++		refill := time.Duration(p.Burst) * p.Per / time.Duration(p.Rate)
++		require.GreaterOrEqual(t, actors[p.Name].RegisterOptions().IdleTimeout, refill, p.Name)
++	}
++}
+diff --git a/internal/bootstrap/router_bootstrap.go b/internal/bootstrap/router_bootstrap.go
+index 6b3d326a..83bb1c86 100644
+--- a/internal/bootstrap/router_bootstrap.go
++++ b/internal/bootstrap/router_bootstrap.go
+@@ -130,6 +130,7 @@ func registerGlobalMiddleware(r *gin.Engine) {
+ 		r.Use(middleware.CloudflareLocationMiddleware())
+ 	}
+ 	r.Use(middleware.HeadMiddleware())
++	r.Use(middleware.NewBodySizeLimitMiddleware().Add(1 << 20))
+ 	r.Use(middleware.NewCacheControlMiddleware().Add())
+ 	r.Use(middleware.NewCorsMiddleware().Add())
+ 	r.Use(middleware.NewCspMiddleware().Add())
+@@ -162,6 +163,7 @@ func registerRoutes(r *gin.Engine, db *gorm.DB, svc *services, auth *authz.Middl
+ 
+ 	svc.apiKeyModule.RegisterRoutes(apiRouter)
+ 	svc.webauthnModule.RegisterRoutes(apiRouter,
++		rateLimitMiddleware.Add(middleware.RateLimitWebauthnLoginStart),
+ 		rateLimitMiddleware.Add(middleware.RateLimitWebauthnLogin),
+ 		rateLimitMiddleware.Add(middleware.RateLimitWebauthnReauthenticate),
+ 	)
+@@ -191,7 +193,10 @@ func registerRoutes(r *gin.Engine, db *gorm.DB, svc *services, auth *authz.Middl
+ 		rateLimitMiddleware.Add(middleware.RateLimitSendEmailVerification),
+ 		rateLimitMiddleware.Add(middleware.RateLimitVerifyEmail),
+ 	)
+-	svc.oidcModule.RegisterRoutes(baseRouter, apiRouter)
++	svc.oidcModule.RegisterRoutes(baseRouter, apiRouter,
++		rateLimitMiddleware.Add(middleware.RateLimitAuthorizationRequest),
++		rateLimitMiddleware.AddPerUser(middleware.RateLimitOIDCDeviceCode),
++	)
+ 
+ 	registerTestRoutes(apiRouter, db, svc)
+ 
+@@ -290,7 +295,8 @@ func initServerProtocols() (*http.Protocols, *tls.Config, *tlsCertProvider, erro
+ 
+ func newHTTPServer(r *gin.Engine, protocols *http.Protocols) *http.Server {
+ 	return &http.Server{
+-		MaxHeaderBytes:    1 << 20,
++		// Some request headers, such as Content-Type, cost a multiple of their size to parse
++		MaxHeaderBytes:    64 << 10,
+ 		ReadHeaderTimeout: 10 * time.Second,
+ 		Protocols:         protocols,
+ 		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+diff --git a/internal/middleware/body_size_limit.go b/internal/middleware/body_size_limit.go
+new file mode 100644
+index 00000000..6bff1c1a
+--- /dev/null
++++ b/internal/middleware/body_size_limit.go
+@@ -0,0 +1,34 @@
++package middleware
++
++import (
++	"io"
++	"net/http"
++
++	"github.com/gin-gonic/gin"
++)
++
++// unlimitedBodyKey holds the request body from before the global limit, so a route that accepts uploads can allow more
++const unlimitedBodyKey = "unlimitedRequestBody"
++
++type BodySizeLimitMiddleware struct{}
++
++func NewBodySizeLimitMiddleware() *BodySizeLimitMiddleware {
++	return &BodySizeLimitMiddleware{}
++}
++
++// Add caps every request body, so no endpoint can be made to parse, buffer or store unbounded input
++func (m *BodySizeLimitMiddleware) Add(maxSize int64) gin.HandlerFunc {
++	return func(c *gin.Context) {
++		c.Set(unlimitedBodyKey, c.Request.Body)
++		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxSize)
++		c.Next()
++	}
++}
++
++// unlimitedBody returns the request body without the global limit
++func unlimitedBody(c *gin.Context) io.ReadCloser {
++	if body, ok := c.Get(unlimitedBodyKey); ok {
++		return body.(io.ReadCloser)
++	}
++	return c.Request.Body
++}
+diff --git a/internal/middleware/body_size_limit_test.go b/internal/middleware/body_size_limit_test.go
+new file mode 100644
+index 00000000..b40983ad
+--- /dev/null
++++ b/internal/middleware/body_size_limit_test.go
+@@ -0,0 +1,53 @@
++package middleware
++
++import (
++	"bytes"
++	"io"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++)
++
++func TestBodySizeLimitMiddleware(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	router := gin.New()
++	router.Use(NewErrorHandlerMiddleware().Add())
++	router.Use(NewBodySizeLimitMiddleware().Add(64))
++	router.POST("/json", func(c *gin.Context) {
++		_, err := io.ReadAll(c.Request.Body)
++		if err != nil {
++			c.Status(http.StatusRequestEntityTooLarge)
++			return
++		}
++		c.Status(http.StatusNoContent)
++	})
++	router.POST("/upload", NewFileSizeLimitMiddleware().Add(1024), func(c *gin.Context) {
++		c.Status(http.StatusNoContent)
++	})
++
++	serve := func(path string, body []byte, contentType string) int {
++		recorder := httptest.NewRecorder()
++		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, bytes.NewReader(body))
++		request.Header.Set("Content-Type", contentType)
++		router.ServeHTTP(recorder, request)
++		return recorder.Code
++	}
++
++	require.Equal(t, http.StatusNoContent, serve("/json", bytes.Repeat([]byte("x"), 64), "application/json"))
++	require.Equal(t, http.StatusRequestEntityTooLarge, serve("/json", bytes.Repeat([]byte("x"), 65), "application/json"))
++
++	// A route with its own file size limit may accept more than the global limit
++	var upload bytes.Buffer
++	writer := multipart.NewWriter(&upload)
++	part, err := writer.CreateFormFile("file", "image.png")
++	require.NoError(t, err)
++	_, err = part.Write(bytes.Repeat([]byte("x"), 512))
++	require.NoError(t, err)
++	require.NoError(t, writer.Close())
++	require.Equal(t, http.StatusNoContent, serve("/upload", upload.Bytes(), writer.FormDataContentType()))
++}
+diff --git a/internal/middleware/file_size_limit.go b/internal/middleware/file_size_limit.go
+index 39049a10..6b94c858 100644
+--- a/internal/middleware/file_size_limit.go
++++ b/internal/middleware/file_size_limit.go
+@@ -18,7 +18,7 @@ func NewFileSizeLimitMiddleware() *FileSizeLimitMiddleware {
+ 
+ func (m *FileSizeLimitMiddleware) Add(maxSize int64) gin.HandlerFunc {
+ 	return func(c *gin.Context) {
+-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxSize)
++		c.Request.Body = http.MaxBytesReader(c.Writer, unlimitedBody(c), maxSize)
+ 		if err := c.Request.ParseMultipartForm(maxSize); err != nil {
+ 			// Classify only size-limit failures as file_too_large so malformed multipart bodies remain invalid requests
+ 			var maxBytesError *http.MaxBytesError
+diff --git a/internal/middleware/rate_limit.go b/internal/middleware/rate_limit.go
+index 6a0e7d96..d224f0a5 100644
+--- a/internal/middleware/rate_limit.go
++++ b/internal/middleware/rate_limit.go
+@@ -1,16 +1,16 @@
+ package middleware
+ 
+ import (
+-	"context"
+-	"errors"
+ 	"fmt"
+ 	"log/slog"
++	"net/netip"
+ 	"time"
+ 
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/italypaleale/francis/builtin/ratelimit"
+ 
+ 	"github.com/pocket-id/pocket-id/backend/internal/apperror"
++	"github.com/pocket-id/pocket-id/backend/internal/authz"
+ 	"github.com/pocket-id/pocket-id/backend/internal/common"
+ )
+ 
+@@ -26,13 +26,17 @@ const (
+ 	RateLimitDeviceLoginCreate       = "device-login-create"
+ 	RateLimitDeviceLoginExchange     = "device-login-exchange"
+ 	RateLimitDeviceLoginVerification = "device-login-verification"
++	RateLimitOIDCDeviceCode          = "oidc-device-code"
+ 	RateLimitSendEmailVerification   = "send-email-verification"
+ 	RateLimitVerifyEmail             = "verify-email"
+ 	RateLimitInternal                = "internal"
++	RateLimitAuthorizationRequest    = "authorization-request"
++	RateLimitWebauthnLoginStart      = "webauthn-login-start"
+ )
+ 
+ // RateLimitPolicy is the configuration for a single rate-limit actor
+-// Each policy maps to one Francis rate-limit actor type and requests are keyed by client IP, so every IP is limited independently and policies can be shared across routes
++// Each policy maps to one Francis rate-limit actor type and policies can be shared across routes
++// Routes key their policy by client IP (by /64 for IPv6) with Add, or by user ID with AddPerUser when they require a signed-in user, so people behind the same IP don't share a budget
+ type RateLimitPolicy struct {
+ 	// Name must be unique across policies and must not contain '/'
+ 	Name string
+@@ -57,9 +61,12 @@ func RateLimitPolicies() []RateLimitPolicy {
+ 		{Name: RateLimitDeviceLoginCreate, Rate: 1, Per: 10 * time.Second, Burst: 5},
+ 		{Name: RateLimitDeviceLoginExchange, Rate: 1, Per: 2 * time.Second, Burst: 10},
+ 		{Name: RateLimitDeviceLoginVerification, Rate: 1, Per: 10 * time.Second, Burst: 5},
++		{Name: RateLimitOIDCDeviceCode, Rate: 1, Per: 10 * time.Second, Burst: 10},
+ 		{Name: RateLimitSendEmailVerification, Rate: 2, Per: 10 * time.Minute, Burst: 1},
+ 		{Name: RateLimitVerifyEmail, Rate: 1, Per: 10 * time.Second, Burst: 5},
+ 		{Name: RateLimitInternal, Rate: 20, Per: time.Second, Burst: 20},
++		{Name: RateLimitAuthorizationRequest, Rate: 10, Per: time.Second, Burst: 100},
++		{Name: RateLimitWebauthnLoginStart, Rate: 1, Per: time.Second, Burst: 20},
+ 	}
+ }
+ 
+@@ -73,7 +80,23 @@ func NewRateLimitMiddleware(services map[string]*ratelimit.RateLimitService) *Ra
+ 	}
+ }
+ 
++// Add limits the requests of each client IP
+ func (m *RateLimitMiddleware) Add(policy string) gin.HandlerFunc {
++	return m.limit(policy, func(c *gin.Context) string { return rateLimitKey(c.ClientIP()) })
++}
++
++// AddPerUser limits the requests of each signed-in user, wherever they come from
++func (m *RateLimitMiddleware) AddPerUser(policy string) gin.HandlerFunc {
++	return m.limit(policy, func(c *gin.Context) string {
++		userID := authz.PrincipalFrom(c).UserID
++		if userID == "" {
++			return rateLimitKey(c.ClientIP())
++		}
++		return userID
++	})
++}
++
++func (m *RateLimitMiddleware) limit(policy string, key func(c *gin.Context) string) gin.HandlerFunc {
+ 	if common.EnvConfig.DisableRateLimiting {
+ 		return func(c *gin.Context) {
+ 			c.Next()
+@@ -90,22 +113,22 @@ func (m *RateLimitMiddleware) Add(policy string) gin.HandlerFunc {
+ 	}
+ 
+ 	return func(c *gin.Context) {
+-		ip := c.ClientIP()
+-
+ 		// Skip rate limiting in test environments
+ 		if common.EnvConfig.AppEnv == common.AppEnvTest {
+ 			c.Next()
+ 			return
+ 		}
+ 
+-		// Allow is a non-blocking token-bucket check keyed by client IP: it consumes a slot and reports whether the call is admitted right now
+-		allowed, retryAfter, err := svc.Allow(c.Request.Context(), ip)
++		// Allow is a non-blocking token-bucket check keyed by client: it consumes a slot and reports whether the call is admitted right now
++		allowed, retryAfter, err := svc.Allow(c.Request.Context(), key(c))
++		// A client can cancel its request context by half-closing the connection, so a cancelled request is turned away instead of skipping the limit
++		if err != nil && c.Request.Context().Err() != nil {
++			c.Abort()
++			return
++		}
+ 		if err != nil {
+ 			// Fail open so a limiter error does not turn away otherwise-valid traffic
+-			if !errors.Is(err, context.Canceled) {
+-				// A cancelled context just means the client went away, so it is not worth logging
+-				slog.WarnContext(c.Request.Context(), "Rate limiter unavailable, allowing request", slog.String("policy", policy), slog.Any("error", err))
+-			}
++			slog.WarnContext(c.Request.Context(), "Rate limiter unavailable, allowing request", slog.String("policy", policy), slog.Any("error", err))
+ 			c.Next()
+ 			return
+ 		}
+@@ -120,3 +143,20 @@ func (m *RateLimitMiddleware) Add(policy string) gin.HandlerFunc {
+ 		c.Next()
+ 	}
+ }
++
++// rateLimitKey keys IPv6 clients by their /64, since a single host usually controls a whole /64 and could otherwise get a fresh budget per address
++func rateLimitKey(clientIP string) string {
++	// The limiter refuses an empty key, so clients without a usable address share one budget instead of skipping the limit
++	addr, err := netip.ParseAddr(clientIP)
++	if err != nil {
++		return "unknown"
++	}
++
++	addr = addr.Unmap().WithZone("")
++	if addr.Is4() {
++		return addr.String()
++	}
++
++	// Limiter keys must not contain '/', so the prefix is represented by its first address
++	return netip.PrefixFrom(addr, 64).Masked().Addr().String()
++}
+diff --git a/internal/middleware/rate_limit_test.go b/internal/middleware/rate_limit_test.go
+index 31883068..08e22342 100644
+--- a/internal/middleware/rate_limit_test.go
++++ b/internal/middleware/rate_limit_test.go
+@@ -14,6 +14,7 @@ import (
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+ 
++	"github.com/pocket-id/pocket-id/backend/internal/authz"
+ 	"github.com/pocket-id/pocket-id/backend/internal/common"
+ 	testutils "github.com/pocket-id/pocket-id/backend/internal/utils/testing"
+ )
+@@ -112,6 +113,41 @@ func TestRateLimitMiddleware(t *testing.T) {
+ 		require.Equal(t, http.StatusOK, doRateLimitRequest(t.Context(), r, "203.0.113.3").Code)
+ 	})
+ 
++	t.Run("limits IPv6 clients by their /64", func(t *testing.T) {
++		r := newRateLimitRouter(t, services, policy)
++
++		require.Equal(t, http.StatusOK, doRateLimitRequest(t.Context(), r, "2001:db8:0:1::1").Code)
++		require.Equal(t, http.StatusOK, doRateLimitRequest(t.Context(), r, "2001:db8:0:1::2").Code)
++		require.Equal(t, http.StatusTooManyRequests, doRateLimitRequest(t.Context(), r, "2001:db8:0:1:ffff:ffff:ffff:ffff").Code)
++
++		require.Equal(t, http.StatusOK, doRateLimitRequest(t.Context(), r, "2001:db8:0:2::1").Code)
++	})
++
++	t.Run("turns away cancelled requests", func(t *testing.T) {
++		r := newRateLimitRouter(t, services, policy)
++		ctx, cancel := context.WithCancel(t.Context())
++		cancel()
++
++		w := doRateLimitRequest(ctx, r, "203.0.113.8")
++		require.NotEqual(t, "ok", w.Body.String())
++	})
++
++	t.Run("limits signed-in users behind one IP independently", func(t *testing.T) {
++		serve := func(userID string) int {
++			r := gin.New()
++			r.Use(NewErrorHandlerMiddleware().Add(), func(c *gin.Context) {
++				authz.SetPrincipal(c, &authz.Principal{UserID: userID})
++			})
++			r.GET("/test", NewRateLimitMiddleware(services).AddPerUser(policy), func(c *gin.Context) { c.Status(http.StatusOK) })
++			return doRateLimitRequest(t.Context(), r, "203.0.113.9").Code
++		}
++
++		require.Equal(t, http.StatusOK, serve("user-1"))
++		require.Equal(t, http.StatusOK, serve("user-1"))
++		require.Equal(t, http.StatusTooManyRequests, serve("user-1"))
++		require.Equal(t, http.StatusOK, serve("user-2"))
++	})
++
+ 	t.Run("allows all requests when rate limiting is disabled", func(t *testing.T) {
+ 		common.EnvConfig.DisableRateLimiting = true
+ 		t.Cleanup(func() { common.EnvConfig.DisableRateLimiting = false })
+@@ -141,3 +177,17 @@ func TestRateLimitMiddleware(t *testing.T) {
+ 		assert.NotContains(t, w.Body.String(), "rate limiter service is not configured")
+ 	})
+ }
++
++func TestRateLimitKey(t *testing.T) {
++	tests := map[string]string{
++		"203.0.113.7":          "203.0.113.7",
++		"::ffff:203.0.113.7":   "203.0.113.7",
++		"2001:db8:1:2:3:4:5:6": "2001:db8:1:2::",
++		"fe80::1%eth0":         "fe80::",
++		"":                     "unknown",
++		"203.0.113.7/1":        "unknown",
++	}
++	for in, want := range tests {
++		assert.Equal(t, want, rateLimitKey(in), in)
++	}
++}
+diff --git a/internal/oidc/authorization_handler.go b/internal/oidc/authorization_handler.go
+index 442b628b..9e150e46 100644
+--- a/internal/oidc/authorization_handler.go
++++ b/internal/oidc/authorization_handler.go
+@@ -51,6 +51,11 @@ func (h *authorizationHandler) authorize(c *gin.Context) {
+ 			return
+ 		}
+ 		c.Request.URL.RawQuery = query.Encode()
++
++		// Drop the body so the form parsing below can't merge it over the stored parameters, which the completed steps such as consent and the PAR check were given for
++		c.Request.Body = http.NoBody
++		c.Request.ContentLength = 0
++		c.Request.Header.Del("Content-Type")
+ 	}
+ 
+ 	// Match Fosite's form parsing so the PAR check uses the same request_uri even when query and body values conflict
+@@ -206,7 +211,8 @@ func requestMetaFromGin(c *gin.Context) requestMeta {
+ 
+ func authorizeRequestParams(requester fosite.AuthorizeRequester) map[string]string {
+ 	params := make(map[string]string)
+-	for key, values := range requester.GetRequestForm() {
++	// The size limit doesn't count the client's credentials, so they must not be stored
++	for key, values := range sanitizeStoredForm(requester.GetRequestForm()) {
+ 		// The raw "request" object is dropped alongside "request_uri": its claims are already merged
+ 		// into the form, and replaying the JWT on interaction resume would re-validate its "exp"
+ 		// against the resume time, failing logins that took longer than the object's lifetime.
+diff --git a/internal/oidc/authorization_handler_test.go b/internal/oidc/authorization_handler_test.go
+index 9dbeb3df..1da8a1b0 100644
+--- a/internal/oidc/authorization_handler_test.go
++++ b/internal/oidc/authorization_handler_test.go
+@@ -256,3 +256,68 @@ func testAuthorizationHandlerPAR(t *testing.T, clientType string, tt authorizati
+ 		}
+ 	}
+ }
++
++func TestAuthorizationHandlerIgnoresBodyWhenResumingInteraction(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	const (
++		baseURL          = "https://issuer.example.com"
++		callbackURL      = "https://client.example.com/callback"
++		otherCallbackURL = "https://client.example.com/other"
++		clientID         = "resume-client"
++		userID           = "test-user"
++	)
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	require.NoError(t, err)
++
++	db := testutils.NewDatabaseForTest(t)
++	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}}).Error)
++	require.NoError(t, db.Create(&model.OidcClient{
++		Base:         model.Base{ID: clientID},
++		Name:         "Resume client",
++		CallbackURLs: datatype.StringList{callbackURL, otherCallbackURL},
++		Credentials:  testClientCredentials("test-client-secret"),
++	}).Error)
++	interaction := InteractionSession{
++		ClientID:    clientID,
++		UserID:      new(userID),
++		Scopes:      datatype.StringList{"openid"},
++		RequestedAt: datatype.DateTime(time.Now()),
++		Parameters: InteractionSessionParameters{
++			"client_id":     clientID,
++			"response_type": "code",
++			"redirect_uri":  callbackURL,
++			"scope":         "openid",
++			"state":         "state-with-enough-entropy",
++		},
++	}
++	require.NoError(t, db.Create(&interaction).Error)
++
++	provider, err := newProvider(NewStore(db, nil), nil, testTokenSigner{key: key}, Config{
++		BaseURL: baseURL, TokenBaseURL: baseURL, Secret: []byte("test-secret"),
++	}, nil)
++	require.NoError(t, err)
++	service := newAuthorizationService(db, newInteractionSessionService(db), newClaimsService(db, nil, baseURL, nil, appconfig.StaticResolver{}), nil, nil, nil)
++	handler := newAuthorizationHandler(provider, service)
++
++	form := url.Values{"redirect_uri": {otherCallbackURL}, "state": {"state-from-the-request-body"}}
++	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/authorize?interaction="+interaction.ID, strings.NewReader(form.Encode()))
++	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++	rec := httptest.NewRecorder()
++	router := gin.New()
++	router.POST("/authorize", func(c *gin.Context) {
++		authz.SetPrincipal(c, &authz.Principal{
++			Kind:               authz.KindSession,
++			UserID:             userID,
++			Scopes:             authz.UserScopes(false, authz.KindSession),
++			AuthenticationTime: time.Now().UTC().Add(-time.Minute),
++		})
++		handler.authorize(c)
++	})
++	router.ServeHTTP(rec, req)
++
++	location, err := url.Parse(rec.Header().Get("Location"))
++	require.NoError(t, err)
++	require.NotEmpty(t, location.Query().Get("code"), rec.Body.String())
++	require.Equal(t, callbackURL, location.Scheme+"://"+location.Host+location.Path)
++	require.Equal(t, "state-with-enough-entropy", location.Query().Get("state"))
++}
+diff --git a/internal/oidc/authorization_service.go b/internal/oidc/authorization_service.go
+index 6e151cad..719dca88 100644
+--- a/internal/oidc/authorization_service.go
++++ b/internal/oidc/authorization_service.go
+@@ -120,6 +120,14 @@ func (s *authorizationService) authorize(ctx context.Context, input authorizeInp
+ 		return authorizationResult{}, err
+ 	}
+ 
++	// The parameters are stored with the interaction or the grant, and those of a resumed interaction were checked when it started
++	if interactionSession == nil {
++		err = validateStoredForm(input.requester.GetRequestForm())
++		if err != nil {
++			return authorizationResult{}, err
++		}
++	}
++
+ 	// Reject authorization requests that require PAR when the request is not a resumed interaction and doesn't have a valid PAR
+ 	if client.RequiresPushedAuthorizationRequests && !input.hasPushedAuthorizationRequest && interactionSession == nil {
+ 		return authorizationResult{}, apperror.OidcPARRequired()
+@@ -151,7 +159,12 @@ func (s *authorizationService) authorize(ctx context.Context, input authorizeInp
+ 			return authorizationResult{}, fosite.ErrLoginRequired
+ 		}
+ 
+-		interactionSession, err := s.createInteractionSession(ctx, input.requester, input.requestParams, "", interactionRequirements{
++		// A resumed interaction that still waits for the sign-in is continued, because storing a fresh copy on every anonymous resume lets anyone fill the database
++		if interactionSession != nil {
++			return authorizationResult{RequiresInteraction: true, InteractionID: interactionSession.ID}, nil
++		}
++
++		created, err := s.createInteractionSession(ctx, input.requester, input.requestParams, "", interactionRequirements{
+ 			AuthenticationRequired:   true,
+ 			ReauthenticationRequired: prompt.has("login") || client.RequiresReauthentication,
+ 			AccountSelectionRequired: prompt.has("select_account"),
+@@ -161,7 +174,7 @@ func (s *authorizationService) authorize(ctx context.Context, input authorizeInp
+ 			return authorizationResult{}, err
+ 		}
+ 
+-		return authorizationResult{RequiresInteraction: true, InteractionID: interactionSession.ID}, nil
++		return authorizationResult{RequiresInteraction: true, InteractionID: created.ID}, nil
+ 	}
+ 
+ 	req := authorizeRequest{
+diff --git a/internal/oidc/authorization_service_test.go b/internal/oidc/authorization_service_test.go
+index 603f0e62..de869f0c 100644
+--- a/internal/oidc/authorization_service_test.go
++++ b/internal/oidc/authorization_service_test.go
+@@ -3,6 +3,7 @@ package oidc
+ import (
+ 	"context"
+ 	"net/url"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -1229,6 +1230,65 @@ func TestInteractionSessionServiceSavePersistsParameters(t *testing.T) {
+ 	require.Equal(t, reauthenticatedAt.UTC(), storedInteractionSession.ReauthenticatedAt.UTC())
+ }
+ 
++func TestAuthorizationServiceAuthorizeReusesInteractionWhileNotSignedIn(t *testing.T) {
++	db := testutils.NewDatabaseForTest(t)
++	service := newAuthorizationService(db, newInteractionSessionService(db), newClaimsService(db, nil, "", nil, appconfig.StaticResolver{}), nil, nil, nil)
++
++	const clientID = "test-client"
++
++	require.NoError(t, db.Create(&model.OidcClient{
++		Base: model.Base{ID: clientID},
++		Name: "Test Client",
++	}).Error)
++
++	first, err := service.authorize(t.Context(), authorizeInput{
++		requester:     newTestAuthorizeRequester("first-request", clientID, ""),
++		requestParams: map[string]string{"client_id": clientID},
++	})
++	require.NoError(t, err)
++	require.True(t, first.RequiresInteraction)
++
++	resumed, err := service.authorize(t.Context(), authorizeInput{
++		requester:     newTestAuthorizeRequester("resumed-request", clientID, ""),
++		requestParams: map[string]string{"client_id": clientID},
++		interactionID: first.InteractionID,
++	})
++	require.NoError(t, err)
++	require.True(t, resumed.RequiresInteraction)
++	require.Equal(t, first.InteractionID, resumed.InteractionID)
++
++	var count int64
++	require.NoError(t, db.Model(&InteractionSession{}).Count(&count).Error)
++	require.Equal(t, int64(1), count)
++}
++
++func TestAuthorizationServiceAuthorizeRejectsOversizedRequest(t *testing.T) {
++	db := testutils.NewDatabaseForTest(t)
++	service := newAuthorizationService(db, newInteractionSessionService(db), newClaimsService(db, nil, "", nil, appconfig.StaticResolver{}), nil, nil, nil)
++
++	const clientID, userID = "test-client", "test-user"
++	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}}).Error)
++	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client", SkipConsent: true}).Error)
++
++	// Each character takes six bytes once stored
++	// A visitor's request would be stored with an interaction, and a signed-in user's one with the grant
++	form := url.Values{"nonce": {"small", strings.Repeat("<", maxRequestParametersSize/2)}}
++	for _, user := range []string{"", userID} {
++		requester := newTestAuthorizeRequesterWithForm("oversized-request", clientID, form)
++		requester.(*fosite.AuthorizeRequest).Client = Client{OidcClient: model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client", SkipConsent: true}}
++		_, err := service.authorize(t.Context(), authorizeInput{
++			userID:             user,
++			authenticationTime: time.Now().UTC(),
++			requester:          requester,
++		})
++		require.ErrorIs(t, err, fosite.ErrInvalidRequest)
++	}
++
++	var count int64
++	require.NoError(t, db.Model(&InteractionSession{}).Count(&count).Error)
++	require.Zero(t, count)
++}
++
+ func newTestAuthorizeRequester(requestID, clientID, prompt string) fosite.AuthorizeRequester {
+ 	form := url.Values{}
+ 	if prompt != "" {
+diff --git a/internal/oidc/cleanup_job.go b/internal/oidc/cleanup_job.go
+index 867504c5..ae81dd91 100644
+--- a/internal/oidc/cleanup_job.go
++++ b/internal/oidc/cleanup_job.go
+@@ -12,7 +12,8 @@ import (
+ 
+ const (
+ 	// cleanupJobInterval is how often each of the OIDC cleanup jobs runs
+-	cleanupJobInterval = 24 * time.Hour
++	// Anonymous requests store rows that expire within minutes, so a daily cleanup would let them pile up
++	cleanupJobInterval = 30 * time.Minute
+ 	// cleanupJobJitter spreads each occurrence around its scheduled time, so the cleanup jobs don't all hit the database at once
+ 	cleanupJobJitter = 5 * time.Minute
+ )
+@@ -46,7 +47,7 @@ func newCleanupJobs(db *gorm.DB) ([]*cronjob.CronJob, error) {
+ 	return []*cronjob.CronJob{clearOAuth2Sessions, clearOAuth2JTIs, clearInteractionSessions}, nil
+ }
+ 
+-// newCleanupJob creates a cron job actor that runs one of the OIDC cleanups on a daily schedule
++// newCleanupJob creates a cron job actor that runs one of the OIDC cleanups every half hour
+ func newCleanupJob(name string, fn func(ctx context.Context) error) (*cronjob.CronJob, error) {
+ 	cronActor, err := cronjob.New(
+ 		name,
+diff --git a/internal/oidc/device_service.go b/internal/oidc/device_service.go
+index 25e04473..ecca087a 100644
+--- a/internal/oidc/device_service.go
++++ b/internal/oidc/device_service.go
+@@ -55,6 +55,11 @@ func (s *deviceService) createDeviceAuthorization(ctx context.Context, req *http
+ 		return nil, request, err
+ 	}
+ 
++	err = validateStoredForm(request.GetRequestForm())
++	if err != nil {
++		return nil, request, err
++	}
++
+ 	// Validate the requested scopes and resolve the resource indicator to an audience and the subset of requested scopes that may be granted
+ 	client := request.GetClient().(Client)
+ 	resource, err := request.GetResource()
+diff --git a/internal/oidc/device_service_test.go b/internal/oidc/device_service_test.go
+index 48ed69b4..059ca198 100644
+--- a/internal/oidc/device_service_test.go
++++ b/internal/oidc/device_service_test.go
+@@ -167,6 +167,20 @@ func TestDeviceServiceCreateRejectsResourceWithoutUserDelegatedGrant(t *testing.
+ 	require.Zero(t, count)
+ }
+ 
++func TestDeviceServiceCreateRefusesOversizedForm(t *testing.T) {
++	service, store, _ := newTestDeviceService(t, "test-client", "test-user", false, nil, nil)
++
++	form := url.Values{"client_id": {"test-client"}, "scope": {"openid"}, "nonce": {strings.Repeat("a", maxRequestParametersSize)}}
++	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/oidc/device/authorize", strings.NewReader(form.Encode()))
++	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++	_, _, err := service.createDeviceAuthorization(t.Context(), req)
++	require.ErrorIs(t, err, fosite.ErrInvalidRequest)
++
++	var count int64
++	require.NoError(t, store.db.Model(&OAuth2Session{}).Count(&count).Error)
++	require.Zero(t, count)
++}
++
+ func newTestDeviceServiceWithCode(t *testing.T, clientID, userID string, requiresReauthentication bool, reauth ReauthenticationTokenConsumer) (*deviceService, *Store, *oidcProvider, string, string) {
+ 	t.Helper()
+ 
+diff --git a/internal/oidc/federated_client_auth.go b/internal/oidc/federated_client_auth.go
+index a4bca6d4..b979cc2a 100644
+--- a/internal/oidc/federated_client_auth.go
++++ b/internal/oidc/federated_client_auth.go
+@@ -25,6 +25,9 @@ import (
+ 
+ const clientAssertionTypeJWTBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" // #nosec G101 -- OAuth assertion type identifier, not a credential
+ 
++// maxClientAssertionLength bounds a client assertion, which is decoded before its signature is verified and takes many times its length in memory once decoded
++const maxClientAssertionLength = 16 << 10
++
+ var errNoFederatedClientAssertion = errors.New("no federated client assertion")
+ 
+ // federatedClientStore is the subset of the store the federated authenticator needs.
+@@ -115,6 +118,10 @@ func (a *federatedClientAuthenticator) authenticateForm(ctx context.Context, for
+ // authenticateAssertion validates the assertion JWT against the client's configured
+ // federated identity. An empty clientID falls back to the assertion's subject.
+ func (a *federatedClientAuthenticator) authenticateAssertion(ctx context.Context, assertion string, clientID string) (fosite.Client, error) {
++	if len(assertion) > maxClientAssertionLength {
++		return nil, fosite.ErrInvalidClient.WithHintf("Client assertion is longer than %d bytes.", maxClientAssertionLength)
++	}
++
+ 	rawAssertion := []byte(assertion)
+ 	insecureToken, err := jwt.ParseInsecure(rawAssertion)
+ 	if err != nil {
+diff --git a/internal/oidc/federated_client_auth_test.go b/internal/oidc/federated_client_auth_test.go
+index 3f65b66a..6d5d1aa1 100644
+--- a/internal/oidc/federated_client_auth_test.go
++++ b/internal/oidc/federated_client_auth_test.go
+@@ -164,6 +164,23 @@ func TestFederatedClientAuthenticatorAssertionValidation(t *testing.T) {
+ 		require.Empty(t, store.jtis)
+ 	})
+ 
++	t.Run("oversized assertion is rejected", func(t *testing.T) {
++		authenticator, _ := newAuthenticator(t, false)
++		signPadded := func(padding int) string {
++			return signAssertion(t, func(b *jwt.Builder) *jwt.Builder {
++				return b.Expiration(time.Now().Add(5*time.Minute)).Claim("padding", strings.Repeat("a", padding))
++			})
++		}
++
++		client, err := authenticator.authenticateAssertion(t.Context(), signPadded(maxClientAssertionLength/2), clientID)
++		require.NoError(t, err)
++		require.Equal(t, clientID, client.GetID())
++
++		// Valid apart from its length, so only the length check rejects it
++		_, err = authenticator.authenticateAssertion(t.Context(), signPadded(maxClientAssertionLength), clientID)
++		require.ErrorIs(t, err, fosite.ErrInvalidClient)
++	})
++
+ 	t.Run("assertion without exp is rejected", func(t *testing.T) {
+ 		authenticator, _ := newAuthenticator(t, true)
+ 		assertion := signAssertion(t, func(b *jwt.Builder) *jwt.Builder {
+diff --git a/internal/oidc/interaction_session_service.go b/internal/oidc/interaction_session_service.go
+index d7154436..b17c3575 100644
+--- a/internal/oidc/interaction_session_service.go
++++ b/internal/oidc/interaction_session_service.go
+@@ -11,6 +11,9 @@ import (
+ // user has to restart the authorization flow.
+ const interactionSessionLifetime = time.Hour
+ 
++// maxRequestParametersSize bounds the parameters of an authorization request that are stored, at the 8 KiB request line most proxies accept
++const maxRequestParametersSize = 8 << 10
++
+ type interactionSessionService struct {
+ 	db *gorm.DB
+ }
+diff --git a/internal/oidc/module.go b/internal/oidc/module.go
+index 9e0a3c29..15f69ab4 100644
+--- a/internal/oidc/module.go
++++ b/internal/oidc/module.go
+@@ -7,6 +7,7 @@ import (
+ 	"net/http"
+ 	"time"
+ 
++	"github.com/gin-gonic/gin"
+ 	francishost "github.com/italypaleale/francis/host"
+ 	"github.com/lestrrat-go/jwx/v4/jwa"
+ 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+@@ -147,28 +148,37 @@ func (m *Module) RefreshClientMetadata(ctx context.Context, clientID string) (mo
+ 	return m.cimdResolver.RefreshMetadataClient(ctx, clientID)
+ }
+ 
+-func (m *Module) RegisterRoutes(root, api *authz.Router) {
++// RegisterRoutes mounts the OIDC endpoints
++// Anonymous authorization requests each store a row, so authorizationRequestRateLimit gives them a limit of their own
++// userCodeRateLimit throttles the routes that look up a device flow's user code, which is short enough to guess otherwise
++// limitProtocolBody goes on every route whose form Fosite parses, because it splits and decodes the values at a multiple of their size in memory before anything is known about the caller
++func (m *Module) RegisterRoutes(root, api *authz.Router, authorizationRequestRateLimit, userCodeRateLimit gin.HandlerFunc) {
+ 	// Browsers reach the authorize endpoint through a redirect, so authorization errors are shown on the interaction error page instead of as JSON
+ 	authorize := root.Use(m.authorizationHandler.redirectAuthorizationErrors).Optional()
+-	authorize.GET("/authorize", authz.AccountAuthorize, m.authorizationHandler.authorize)
+-	authorize.POST("/authorize", authz.AccountAuthorize, m.authorizationHandler.authorize)
++	// Fosite reads a multipart body of a GET request too
++	authorize.GET("/authorize", authz.AccountAuthorize, authorizationRequestRateLimit, limitProtocolBody, m.authorizationHandler.authorize)
++	authorize.POST("/authorize", authz.AccountAuthorize, authorizationRequestRateLimit, limitProtocolBody, m.authorizationHandler.authorize)
+ 
+ 	api.Public().GET("/oidc/interactions/:id", m.authorizationHandler.getInteractionSession)
+ 	api.POST("/oidc/interactions/:id/complete", authz.AccountAuthorize, m.authorizationHandler.completeInteraction)
+ 
+-	api.Public().POST("/oidc/par", m.parHandler.pushedAuthorizationRequest)
++	api.Public().POST("/oidc/par", limitProtocolBody, authorizationRequestRateLimit, m.parHandler.pushedAuthorizationRequest)
+ 
+-	api.Public().POST("/oidc/token", m.tokenHandler.token)
++	api.Public().POST("/oidc/token", limitProtocolBody, m.tokenHandler.token)
+ 
+ 	api.Public().GET("/oidc/userinfo", m.userInfoHandler.userInfo)
+-	api.Public().POST("/oidc/userinfo", m.userInfoHandler.userInfo)
++	api.Public().POST("/oidc/userinfo", limitProtocolBody, m.userInfoHandler.userInfo)
+ 
+-	api.Public().POST("/oidc/introspect", m.introspectionHandler.introspectToken)
++	api.Public().POST("/oidc/introspect", limitProtocolBody, m.introspectionHandler.introspectToken)
+ 
+ 	api.Optional().GET("/oidc/end-session", authz.AccountSession, m.endSessionHandler.endSession)
+-	api.Optional().POST("/oidc/end-session", authz.AccountSession, m.endSessionHandler.endSession)
++	api.Optional().POST("/oidc/end-session", authz.AccountSession, limitProtocolBody, m.endSessionHandler.endSession)
+ 
+-	api.Public().POST("/oidc/device/authorize", m.deviceHandler.authorizeDevice)
+-	api.POST("/oidc/device/verify", authz.AccountAuthorize, m.deviceHandler.verifyDeviceCode)
+-	api.GET("/oidc/device/info", authz.AccountAuthorize, m.deviceHandler.deviceCodeInfo)
++	api.Public().POST("/oidc/device/authorize", limitProtocolBody, authorizationRequestRateLimit, m.deviceHandler.authorizeDevice)
++	api.POST("/oidc/device/verify", authz.AccountAuthorize, userCodeRateLimit, m.deviceHandler.verifyDeviceCode)
++	api.GET("/oidc/device/info", authz.AccountAuthorize, userCodeRateLimit, m.deviceHandler.deviceCodeInfo)
++}
++
++func limitProtocolBody(c *gin.Context) {
++	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
+ }
+diff --git a/internal/oidc/par_handler.go b/internal/oidc/par_handler.go
+index 8049187e..5f6e37c9 100644
+--- a/internal/oidc/par_handler.go
++++ b/internal/oidc/par_handler.go
+@@ -27,6 +27,13 @@ func (h *parHandler) pushedAuthorizationRequest(c *gin.Context) {
+ 		return
+ 	}
+ 
++	// Checked after Fosite has added the claims of a request object to the form
++	err = validateStoredForm(ar.GetRequestForm())
++	if err != nil {
++		h.provider.WritePushedAuthorizeError(ctx, c.Writer, ar, err)
++		return
++	}
++
+ 	response, err := h.provider.NewPushedAuthorizeResponse(ctx, ar, NewEmptySession())
+ 	if err != nil {
+ 		slog.ErrorContext(ctx, "Failed to create pushed authorize response", "error", err)
+diff --git a/internal/oidc/protocol_form.go b/internal/oidc/protocol_form.go
+new file mode 100644
+index 00000000..ed0faf4a
+--- /dev/null
++++ b/internal/oidc/protocol_form.go
+@@ -0,0 +1,21 @@
++package oidc
++
++import (
++	"encoding/json"
++	"net/url"
++
++	"github.com/pocket-id/fosite"
++)
++
++// validateStoredForm bounds the parameters of a request, since anyone can have them stored by naming a public client
++func validateStoredForm(form url.Values) error {
++	// The stored JSON can be six times as large as the form, because it escapes some characters
++	stored, err := json.Marshal(sanitizeStoredForm(form))
++	if err != nil {
++		return err
++	}
++	if len(stored) > maxRequestParametersSize {
++		return fosite.ErrInvalidRequest.WithHint("The authorization request is too large.")
++	}
++	return nil
++}
+diff --git a/internal/oidc/protocol_form_test.go b/internal/oidc/protocol_form_test.go
+new file mode 100644
+index 00000000..08c47fd7
+--- /dev/null
++++ b/internal/oidc/protocol_form_test.go
+@@ -0,0 +1,97 @@
++package oidc
++
++import (
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"encoding/base64"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/pocket-id/fosite"
++	"github.com/stretchr/testify/require"
++
++	"github.com/pocket-id/pocket-id/backend/internal/appconfig"
++	"github.com/pocket-id/pocket-id/backend/internal/authz"
++	"github.com/pocket-id/pocket-id/backend/internal/model"
++	datatype "github.com/pocket-id/pocket-id/backend/internal/model/types"
++	testutils "github.com/pocket-id/pocket-id/backend/internal/utils/testing"
++)
++
++// newProtocolTestRouter serves the module's routes with the given client
++func newProtocolTestRouter(t *testing.T, client model.OidcClient) *gin.Engine {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++
++	const baseURL = "https://issuer.example.com"
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	require.NoError(t, err)
++	db := testutils.NewDatabaseForTest(t)
++	require.NoError(t, db.Create(&client).Error)
++	provider, err := newProvider(NewStore(db, nil), nil, testTokenSigner{key: key}, Config{
++		BaseURL: baseURL, TokenBaseURL: baseURL, Secret: []byte("test-secret"),
++	}, nil)
++	require.NoError(t, err)
++	claims := newClaimsService(db, nil, baseURL, nil, appconfig.StaticResolver{})
++	module := &Module{
++		authorizationHandler: newAuthorizationHandler(provider, newAuthorizationService(db, newInteractionSessionService(db), claims, nil, nil, nil)),
++		parHandler:           newPARHandler(provider),
++	}
++
++	engine := gin.New()
++	root := authz.NewMiddleware(nil, fakeSessionAuthenticator{}).Router(engine.Group("/"))
++	next := func(*gin.Context) {}
++	module.RegisterRoutes(root, root.Group("/api"), next, next)
++	return engine
++}
++
++// A request object is much smaller than the claims it adds to the stored form when their characters have to be escaped
++func TestPushedAuthorizationRequestRefusesOversizedRequestObject(t *testing.T) {
++	const callbackURL = "https://client.example.com/callback"
++	router := newProtocolTestRouter(t, model.OidcClient{Base: model.Base{ID: "public"}, Name: "Public", IsPublic: true, CallbackURLs: datatype.StringList{callbackURL}})
++	push := func(state string) *httptest.ResponseRecorder {
++		header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`))
++		payload := base64.RawURLEncoding.EncodeToString([]byte(`{"state":"` + state + `"}`))
++		form := url.Values{
++			"client_id":             {"public"},
++			"response_type":         {"code"},
++			"redirect_uri":          {callbackURL},
++			"scope":                 {"openid"},
++			"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
++			"code_challenge_method": {"S256"},
++			"request":               {header + "." + payload + "."},
++		}
++		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/oidc/par", strings.NewReader(form.Encode()))
++		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++		rec := httptest.NewRecorder()
++		router.ServeHTTP(rec, req)
++		return rec
++	}
++
++	rec := push("state-with-enough-entropy")
++	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
++	rec = push(strings.Repeat("<", maxRequestParametersSize/2))
++	require.Equal(t, http.StatusBadRequest, rec.Code)
++	require.Contains(t, rec.Body.String(), "The authorization request is too large.")
++}
++
++// The client's credentials don't count toward the size limit of the stored form, so they must not end up in the interaction session
++func TestAuthorizeDoesNotStoreClientCredentials(t *testing.T) {
++	requester := fosite.NewAuthorizeRequest()
++	requester.Form = url.Values{"state": {"state"}, "client_secret": {"secret"}, "client_assertion": {"assertion"}}
++
++	require.Equal(t, map[string]string{"state": "state"}, authorizeRequestParams(requester))
++}
++
++func TestValidateStoredFormBoundsEveryParameter(t *testing.T) {
++	large := strings.Repeat("a", maxRequestParametersSize)
++
++	require.ErrorIs(t, validateStoredForm(url.Values{"client_id": {"client"}, "state": {large}}), fosite.ErrInvalidRequest)
++	require.ErrorIs(t, validateStoredForm(url.Values{"client_id": {"client"}, large: {""}}), fosite.ErrInvalidRequest)
++	require.ErrorIs(t, validateStoredForm(url.Values{"client_id": {"client"}, "state": {strings.Repeat("<", maxRequestParametersSize/2)}}), fosite.ErrInvalidRequest)
++	require.NoError(t, validateStoredForm(url.Values{"client_id": {"client"}, "client_assertion": {large}}))
++}
+diff --git a/internal/oidc/token_handler_test.go b/internal/oidc/token_handler_test.go
+index 127f5dd8..e982c440 100644
+--- a/internal/oidc/token_handler_test.go
++++ b/internal/oidc/token_handler_test.go
+@@ -845,3 +845,37 @@ func TestTokenHandlerClientWithoutSecrets(t *testing.T) {
+ 	require.Empty(t, body["access_token"])
+ 	require.Equal(t, "invalid_client", body["error"])
+ }
++
++// Fosite splits scope and grant_type before it authenticates the client, so an oversized body has to be refused before it is parsed
++func TestTokenHandlerRefusesOversizedBody(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	const (
++		baseURL = "https://issuer.example.com"
++		secret  = "test-secret"
++	)
++
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	require.NoError(t, err)
++	db := testutils.NewDatabaseForTest(t)
++	provider, err := newProvider(NewStore(db, nil), nil, testTokenSigner{key: key}, Config{
++		BaseURL:      baseURL,
++		TokenBaseURL: baseURL,
++		Secret:       []byte(secret),
++	}, nil)
++	require.NoError(t, err)
++	handler := newTokenHandler(provider, newClaimsService(db, nil, baseURL, nil, appconfig.StaticResolver{}), nil)
++
++	engine := gin.New()
++	engine.POST("/api/oidc/token", limitProtocolBody, handler.token)
++
++	body := "grant_type=client_credentials&client_id=unknown&scope=" + strings.Repeat("+", 100<<10)
++	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/oidc/token", strings.NewReader(body))
++	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++	rec := httptest.NewRecorder()
++	engine.ServeHTTP(rec, req)
++
++	// Without the limit the request gets as far as the client lookup and is answered with invalid_client
++	require.Equal(t, http.StatusBadRequest, rec.Code)
++	require.Contains(t, rec.Body.String(), "invalid_request")
++}
+diff --git a/internal/utils/callback_url_util.go b/internal/utils/callback_url_util.go
+index c8481a95..f219c9c2 100644
+--- a/internal/utils/callback_url_util.go
++++ b/internal/utils/callback_url_util.go
+@@ -157,13 +157,25 @@ func loopbackURLWithWildcardPort(input string) string {
+ 	return u.String()
+ }
+ 
++const maxCallbackURLLength = 2048
++
+ // matchCallbackURL checks if the input callback URL matches the given pattern.
+ // It supports wildcard matching for paths and query parameters.
+ //
+ // The base URL (scheme, userinfo, host, port) and query parameters supports single '*' wildcards only,
+ // while the path supports both single '*' and double '**' wildcards.
+ func matchCallbackURL(pattern string, inputCallbackURL string) (matches bool, err error) {
+-	if pattern == inputCallbackURL || pattern == "*" {
++	if pattern == inputCallbackURL {
++		return true, nil
++	}
++
++	// The WHATWG parser behind urlpattern, and the callers that parse a matched URL again, take quadratic time for a URL with many path segments
++	// A URL longer than any real one can therefore only match a pattern it equals
++	if len(inputCallbackURL) > maxCallbackURLLength {
++		return false, nil
++	}
++
++	if pattern == "*" {
+ 		return true, nil
+ 	}
+ 
+diff --git a/internal/utils/callback_url_util_test.go b/internal/utils/callback_url_util_test.go
+index cb49c17f..f96641b5 100644
+--- a/internal/utils/callback_url_util_test.go
++++ b/internal/utils/callback_url_util_test.go
+@@ -1,6 +1,7 @@
+ package utils
+ 
+ import (
++	"strings"
+ 	"testing"
+ 
+ 	"github.com/stretchr/testify/assert"
+@@ -717,6 +718,7 @@ func TestMatchesAnyURLPattern(t *testing.T) {
+ 		{"star matches all", []string{"*"}, "https://anything.example.com/x", true},
+ 		{"no match", []string{"https://other.example.com/**"}, "https://app.example.com/oauth/client", false},
+ 		{"second pattern matches", []string{"https://a.example.com/**", "https://app.example.com/**"}, "https://app.example.com/oauth/client", true},
++		{"overlong input matches no wildcard", []string{"*", "https://app.example.com/**"}, "https://app.example.com" + strings.Repeat("/a", 1100), false},
+ 	}
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+diff --git a/internal/webauthn/cleanup_job.go b/internal/webauthn/cleanup_job.go
+index b16b4e07..677df515 100644
+--- a/internal/webauthn/cleanup_job.go
++++ b/internal/webauthn/cleanup_job.go
+@@ -12,7 +12,8 @@ import (
+ 
+ const (
+ 	// cleanupJobInterval is how often each of the WebAuthn cleanup jobs runs
+-	cleanupJobInterval = 24 * time.Hour
++	// Anonymous requests store rows that expire within minutes, so a daily cleanup would let them pile up
++	cleanupJobInterval = 30 * time.Minute
+ 	// cleanupJobJitter spreads each occurrence around its scheduled time, so the cleanup jobs don't all hit the database at once
+ 	cleanupJobJitter = 5 * time.Minute
+ )
+@@ -40,7 +41,7 @@ func newCleanupJobs(db *gorm.DB) ([]*cronjob.CronJob, error) {
+ 	return []*cronjob.CronJob{clearWebauthnSessions, clearReauthenticationTokens}, nil
+ }
+ 
+-// newCleanupJob creates a cron job actor that runs one of the WebAuthn cleanups on a daily schedule
++// newCleanupJob creates a cron job actor that runs one of the WebAuthn cleanups every half hour
+ func newCleanupJob(name string, fn func(ctx context.Context) error) (*cronjob.CronJob, error) {
+ 	cronActor, err := cronjob.New(
+ 		name,
+diff --git a/internal/webauthn/module.go b/internal/webauthn/module.go
+index 1115cdd4..6def9a7c 100644
+--- a/internal/webauthn/module.go
++++ b/internal/webauthn/module.go
+@@ -80,11 +80,11 @@ func New(deps Dependencies) (*Module, error) {
+ }
+ 
+ // RegisterRoutes mounts the WebAuthn registration, login and reauthentication endpoints
+-func (m *Module) RegisterRoutes(r *authz.Router, loginRateLimit, reauthRateLimit gin.HandlerFunc) {
++func (m *Module) RegisterRoutes(r *authz.Router, loginStartRateLimit, loginRateLimit, reauthRateLimit gin.HandlerFunc) {
+ 	r.GET("/webauthn/register/start", authz.AccountPasskeysEnroll, httpserver.Handle(m.handler.beginRegistration))
+ 	r.POST("/webauthn/register/finish", authz.AccountPasskeysEnroll, httpserver.Handle(m.handler.verifyRegistration))
+ 
+-	r.Public().GET("/webauthn/login/start", httpserver.Handle(m.handler.beginLogin))
++	r.Public().GET("/webauthn/login/start", loginStartRateLimit, httpserver.Handle(m.handler.beginLogin))
+ 	r.Public().POST("/webauthn/login/finish", loginRateLimit, httpserver.Handle(m.handler.verifyLogin))
+ 
+ 	r.POST("/webauthn/logout", authz.AccountSession, httpserver.Handle(m.handler.logout))

@@ -12,6 +12,8 @@
 #   nginx's access log names the sign-in's paths without their queries, the
 #   proxy's journal has none either; with the proxy down, nginx's error log
 #   does not quote its callback's.
+#   An oversized sign-in request is refused, and a made-up X-Forwarded-For
+#   does not get a client around pocket-id's rate limits.
 #   client: a machine with the client role only leaves queries out as well.
 #   broken: pocket-id never gets ready: the boot still completes, and the
 #   proxy retries (`activating`, which the sso-unit-restart-loop alert reads)
@@ -227,6 +229,17 @@ pkgs.testers.runNixOSTest {
         assert show(edi, "oauth2-proxy", "NRestarts") == "0"
         assert show(edi, "pocket-id-reconcile", "Result") == "success"
         edi.succeed("journalctl -u pocket-id-reconcile | grep -F Finished")
+
+    with subtest("an oversized sign-in request is refused, a made-up address does not evade the rate limit"):
+        query = "client_id=voices&response_type=code&scope=openid&redirect_uri=https://${loginHost}/oauth2/callback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"
+        post = "curl -s -o /dev/null -w '%{redirect_url}' https://${issuerHost}/authorize -d "
+        out = edi.succeed(f"{post} '{query}&state=0123456789abcdef'")
+        assert out.startswith("https://${issuerHost}/interaction?interaction="), out
+        # in the nonce: the answer repeats the state, too long a header for nginx (502)
+        out = edi.succeed(f"{post} \"{query}&state=0123456789abcdef&nonce=$(printf 'a%.0s' $(seq 9000))\"")
+        assert "error=invalid_request" in out, out[:300]
+        codes = edi.succeed("for i in $(seq 60); do curl -s -o /dev/null -w '%{http_code} ' -H \"X-Forwarded-For: 198.51.100.$i\" https://${issuerHost}/api/webauthn/login/start; done").split()
+        assert codes[0] == "200" and "429" in codes, codes
 
     with subtest("the client role alone keeps queries out of the access log"):
         client.wait_for_unit("nginx.service")

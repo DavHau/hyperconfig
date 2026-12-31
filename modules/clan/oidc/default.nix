@@ -279,6 +279,10 @@ in
               settings = {
                 APP_URL = settings.appUrl;
                 TRUST_PROXY = true;
+                # The client's address, for the rate limits and the audit log.
+                # TRUST_PROXY alone takes the first X-Forwarded-For entry,
+                # which the client writes itself; nginx sets this one.
+                TRUSTED_PLATFORM = "X-Real-IP";
                 HOST = "127.0.0.1";
                 PORT = port;
                 UI_CONFIG_DISABLED = true;

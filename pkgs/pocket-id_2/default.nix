@@ -35,6 +35,29 @@ buildGoModule (finalAttrs: {
 
   sourceRoot = "${finalAttrs.src.name}/backend";
 
+  # What anyone could do to the server without an account, fixed in 3.x
+  # (paths relative to backend/; goes with the migration):
+  #   - crash it with page loads that break off (9980e837);
+  #   - fill the disk: stored sign-in, pushed and device requests are at most
+  #     8 KiB and hold no client credentials, resuming one stores no copy,
+  #     own rate limits, expired rows go every 30 min instead of daily
+  #     (f05337f0, 217b484b, 46b6af43, 90dfdd6d, fc86950f, a1cc49e2,
+  #     39bd163b, 8f7d9144);
+  #   - burn CPU and memory: bodies up to 1 MiB, 64 KiB on the OIDC
+  #     endpoints (uploads keep their own limits), headers 64 KiB, callback
+  #     URLs 2 KiB, client assertions 16 KiB (cf6a11cb, 7a5eafb0, the
+  #     callback half of 0ff09bb0, the length check of 066ec361);
+  #   - get around the rate limits, or guess a device flow's user code
+  #     (ed9db957, 306ce914, f848a9d1, 71034f0f, c9840117, ec62def0, and
+  #     057a3bb4's per-user key, for the user code only). The limits per
+  #     address also need TRUSTED_PLATFORM in ../../modules/clan/oidc.
+  # Still open until 3.x: one address can still hold a few hundred MB (rows
+  # live an hour), many together a lot. Not reachable in our setup: bcrypt
+  # client secrets (20b7a4b7), federated clients' RSA keys (4b2a4392),
+  # metadata document clients (7e55b4f2) and connections that stall
+  # (4c180322, b9a55fd7; nginx is in front).
+  patches = [ ./backend-limits.patch ];
+
   vendorHash = "sha256-Cm/YWyByIaLgF/AVVo94kCQFncZlHafNP5aRA58rcDM=";
 
   env.CGO_ENABLED = 0;
