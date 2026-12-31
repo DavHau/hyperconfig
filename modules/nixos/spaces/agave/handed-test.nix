@@ -12,6 +12,20 @@ let
     roman = watch "pebble-link-roman" { inherit name; };
     fleet = watch "pebble-link-fleet" { name = "agave-fleet"; };
   };
+  adbInstances = {
+    dave = {
+      id = "phone-adb-dave";
+      space = null;
+    };
+    roman = {
+      id = "phone-adb-roman";
+      space = { inherit name; };
+    };
+    fleet = {
+      id = "phone-adb-fleet";
+      space.name = "agave-fleet";
+    };
+  };
   phone = space: {
     inherit space;
   };
@@ -34,6 +48,7 @@ let
     own-watch = socket "pebble-link-roman" "/run/pebble-link-roman/control/control.sock";
     own-release = socket "pebble-link-roman" "/run/pebble-release-roman/release.sock";
     own-phone = socket "headwind-mdm" "/run/headwind-mdm-phone/his.sock";
+    own-adb = socket "phone-adb-roman" "/run/phone-adb-roman/adb/adb.sock";
   };
   refused = {
     phone-of-nobody = socket "headwind-mdm" "/run/headwind-mdm-phone/daves.sock";
@@ -45,6 +60,9 @@ let
     daves-socket-as-himself = socket "pebble-link-roman" "/run/pebble-link/control/control.sock";
     watch-of-another-space = socket "pebble-link-fleet" "/run/pebble-link-fleet/control/control.sock";
     own-socket-as-another-user = socket "nginx" "/run/pebble-link-roman/control/control.sock";
+    daves-adb = socket "phone-adb-dave" "/run/phone-adb-dave/adb/adb.sock";
+    daves-adb-as-himself = socket "phone-adb-roman" "/run/phone-adb-dave/adb/adb.sock";
+    adb-of-another-space = socket "phone-adb-fleet" "/run/phone-adb-fleet/adb/adb.sock";
     another-service = socket "nginx" "/run/nginx/x.sock";
     directory = flag "--bind=/var/lib/pebble-link:/x";
     directory-read-only = flag "--bind-ro=/var/lib/pebble-link:/x";
@@ -62,6 +80,8 @@ let
             {
               options.hyper.pebbleLink.instances = lib.mkOption { type = lib.types.raw; };
               config.hyper.pebbleLink.instances = instances;
+              options.hyper.phoneAdb.instances = lib.mkOption { type = lib.types.raw; };
+              config.hyper.phoneAdb.instances = adbInstances;
               options.hyper.headwindMdm.devices = lib.mkOption { type = lib.types.raw; };
               config.hyper.headwindMdm.devices = devices;
             }

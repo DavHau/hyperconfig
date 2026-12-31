@@ -695,6 +695,17 @@
           pebble-link-app-units = import ./modules/nixos/pebble-link/android/jvm-test.nix {
             pkgs = checkPkgs;
           };
+          # adb through a phone's own connection: strangers, two instances,
+          # who reaches the sockets, a phone that vanishes (VM).
+          phone-adb = import ./modules/nixos/phone-adb/test.nix {
+            pkgs = checkPkgs;
+            unstamped = self.packages.x86_64-linux.phone-adb-apk;
+          };
+          # Its app's unit tests: the port search, adb's messages, the pairing.
+          phone-adb-app-units = import ./modules/nixos/phone-adb/android/jvm-test.nix {
+            pkgs = checkPkgs;
+            inherit (self.packages.x86_64-linux.phone-adb-apk) spake2;
+          };
           # auto-deploy's reboot guard: own pending reboot ok, Tang peer's not.
           # The fleet deploy guard (docs/agave.md, "Two deployers"): claims,
           # leases, older revisions and force-pushes against a local main.

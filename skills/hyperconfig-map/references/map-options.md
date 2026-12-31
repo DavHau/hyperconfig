@@ -103,6 +103,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.owntracks: modules/nixos/owntracks/default.nix, modules/nixos/owntracks/home-assistant.nix
 - hyper.pebbleLink.instances: modules/nixos/pebble-link/default.nix, modules/nixos/pebble-link/release.nix, modules/nixos/spaces/agave/handed-test.nix
 - hyper.perUserTmp: modules/nixos/per-user-tmp/default.nix
+- hyper.phoneAdb.instances: modules/nixos/phone-adb/default.nix, modules/nixos/spaces/agave/handed-test.nix
 - hyper.porkbunRecords: modules/nixos/porkbun-records/default.nix
 - hyper.postgresCollation: modules/nixos/postgres-collation/default.nix
 - hyper.postgresDumps: modules/nixos/postgres-dumps/default.nix
@@ -257,7 +258,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 
 ## Clan vars generators declared (generator -> file)
 
-- ${cfg.id}-tls: modules/nixos/pebble-link/default.nix
+- ${cfg.id}-tls: modules/nixos/pebble-link/default.nix, modules/nixos/phone-adb/default.nix
 - agent-ssh: modules/nixos/agent-user.nix
 - bitmagnet-tmdb: modules/nixos/bitmagnet/default.nix
 - cctl-${instanceName}: modules/clan/cctl/default.nix

@@ -409,8 +409,9 @@ in
                   lib.hasInfix "/space-${name}-" flag
                   || (i.inference && lib.hasSuffix ":${vars.inference-api-key.files.token.path}" flag)
                 else if lib.hasPrefix "--bind-ro=/run/space-sockets/${name}:" flag then
-                  # only its own watch's (../../pebble-link) and its own phone's
-                  # (../../headwind-mdm/phone-access.nix); another service is added here on purpose
+                  # only its own watch's (../../pebble-link), its own phone's
+                  # (../../headwind-mdm/phone-access.nix) and that phone's adb (../../phone-adb);
+                  # another service is added here on purpose
                   lib.all (
                     s:
                     lib.any (number: s.user == "headwind-mdm" && s.socket == "/run/headwind-mdm-phone/${number}.sock") (
@@ -430,6 +431,13 @@ in
                         w.release.id
                       ]
                     ) (lib.attrValues (config.hyper.pebbleLink.instances or { }))
+                    || lib.any (
+                      p:
+                      p.space != null
+                      && p.space.name == name
+                      && s.user == p.id
+                      && lib.hasPrefix "/run/${p.id}/" s.socket
+                    ) (lib.attrValues (config.hyper.phoneAdb.instances or { }))
                   ) (lib.attrValues config.hyper.spaces.${name}.hostSockets)
                 else if lib.hasPrefix "--bind" flag then
                   # its own login user's home, its own firmware directory (../pebble-workshop.nix)

@@ -1,0 +1,51 @@
+<resources>
+    <string name="app_name">Phone adb</string>
+    <string name="version">Version</string>
+    <string name="server">Server</string>
+    <string name="key">Key</string>
+    <string name="allow">Allow</string>
+    <string name="open_settings">Open settings</string>
+    <string name="try_again">Try again</string>
+
+    <string name="adb_off">adb: switched off</string>
+    <string name="adb_working">adb: being opened</string>
+    <string name="adb_open">adb: ready</string>
+    <string name="adb_no_wifi">adb: waits for Wi-Fi</string>
+    <string name="adb_failed">adb: did not open</string>
+    <string name="link_none">Server: none in this app</string>
+    <string name="link_off">Server: switched off</string>
+    <string name="link_offline">Server: not reachable</string>
+    <string name="link_unapproved">Server: waiting for approval</string>
+    <string name="link_connected">Server: connected</string>
+
+    <string name="hint_off">Off: no connection to the server, and adb over the network is closed.</string>
+    <string name="hint_off_open">Off, but Android kept adb’s network port open. It closes with the next restart of the phone.</string>
+    <string name="hint_notifications">The app needs notifications: you type the pairing code into one.</string>
+    <string name="hint_pairing">1. Tap the button. In the settings, switch on “Wireless debugging” and open it.\n2. Tap “Pair device with pairing code”.\n3. Pull down the notifications and type the code into the one from this app. No field there? Tap its arrow.</string>
+    <string name="hint_no_wifi">After a restart the phone has to be on Wi-Fi once. Then adb works on mobile data too.</string>
+    <string name="hint_failed">It tries again by itself, a few times.</string>
+
+    <string name="need_pairing">adb: needs pairing</string>
+    <string name="need_pairing_text">The phone does not know this app’s key. Open the app and pair it.</string>
+    <string name="need_developer">adb: developer options are off</string>
+    <string name="need_developer_text">Switch on the developer options: Settings, About phone, tap “Build number” seven times.</string>
+    <string name="need_wifi_question">adb: is this Wi-Fi allowed?</string>
+    <string name="need_wifi_question_text">Android asks whether to allow wireless debugging on this network. On your own Wi-Fi, choose “Always allow”. Question gone? Tap “Try again”.</string>
+    <string name="need_usb">adb: USB debugging is off</string>
+    <string name="need_usb_text">Switch on “USB debugging” in the developer options.</string>
+
+    <string name="pair_start">Pair</string>
+    <string name="pair_title">Pair with this phone</string>
+    <string name="pair_text">Tap “Pair device with pairing code” and type the code here.</string>
+    <string name="pair_enter">Enter code</string>
+    <string name="pair_code">6 digits</string>
+    <string name="pair_working">Pairing…</string>
+    <string name="pair_wrong">That was not the code. Type the one on the screen.</string>
+    <string name="pair_no_window">No pairing window found. Leave the window with the code open and type it here.</string>
+    <string name="pair_done">Paired</string>
+    <string name="pair_done_text">From now on adb comes back by itself after a restart.</string>
+
+    <string name="channel_link">Running</string>
+    <string name="channel_need">Needs you</string>
+    <string name="channel_pair">Pairing</string>
+</resources>

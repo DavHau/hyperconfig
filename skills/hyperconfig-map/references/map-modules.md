@@ -181,7 +181,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/unlock-target.nix — Where and how clan-unlock (../../tools/clan-unlock) reaches this machine's initrd, so `clan-unlock <machine>` needs not… <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/user-dave.nix — Home-manager profile and nix trust for the `dave` user on Dave's desktops (amy, som, vit via ./dave.nix); <- amy, som, vit
 - modules/nixos/user-grmpf.nix — The `grmpf` user: Dave's desktop account on amy (uid 1000 there; dave is 1001), with dave's password and home-manager p… <- amy
-- modules/nixos/vault-ids.nix — Principals of the vault NFS export, pinned to the same numeric ids on the server (bam) and every wg-vault client. <- m/hermes-agents-gpu-host.nix, m/pebble-link/default.nix, m/vault-nfs-client-test/default.nix, m/vault-nfs-client.nix, m/vault-nfs-server.nix
+- modules/nixos/vault-ids.nix — Principals of the vault NFS export, pinned to the same numeric ids on the server (bam) and every wg-vault client. <- m/hermes-agents-gpu-host.nix, m/pebble-link/default.nix, m/phone-adb/default.nix, m/vault-nfs-client-test/default.nix, m/vault-nfs-client.nix, m/vault-nfs-server.nix
 - modules/nixos/vault-nfs-client.nix — Mount bam's vault pool below /vault over NFSv4.2, via the wg-vault kernel WireGuard star (bam.wg-vault comes from the i… <- amy, som, vit, m/vault-nfs-client-test/default.nix
 - modules/nixos/vault-nfs-server.nix — NFSv4.2 export of bam's `vault` pool to amy/vit/som over the wg-vault WireGuard star (instance in modules/flake-parts/n… <- bam
 - modules/nixos/virtualisation.nix — Containers and VMs on Dave's desktops: <- m/dave.nix
@@ -370,7 +370,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/review-jobs.nix — The infra agent's weekly reviews: <- m/infra-space/hermes.nix
 - modules/nixos/infra-space/root-only-ports.nix — Owner gate for the guest's pages behind the host's nginx (`infraSpace.rootOnlyPorts`): <- m/infra-space/guest.nix, m/infra-space/prompt-page/default.nix, m/infra-space/secret-prompt/default.nix
 - modules/nixos/infra-space/security-jobs.nix — The security nights of the infra agent: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/infra-space/review-jobs.nix
-- modules/nixos/infra-space/test-clan-stub.nix — What clan provides to ./default.nix in the VM tests (./test.nix, ./agent-tools-test.nix, ../pebble-link/test.nix): <- m/headwind-mdm/own-server-test.nix, m/headwind-mdm/phone-access-test.nix, m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/pebble-link/test.nix, m/pebble-workshop/test.nix, m/tv-remote/pointer/chain-test.nix
+- modules/nixos/infra-space/test-clan-stub.nix — What clan provides to ./default.nix in the VM tests (./test.nix, ./agent-tools-test.nix, ../pebble-link/test.nix): <- m/headwind-mdm/own-server-test.nix, m/headwind-mdm/phone-access-test.nix, m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/pebble-link/test.nix, m/pebble-workshop/test.nix, m/phone-adb/test.nix, m/tv-remote/pointer/chain-test.nix
 - modules/nixos/infra-space/test-oidc.py — - <- m/infra-space/test.nix
 - modules/nixos/infra-space/test-toolsets.py — - <- m/infra-space/test.nix
 - modules/nixos/infra-space/test.nix — ./default.nix on two members and ./fleet-access.nix on a third machine: <- flake.nix, m/infra-space/guest.nix, m/infra-space/job-doctor.nix
@@ -567,6 +567,14 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/per-user-tmp/storage.sh — per-user-tmp-storage: $DATASET (snapshots off) on /var/tmp, and each user's limit there ($QUOTA, empty: none). "$@" = t… <- m/per-user-tmp/default.nix
 - modules/nixos/per-user-tmp/sweep.sh — Boot-time sweep of the shared /tmp and /var/tmp: <- m/per-user-tmp/default.nix
 - modules/nixos/per-user-tmp/test.nix — Per-user /tmp (./default.nix) on a ZFS /tmp emptied at boot (../zfs-ephemeral-tmp.nix). <- flake.nix
+- modules/nixos/phone-adb/default.nix — adb to people's phones that opens itself again after a restart of the phone and needs no address: <- machines/som/phone-adb.nix, m/phone-adb/test.nix
+- modules/nixos/phone-adb/stamp-apk.sh — !/usr/bin/env bash stamp-apk IN OUT <config.json: <- m/phone-adb/default.nix
+- modules/nixos/phone-adb/test.nix — ./default.nix with two instances on one host (dave for the infra agent, roman for a space) and a stand-in for the app t… <- flake.nix
+- modules/nixos/phone-adb/android/jvm-test.nix — The phone app's unit tests that need no phone (check phone-adb-app-units): <- flake.nix
+- modules/nixos/phone-adb/android/package.nix — The phone app of ../README.md, unsigned and zip-aligned, built by hyperhermes' Android builder (hyperhermes/pkgs/androi… <- modules/flake-parts/phone-adb.nix
+- modules/nixos/phone-adb/e2e/run.py — -
+- modules/nixos/phone-adb/server/phone_adbd.py — - <- m/phone-adb/default.nix
+- modules/nixos/phone-adb/server/phoneadb.py — - <- m/phone-adb/default.nix
 - modules/nixos/porkbun-records/default.nix — Declarative porkbun DNS records: <- som, machines/nas/slot-web.nix, m/hycanvas/default.nix, m/hycanvas/test.nix, m/porkbun-records/test.nix, m/teamclaude-gateway/default.nix
 - modules/nixos/porkbun-records/ipv6-on-link.py — ipv6-on-link <interface> <suffix> [expected-prefix] <- m/porkbun-records/default.nix
 - modules/nixos/porkbun-records/stub.py — A stand-in for porkbun's JSON API v3, for the VM tests: <- m/porkbun-records/test.nix
@@ -696,7 +704,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/spaces/public.nix — Every space-like container Dave reaches from his desktops, one entry per copy: <- m/agave-tunnel.nix, m/spaces/client.nix, m/spaces/default.nix
 - modules/nixos/spaces/publish-guest.nix — A space's published web apps, the guest's side (./publish.nix has the host's, ./default.nix wires both from hyper.space… <- m/spaces/default.nix, m/spaces/guest.nix, m/spaces/publish.nix
 - modules/nixos/spaces/publish.nix — The spaces' published web apps, the host's front (som: <- som, m/spaces/default.nix, m/spaces/publish-guest.nix
-- modules/nixos/spaces/registry.nix — The named agent spaces (./default.nix): <- modules/flake-parts/nixosConfigurations.nix, m/headwind-mdm/own-server.nix, m/headwind-mdm/phone-service.nix, m/infra-space/default.nix, m/pebble-link/default.nix, m/spaces/agave/default.nix, m/spaces/client.nix, m/spaces/default.nix, +5
+- modules/nixos/spaces/registry.nix — The named agent spaces (./default.nix): <- modules/flake-parts/nixosConfigurations.nix, m/headwind-mdm/own-server.nix, m/headwind-mdm/phone-service.nix, m/infra-space/default.nix, m/pebble-link/default.nix, m/phone-adb/default.nix, m/spaces/agave/default.nix, m/spaces/client.nix, +6
 - modules/nixos/spaces/slot-forwards.nix — The mesh way into the container slots of ./slots.nix on this machine: <- m/spaces/default.nix
 - modules/nixos/spaces/slots.nix — Container slots (hyperhermes' container-slots, deployed from other repos) that Dave reaches from his desktops like a sp… <- machines/som/dave-hermes-nmm.nix, m/spaces/client.nix, m/spaces/public.nix, m/spaces/slot-forwards.nix
 - modules/nixos/spaces/test-daemon.nix — Shared by the VM tests of hosts with containers (./test.nix, ../infra-space/test.nix; <- m/guest-gcroots/test.nix, m/headwind-mdm/own-server-test.nix, m/headwind-mdm/phone-access-test.nix, m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/pebble-workshop/test.nix, m/space-gui/test.nix, m/spaces/test.nix
@@ -920,6 +928,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/flake-parts/land-build.nix — Test of ../../tools/land-build:
 - modules/flake-parts/nixosConfigurations.nix — - <- m/hermes-agents-backup/default.nix, m/recurring-tasks/default.nix
 - modules/flake-parts/pebble-link.nix — packages.pebble-link-apk:
+- modules/flake-parts/phone-adb.nix — packages.phone-adb-apk: the phone app of ../nixos/phone-adb, unsigned and without a server address, built with hyperher…
 - modules/flake-parts/porkbun-dns.nix — -
 - modules/flake-parts/repo-map.nix — The hyperconfig-map agent skill's generated part (../../skills/hyperconfig-map, ../../tools/repo-map):
 - modules/flake-parts/router-ais.nix — -

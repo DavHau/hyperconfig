@@ -1,0 +1,50 @@
+<resources>
+    <string name="version">Version</string>
+    <string name="server">Server</string>
+    <string name="key">Schlüssel</string>
+    <string name="allow">Erlauben</string>
+    <string name="open_settings">Einstellungen öffnen</string>
+    <string name="try_again">Nochmal versuchen</string>
+
+    <string name="adb_off">adb: ausgeschaltet</string>
+    <string name="adb_working">adb: wird geöffnet</string>
+    <string name="adb_open">adb: bereit</string>
+    <string name="adb_no_wifi">adb: wartet auf WLAN</string>
+    <string name="adb_failed">adb: ging nicht auf</string>
+    <string name="link_none">Server: keiner in dieser App</string>
+    <string name="link_off">Server: ausgeschaltet</string>
+    <string name="link_offline">Server: nicht erreichbar</string>
+    <string name="link_unapproved">Server: wartet auf Freigabe</string>
+    <string name="link_connected">Server: verbunden</string>
+
+    <string name="hint_off">Aus: keine Verbindung zum Server, und adb über das Netzwerk ist zu.</string>
+    <string name="hint_off_open">Aus, aber Android hat den Netzwerk-Port von adb offen gelassen. Er schließt sich mit dem nächsten Neustart des Handys.</string>
+    <string name="hint_notifications">Die App braucht Benachrichtigungen: In eine davon tippst du den Kopplungscode.</string>
+    <string name="hint_pairing">1. Tippe auf den Knopf. Schalte in den Einstellungen „Debugging über WLAN“ ein und öffne es.\n2. Tippe auf „Gerät über einen Kopplungscode koppeln“.\n3. Zieh die Benachrichtigungen herunter und tippe den Code in die von dieser App. Kein Feld zu sehen? Tippe auf ihren Pfeil.</string>
+    <string name="hint_no_wifi">Nach einem Neustart muss das Handy einmal ins WLAN. Danach geht adb auch über mobile Daten.</string>
+    <string name="hint_failed">Die App versucht es von selbst noch ein paar Mal.</string>
+
+    <string name="need_pairing">adb: Kopplung nötig</string>
+    <string name="need_pairing_text">Das Handy kennt den Schlüssel dieser App nicht. Öffne die App und kopple sie.</string>
+    <string name="need_developer">adb: Entwickleroptionen sind aus</string>
+    <string name="need_developer_text">Schalte die Entwickleroptionen ein: Einstellungen, Über das Telefon, sieben Mal auf „Build-Nummer“ tippen.</string>
+    <string name="need_wifi_question">adb: Ist dieses WLAN erlaubt?</string>
+    <string name="need_wifi_question_text">Android fragt, ob Debugging über WLAN in diesem Netzwerk erlaubt ist. Wähle in deinem eigenen WLAN „Immer zulassen“. Frage weg? Tippe auf „Nochmal versuchen“.</string>
+    <string name="need_usb">adb: USB-Debugging ist aus</string>
+    <string name="need_usb_text">Schalte „USB-Debugging“ in den Entwickleroptionen ein.</string>
+
+    <string name="pair_start">Koppeln</string>
+    <string name="pair_title">Mit diesem Handy koppeln</string>
+    <string name="pair_text">Tippe auf „Gerät über einen Kopplungscode koppeln“ und gib den Code hier ein.</string>
+    <string name="pair_enter">Code eingeben</string>
+    <string name="pair_code">6 Ziffern</string>
+    <string name="pair_working">Wird gekoppelt…</string>
+    <string name="pair_wrong">Das war nicht der Code. Gib den auf dem Bildschirm ein.</string>
+    <string name="pair_no_window">Kein Kopplungsfenster gefunden. Lass das Fenster mit dem Code offen und gib ihn hier ein.</string>
+    <string name="pair_done">Gekoppelt</string>
+    <string name="pair_done_text">Ab jetzt kommt adb nach einem Neustart von selbst wieder.</string>
+
+    <string name="channel_link">Läuft</string>
+    <string name="channel_need">Braucht dich</string>
+    <string name="channel_pair">Kopplung</string>
+</resources>
