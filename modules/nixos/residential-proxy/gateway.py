@@ -25,7 +25,7 @@ public name or a global IP literal (any spelling a resolver accepts:
 hex/decimal/octal IPv4, IPv4-mapped IPv6), on port 80 or 443: no
 loopback, private, link-local, CGNAT, mesh, NAT64 or multicast addresses,
 no single-label, numeric or internal names (.local, .internal, .lan,
-.home, .arpa, .d, .onion) and no home-router names (fritz.box, ...). The gateway does not resolve names itself: Evomi resolves
+.home, .arpa, .d, .containers, .wg-vault, .onion) and no home-router names (fritz.box, ...). The gateway does not resolve names itself: Evomi resolves
 them on its side, so a local answer would prove nothing; a public name
 pointing at a private address (rebinding) can only be stopped by Evomi.
 
@@ -64,7 +64,7 @@ PORT = re.compile(r"[0-9]{1,5}")
 # or NUL to smuggle a second request or header past this parser); obs-text
 # (0x80-0xff, RFC 9110) stays legal.
 FIELD = re.compile(r"[\t\x20-\x7e\x80-\xff]*")
-INTERNAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home", ".arpa", ".d", ".onion")
+INTERNAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home", ".arpa", ".d", ".containers", ".wg-vault", ".onion")
 # Ranges Python counts as global but that are not a public host's address.
 NOT_PUBLIC = [ipaddress.ip_network(n) for n in (
     "::/96",           # IPv4-compatible (deprecated): an IPv4 address in disguise

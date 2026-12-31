@@ -296,7 +296,7 @@ pkgs.testers.runNixOSTest {
                   "169.254.169.254:80", "[::1]:443", "[::ffff:10.0.0.1]:443", "[fd00::1]:443",
                   "[fe80::1]:443", "[64:ff9b::a00:1]:443", "[200::1]:443", "0x7f000001:443",
                   "2130706433:443", "0177.0.0.1:443", "127.1:443", "localhost:443",
-                  "localhost.:443", "router:443", "nas.d:443", "printer.local:443",
+                  "localhost.:443", "router:443", "nas.d:443", "bam.wg-vault:443", "web.containers:443", "printer.local:443",
                   "10.0.0.08:443", "fritz.box:443", "[::ffff:0:a00:1]:443", "[::1]x:443",
                   "site.example:8080", "site.example:8443", "site.example:25"]:
             rc, out = run("alice", f"python3 ${probe} connect '{t}'")
