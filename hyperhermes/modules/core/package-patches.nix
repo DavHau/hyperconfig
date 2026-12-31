@@ -278,5 +278,9 @@
     # Tests only: a test's systemd scope probe leaves nothing for the next test.
     # Order-free: tests/conftest.py and a file of its own.
     ./patches/hermes-scope-probe-test-isolation.patch
+    # A scheduled run that a restart ended before the model's first answer gets
+    # hermes' own re-runs after 5, 15 and 30 minutes. Last: made on top of all
+    # the patches above; store-contention edits turn_tool_round.py, too.
+    ./patches/hermes-cron-lost-before-model.patch
   ];
 }

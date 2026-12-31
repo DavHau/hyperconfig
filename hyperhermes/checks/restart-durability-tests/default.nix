@@ -106,6 +106,14 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     # hermes-scope-probe-test-isolation.patch, and upstream's test that the leftover broke
     "tests/gateway/test_systemd_scope_probe_isolation.py"
     "tests/hermes_cli/test_kanban_gateway_restart_handoff.py"
+    # hermes-cron-lost-before-model.patch, and upstream's tests of the re-runs and of the recovery it extends
+    "tests/cron/test_lost_before_model.py"
+    "tests/cron/test_unreachable_retry.py"
+    "tests/cron/test_cron_recovery.py"
+    "tests/cron/test_cron_recover_pause.py"
+    "tests/cron/test_canonical_receipt_bookkeeping.py"
+    "tests/cron/test_live_firer_receipt_recovery.py"
+    "tests/gateway/test_session_cron.py"
     # hermes-interrupted-call-names.patch, and upstream's tests of the effect fence it changes
     "tests/tools/test_interrupted_call_names.py"
     "tests/agent/subagents/test_resume_effect_fence.py"

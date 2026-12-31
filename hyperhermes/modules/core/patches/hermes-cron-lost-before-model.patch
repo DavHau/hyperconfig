@@ -1,0 +1,1190 @@
+hermes v1.1.0: a scheduled run that a restart ended before the model's first
+answer is run again.
+
+A job's model endpoint was down. Its run waited for the endpoint, as it should,
+and after four hours the host rebooted. The next gateway settled the run as
+"interrupted (not replayed)" and booked it as failed; the job's next run was the
+next day. Hermes re-runs a job 5, 15 and 30 minutes after a run that never
+reached its model (cron/unreachable_retry.py), but only when the run itself
+could report that. A run that dies with its gateway leaves no result.
+
+Now such a run gets the same bounded re-runs. What it left must prove that it
+did nothing. An absent tool call row is no proof: a power cut can lose the store's
+last second, and an external runtime (codex app-server, an ACP agent) runs
+tools without a row. So the run writes a file before its agent starts, and the
+file is removed, synced to disk, before the model's work can act: at the first
+answer, before a tool round, before a request on a route that may run tools
+itself, and on a cancel. If the file cannot be removed, the run ends there as
+failed. No file is left where its directory cannot be synced. The run is flagged
+only when the file is still there, its process is gone, the admission was settled
+as interrupted without a result, and the session has no tool call and no answer.
+In any doubt it is booked as failed, as before.
+
+What plugins do at the start of a turn (pre_llm_call hooks, memory providers)
+comes before that and is repeated, as on the re-runs hermes had already.
+
+- Not re-run, as on the existing ladder: one-shots, manual runs, jobs with a
+  script or a monitor, and all jobs with cron.retry_unreachable: false.
+- The pause that the lost run itself caused is lifted before the run is booked,
+  because no re-run is planned for a paused job. A pause by the operator stays;
+  until now a lost run could overwrite it and then lift it. The fire's journal
+  names the pause before it is made, so a firer killed in between leaves no job
+  paused for good.
+- The count of re-runs survives a shutdown that books the job, so three lost
+  re-runs end the ladder.
+- The notice of the recovery is held while a re-run is planned. The notice that the
+  firer sends when its gateway goes away is unchanged.
+
+A request that was sent but not answered counts as unanswered: its tokens may
+be paid twice, as with hermes' own retries within a run.
+
+diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
+index 0fb51447..beeeda1c 100644
+--- a/agent/conversation_loop.py
++++ b/agent/conversation_loop.py
+@@ -1624,6 +1624,9 @@ def _turn_without_loop(agent: Any, s: _LoopState, block_message: str) -> Optiona
+ def _codex_app_server_turn(agent: Any, s: Any) -> Optional[dict[str, Any]]:
+     """The codex app-server's result for this turn, or None when its failure activated a fallback and the
+     generic loop retries the same user turn."""
++    # hyperhermes: codex runs its tools itself, so a restart must not re-run this cron fire.
++    if (_unanswered := getattr(agent, "_unanswered_run", None)) is not None:
++        _unanswered.drop()
+     # The codex thread takes no api_content sidecar and keeps every input, so only the spoken-reply
+     # note rides it (the reply must be brief); per-turn pre_llm_call context would pile up there.
+     user_input = s.user_message
+diff --git a/agent/turn_api_call.py b/agent/turn_api_call.py
+index 7cebcac0..a71e3a7d 100644
+--- a/agent/turn_api_call.py
++++ b/agent/turn_api_call.py
+@@ -94,6 +94,11 @@ def perform_api_call(
+         nonlocal thinking_spinner
+         thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
+ 
++    # hyperhermes: a cron run stays re-runnable after a restart only until something may have acted
++    # (cron/lost_before_model.py).
++    _unanswered = getattr(agent, "_unanswered_run", None)
++    if _unanswered is not None:
++        _unanswered.before_request(agent)
+     _use_streaming = _should_stream(agent)
+ 
+     def _perform_api_call(next_api_kwargs):
+@@ -154,6 +159,8 @@ def perform_api_call(
+                 bool(agent._pending_redirect) if _redirect_lock is not None
+                 else agent._has_pending_redirect()
+             )
++    if _unanswered is not None:
++        _unanswered.answered()
+     if _redirect_crossed_response:
+         # Response and redirect can cross threads: stop the spinner first, then book the
+         # completed attempt in the session ledger (without mutating context) before
+diff --git a/agent/turn_tool_round.py b/agent/turn_tool_round.py
+index 3d6e84e3..678bb1de 100644
+--- a/agent/turn_tool_round.py
++++ b/agent/turn_tool_round.py
+@@ -111,6 +111,16 @@ def run_tool_round(
+         tc for tc in assistant_message.tool_calls if tc.function.name not in _valid_names
+     ] if _tvv.mixed_invalid_batch else []
+ 
++    # hyperhermes: from here on a restart must not re-run this cron fire (cron/lost_before_model.py).
++    if (_unanswered := getattr(agent, "_unanswered_run", None)) is not None:
++        from cron.lost_before_model import EvidenceStays
++        try:
++            _unanswered.drop()
++        except EvidenceStays as exc:
++            # Raised further, it would become a tool result, and the model could still end the run as a success.
++            final_response, failed, _turn_exit_reason = str(exc), True, "rerun_evidence_stays"
++            return _verdict("break")
++
+     assistant_msg, duplicate_previous_interim = stage_tool_call_message(
+         agent, assistant_message=assistant_message, finish_reason=finish_reason, messages=messages
+     )
+diff --git a/cron/cancellation.py b/cron/cancellation.py
+index 08010e05..9dd0b0c8 100644
+--- a/cron/cancellation.py
++++ b/cron/cancellation.py
+@@ -64,6 +64,9 @@ def request_cancel(execution_id: str, *, reason: Optional[str] = None) -> Path:
+     path.parent.mkdir(parents=True, exist_ok=True)
+     if not path.exists():
+         _publish_first(path, (reason or _DEFAULT_REASON).strip().encode("utf-8"))
++    # hyperhermes: a restart must not re-run what the operator stopped; the marker goes with the firer.
++    from cron.lost_before_model import forget
++    forget(get_hermes_home(), execution_id)
+     _prune_stale_markers()
+     return path
+ 
+diff --git a/cron/lost_before_model.py b/cron/lost_before_model.py
+new file mode 100644
+index 00000000..9ad33a75
+--- /dev/null
++++ b/cron/lost_before_model.py
+@@ -0,0 +1,233 @@
++"""hyperhermes: a scheduled run that a restart ended before the model's first answer.
++
++The gateway owns an agent job's run. When it dies, the run's admission settles ``interrupted`` with no
++result, and nothing in it tells a run that only waited for its model from one that had already acted. The
++session store cannot tell either: a power cut may lose its last second of commits, the row of a tool
++call that ran included, and an external runtime runs tools without any row.
++
++So the run keeps positive evidence: a file, written before the agent starts, that says "this run has no answer
++yet". It is removed, and the removal synced to disk, before the model's work can act: at its first answer,
++before any tool round, before a request on a route that may run tools itself, and on a cancel. When that fails,
++the run ends as failed. The turn-start work of plugins (``pre_llm_call`` hooks, memory providers) comes before
++that and is repeated, as on the re-runs hermes had already. Only a run whose file is still there, whose process
++is gone and whose session shows no answer and no tool call is flagged for the bounded re-runs of
++``cron/unreachable_retry.py``. A missing file means "unknown": no re-run.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import logging
++import os
++import time
++from pathlib import Path
++from typing import Any, Callable, Optional
++
++from cron import unreachable_retry
++from cron.constants import is_recurring
++from hermes_cli.middleware import LLM_EXECUTION_MIDDLEWARE, SdkMiddlewareError
++
++logger = logging.getLogger("cron.scheduler")
++
++# Wires on which the model only ever answers: a tool runs in this process, after the answer.
++_ANSWER_ONLY_API_MODES = frozenset({"chat_completions", "anthropic_messages", "codex_responses", "bedrock_converse"})
++_FLAGS = ("_model_unreachable", "_session_storage_busy")
++
++
++def _path(home: Any, execution_id: str) -> Path:
++    name = hashlib.sha256(str(execution_id).encode()).hexdigest()
++    return Path(home) / "cron" / "unanswered" / f"{name}.json"
++
++
++def _sync_dir(path: Path) -> None:
++    """Unlike ``utils.fsync_directory``, OSError when it fails."""
++    if os.name == "nt":
++        return
++    fd = os.open(path, os.O_RDONLY)
++    try:
++        os.fsync(fd)
++    finally:
++        os.close(fd)
++
++
++def _remove(path: Path) -> None:
++    """Unlink *path* and sync that to disk, also when an earlier call got only half way; OSError when either fails."""
++    path.unlink(missing_ok=True)
++    for directory in path.parents[:2]:  # someone may have deleted the directory itself
++        try:
++            return _sync_dir(directory)
++        except FileNotFoundError:
++            continue
++
++
++def _boot_id() -> Optional[str]:
++    from hermes_cli.process_identity import _live_boot_id
++    return _live_boot_id() or None
++
++
++def _may_run_tools_itself(agent: Any) -> bool:
++    """Whether a request on *agent*'s current route may act before it answers."""
++    from agent.side_question_request import _agent_provider_refusal
++    from hermes_cli.plugins import _delivery_manager
++    return (agent.api_mode not in _ANSWER_ONLY_API_MODES or _agent_provider_refusal(agent) is not None
++            or bool(_delivery_manager()._middleware.get(LLM_EXECUTION_MIDDLEWARE)))
++
++
++class EvidenceStays(SdkMiddlewareError):
++    """The file cannot be removed, so nothing may act: the turn ends as failed, without a provider retry."""
++
++
++class Unanswered:
++    """One run's evidence file, held by its agent as ``_unanswered_run``."""
++
++    def __init__(self, path: Path) -> None:
++        self._path: Optional[Path] = path
++
++    def drop(self) -> None:
++        """The run may act from here on. ``EvidenceStays`` when it may not."""
++        if self._path is not None:
++            try:
++                _remove(self._path)
++            except OSError as exc:
++                raise EvidenceStays(f"Run stopped before it could act: {self._path} cannot be removed ({exc}), and "
++                                    "while it exists a restart may run the job twice. Check the disk.") from exc
++            self._path = None
++
++    def before_request(self, agent: Any) -> None:
++        if self._path is None:
++            return
++        try:
++            acts = _may_run_tools_itself(agent)
++        except Exception:
++            logger.debug("Cannot tell what this route runs", exc_info=True)
++            acts = True
++        if acts:
++            self.drop()
++
++    def answered(self) -> None:
++        """An answer alone repeats nothing, so a failure waits for ``drop`` before the first tool."""
++        try:
++            self.drop()
++        except EvidenceStays:
++            logger.warning("Could not remove %s", self._path, exc_info=True)
++
++
++def arm(home: Any, job: dict[str, Any], execution_id: Optional[str], session_id: str, *,
++        extra_prompt: Optional[str], cancel_event: Any) -> Optional[Unanswered]:
++    """Write the evidence for a run a re-run would repeat exactly; None for any other, or on failure."""
++    try:
++        if not execution_id or extra_prompt or not is_recurring(job) or unreachable_retry.rerun_would_differ(job):
++            return None
++        from cron.executions import _process_start_time
++        from utils import atomic_json_write
++        path = _path(home, execution_id)
++        atomic_json_write(path, {
++            "job_id": job["id"], "execution_id": execution_id, "session_id": session_id, "pid": os.getpid(),
++            "started": _process_start_time(os.getpid()), "boot": _boot_id()}, mode=0o600)
++        _sync_dir(path.parent)  # where this fails, drop() would fail too, and stop every run at its first tool
++        evidence = Unanswered(path)
++        # After the write: a cancel removes the file after it is set, so one of the two sees the other.
++        if cancel_event is not None and cancel_event.is_set():
++            evidence.drop()
++        return evidence
++    except Exception as exc:
++        logger.warning("Job '%s': a restart before its first answer will not re-run it: %s", job["id"], exc,
++                       exc_info=not isinstance(exc, OSError))
++        forget(home, execution_id)
++        path = _path(home, execution_id)
++        return Unanswered(path) if path.exists() else None  # still there: drop() tries again before a tool
++
++
++def forget(home: Any, execution_id: str) -> None:
++    """This run is never re-run: it was cancelled, or its evidence is incomplete."""
++    path = _path(home, execution_id)
++    try:
++        if path.exists():
++            _remove(path)
++    except OSError as exc:
++        logger.warning("Could not remove the re-run evidence of %s: %s", execution_id, exc)
++
++
++def _writer_gone(evidence: dict[str, Any]) -> bool:
++    boot = _boot_id()
++    if boot and evidence.get("boot") and boot != evidence["boot"]:
++        return True  # another boot: a process with the same pid is another one
++    from cron.executions import _owner_is_live
++    return not _owner_is_live(int(evidence["pid"]), evidence.get("started"))
++
++
++def flags_for_lost_run(store: Any, row: dict[str, Any]) -> dict[str, bool]:
++    """The ladder's flag for a terminal admission without a result, or {} unless every proof is there."""
++    if row.get("outcome") != "interrupted":
++        return {}
++    try:
++        execution_id, home = row["request_id"].rsplit(":", 1)[-1], store.scope.profile_dir
++        path = _path(home, execution_id)
++        if not path.exists():
++            return {}
++        evidence = json.loads(path.read_text(encoding="utf-8"))
++        session_id = row["target_session_id"]
++        if (evidence["execution_id"] != execution_id or evidence["session_id"] != session_id
++                or row["request_id"] != f"cron:{evidence['job_id']}:{execution_id}"
++                or (Path(home) / "cron" / "cancels" / f"{execution_id}.cancel").exists()
++                or not _writer_gone(evidence)):
++            return {}
++        for sid in {session_id, *store.lineage.chain(session_id)}:
++            session = store.sessions.get(sid)
++            if session is None or session.tool_call_count or session.api_call_count:
++                return {}
++    except Exception:
++        logger.warning("Cannot tell whether a lost cron run had acted; not re-running it", exc_info=True)
++        return {}
++    logger.info("Cron run %s was lost before its model answered; it can be re-run", execution_id)
++    return {"_model_unreachable": True}
++
++
++def prepare_rerun(job: dict[str, Any], execution: Optional[dict[str, Any]], lift_pause: Callable[[], None]) -> None:
++    """Receipt recovery is about to book *job* (the snapshot the run started with) as failed. When it is
++    flagged for a re-run, make the stored job ready for one, or take the flag off, so the notice is
++    held exactly when a re-run is planned."""
++    if not any(job.get(flag) for flag in _FLAGS):
++        return
++    from cron.executions import list_executions
++    from cron.jobs import get_job, update_job
++
++    lift_pause()  # the ladder never plans a run of a paused job
++    current = get_job(job["id"]) or {}
++    newer = next((e for e in list_executions(job_id=job["id"], limit=20) if e["status"] != "missed"), None)
++    if (current.get("state") == "paused" or current.get("enabled") is False or execution is None
++            or newer is None or newer["id"] != execution["id"]):
++        for flag in _FLAGS:  # held by the operator, or a later run took its place
++            job.pop(flag, None)
++        return
++    key = unreachable_retry.STATE_KEY
++    if execution["id"] not in (current.get("canonical_completions") or ()) and job.get(key) != current.get(key):
++        # The shutdown's own booking cleared the count of re-runs: without it the ladder never ends.
++        update_job(job["id"], {key: job.get(key)})
++    # The decision to hold the notice reads what the booking will read.
++    job.update({field: current.get(field) for field in ("schedule", "timezone", "repeat", "state")})
++    job["_scheduled_instant"] = execution.get("scheduled_instant")  # a re-run spends no `repeat` slot
++
++
++def _is_stale(path: Path) -> bool:
++    from cron.scheduler_authority import journal_path
++    if path.suffix == ".json":
++        try:
++            evidence = json.loads(path.read_text(encoding="utf-8"))
++            return not journal_path(evidence["job_id"], evidence["execution_id"]).exists()
++        except (ValueError, KeyError, TypeError):
++            pass
++    return time.time() - path.stat().st_mtime > 86400  # garbled, or the temp file of a killed write
++
++
++def sweep() -> None:
++    """Remove the evidence of every fire without a journal: recovery never asks about it again."""
++    from hermes_constants import get_hermes_home
++    directory = get_hermes_home() / "cron" / "unanswered"
++    for path in (*directory.glob("*.json"), *directory.glob(".*.tmp")):
++        try:
++            if _is_stale(path):
++                path.unlink(missing_ok=True)
++        except OSError:
++            logger.debug("Unreadable re-run evidence %s", path, exc_info=True)
+diff --git a/cron/scheduler.py b/cron/scheduler.py
+index 711026cc..b8f454ea 100644
+--- a/cron/scheduler.py
++++ b/cron/scheduler.py
+@@ -2439,6 +2439,11 @@ def run_job(
+         _session_db = _open_cron_session_db(job)
+         agent = _construct_cron_agent(AIAgent, job, _cfg, setup, workdir=scope.workdir, session_id=_cron_session_id,
+                                       session_db=_session_db, persistence=_session_db)
++        if owner_execution is not None:
++            # hyperhermes: until the model answers, a restart may re-run this fire (cron/lost_before_model.py)
++            from cron.lost_before_model import arm
++            agent._unanswered_run = arm(_get_hermes_home(), job, execution_id, _cron_session_id,
++                                        extra_prompt=extra_prompt, cancel_event=cancel_event)
+         _audit = _FireAudit(job, job_id, model)
+ 
+         result = _run_agent_with_watchdog(
+diff --git a/cron/scheduler_authority.py b/cron/scheduler_authority.py
+index ad6da05b..ce6f5cef 100644
+--- a/cron/scheduler_authority.py
++++ b/cron/scheduler_authority.py
+@@ -3,6 +3,7 @@ import asyncio
+ import hashlib
+ import json
+ import uuid
++from contextlib import suppress
+ from typing import Any
+ 
+ 
+@@ -47,17 +48,51 @@ def replayable_completions(job_id, completions):
+     return [eid for eid in completions or () if journal_path(job_id, eid).exists()]
+ 
+ 
++def _note_on_journal(journal, **fields):
++    from utils import atomic_json_write
++    if journal.exists():
++        record = json.loads(journal.read_text(encoding='utf-8-sig'))
++        atomic_json_write(journal, {**record, **fields}, mode=0o600, fsync_dir=True)
++
++
++def _recorded_pause(job_id, record):
++    """hyperhermes: the pause this journal answers for. A process killed between the pause and its record
++    leaves only the reason it was about to pause with."""
++    from cron.jobs import get_job
++    intended = record.get('pause_intended')
++    if record.get('pause_recorded') or not intended:
++        return record.get('pause_recorded')
++    job = get_job(job_id)
++    return _pause_identity(job) if job and job.get('paused_reason') == intended else None
++
++
++def _pause_unless_held(job_id, reason, journal):
++    """hyperhermes: ``pause_job``, but None for a job an operator already paused: overwriting that pause would
++    let this fire's receipt lift it. Another uncertain fire's pause is replaced, as before."""
++    from cron.jobs import get_job, pause_job
++    job = get_job(job_id)
++    if job is not None and job.get('state') == 'paused':
++        held = _pause_identity(job)
++        for other in journal.parent.glob('*.json'):
++            try:
++                if _recorded_pause(job_id, json.loads(other.read_text(encoding='utf-8-sig'))) == held:
++                    break
++            except (OSError, ValueError, AttributeError):
++                continue
++        else:
++            return None
++    with suppress(Exception):  # the pause matters more than its note
++        _note_on_journal(journal, pause_intended=reason)
++    return pause_job(job_id, reason=reason)
++
++
+ def pause_for_unknown(job_id, execution_id, reason):
+     """The firer pauses the job for this fire's unverified admission and records that exact pause
+     on the fire's journal, so the receipt that later proves the run terminal can lift it."""
+-    from cron.jobs import pause_job
+-    from utils import atomic_json_write
+-    paused = pause_job(job_id, reason=reason)
+     journal = journal_path(job_id, execution_id)
+-    if paused and journal.exists():
+-        record = json.loads(journal.read_text(encoding='utf-8-sig'))
+-        record['pause_recorded'] = _pause_identity(paused)
+-        atomic_json_write(journal, record, mode=0o600, fsync_dir=True)
++    paused = _pause_unless_held(job_id, reason, journal)
++    if paused:
++        _note_on_journal(journal, pause_recorded=_pause_identity(paused))
+ 
+ 
+ def _lift_pause(job_id, pause):
+@@ -247,7 +282,8 @@ def reconcile_pending(*, allow_connect=True):
+     from hermes_constants import get_hermes_home
+     from hermes_cli.gateway_client import connect_gateway
+     from cron.executions import FIRER_FINISHED_STATES, execution_owner_live, get_execution
+-    from cron.jobs import get_job, pause_job
++    from cron.jobs import get_job
++    from cron.lost_before_model import prepare_rerun, sweep
+     from cron.scheduler import (_RunDelivery, _FireOwnership, _apply_agent_failure_marker,
+                                 _fire_secret_scope, _save_compose_deliver)
+     from cron.scheduler_bookkeeping import fail_empty_response, finish_completed_run
+@@ -298,13 +334,14 @@ def reconcile_pending(*, allow_connect=True):
+             if state['status'] != 'terminal':
+                 if state['status'] == 'unknown' and not record.get('pause_recorded'):
+                     reason = 'Canonical cron unknown; no automatic re-execution'
+-                    record['pause_recorded'] = _pause_identity(pause_job(params['job_id'], reason=reason))
++                    record['pause_recorded'] = _pause_identity(_pause_unless_held(params['job_id'], reason, journal))
+                     atomic_json_write(journal, record, mode=0o600, fsync_dir=True)
+                 continue
+             success, output, answer, error = state['result']
+             job = dict(state['job'], **(state.get('job_flags') or {}))
+             job['execution_id'] = params['request_id']
+             job['_run_session_id'] = state.get('session_id')
++            prepare_rerun(job, row, lambda: _lift_pause(params['job_id'], _recorded_pause(params['job_id'], record)))
+             # The same result verdicts as the ordinary tail: an agent-declared [CRON_FAILURE] and a
+             # blank answer are failures, whichever process books them.
+             success, error, declared = _apply_agent_failure_marker(job, success, error, answer)
+@@ -321,6 +358,7 @@ def reconcile_pending(*, allow_connect=True):
+                                      verbose=False, execution_token=None)
+                 fail_empty_response(delivery, answer)
+             if finish_completed_run(delivery, None, params['request_id'], recovered=True):
+-                _lift_pause(params['job_id'], record.get('pause_recorded'))
++                _lift_pause(params['job_id'], _recorded_pause(params['job_id'], record))
+         except Exception:
+             logging.getLogger(__name__).warning('Cron receipt recovery deferred: %s', journal, exc_info=True)
++    sweep()
+diff --git a/cron/unreachable_retry.py b/cron/unreachable_retry.py
+index 5a3521a8..0a97b169 100644
+--- a/cron/unreachable_retry.py
++++ b/cron/unreachable_retry.py
+@@ -97,6 +97,12 @@ def is_session_storage_busy_failure(result: Any) -> bool:
+             and not result.get("tool_calls_attempted"))
+ 
+ 
++def rerun_would_differ(job: dict[str, Any]) -> bool:
++    """A re-run of this fire would not repeat it (the reasons: ``flag_transient_retry_failure``)."""
++    return bool(job.get("script") or job.get("monitor_script") or job.get("monitor_url")
++                or job.get("manual_run_prompt") or extra_fire.is_extra(job))
++
++
+ def flag_transient_retry_failure(
+     job: dict[str, Any], exc: BaseException, agent: Any = None, result: Any = None,
+ ) -> Optional[str]:
+@@ -112,8 +118,7 @@ def flag_transient_retry_failure(
+     * a manual run-now (``extra_fire``) or a run scoped by a one-fire ``manual_run_prompt``:
+       completion consumes that prompt and keeps the pending slot, so a re-run would move
+       the slot and run the base prompt instead."""
+-    if (job.get("script") or job.get("monitor_script") or job.get("monitor_url")
+-            or job.get("manual_run_prompt") or extra_fire.is_extra(job)):
++    if rerun_would_differ(job):
+         return None
+     if is_model_unreachable_failure(exc, agent):
+         job["_model_unreachable"] = True
+diff --git a/gateway/session_cron.py b/gateway/session_cron.py
+index bc1211a3..5a27b992 100644
+--- a/gateway/session_cron.py
++++ b/gateway/session_cron.py
+@@ -233,7 +233,7 @@ async def operation(authority, name, params, actor=None):
+     authority.authorize(actor, ref, 'session:submit')
+     # The firer polls this every <= 2 s per running job: one worker hop reads the row (and a terminal
+     # row's saved result), so slow storage delays the poll, never the owner loop.
+-    row, saved = await asyncio.to_thread(_read_admission, authority_persistence(authority), params['admission_id'],
++    row, saved, lost_flags = await asyncio.to_thread(_read_admission, authority_persistence(authority), params['admission_id'],
+                                          name == 'status')
+     from gateway.owner_identity import same_owner
+     if row is None or row['target_session_id'] != ref.session_id or not same_owner(row['principal_id'], actor.subject):
+@@ -245,6 +245,10 @@ async def operation(authority, name, params, actor=None):
+             # The claim commits before execute() registers its event; latching the
+             # cancellation on the admission here means that window cannot lose it.
+             _cancellations(authority).setdefault(row['admission_id'], threading.Event()).set()
++            # hyperhermes: nor may a restart re-run it (an operator's cancel, a lost fire claim).
++            from cron.lost_before_model import forget
++            await asyncio.to_thread(forget, authority_persistence(authority).scope.profile_dir,
++                                    row['request_id'].rsplit(':', 1)[-1])
+         return {'ok': True}
+     result, flags = None, {}
+     if row['status'] == 'terminal':
+@@ -252,20 +256,25 @@ async def operation(authority, name, params, actor=None):
+         flags = (saved['result'].get('cron_job_flags') or {}) if saved else {}
+         if result is None:
+             result = [False, '', '', row.get('outcome') or 'unknown_execution']
++            flags = lost_flags
+     from cron.scheduler_liveness import owner_progress
+     return {'status': row['status'], 'result': result, 'job_flags': flags,
+             'progress_at': owner_progress.get(row['request_id'].rsplit(':', 1)[-1])}
+ 
+ 
+ def _read_admission(store, admission_id, with_result):
+-    """``(row, saved result)`` of a cron admission, read in a worker thread; the result only for a
+-    terminal row a ``status`` poll asked about (``cancel`` never reads it)."""
++    """``(row, saved result, flags of a run lost without one)`` of a cron admission, read in a worker
++    thread; the last two only for a terminal row a ``status`` poll asked about (``cancel`` never reads them)."""
+     from gateway.session_authority import admission_row
+     row = admission_row(store.admissions.get(admission_id=admission_id))
+     if not with_result or row is None or row['status'] != 'terminal':
+-        return row, None
++        return row, None, {}
+     from gateway.session_results import admission_result
+-    return row, admission_result(store, admission_id)
++    saved = admission_result(store, admission_id)
++    if saved:
++        return row, saved, {}
++    from cron.lost_before_model import flags_for_lost_run
++    return row, saved, flags_for_lost_run(store, row)
+ 
+ 
+ def _cancellations(authority):
+diff --git a/tests/cron/test_lost_before_model.py b/tests/cron/test_lost_before_model.py
+new file mode 100644
+index 00000000..6388a476
+--- /dev/null
++++ b/tests/cron/test_lost_before_model.py
+@@ -0,0 +1,628 @@
++"""hyperhermes: a scheduled run that a restart ended before the model's first answer is re-run (cron/lost_before_model.py).
++
++The gateway is a real process that runs the fire with the real agent against a local endpoint, and is killed
++with SIGKILL. This process is the next gateway: it settles the lost admission and recovers the receipt.
++"""
++import asyncio
++from datetime import datetime, timedelta
++import json
++import os
++from pathlib import Path
++import shutil
++import signal
++import socket
++import stat
++import subprocess
++import sys
++import threading
++import time
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from types import SimpleNamespace
++
++import pytest
++
++from cron import executions, jobs, lost_before_model, scheduler_authority
++from cron import unreachable_retry as ur
++
++GATEWAY = r'''
++import asyncio, json, logging, os, sys
++from types import SimpleNamespace
++logging.basicConfig(level=logging.INFO, stream=sys.stderr)
++from cron import executions, jobs, scheduler_authority
++from gateway import session_cron
++from gateway.config import GatewayConfig, Platform
++from gateway.session import SessionStore
++from gateway.session_authority import SessionAuthority, admission_row
++from gateway.session_contract import SessionRef
++from gateway.session_local_recovery import local_adapter_map
++from pathlib import Path
++from persistence_assembly import open_persistence, profile_scope
++
++home, job_id, extra = Path(os.environ["HERMES_HOME"]), sys.argv[1], json.loads(sys.argv[2])
++job = jobs.get_job(job_id)
++fire = executions.create_execution(job_id, source="builtin", scheduled_instant=job["next_run_at"])["id"]
++executions.mark_execution_running(fire)
++db = open_persistence(profile_scope(home=home))
++runner = SimpleNamespace(_draining=False, session_store=SessionStore(home / "sessions", GatewayConfig()), adapters={})
++authority = SessionAuthority(runner, profile_id=str(home), instance_id="first", persistence=db,
++                             epoch=db.runtime.begin_epoch(instance_id="first"))
++authority._schedule = lambda ref: None
++runner.session_authority = authority
++
++async def main():
++    params = {"job_id": job_id, "request_id": fire, "extra_prompt": extra}
++    journal = scheduler_authority.journal_path(job_id, fire)
++    journal.parent.mkdir(parents=True, exist_ok=True)
++    journal.write_text(json.dumps({"params": params, "receipt": None}))
++    receipt = await session_cron.operation(authority, "submit", params)
++    row = admission_row(db.admissions.claim(epoch=authority.epoch, session_id=receipt["session_id"]))
++    policy = local_adapter_map(authority)[Platform.LOCAL].policies[receipt["session_id"]]
++    print("FIRE", fire, receipt["session_id"], receipt["admission_id"], flush=True)
++    async def cancel():
++        while not os.path.exists(home / "cancel-now"):
++            await asyncio.sleep(0.05)
++        await session_cron.operation(authority, "cancel", receipt)
++        os.kill(os.getpid(), 9)  # before the run could wind down
++    task = asyncio.create_task(cancel())
++    await session_cron.execute(authority, SessionRef(authority.profile_id, receipt["session_id"]), row, policy)
++
++asyncio.run(main())
++'''
++
++
++class Model(ThreadingHTTPServer):
++    """A chat-completions endpoint: ``reply`` is None (never answers), or the messages it sends in turn."""
++    daemon_threads = True
++
++    def __init__(self, replies):
++        self.replies, self.requests, self.release = list(replies), 0, threading.Event()
++        self.before_reply = lambda: None
++        super().__init__(("127.0.0.1", 0), Handler)
++
++    @property
++    def url(self):
++        return f"http://127.0.0.1:{self.server_address[1]}/v1"
++
++
++class Handler(BaseHTTPRequestHandler):
++    def log_message(self, *args):
++        pass
++
++    def do_GET(self):
++        self.send_error(404)
++
++    def do_POST(self):
++        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
++        if not self.path.endswith("/chat/completions"):
++            return self.send_error(404)
++        self.server.requests += 1
++        if not self.server.replies:
++            self.server.release.wait(120)
++            return None
++        self.server.before_reply()
++        message = self.server.replies.pop(0)
++        finish = "tool_calls" if message.get("tool_calls") else "stop"
++        base = {"id": "c", "created": 1, "model": "m"}
++        usage = {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10}
++        if body.get("stream"):
++            events = [{**base, "object": "chat.completion.chunk",
++                       "choices": [{"index": 0, "delta": {"role": "assistant", **message}, "finish_reason": None}]},
++                      {**base, "object": "chat.completion.chunk", "usage": usage,
++                       "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}]
++            data = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
++            kind = "text/event-stream"
++        else:
++            data = json.dumps({**base, "object": "chat.completion", "usage": usage,
++                               "choices": [{"index": 0, "message": {"role": "assistant", **message},
++                                            "finish_reason": finish}]})
++            kind = "application/json"
++        self.send_response(200)
++        self.send_header("Content-Type", kind)
++        self.send_header("Content-Length", str(len(data.encode())))
++        self.end_headers()
++        self.wfile.write(data.encode())
++        return None
++
++
++def closed_port():
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
++
++
++@pytest.fixture
++def home(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    monkeypatch.setattr("cron.delivery_queue.DELIVERY_DB", tmp_path / "cron" / "deliveries.db", raising=False)
++    with jobs.use_cron_store(tmp_path):
++        yield tmp_path
++
++
++def configure(home, url, extra="", cron=""):
++    (home / "config.yaml").write_text(
++        f"model:\n  default: m\n  provider: custom\n  base_url: {url}\n  api_key: test-key\n"
++        "agent:\n  api_max_retries: 1\nmemory:\n  memory_enabled: false\n  user_profile_enabled: false\n"
++        f"cron:\n  preflight: false\n{cron}" + extra)
++
++
++def wait_until(check, what, log, seconds=90):
++    end = time.monotonic() + seconds
++    while not check():
++        assert time.monotonic() < end, f"{what} did not happen:\n{log.read_text()[-6000:]}"
++        time.sleep(0.05)
++
++
++def lose_run(home, job, until, *, extra_prompt=None, cancel=False):
++    """Fire *job* in a gateway process and kill it as soon as *until(log text)*. Returns the fire's id."""
++    log, out = home / "gateway.log", home / "gateway.out"
++    with log.open("w") as err, out.open("w") as stdout:
++        gateway = subprocess.Popen([sys.executable, "-c", GATEWAY, job["id"], json.dumps(extra_prompt)],
++                                   stdout=stdout, stderr=err, start_new_session=True,
++                                   env={**os.environ, "HERMES_HOME": str(home)})
++        try:
++            def ready():
++                assert gateway.poll() is None, log.read_text()[-6000:]
++                return "FIRE" in out.read_text() and until(log.read_text())
++            wait_until(ready, "the state to kill the gateway in", log)
++            if cancel:
++                (home / "cancel-now").touch()
++                gateway.wait(timeout=30)
++        finally:
++            if gateway.poll() is None:
++                os.killpg(gateway.pid, signal.SIGKILL)
++            gateway.wait(timeout=30)
++    return next(line for line in out.read_text().splitlines() if line.startswith("FIRE")).split()[1]
++
++
++def give_up(job, fire, reason="unverified admission"):
++    """What the firer does when its gateway goes away."""
++    scheduler_authority.pause_for_unknown(job["id"], fire, reason)
++
++
++def next_gateway(home, times=1):
++    """Boot recovery and the first ticks of the gateway after the restart."""
++    from gateway import session_cron
++    from gateway.config import GatewayConfig
++    from gateway.session import SessionStore
++    from gateway.session_authority import SessionAuthority
++    from gateway.session_unattended_unknown import settle_recovered_unattended
++    from persistence_assembly import open_persistence, profile_scope
++    db = open_persistence(profile_scope(home=home))
++    epoch = db.runtime.begin_epoch(instance_id="second")
++    db.admissions.recover(epoch=epoch)
++    settle_recovered_unattended(db, epoch)
++    runner = SimpleNamespace(_draining=False, session_store=SessionStore(home / "sessions", GatewayConfig()), adapters={})
++    authority = SessionAuthority(runner, profile_id=str(home), instance_id="second", persistence=db, epoch=epoch)
++    authority._schedule = lambda ref: None
++    runner.session_authority = authority
++
++    async def ticks():
++        session_cron.bind_owner(authority)
++        try:
++            for _ in range(times):
++                await asyncio.to_thread(scheduler_authority.reconcile_pending)
++        finally:
++            session_cron.unbind_owner(authority)
++    try:
++        asyncio.run(ticks())
++    finally:
++        db.close()
++
++
++def notices():
++    from cron import delivery_queue
++    found = []
++    while (item := delivery_queue.claim_next()) is not None:
++        found.append(item["content"])
++    return found
++
++
++def minutes_to_next_run(job):
++    saved = jobs.get_job(job["id"])
++    return (datetime.fromisoformat(saved["next_run_at"]) - datetime.now().astimezone()) / timedelta(minutes=1)
++
++
++def assert_rerun(job, attempt=1):
++    saved = jobs.get_job(job["id"])
++    assert (saved["state"], saved["enabled"], saved["paused_reason"]) == ("scheduled", True, None)
++    assert (saved.get(ur.STATE_KEY) or {}).get("attempt") == attempt
++    assert 0 < minutes_to_next_run(job) <= ur.RETRY_DELAYS_SECONDS[attempt - 1] / 60
++    assert notices() == []
++
++
++def assert_final(job, state="scheduled"):
++    saved = jobs.get_job(job["id"])
++    assert saved["state"] == state and saved.get(ur.STATE_KEY) is None
++    assert (saved["last_status"], saved["last_error"]) == ("error", "interrupted")
++    assert saved["next_run_at"] is None or minutes_to_next_run(job) > 60
++    assert len(notices()) == 1
++
++
++def files(home):
++    return list((home / "cron" / "unanswered").glob("*"))
++
++
++def daily(**kw):
++    return jobs.create_job(prompt="report", schedule="every 24h", deliver="telegram:1", **kw)
++
++
++def offline(home, cron=""):
++    configure(home, f"http://127.0.0.1:{closed_port()}/v1", cron=cron)
++    return lambda log: "Network unreachable" in log
++
++
++def test_run_waiting_for_its_model_is_rerun_after_a_restart(home):
++    """2026-12-31: the endpoint was down, the run waited for it, the host rebooted. The firer paused the job;
++    the next gateway plans a re-run in 5 minutes, sends no notice of its own and lifts that pause."""
++    until = offline(home)
++    job = daily()
++    fire = lose_run(home, job, until)
++    give_up(job, fire)
++    assert jobs.get_job(job["id"])["state"] == "paused"
++    next_gateway(home, times=3)
++    assert_rerun(job)
++    saved = jobs.get_job(job["id"])
++    assert saved["repeat"]["completed"] == 1 and saved["failure_streak"] == 1
++    assert executions.get_execution(fire)["status"] == "failed"
++    assert not scheduler_authority.journal_path(job["id"], fire).exists()
++    # The parked instant really fires, and nothing of the lost run is left to be recovered again.
++    from unittest.mock import patch
++    at = datetime.fromisoformat(saved["next_run_at"]) + timedelta(seconds=1)
++    with patch("cron.jobs._hermes_now", lambda: at):
++        assert job["id"] in {due["id"] for due in jobs.get_due_jobs()}
++    assert not files(home)
++
++
++def test_request_without_an_answer_is_rerun(home):
++    model = Model([])
++    threading.Thread(target=model.serve_forever, daemon=True).start()
++    try:
++        configure(home, model.url)
++        job = daily()
++        lose_run(home, job, lambda log: model.requests)
++    finally:
++        model.release.set()
++        model.shutdown()
++        model.server_close()
++    next_gateway(home)
++    assert_rerun(job)
++
++
++APPROVED = "approvals:\n  mode: 'off'\n  cron_mode: approve\n"
++
++
++def terminal(command):
++    return {"index": 0, "id": "call_1", "type": "function", "function": {
++        "name": "terminal", "arguments": json.dumps({"command": command, "timeout": 60})}}
++
++
++def test_run_with_a_tool_call_is_not_rerun(home):
++    marker = home / "tool-ran"
++    model = Model([{"content": None, "tool_calls": [terminal(f"touch {marker}; sleep 60")]}])
++    threading.Thread(target=model.serve_forever, daemon=True).start()
++    try:
++        configure(home, model.url, APPROVED)
++        job = daily(enabled_toolsets=["terminal"])
++        fire = lose_run(home, job, lambda log: marker.exists())
++    finally:
++        model.release.set()
++        model.shutdown()
++        model.server_close()
++    assert files(home) == []  # the proof itself, whatever a power cut takes from the store
++    give_up(job, fire)
++    next_gateway(home)
++    assert_final(job)
++
++
++def test_run_fails_when_the_evidence_cannot_be_removed(home):
++    """No tool runs, and the run ends there as failed: the model gets no chance to report a success without it."""
++    marker = home / "tool-ran"
++    model = Model([{"content": None, "tool_calls": [terminal(f"touch {marker}")]}, {"content": "all done"}])
++    model.before_reply = lambda: (home / "cron" / "unanswered").chmod(0o500)
++    threading.Thread(target=model.serve_forever, daemon=True).start()
++    try:
++        configure(home, model.url, APPROVED)
++        job = daily(enabled_toolsets=["terminal"])
++        run = subprocess.run([sys.executable, "-c", GATEWAY, job["id"], "null"], capture_output=True, text=True,
++                             timeout=120, env={**os.environ, "HERMES_HOME": str(home)})
++    finally:
++        (home / "cron" / "unanswered").chmod(0o700)
++        model.release.set()
++        model.shutdown()
++        model.server_close()
++    assert len(files(home)) == 1 and not marker.exists() and model.requests == 1
++    assert run.returncode and "RuntimeError: Run stopped before it could act" in run.stderr.splitlines()[-1], run.stderr[-6000:]
++
++
++def test_run_with_a_model_answer_is_not_rerun(home):
++    """The answer has no tool call, and is unusable, so the agent asks again: killed in that second request."""
++    model = Model([{"content": ""}])
++    threading.Thread(target=model.serve_forever, daemon=True).start()
++    try:
++        configure(home, model.url)
++        job = daily()
++        lose_run(home, job, lambda log: model.requests > 1)
++    finally:
++        model.release.set()
++        model.shutdown()
++        model.server_close()
++    assert files(home) == []
++    next_gateway(home)
++    assert_final(job)
++
++
++@pytest.mark.parametrize("cancel", ["owner", "marker"])
++def test_cancelled_run_is_not_rerun(home, cancel):
++    """``owner``: the firer's cancel, also sent for a lost fire claim. ``marker``: ``hermes cron cancel``, whose
++    marker the firer removes when it ends."""
++    until = offline(home)
++    job = daily()
++    fire = lose_run(home, job, until, cancel=cancel == "owner")
++    if cancel == "marker":
++        from cron.cancellation import clear_cancel, request_cancel
++        request_cancel(fire)
++        clear_cancel(fire)
++    next_gateway(home)
++    assert_final(job)
++
++
++def test_operator_pause_is_kept(home):
++    until = offline(home)
++    before, after = daily(), daily()
++    jobs.pause_job(before["id"], reason="mine")  # while the run was waiting
++    for job in (before, after):
++        give_up(job, lose_run(home, job, until))
++    jobs.resume_job(after["id"])
++    jobs.pause_job(after["id"], reason="mine")
++    next_gateway(home, times=2)
++    for job in (before, after):
++        saved = jobs.get_job(job["id"])
++        assert (saved["state"], saved["enabled"], saved["paused_reason"]) == ("paused", False, "mine")
++        assert saved.get(ur.STATE_KEY) is None
++    assert len(notices()) == 2
++
++
++@pytest.mark.parametrize("operator", [False, True])
++def test_pause_of_a_firer_killed_before_it_recorded_it(home, monkeypatch, operator):
++    until = offline(home)
++    job = daily()
++    fire = lose_run(home, job, until)
++    pause = jobs.pause_job
++
++    class Killed(BaseException):
++        pass
++
++    def pause_and_die(*args, **kw):
++        pause(*args, **kw)
++        raise Killed
++    with monkeypatch.context() as m, pytest.raises(Killed):
++        m.setattr(jobs, "pause_job", pause_and_die)
++        give_up(job, fire)
++    assert jobs.get_job(job["id"])["state"] == "paused"
++    if operator:
++        jobs.resume_job(job["id"])
++        jobs.pause_job(job["id"], reason="mine")
++    next_gateway(home, times=2)
++    if operator:
++        assert jobs.get_job(job["id"])["paused_reason"] == "mine"
++    else:
++        assert_rerun(job)
++
++
++def test_operator_resume_holds_while_the_run_is_uncertain(home, monkeypatch):
++    """A firer killed before it recorded its pause; the next ticks still cannot tell how the run ended."""
++    job = daily()
++    journal = scheduler_authority.journal_path(job["id"], "f1")
++    journal.parent.mkdir(parents=True, exist_ok=True)
++    journal.write_text(json.dumps({"params": {"job_id": job["id"], "request_id": "f1", "extra_prompt": None},
++                                   "receipt": None, "pause_intended": "connection lost"}))
++    jobs.pause_job(job["id"], reason="connection lost")
++
++    class Client:
++        async def __aenter__(self):
++            return self
++
++        async def __aexit__(self, *exc):
++            return False
++
++        async def rpc(self, *args, **kw):
++            return {"status": "unknown"}
++    monkeypatch.setattr("hermes_cli.gateway_client.connect_gateway", Client)
++    scheduler_authority.reconcile_pending()
++    assert jobs.get_job(job["id"])["state"] == "paused"
++    jobs.resume_job(job["id"])
++    scheduler_authority.reconcile_pending()
++    assert jobs.get_job(job["id"])["state"] == "scheduled"
++
++
++def test_switched_off_in_the_config(home):
++    until = offline(home, cron="  retry_unreachable: false\n")
++    job = daily()
++    give_up(job, lose_run(home, job, until))
++    next_gateway(home)
++    assert_final(job)
++
++
++def test_a_later_run_takes_the_place_of_the_rerun(home):
++    until = offline(home)
++    job = daily()
++    lose_run(home, job, until)
++    later = executions.create_execution(job["id"], source="builtin")["id"]
++    executions.finish_execution(later, success=True)
++    next_gateway(home)
++    assert_final(job)
++
++
++def test_ladder_ends(home):
++    """Every re-run is lost the same way, and each shutdown books the job, which clears its count."""
++    until = offline(home)
++    job = daily()
++    for attempt in range(1, len(ur.RETRY_DELAYS_SECONDS) + 1):
++        lose_run(home, job, until)
++        jobs.mark_job_run(job["id"], False, "Interrupted by shutdown", ladder_rung=attempt > 1)
++        next_gateway(home)
++        assert_rerun(job, attempt)
++    lose_run(home, job, until)
++    next_gateway(home)
++    assert_final(job)
++
++
++def test_a_malformed_job_still_runs(home):
++    assert evidence(home, {"id": "job", "schedule": "every 1h"}) is None
++
++
++def evidence(home, job, **kw):
++    args = {"extra_prompt": None, "cancel_event": None, **kw}
++    return lost_before_model.arm(home, job, "fire", "session", **args)
++
++
++HOURLY = {"id": "job", "schedule": {"kind": "interval", "minutes": 60}}
++
++
++def test_directory_that_cannot_be_synced_leaves_no_evidence(home, monkeypatch):
++    """Its removal could not be synced either, so every run would stop at its first tool."""
++    fsync = os.fsync
++
++    def files_only(fd):
++        if stat.S_ISDIR(os.fstat(fd).st_mode):
++            raise OSError(22, "Invalid argument")
++        fsync(fd)
++    monkeypatch.setattr(os, "fsync", files_only)
++    assert evidence(home, HOURLY) is None
++    assert not files(home)
++
++
++def test_evidence_that_a_failed_start_cannot_remove_is_not_forgotten(home, monkeypatch):
++    def fail(path):
++        raise OSError("I/O error")
++    with monkeypatch.context() as m:
++        m.setattr(lost_before_model, "_sync_dir", fail)
++        m.setattr(lost_before_model, "_remove", fail)
++        run = evidence(home, HOURLY)
++    run.drop()
++    assert not files(home)
++
++
++def test_deleted_directory_counts_as_removed(home):
++    run = evidence(home, HOURLY)
++    shutil.rmtree(home / "cron" / "unanswered")
++    run.drop()
++
++
++def test_deleted_profile_is_not_created_again(home):
++    (home / "profiles").mkdir()
++    assert evidence(home / "profiles" / "gone", HOURLY) is None
++    assert not (home / "profiles" / "gone").exists()
++
++
++def test_sweep_removes_old_leftovers(home):
++    evidence(home, HOURLY)  # no journal
++    directory = home / "cron" / "unanswered"
++    for name in ("old.json", ".old_x.tmp", "new.json", ".new_x.tmp"):
++        (directory / name).write_text("{")
++        if "old" in name:
++            os.utime(directory / name, (time.time() - 90000,) * 2)
++    lost_before_model.sweep()
++    assert sorted(f.name for f in files(home)) == [".new_x.tmp", "new.json"]
++
++
++@pytest.mark.parametrize("fields", [
++    {"script": "gate.py"}, {"monitor_script": "watch.py"}, {"monitor_url": "http://x"},
++    {"manual_run_prompt": "only now"}, {"fire_claim": {"by": "me", "extra_slot": "2027-01-01T09:00:00+00:00"}},
++    {"schedule": {"kind": "once", "run_at": "2027-01-01T09:00:00+00:00"}}])
++def test_run_that_a_rerun_would_not_repeat_leaves_no_evidence(home, fields):
++    job = {"id": "job", "schedule": {"kind": "interval", "minutes": 60}}
++    assert evidence(home, job).drop() is None
++    assert evidence(home, {**job, **fields}) is None
++    assert evidence(home, job, extra_prompt="once") is None
++    assert not files(home)
++
++
++def test_run_cancelled_before_it_starts_leaves_no_evidence(home):
++    cancelled = threading.Event()
++    cancelled.set()
++    evidence(home, {"id": "job", "schedule": {"kind": "interval", "minutes": 60}}, cancel_event=cancelled)
++    assert not files(home)
++
++
++@pytest.mark.parametrize("route, kept", [
++    ({}, True), ({"api_mode": "anthropic_messages"}, True), ({"api_mode": "codex_app_server"}, False),
++    ({"api_mode": "something_new"}, False), ({"provider": "moa"}, False), ({"base_url": "acp://agent"}, False),
++    ({"provider": "vendor-cli"}, False), ({"middleware": True}, False),
++    ({"client": SimpleNamespace(SUPPORTS_HERMES_TOOL_CALLS=False)}, False)])
++def test_route_that_may_run_tools_itself_drops_the_evidence(home, monkeypatch, route, kept):
++    """Such a runtime acts before it answers, and hermes saves no row first."""
++    from hermes_cli import plugins, runtime_provider_backends
++    monkeypatch.setattr(runtime_provider_backends, "_is_external_process_provider", lambda name: name == "vendor-cli")
++    monkeypatch.setattr(plugins, "_delivery_manager", lambda: SimpleNamespace(
++        _middleware={"llm_execution": [object()]} if route.pop("middleware", False) else {}))
++    agent = SimpleNamespace(**{"api_mode": "chat_completions", "provider": "custom", "base_url": "http://x", **route})
++    run = evidence(home, {"id": "job", "schedule": {"kind": "interval", "minutes": 60}})
++    run.before_request(agent)
++    assert bool(files(home)) is kept
++
++
++def test_codex_app_server_turn_drops_the_evidence_before_it_starts(home):
++    from agent import conversation_loop
++    run = evidence(home, {"id": "job", "schedule": {"kind": "interval", "minutes": 60}})
++
++    class Started(Exception):
++        pass
++
++    def start(**kw):
++        assert not files(home)
++        raise Started
++    agent = SimpleNamespace(_unanswered_run=run, _run_codex_app_server_turn=start)
++    state = SimpleNamespace(user_message="x", _spoken_reply_note="", original_user_message="x", messages=[],
++                            effective_task_id="t", _should_review_memory=False, turn_id="t")
++    with pytest.raises(Started):
++        conversation_loop._codex_app_server_turn(agent, state)
++
++
++def test_no_tool_runs_while_the_evidence_cannot_be_removed(home, monkeypatch):
++    from hermes_cli.middleware import SdkMiddlewareError
++    run = evidence(home, {"id": "job", "schedule": {"kind": "interval", "minutes": 60}})
++
++    def fail(path):
++        raise OSError("read-only file system")
++    with monkeypatch.context() as m:
++        m.setattr(lost_before_model, "_remove", fail)
++        run.answered()
++        with pytest.raises(SdkMiddlewareError):  # which ends the turn as failed, without a provider retry
++            run.before_request(None)
++        with pytest.raises(SdkMiddlewareError):
++            run.drop()  # and again: not forgotten after the first try
++    run.drop()
++    assert not files(home)
++
++
++@pytest.mark.parametrize("case", ["kept", "process alive", "tool call", "api call", "no session", "other outcome",
++                                  "other session", "cancel marker", "no evidence", "garbled"])
++def test_flag_needs_every_proof(home, monkeypatch, case):
++    evidence(home, {"id": "job", "schedule": {"kind": "interval", "minutes": 60}})
++    file = next((home / "cron" / "unanswered").glob("*.json"))
++    monkeypatch.setattr(lost_before_model, "_writer_gone", lambda e: True)
++    row = {"outcome": "interrupted", "request_id": "cron:job:fire", "target_session_id": "session"}
++    session = SimpleNamespace(tool_call_count=0, api_call_count=0)
++    if case == "process alive":
++        monkeypatch.undo()
++    elif case == "tool call":
++        session.tool_call_count = 1
++    elif case == "api call":
++        session.api_call_count = 1
++    elif case == "no session":
++        session = None
++    elif case == "other outcome":
++        row["outcome"] = "failed"
++    elif case == "other session":
++        row["target_session_id"] = "another"
++    elif case == "cancel marker":
++        (home / "cron" / "cancels").mkdir(parents=True)
++        (home / "cron" / "cancels" / "fire.cancel").touch()
++    elif case == "no evidence":
++        file.unlink()
++    elif case == "garbled":
++        file.write_text("{")
++    store = SimpleNamespace(scope=SimpleNamespace(profile_dir=Path(home)), sessions=SimpleNamespace(get=lambda s: session),
++                            lineage=SimpleNamespace(chain=lambda s: (s,)))
++    assert bool(lost_before_model.flags_for_lost_run(store, row)) is (case == "kept")
