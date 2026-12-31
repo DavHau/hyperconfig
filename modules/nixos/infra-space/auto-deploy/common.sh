@@ -189,6 +189,66 @@ activation_over() {
   done
 }
 
+# What booting T would change, read on the target (T present there). The
+# boot parts (kernel, initrd, kernel-modules, kernel-params) are judged by
+# each tool's own look with restart-needed.sh, the fleet's one rule.
+# shellcheck disable=SC2016 # expands on the target
+compare='T=$1; B=$(readlink -f /run/booted-system); C=$(readlink -f /run/current-system)
+echo "kernel-version: booted $(basename "$(dirname "$(readlink -f "$B/kernel")")") -> new $(basename "$(dirname "$(readlink -f "$T/kernel")")")"
+for f in $(cd "$T/etc/systemd/system" && ls -d zfs-import* *.mount 2>/dev/null) $(cd "$C/etc/systemd/system" && ls -d zfs-import* *.mount 2>/dev/null); do
+  # drop-in dirs (zfs-import.target.d) too: cmp fails on any directory
+  a=$(readlink -f "$C/etc/systemd/system/$f"); b=$(readlink -f "$T/etc/systemd/system/$f")
+  [ "$a" = "$b" ] || diff -rq "$a" "$b" >/dev/null 2>&1 || echo "CHANGE mount-unit $f"
+done | sort -u
+cmp -s "$C/switch-inhibitors" "$T/switch-inhibitors" 2>/dev/null || echo "CHANGE switch-inhibitors (systemd/dbus: a live switch is refused)"
+echo "--- dry-activate"
+# with a /run/nixos of its own: a look takes the lock of a switch,
+# and a switch that starts meanwhile would end with "Could not acquire lock"
+mkdir -p /run/nixos; D=$(mktemp -d /run/deploy-look.XXXXXX) && cp -a /run/nixos/. "$D"
+P=$(unshare -m bash -c "mount --bind \"\$1\" /run/nixos && exec \"\$2/bin/switch-to-configuration\" dry-activate" - "$D" "$T" 2>&1); rc=$?
+[ -z "$D" ] || rm -rf "$D"
+# in full: live_refused and restarts_us look for units in these lists
+grep -E "^would (stop|restart|start|reload)|NOT" <<<"$P"
+case $rc in
+  0) echo "--- planned" ;;
+  100) echo "CHANGE switch-inhibitors (another init interface: a live switch is refused)"; echo "--- planned" ;;
+  *) tail -n 5 <<<"$P"; echo "dry-activate failed (rc=$rc)" ;;
+esac'
+# switch_plan MACHINE OUT: that comparison
+switch_plan() { T=300 r "$1" "$2" <<<"$compare"; }
+# planned CHANGES: both looks got their answer, the boot parts' too
+planned() { ! grep -q '^CHANGE unknown' <<<"$1" && grep -qx -e '--- planned' <<<"$1"; }
+# look_failed CHANGES: the machine answered that the look fails there: the
+# next one does, too
+look_failed() {
+  grep -qE '^dry-activate failed|^CHANGE unknown .*rc=[0-9]+[)]' <<<"$1" && ! grep -qE '^Could not acquire lock|^CHANGE unknown .*rc=(255|124)[)]' <<<"$1"
+}
+# live_refused CHANGES: a live switch would change mounts, stop ssh, the
+# network or the mesh, or is inhibited. Prints those lines; 1: none.
+live_refused() {
+  grep -E '^CHANGE (mount-unit|switch-inhibitors)|^would stop .*(sshd|NetworkManager|wpa_supplicant|zerotierone|yggdrasil|systemd-networkd)' <<<"$1"
+}
+# switch_look MACHINE OUT: may OUT be switched to live there? 0 yes, 1 no
+# ($said: why), 2 no answer, 3 the look fails there. $changes: all it saw.
+# (deploy-parallel.sh; auto-deploy.sh judges the boot parts with it)
+switch_look() {
+  said=''
+  for _ in 1 2; do
+    changes=$(switch_plan "$1" "$2" 2>&1)
+    ! planned "$changes" || break
+  done
+  if ! planned "$changes"; then
+    ! look_failed "$changes" || return 3
+    return 2
+  fi
+  # (no pipe into this: deploy-parallel.sh has no pipefail)
+  said=$(live_refused "$changes") || return 0
+  # only what is the reason, not the whole list it stands in
+  said=$(grep -oE 'mount-unit [^ ]+|switch-inhibitors|[^ ,]*(sshd|NetworkManager|wpa_supplicant|zerotierone|yggdrasil|systemd-networkd)[^ ,]*' <<<"$said" | sort -u | tr '\n' ' ')
+  said=${said% }
+  return 1
+}
+
 # ask MACHINE [ARG...]: r, asked again for DEPLOY_LOOK_WAIT seconds (60) while
 # there is no answer (255 ssh, 124 timeout), which is never an answer of its own;
 # at least twice, as one try that hangs can take longer than that

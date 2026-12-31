@@ -71,7 +71,7 @@ pkgs.runCommand "auto-deploy-wait-test"
       '  *boot_id*) if [ -s $work/miss-facts ]; then sed -i 1d $work/miss-facts; exit 255; fi; cat $work/facts ;;' \
       '  *sha256sum*) bash -c "''${script//"/run/clan-vars-restart-units"/$work/units}" - $work/vars ;;' \
       '  *--why*) [ ! -e $work/why-silent ] || exit 255; [ ! -e $work/why-fails ] || { rm $work/why-fails; exit 255; }; exit 1 ;;' \
-      '  *dry-activate*) echo checked >> $work/calls; [ ! -e $work/activating ] || { echo "Could not acquire lock"; echo "dry-activate failed (rc=11)"; exit 0; }; T=$work/new-system bash -c "$(sed -n "/^P=/,\$p" <<<"$script")" ;;' \
+      '  *dry-activate*) echo checked >> $work/calls; cat $work/units-change 2>/dev/null; [ ! -e $work/activating ] || { echo "Could not acquire lock"; echo "dry-activate failed (rc=11)"; exit 0; }; T=$work/new-system bash -c "$(sed -n "/^P=/,\$p" <<<"$script")" ;;' \
       '  *systemctl\ reboot* | *switch-to-configuration*\ switch*) echo touched >> $work/calls ;;' \
       '  *newest-there*) echo "high-water=$(cat $work/hw)" ;;' \
       '  *claim*) echo claim >> $work/calls; [ ! -e $work/claim-newer ] || exit 3; [ ! -e $work/claim-mute ] || exit 255; [ ! -e $work/claim-ok ] || exit 0; echo refused; exit 4 ;;' \
@@ -160,8 +160,12 @@ pkgs.runCommand "auto-deploy-wait-test"
       begin; apply; rc=$?
       [ $rc = 3 ] && ! grep -q claim calls || { cat out; fail "a live switch that stops $unit: rc=$rc"; }
     done
+    # so is one that changes a mount
+    : > plan; echo "CHANGE mount-unit pool.mount" > units-change
+    begin; apply; rc=$?; rm units-change
+    [ $rc = 3 ] && ! grep -q claim calls || { cat out; fail "a live switch that changes a mount: rc=$rc"; }
     # so is one that needs another init interface
-    : > plan; echo 100 > plan-rc
+    echo 100 > plan-rc
     begin; apply; rc=$?
     [ $rc = 3 ] && ! grep -q claim calls || { cat out; fail "a live switch to another init interface: rc=$rc"; }
     # a plan that fails there, twice, is a failure (2): neither a reason to
@@ -198,6 +202,38 @@ pkgs.runCommand "auto-deploy-wait-test"
     begin; apply; grep -q claim calls || { cat out; fail "a restart of sshd refuses the switch"; }
     : > plan
     echo "ok: no live switch that stops ssh or the mesh, or without a plan"
+
+    # the same rule as deploy-parallel.sh asks for it (switch_look), the
+    # whole question run against two systems on disk
+    mkdir -p was/etc/systemd/system new-system/etc/systemd/system run-nixos
+    cat > rule.sh <<'EOF'
+    nixc=(nix)
+    r() {
+      shift
+      [ ! -e $work/mute ] || return 255
+      bash -c "$(sed "s|/run/current-system|$work/was|; s|/run/booted-system|$work/was|; s|mkdir -p /run/nixos|mkdir -p $work/run-nixos|; s|cp -a /run/nixos/|cp -a $work/run-nixos/|; s|/run/deploy-look|$work/deploy-look|")" - "$@"
+    }
+    . $common
+    switch_look sgp $work/new-system; rc=$?
+    echo "$changes"; echo "rc=$rc $said"
+    EOF
+    look() { bash rule.sh > looked 2>&1; tail -n 1 looked; }
+    was=was/etc/systemd/system new=new-system/etc/systemd/system
+    says() { [[ $(look) == $1 ]] || { cat looked; fail "$2"; }; }
+    for d in $was $new; do echo same > $d/pool.mount; mkdir $d/zfs-import.target.d; echo a > $d/zfs-import.target.d/x.conf; done
+    echo 1 > was/switch-inhibitors; echo 1 > new-system/switch-inhibitors
+    plan restart sshd.service
+    says "rc=0 " "a switch that changes no mount is refused"
+    echo other > $new/pool.mount; says "rc=1 *mount-unit pool.mount*" "a changed mount"
+    rm $new/pool.mount; says "rc=1 *mount-unit pool.mount*" "a mount that goes away"
+    echo same > $new/pool.mount; echo n > $new/data.mount; says "rc=1 *mount-unit data.mount*" "a new mount"
+    rm $new/data.mount; echo b > $new/zfs-import.target.d/x.conf; says "rc=1 *mount-unit zfs-import.target.d*" "a changed zfs import"
+    echo a > $new/zfs-import.target.d/x.conf; echo 2 > new-system/switch-inhibitors; says "rc=1 *switch-inhibitors*" "a changed inhibitor"
+    echo 1 > new-system/switch-inhibitors; plan stop zerotierone.service; says "rc=1 *zerotierone*" "a stop of the mesh"
+    : > plan; echo 1 > plan-rc; says "rc=3 " "a look that fails there"
+    echo 0 > plan-rc; touch mute; says "rc=2 " "no answer is not a yes"
+    rm -r mute new-system/etc new-system/switch-inhibitors was
+    echo "ok: both tools refuse the same live switches"
 
     # this container goes down already: nothing is begun, and it says so
     printf '%s\n' '#!${pkgs.runtimeShell}' '[ -e $work/stopping ] && echo stopping || echo running' > bin/systemctl; chmod +x bin/systemctl

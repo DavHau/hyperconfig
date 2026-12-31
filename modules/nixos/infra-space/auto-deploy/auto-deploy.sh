@@ -233,32 +233,6 @@ plan_facts() {
   return 1
 }
 
-# What booting T would change, read on the target (T present there). The
-# boot parts (kernel, initrd, kernel-modules, kernel-params) are judged by
-# boot_changes below, the fleet's one rule.
-compare='T=$1; B=$(readlink -f /run/booted-system); C=$(readlink -f /run/current-system)
-echo "kernel-version: booted $(basename "$(dirname "$(readlink -f "$B/kernel")")") -> new $(basename "$(dirname "$(readlink -f "$T/kernel")")")"
-for f in $(cd "$T/etc/systemd/system" && ls -d zfs-import* *.mount 2>/dev/null) $(cd "$C/etc/systemd/system" && ls -d zfs-import* *.mount 2>/dev/null); do
-  # drop-in dirs (zfs-import.target.d) too: cmp fails on any directory
-  a=$(readlink -f "$C/etc/systemd/system/$f"); b=$(readlink -f "$T/etc/systemd/system/$f")
-  [ "$a" = "$b" ] || diff -rq "$a" "$b" >/dev/null 2>&1 || echo "CHANGE mount-unit $f"
-done | sort -u
-cmp -s "$C/switch-inhibitors" "$T/switch-inhibitors" 2>/dev/null || echo "CHANGE switch-inhibitors (systemd/dbus: a live switch is refused)"
-echo "--- dry-activate"
-# with a /run/nixos of its own: a look takes the lock of a switch,
-# and a switch that starts meanwhile would end with "Could not acquire lock"
-mkdir -p /run/nixos; D=$(mktemp -d /run/deploy-look.XXXXXX) && cp -a /run/nixos/. "$D"
-P=$(unshare -m bash -c "mount --bind \"\$1\" /run/nixos && exec \"\$2/bin/switch-to-configuration\" dry-activate" - "$D" "$T" 2>&1); rc=$?
-[ -z "$D" ] || rm -rf "$D"
-# in full: may_switch and restarts_us look for units in these lists
-grep -E "^would (stop|restart|start|reload)|NOT" <<<"$P"
-case $rc in
-  0) echo "--- planned" ;;
-  100) echo "CHANGE switch-inhibitors (another init interface: a live switch is refused)"; echo "--- planned" ;;
-  *) tail -n 5 <<<"$P"; echo "dry-activate failed (rc=$rc)" ;;
-esac'
-# planned CHANGES: both looks got their answer, the boot parts' too
-planned() { ! grep -q '^CHANGE unknown' <<<"$1" && grep -qx -e '--- planned' <<<"$1"; }
 # restarts_us CHANGES: that switch of som restarts this container
 restarts_us() { grep -qE '^would (stop|restart) .*container@infra-space[.]service' <<<"$1"; }
 
@@ -378,7 +352,7 @@ som_secrets_new() {
   esac
 }
 may_switch() { # MACHINE CHANGES: exit 3 when a live switch is not allowed
-  if grep -qE '^CHANGE (mount-unit|switch-inhibitors)|^would stop .*(sshd|NetworkManager|wpa_supplicant|zerotierone|yggdrasil|systemd-networkd)' <<<"$2"; then
+  if live_refused "$2" >/dev/null; then
     local use=reboot
     ! is_laptop "$1" || use="\`apply $1 boot\` (main from Dave's next restart on)"
     echo "auto-deploy: a live switch of $1 would stop network/ssh/mounts or is inhibited: use $use" >&2
@@ -895,7 +869,7 @@ case "$cmd" in
       # present on the target already (an earlier copy): the full comparison
       if T=30 r "$m" "$out" <<<'test -e "$1/nixos-version"' 2>/dev/null; then
         boot_changes "$m" "$out"
-        T=300 r "$m" "$out" <<<"$compare"
+        switch_plan "$m" "$out"
       else
         echo "(closure not on $m yet: the boot-parts/mount/dry-activate comparison happens in apply; kernel-modules (NVIDIA) and initrd changes only show there)"
         # main's kernel version vs the booted one (uname -r = modDirVersion)
@@ -957,7 +931,7 @@ case "$cmd" in
     keep_on "$m$hs" "$out"
     copy_to "$m" "$out"
     kept_on "$m" "$out" || copy_to "$m" "$out"
-    changes=$(boot_changes "$m" "$out"; T=300 r "$m" "$out" <<<"$compare")
+    changes=$(boot_changes "$m" "$out"; switch_plan "$m" "$out")
     echo "$changes"
     verify_copy "$m" "$out"
     # (without an answer it is asked again under the lock: another switch of
@@ -1005,14 +979,13 @@ case "$cmd" in
     fi
     if [ -n "$again" ] || { [ "$action" = switch ] && ! planned "$changes"; }; then
       for _ in 1 2; do
-        changes=$(boot_changes "$m" "$out"; T=300 r "$m" "$out" <<<"$compare")
+        changes=$(boot_changes "$m" "$out"; switch_plan "$m" "$out")
         echo "$changes"
         # (a reboot or a boot entry doesn't go by it)
         if [ "$action" != switch ] || planned "$changes"; then break; fi
       done
       if [ "$action" = switch ]; then
-        # an answer that the look failed there: the next one fails, too
-        if grep -qE '^dry-activate failed|^CHANGE unknown .*rc=[0-9]+[)]' <<<"$changes" && ! grep -qE '^Could not acquire lock|^CHANGE unknown .*rc=(255|124)[)]' <<<"$changes"; then
+        if look_failed "$changes"; then
           die "the look at what a live switch would stop on $m fails there (see above): nothing changed"
         fi
         # no answer is not "stops nothing", nor a reason to reboot
