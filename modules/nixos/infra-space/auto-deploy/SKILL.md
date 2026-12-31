@@ -49,7 +49,7 @@ when one gets stuck. Your last message is the report.
    `CHANGE unknown` (the machine gave no answer: plan it again, never a reason to reboot), or what main changes: `CHANGE
    kernel|initrd|kernel-modules|kernel-params` + `REBOOT-NEEDED` (the
    fleet's one rule, `restart-needed`: a new NVIDIA driver changes
-   kernel-modules only), mount or zfs-import units, switch inhibitors, the dry-activate
+   kernel-modules only), mount or zfs-import units and fstab mounts (`mount-unit fstab:<path>`), switch inhibitors, the dry-activate
    stop/restart lines, in full (when the closure is already there; `apply`
    prints the full comparison before it touches anything, refuses a live
    switch that would stop ssh or the network, ends 75 when it can't find

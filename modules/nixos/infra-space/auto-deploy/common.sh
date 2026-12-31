@@ -200,6 +200,15 @@ for f in $(cd "$T/etc/systemd/system" && ls -d zfs-import* *.mount 2>/dev/null) 
   a=$(readlink -f "$C/etc/systemd/system/$f"); b=$(readlink -f "$T/etc/systemd/system/$f")
   [ "$a" = "$b" ] || diff -rq "$a" "$b" >/dev/null 2>&1 || echo "CHANGE mount-unit $f"
 done | sort -u
+# fileSystems are no unit files: systemd makes their units from /etc/fstab.
+# One line per mount point that comes, goes or changes (swap is no mount).
+mounts() {
+  [ ! -e "$1/etc/fstab" ] || while read -r dev at type opts _; do
+    case $dev in "" | "#"*) continue ;; esac
+    [ "$type" = swap ] || echo "$at $dev $type $opts"
+  done <"$1/etc/fstab" | sort
+}
+comm -3 <(mounts "$C") <(mounts "$T") | while read -r at _; do echo "CHANGE mount-unit fstab:$at"; done | sort -u
 cmp -s "$C/switch-inhibitors" "$T/switch-inhibitors" 2>/dev/null || echo "CHANGE switch-inhibitors (systemd/dbus: a live switch is refused)"
 echo "--- dry-activate"
 # with a /run/nixos of its own: a look takes the lock of a switch,

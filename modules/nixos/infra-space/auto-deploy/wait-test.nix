@@ -230,7 +230,15 @@ pkgs.runCommand "auto-deploy-wait-test"
     rm $new/pool.mount; says "rc=1 *mount-unit pool.mount*" "a mount that goes away"
     echo same > $new/pool.mount; echo n > $new/data.mount; says "rc=1 *mount-unit data.mount*" "a new mount"
     rm $new/data.mount; echo b > $new/zfs-import.target.d/x.conf; says "rc=1 *mount-unit zfs-import.target.d*" "a changed zfs import"
-    echo a > $new/zfs-import.target.d/x.conf; echo 2 > new-system/switch-inhibitors; says "rc=1 *switch-inhibitors*" "a changed inhibitor"
+    echo a > $new/zfs-import.target.d/x.conf
+    # fileSystems: lines of /etc/fstab, no unit files
+    fstab() { printf '%s\n' "# made by $1" "pool/root / zfs $2 0 0" "/dev/$1 none swap defaults" "''${@:3}" > $1/etc/fstab; }
+    fstab was defaults; fstab new-system defaults; says "rc=0 " "an fstab with the same mounts is refused"
+    fstab new-system defaults,noatime; says "rc=1 *mount-unit fstab:/" "changed options in fstab"
+    fstab new-system defaults "pool/data /data zfs defaults 0 0"; says "rc=1 *mount-unit fstab:/data" "a new mount in fstab"
+    fstab was defaults "pool/data /data zfs defaults 0 0"; fstab new-system defaults; says "rc=1 *mount-unit fstab:/data" "a mount that leaves fstab"
+    fstab was defaults
+    echo 2 > new-system/switch-inhibitors; says "rc=1 *switch-inhibitors*" "a changed inhibitor"
     echo 1 > new-system/switch-inhibitors; plan stop zerotierone.service; says "rc=1 *zerotierone*" "a stop of the mesh"
     : > plan; echo 1 > plan-rc; says "rc=3 " "a look that fails there"
     echo 0 > plan-rc; touch mute; says "rc=2 " "no answer is not a yes"
