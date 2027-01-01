@@ -103,8 +103,6 @@ in
     ./hermes-inference.nix
     # dave-hermes's HA token for the TV rack plug.
     ./dave-hermes-ha.nix
-    # dave-hermes's access to the Sigma ROX on som's USB.
-    ./dave-hermes-rox.nix
     # dave-hermes works on nmm in the asof-agents slot: `ssh asof-agents` as
     # `agent`, one static skill in its hermes profile `nmm`.
     ./dave-hermes-nmm.nix
@@ -293,6 +291,10 @@ in
         sshKeys = adminKeys;
         # Photos of the living-room TV through vit's webcam (dave-hermes only).
         skillDirs = [ "${tvCameraSkill}/share/skills" ];
+        extraPackages = [
+          pkgs.android-tools # adb to the TV
+          pkgs.libmtp
+        ];
       };
 
       # joe: dave's former amy microVM agent (hermes-grmpf), its state and
