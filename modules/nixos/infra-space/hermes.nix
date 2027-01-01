@@ -43,7 +43,7 @@
       dashboard, their tools and infra's user manager (core's
       hardening.nix). clan, nix (through the host's daemon), git, jj and
       ssh still work.
-    - toolsets: terminal, file, todo, skills on every platform hermes
+    - toolsets: `allowedToolsets` below on every platform hermes
       knows (v1.1.2 hermes_cli/platforms.py, plus acp; the dashboard's
       chat runs `hermes --tui`, which resolves as `cli`), and
       agent.disabled_toolsets as the hard cap on every other toolset
@@ -121,6 +121,9 @@ let
     "todo"
     "skills"
     "delegation"
+    # Its own past chats, which it can read in state.db anyway: context
+    # summaries tell the agent to look up cut-off details with it.
+    "session_search"
   ]
   ++ cfg.extraToolsets;
   # Every platform key of hermes v1.1.2's registry (hermes_cli/platforms.py),
@@ -173,7 +176,6 @@ let
     "tts"
     "memory"
     "context_engine"
-    "session_search"
     "connections"
     "project"
     "bot_room"

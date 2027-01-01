@@ -820,9 +820,9 @@ pkgs.testers.runNixOSTest {
               # no personal skills: nothing links ~/.agents/skills
               guest(m, "test ! -e ~/.agents/skills")
               guest(m, "tmux -V")
-      allowlist = ["delegation", "file", "skills", "terminal", "todo"]
-      # what the five toolsets hold, and hermes' tool search over them
-      allowed_tools = {"delegate_task", "patch", "process_manage", "read_file", "search_files", "skill_manage",
+      allowlist = ["delegation", "file", "session_search", "skills", "terminal", "todo"]
+      # what these toolsets hold, and hermes' tool search over them
+      allowed_tools = {"delegate_task", "patch", "process_manage", "read_file", "search_files", "session_search", "skill_manage",
                        "skill_view", "skills_list", "terminal", "todo_list", "write_file", "tool_call",
                        "tool_describe", "tool_search"}
 
