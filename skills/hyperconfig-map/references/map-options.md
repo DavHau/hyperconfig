@@ -41,6 +41,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.backupDumps: modules/clan/oidc/test.nix, modules/nixos/backup-dumps.nix
 - hyper.bandwidthSaver: modules/nixos/bandwidth-saver/default.nix
 - hyper.bitmagnet: modules/nixos/bitmagnet/default.nix
+- hyper.bitmagnetBanlist: modules/nixos/bitmagnet/banlist.nix
 - hyper.borgbackupResume: modules/nixos/borgbackup-resume/default.nix
 - hyper.chargeLimit: modules/nixos/charge-limit/default.nix
 - hyper.containerStop: modules/nixos/container-stop.nix
@@ -261,6 +262,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 
 - ${cfg.id}-tls: modules/nixos/pebble-link/default.nix, modules/nixos/phone-adb/default.nix
 - agent-ssh: modules/nixos/agent-user.nix
+- bitmagnet-banlist: modules/nixos/bitmagnet/default.nix
 - bitmagnet-tmdb: modules/nixos/bitmagnet/default.nix
 - cctl-${instanceName}: modules/clan/cctl/default.nix
 - clan-secrets-pull: modules/nixos/clan-secrets-mirror.nix

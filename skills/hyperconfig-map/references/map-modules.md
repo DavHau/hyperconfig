@@ -171,7 +171,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
-- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/guest-gcroots/sweep.nix, m/infra-space/test.nix, m/io-stalls/default.nix, m/laptop-health/default.nix, m/monitoring-lan-dns.nix, +14
+- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/bitmagnet/banlist.nix, m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/guest-gcroots/sweep.nix, m/infra-space/test.nix, m/io-stalls/default.nix, m/laptop-health/default.nix, +15
 - modules/nixos/thunderbird.nix — Thunderbird mail client. <- m/dave.nix
 - modules/nixos/timedated-ntp.nix — Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work. <- m/common.nix
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
@@ -215,8 +215,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/bandwidth-saver/apply.sh — bandwidth-saver-apply on/off, the root half of the bandwidth-saving mode: <- m/bandwidth-saver/default.nix
 - modules/nixos/bandwidth-saver/default.nix — Bandwidth-saving mode for a laptop on a slow link: <- amy, joy, m/bandwidth-saver/test.nix
 - modules/nixos/bandwidth-saver/test.nix — ./default.nix in a VM: a laptop peered over yggdrasil with `edi` (the kept machine, reached as edi.wg-edi like the flee… <- flake.nix
+- modules/nixos/bitmagnet/banlist-rules.nix — Alert rules on the metrics of ./banlist.nix, for ../monitoring-alerts.nix (its `rule` function takes these attrsets) an… <- m/bitmagnet/banlist-test.nix, m/monitoring-alerts.nix
+- modules/nixos/bitmagnet/banlist-test.nix — checks.x86_64-linux.bitmagnet-banlist: <- flake.nix
+- modules/nixos/bitmagnet/banlist.nix — Torrents that must not be in bitmagnet's index (names that point to child sexual abuse material): <- m/bitmagnet/banlist-test.nix, m/bitmagnet/default.nix
 - modules/nixos/bitmagnet/default.nix — bitmagnet (BitTorrent DHT crawler, torrent metadata index and search: <- som
-- modules/nixos/bitmagnet/package.nix — bitmagnet as som runs it: <- m/bitmagnet/default.nix, m/bitmagnet/test.nix
+- modules/nixos/bitmagnet/package.nix — bitmagnet as som runs it: <- m/bitmagnet/banlist-test.nix, m/bitmagnet/default.nix, m/bitmagnet/test.nix
 - modules/nixos/bitmagnet/test.nix — ./web.nix in ../lan-front's vhosts against a stub bitmagnet (checks.x86_64-linux.bitmagnet): <- flake.nix
 - modules/nixos/bitmagnet/web.nix — bitmagnet's HTTP exposure and unit sandbox, shared by ./default.nix and ./test.nix (checks.x86_64-linux.bitmagnet), so… <- m/bitmagnet/default.nix, m/bitmagnet/test.nix
 - modules/nixos/bitmagnet/skill/SKILL.md — Search BitTorrent metadata (torrent names, sizes, files, magnet links, seeders) on the local bitmagnet index via its web <- m/bitmagnet/default.nix

@@ -32,6 +32,8 @@
 #     after 13 h (critical)
 #   - a PostgreSQL database without a good dump for the backup for two days
 #     (./postgres-dumps/rules.nix, critical)
+#   - bitmagnet's index (./bitmagnet/banlist-rules.nix): torrents with banned
+#     names in it (critical), not checked for two days (warning)
 #   - a container slot without a fresh copy on another machine
 #     (./slot-backup/rules.nix, critical)
 #   - laptops (./laptop-health/rules.nix): battery losing capacity fast or
@@ -307,6 +309,7 @@ let
   postgresCollation = import ./postgres-collation/rules.nix;
   postgresDumps = import ./postgres-dumps/rules.nix;
   slotBackup = import ./slot-backup/rules.nix;
+  bitmagnetBanlist = import ./bitmagnet/banlist-rules.nix;
   patchWatch = import ./infra-space/patch-watch/promql.nix;
   recurringHosts = lib.unique (lib.mapAttrsToList (_: t: t.host) (import ./recurring-tasks/registry.nix));
 
@@ -1063,7 +1066,8 @@ in
             ++ map rule laptopHealth
             ++ map rule postgresCollation
             ++ map rule postgresDumps
-            ++ map rule slotBackup;
+            ++ map rule slotBackup
+            ++ map rule bitmagnetBanlist;
           }
         ];
       };

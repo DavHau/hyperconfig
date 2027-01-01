@@ -27,6 +27,9 @@
 #     the web UI (./web.nix, ./webtor-button.js).
 #   - Agents: the `bitmagnet` skill (./skill/SKILL.md) for every hermes
 #     agent on som and the infra-space agent.
+#   - Banned names (child abuse material): kept out, counted daily and removed
+#     by ./banlist.nix; the keywords beyond bitmagnet's own are the clan var
+#     bitmagnet-banlist.
 #   - Resources: the unit runs at low priority (CPU/IO weight, nice),
 #     capped in memory and CPU, expendable under OOM; the dataset has a
 #     `quota`.
@@ -58,7 +61,10 @@ let
   };
 in
 {
-  imports = [ ../lan-front ];
+  imports = [
+    ../lan-front
+    ./banlist.nix
+  ];
 
   options.hyper.bitmagnet = {
     enable = lib.mkEnableOption "bitmagnet for the LAN and the hermes agents";
@@ -162,6 +168,27 @@ in
         owner = user;
         restartUnits = [ "bitmagnet.service" ];
       };
+    };
+    # Private: published, it would be a search list. Format and sources are in
+    # the file's own comments; `clan vars get som bitmagnet-banlist/terms`.
+    # After a change: systemctl start --no-block bitmagnet-banlist-purge.
+    clan.core.vars.generators.bitmagnet-banlist = {
+      prompts.terms = {
+        description = "further banned keywords for bitmagnet, one per line (modules/nixos/bitmagnet/banlist.nix)";
+        type = "multiline-hidden";
+        persist = true;
+      };
+      files.terms = {
+        owner = user;
+        restartUnits = [ "bitmagnet.service" ];
+      };
+    };
+    hyper.bitmagnetBanlist = {
+      termsFile = config.clan.core.vars.generators.bitmagnet-banlist.files.terms.path;
+      # Its stream lists keep an indexer's answers for up to 6 hours.
+      restartAfterPurge = lib.optional (config.hyper.webtor.enable or false) (
+        if config.hyper.webtor.native then "webtor-web-ui.service" else "podman-webtor.service"
+      );
     };
     # 46 GB, all of it crawled (2026-12-28: 6.5 million torrents with 83
     # million files; no tag, no table of a person's data).
@@ -276,6 +303,9 @@ in
           q "CREATE TABLESPACE bitmagnet LOCATION '${tablespaceDir}'"
         [ "$(q "SELECT 1 FROM pg_database WHERE datname = 'bitmagnet'")" = 1 ] ||
           q 'CREATE DATABASE bitmagnet OWNER "${user}" TABLESPACE bitmagnet'
+        # No DETAIL lines: they name the hash of a torrent that was removed while
+        # bitmagnet still wrote its seeders (./banlist.nix).
+        q 'ALTER ROLE "${user}" SET log_error_verbosity = terse'
         # Statistics only: never keeps bitmagnet from starting.
         q 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements' || true
       '';

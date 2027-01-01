@@ -1,0 +1,1684 @@
+Banned names are matched in several readings, before anything is stored.
+
+The classifier's banned keywords were one regex over the name as it is. A keyword next to a digit, split, spelled
+with look-alike letters or digits, or in a file behind the first 100 passed it, and a batch in which every torrent
+was banned was neither deleted nor blocked. Now internal/banlist judges every name, also with keywords from a
+private file (banlist.terms_file): in the crawler before a torrent is stored, and in the processor before any other
+rule. `bitmagnet banlist count` and `bitmagnet banlist purge` do the same for the index, and print counts only.
+
+diff --git a/internal/app/appfx/module.go b/internal/app/appfx/module.go
+index ef0503f..4fdd053 100644
+--- a/internal/app/appfx/module.go
++++ b/internal/app/appfx/module.go
+@@ -4,6 +4,7 @@ import (
+ 	"github.com/bitmagnet-io/bitmagnet/internal/app/cmd/classifiercmd"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/app/cmd/processcmd"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/app/cmd/reprocesscmd"
++	"github.com/bitmagnet-io/bitmagnet/internal/banlist/banlistfx"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/blocking/blockingfx"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/boilerplate/app/boilerplateappfx"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/boilerplate/httpserver/httpserverfx"
+@@ -30,6 +31,7 @@ import (
+ func New() fx.Option {
+ 	return fx.Module(
+ 		"app",
++		banlistfx.New(),
+ 		blockingfx.New(),
+ 		boilerplateappfx.New(),
+ 		dhtcrawlerfx.New(),
+diff --git a/internal/banlist/banlistcmd/command.go b/internal/banlist/banlistcmd/command.go
+new file mode 100644
+index 0000000..d1a876b
+--- /dev/null
++++ b/internal/banlist/banlistcmd/command.go
+@@ -0,0 +1,203 @@
++package banlistcmd
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"fmt"
++	"io/fs"
++	"os"
++	"path/filepath"
++	"time"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/banlist"
++	"github.com/bitmagnet-io/bitmagnet/internal/boilerplate/lazy"
++	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
++	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
++	"github.com/jackc/pgx/v5/pgconn"
++	"github.com/urfave/cli/v2"
++	"go.uber.org/fx"
++	"gorm.io/gorm"
++	gormlogger "gorm.io/gorm/logger"
++)
++
++type Params struct {
++	fx.In
++	Matcher *banlist.Matcher
++	SqlDB   lazy.Lazy[*sql.DB]
++	GormDB  lazy.Lazy[*gorm.DB]
++}
++
++type Result struct {
++	fx.Out
++	Command *cli.Command `group:"commands"`
++}
++
++// New provides `bitmagnet banlist count` and `bitmagnet banlist purge`. Both print counts only, never a name or hash.
++func New(p Params) Result {
++	flags := []cli.Flag{
++		&cli.StringFlag{Name: "stateDir", Required: true, Usage: "directory for the progress and the result"},
++		&cli.Int64Flag{Name: "maxMiBPerSecond", Value: 10, Usage: "average read rate"},
++		&cli.Int64Flag{Name: "maxPerMille", Value: 20, Usage: "a purge stops when a larger share of the names is banned"},
++		&cli.Int64Flag{Name: "blocksPerStep", Value: 256, Usage: "8 KiB table blocks read per query"},
++	}
++	sweep := func(ctx *cli.Context) (*banlist.Sweep, error) {
++		if ctx.Int64("maxMiBPerSecond") < 1 || ctx.Int64("blocksPerStep") < 1 {
++			return nil, errors.New("maxMiBPerSecond and blocksPerStep must be positive")
++		}
++		db, err := p.SqlDB.Get()
++		return &banlist.Sweep{
++			DB:              db,
++			Matcher:         p.Matcher,
++			BlocksPerStep:   ctx.Int64("blocksPerStep"),
++			MaxMiBPerSecond: ctx.Int64("maxMiBPerSecond"),
++			MaxPerMille:     ctx.Int64("maxPerMille"),
++		}, err
++	}
++	return Result{Command: &cli.Command{
++		Name:  "banlist",
++		Usage: "Find or remove torrents in the index whose names are banned",
++		Subcommands: []*cli.Command{
++			{
++				Name:  "count",
++				Usage: "Count them and write the number as a Prometheus text file (banlist.prom)",
++				Flags: flags,
++				Action: func(ctx *cli.Context) error {
++					s, err := sweep(ctx)
++					if err != nil {
++						return err
++					}
++					return count(ctx.Context, s, ctx.String("stateDir"), ctx.App.Writer)
++				},
++			},
++			{
++				Name:  "purge",
++				Usage: "Remove them and block their hashes; goes on where an interrupted run stopped",
++				Flags: flags,
++				Action: func(ctx *cli.Context) error {
++					s, err := sweep(ctx)
++					if err != nil {
++						return err
++					}
++					g, err := p.GormDB.Get()
++					if err != nil {
++						return err
++					}
++					return purge(ctx.Context, s, g, ctx.String("stateDir"), ctx.App.Writer)
++				},
++			},
++		},
++	}}
++}
++
++type writer interface{ Write([]byte) (int, error) }
++
++func count(ctx context.Context, s *banlist.Sweep, dir string, out writer) error {
++	file := filepath.Join(dir, "count.json")
++	last, err := banlist.LoadState[banlist.CountState](file)
++	if err != nil {
++		return err
++	}
++	prom := filepath.Join(dir, "banlist.prom")
++	if _, err := os.Stat(prom); errors.Is(err, fs.ErrNotExist) {
++		// The alert on a stale check needs a time also if no count ever succeeds.
++		if err := banlist.WriteFile(prom, []byte(checkMetric(time.Now().Unix()))); err != nil {
++			return err
++		}
++	}
++	now, err := s.Count(ctx, last)
++	if err != nil {
++		return err
++	}
++	if err := banlist.WriteFile(prom, []byte(fmt.Sprintf(
++		"# TYPE bitmagnet_banned_torrents gauge\nbitmagnet_banned_torrents %d\n", now.Hits)+checkMetric(now.Time.Unix()))); err != nil {
++		return err
++	}
++	fmt.Fprintf(out, "banned torrents in the index: %d (everything read: %t)\n", now.Hits, now.FullTime.Equal(now.Time))
++	return banlist.SaveState(file, now)
++}
++
++func checkMetric(at int64) string {
++	return fmt.Sprintf("# TYPE bitmagnet_banned_check_timestamp_seconds gauge\nbitmagnet_banned_check_timestamp_seconds %d\n", at)
++}
++
++func purge(ctx context.Context, s *banlist.Sweep, g *gorm.DB, dir string, out writer) error {
++	file := filepath.Join(dir, "purge.json")
++	st, err := banlist.LoadState[banlist.PurgeState](file)
++	if err != nil {
++		return err
++	}
++	// gorm would log a failed statement with its hashes.
++	d := dao.Use(g.Session(&gorm.Session{Logger: gormlogger.Discard, NewDB: true}))
++	remove := func(ctx context.Context, ids []protocol.ID) (int, error) {
++		var removed int
++		err := retry(ctx, func() (err error) {
++			removed, err = d.CountDeleteAndBlockTorrents(ctx, ids)
++			return err
++		})
++		return removed, err
++	}
++	reported := time.Now()
++	st, err = s.Purge(ctx, st, remove, func(st banlist.PurgeState) error {
++		if time.Since(reported) > time.Minute {
++			reported = time.Now()
++			fmt.Fprintf(out, "removed %d so far (table %d of 2, block %d)\n", st.Removed, st.Table+1, st.Block)
++		}
++		return banlist.SaveState(file, st)
++	})
++	if err != nil {
++		return err
++	}
++	fmt.Fprintf(out, "removed and blocked: %d\n", st.Removed)
++	// The indexes keep the deleted rows' names until a vacuum, which the server does by itself only after far more
++	// changes than this. Afterwards nothing leads to them; unused space in the files keeps some bytes until new
++	// rows take it.
++	if err := vacuum(ctx, s.DB, out); err != nil {
++		return err
++	}
++	st.Finished = time.Now()
++	if err := banlist.SaveState(file, st); err != nil {
++		return err
++	}
++	// Made by the unit. Removed here, as a purge stopped by a signal exits 0 as well.
++	if err := os.Remove(filepath.Join(dir, "purge.under-way")); err != nil && !errors.Is(err, fs.ErrNotExist) {
++		return err
++	}
++	return nil
++}
++
++func vacuum(ctx context.Context, db *sql.DB, out writer) error {
++	conn, err := db.Conn(ctx)
++	if err != nil {
++		return err
++	}
++	defer conn.Close()
++	// About 20 MiB/s.
++	for _, stmt := range []string{
++		"SET vacuum_cost_delay = '20ms'",
++		"SET vacuum_cost_limit = 100",
++		"VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF, PARALLEL 0) torrents, torrent_contents, torrents_torrent_sources, torrent_files",
++	} {
++		if _, err := conn.ExecContext(ctx, stmt); err != nil {
++			return err
++		}
++	}
++	fmt.Fprintln(out, "vacuumed")
++	return nil
++}
++
++// retry repeats what lost against the running bitmagnet: a deadlock, a serialization failure, a lock timeout.
++func retry(ctx context.Context, fn func() error) error {
++	for i := 0; ; i++ {
++		err := fn()
++		var pg *pgconn.PgError
++		if err == nil || i == 5 || !errors.As(err, &pg) || (pg.Code != "40P01" && pg.Code != "40001" && pg.Code != "55P03") {
++			return err
++		}
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-time.After(time.Duration(i+1) * time.Second):
++		}
++	}
++}
+diff --git a/internal/banlist/banlistfx/module.go b/internal/banlist/banlistfx/module.go
+new file mode 100644
+index 0000000..eeaed00
+--- /dev/null
++++ b/internal/banlist/banlistfx/module.go
+@@ -0,0 +1,51 @@
++package banlistfx
++
++import (
++	"errors"
++	"os"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/banlist"
++	"github.com/bitmagnet-io/bitmagnet/internal/banlist/banlistcmd"
++	"github.com/bitmagnet-io/bitmagnet/internal/boilerplate/config/configfx"
++	"github.com/bitmagnet-io/bitmagnet/internal/boilerplate/lazy"
++	"github.com/bitmagnet-io/bitmagnet/internal/classifier"
++	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo/banning"
++	"go.uber.org/fx"
++)
++
++type Config struct {
++	// TermsFile holds further banned keywords (banlist.New); empty: only the classifier's own.
++	TermsFile string
++}
++
++func New() fx.Option {
++	return fx.Module(
++		"banlist",
++		configfx.NewConfigModule[Config]("banlist", Config{}),
++		fx.Provide(
++			NewMatcher,
++			fx.Annotated{
++				Group:  "metainfo_banning_checkers",
++				Target: func(m *banlist.Matcher) banning.Checker { return banlist.NewChecker(m) },
++			},
++			banlistcmd.New,
++		),
++	)
++}
++
++// NewMatcher is not lazy: without its list the process must not start, rather than index or block everything.
++func NewMatcher(cfg Config, src lazy.Lazy[classifier.Source]) (*banlist.Matcher, error) {
++	s, err := src.Get()
++	if err != nil {
++		return nil, err
++	}
++	if cfg.TermsFile == "" {
++		return banlist.New(s.Keywords["banned"], nil)
++	}
++	f, err := os.Open(cfg.TermsFile)
++	if err != nil {
++		return nil, errors.New("the file of banned terms (banlist.terms_file) cannot be opened")
++	}
++	defer f.Close()
++	return banlist.New(s.Keywords["banned"], f)
++}
+diff --git a/internal/banlist/checker.go b/internal/banlist/checker.go
+new file mode 100644
+index 0000000..3c68843
+--- /dev/null
++++ b/internal/banlist/checker.go
+@@ -0,0 +1,27 @@
++package banlist
++
++import (
++	"errors"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo"
++)
++
++var errBanned = errors.New("banned name")
++
++// Checker lets the crawler drop and block a torrent before anything of it is stored. It sees every file name; the
++// database keeps only the first ones (dht_crawler.save_files_threshold).
++type Checker struct{ matcher *Matcher }
++
++func NewChecker(m *Matcher) Checker { return Checker{m} }
++
++func (c Checker) Check(info metainfo.Info) error {
++	if c.matcher.Match(info.BestName(), info.Name) {
++		return errBanned
++	}
++	for _, f := range info.Files {
++		if c.matcher.Match(f.DisplayPath(&info)) {
++			return errBanned
++		}
++	}
++	return nil
++}
+diff --git a/internal/banlist/checker_test.go b/internal/banlist/checker_test.go
+new file mode 100644
+index 0000000..fb54f72
+--- /dev/null
++++ b/internal/banlist/checker_test.go
+@@ -0,0 +1,23 @@
++package banlist
++
++import (
++	"fmt"
++	"testing"
++
++	"github.com/anacrolix/torrent/metainfo"
++	"github.com/stretchr/testify/assert"
++)
++
++func TestChecker(t *testing.T) {
++	c := NewChecker(testMatcher(t))
++	info := metainfo.Info{Name: "holiday pictures"}
++	for i := range 500 {
++		info.Files = append(info.Files, metainfo.FileInfo{Path: []string{"album", fmt.Sprintf("%d.jpg", i)}})
++	}
++	assert.NoError(t, c.Check(info))
++	// Behind the files the database would keep.
++	info.Files = append(info.Files, metainfo.FileInfo{Path: []string{"wallaby2019", "a.jpg"}})
++	assert.EqualError(t, c.Check(info), "banned name")
++	assert.Error(t, c.Check(metainfo.Info{Name: "w4ll4by"}))
++	assert.Error(t, c.Check(metainfo.Info{Name: "harmless", NameUtf8: "blue heron"}))
++}
+diff --git a/internal/banlist/matcher.go b/internal/banlist/matcher.go
+new file mode 100644
+index 0000000..8262ec6
+--- /dev/null
++++ b/internal/banlist/matcher.go
+@@ -0,0 +1,153 @@
++// Package banlist decides from a torrent's name and file names whether it must not be indexed. It reads the
++// classifier's own list of banned keywords and, from a file that is not published, further ones, and matches both
++// against several readings of each name (views.go), because a plain match is easily avoided.
++//
++// Nothing here puts a keyword or a name into an error or a log.
++package banlist
++
++import (
++	"bufio"
++	"errors"
++	"fmt"
++	"io"
++	"regexp"
++	"strings"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/keywords"
++)
++
++// Matcher is safe for concurrent use.
++type Matcher struct {
++	words []*regexp.Regexp
++	pairs [][2]*regexp.Regexp
++}
++
++// New compiles the classifier's keywords and the lines of an extra list (may be nil): a keyword in the classifier's
++// syntax per line, or two joined by " + " that must both occur in the same name. Empty lines and lines starting
++// with "//" are skipped.
++func New(builtin []string, extra io.Reader) (*Matcher, error) {
++	m := &Matcher{}
++	if len(builtin) > 0 {
++		r, err := compile(builtin...)
++		if err != nil {
++			return nil, errors.New("the built-in banned keywords do not compile")
++		}
++		m.words = append(m.words, r)
++	}
++	if extra == nil {
++		return m, nil
++	}
++	var words []string
++	sc := bufio.NewScanner(extra)
++	for n := 1; sc.Scan(); n++ {
++		line := strings.ToLower(normalize(strings.TrimSpace(sc.Text())))
++		if line == "" || strings.HasPrefix(line, "//") {
++			continue
++		}
++		parts := strings.Split(line, " + ")
++		res := make([]*regexp.Regexp, 0, 2)
++		for _, p := range parts {
++			r, err := compile(strings.TrimSpace(p))
++			if err != nil {
++				return nil, fmt.Errorf("line %d of the banned terms is not a keyword", n)
++			}
++			res = append(res, r)
++		}
++		if matchesOrdinary(res) {
++			return nil, fmt.Errorf("line %d of the banned terms matches ordinary names", n)
++		}
++		switch len(parts) {
++		case 1:
++			words = append(words, line)
++		case 2:
++			m.pairs = append(m.pairs, [2]*regexp.Regexp{res[0], res[1]})
++		default:
++			return nil, fmt.Errorf("line %d of the banned terms joins more than two keywords", n)
++		}
++	}
++	if err := sc.Err(); err != nil {
++		return nil, errors.New("the banned terms cannot be read")
++	}
++	if len(words)+len(m.pairs) == 0 {
++		return nil, errors.New("the file of banned terms holds none")
++	}
++	if len(words) > 0 {
++		r, err := compile(words...)
++		if err != nil {
++			return nil, errors.New("the banned terms do not compile together")
++		}
++		m.words = append(m.words, r)
++	}
++	return m, nil
++}
++
++// ordinary names must never be banned: a stray "*" in the list would empty the index.
++var ordinary = []string{
++	"some film 2019 1080p bluray x264 aac", "the series s01e02 720p web dl", "artist album 1999 flac mp3",
++	"ubuntu 24 04 desktop amd64 iso", "a book about history pdf epub", "фильм 2010 dvdrip", "映画 2020", "01 track",
++	"Film 3 - Part 1 (2019) [1080p]",
++}
++
++func matchesOrdinary(all []*regexp.Regexp) bool {
++	for _, n := range ordinary {
++		hit := true
++		for _, r := range all {
++			hit = hit && r.MatchString(n)
++		}
++		if hit {
++			return true
++		}
++	}
++	return false
++}
++
++func compile(kws ...string) (*regexp.Regexp, error) {
++	return keywords.NewRegexFromKeywords(kws...)
++}
++
++// Match says whether one of the names is banned. Each name is judged on its own.
++func (m *Matcher) Match(names ...string) bool {
++	for _, n := range names {
++		if m.Kind(n) != "" {
++			return true
++		}
++	}
++	return false
++}
++
++// Kind returns in which reading a name is banned, "" if it isn't.
++func (m *Matcher) Kind(name string) string {
++	cut := withoutShortExtension(name)
++	if cut != name {
++		// In a pair the last part may be the second word.
++		plain := strings.ToLower(normalize(name))
++		for _, p := range m.pairs {
++			if p[0].MatchString(plain) && p[1].MatchString(plain) {
++				return "plain"
++			}
++		}
++	}
++	for _, v := range views(cut) {
++		for _, r := range m.words {
++			if r.MatchString(v.text) {
++				return v.kind
++			}
++		}
++		for _, p := range m.pairs {
++			if p[0].MatchString(v.text) && p[1].MatchString(v.text) {
++				return v.kind
++			}
++		}
++	}
++	return ""
++}
++
++// withoutShortExtension cuts off extensions shorter than a word: some equal a short keyword. A longer last part
++// stays, it may be a word behind a dot, and so does a single letter, the last of a word spelled out with dots.
++func withoutShortExtension(name string) string {
++	i := strings.LastIndexByte(name, '.')
++	if n := len(name) - i - 1; i <= 0 || n < 2 || n >= minWordLen || strings.ContainsAny(name[i:], "/ ") || name[i-1] == '/' {
++		return name
++	}
++	return name[:i]
++}
+diff --git a/internal/banlist/matcher_test.go b/internal/banlist/matcher_test.go
+new file mode 100644
+index 0000000..baaf20d
+--- /dev/null
++++ b/internal/banlist/matcher_test.go
+@@ -0,0 +1,95 @@
++package banlist
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// The words here are placeholders: a long one, a short one, one in Cyrillic, one in Japanese.
++func testMatcher(t *testing.T) *Matcher {
++	t.Helper()
++	m, err := New([]string{"wombats?", "wallaby", "qzkv", "lmx"}, strings.NewReader(`
++// a comment
++
++blue ?heron
++барсук*
++gärtnerei
++*カモメ*
++(#|1#) ?years ?old + teapot*
++`))
++	require.NoError(t, err)
++	return m
++}
++
++func TestMatcher(t *testing.T) {
++	m := testMatcher(t)
++	for name, kind := range map[string]string{
++		"A Wombat in the garden":       "plain",
++		"some_wombats.2019":            "plain",
++		"ＷＯＭＢＡＴ":                       "plain",
++		"wómbát":                       "plain",
++		"wom\u200bbat":                 "plain",
++		"Blue.Heron":                   "plain",
++		"большой БАРСУК 2":             "plain",
++		"かわいいカモメの歌":                    "plain",
++		"wоmbаt":                       "lookalike", // Cyrillic o and a
++		"wombat2019":                   "apart",
++		"01wombat":                     "apart",
++		"MyWombatPictures":             "apart",
++		"wоmbаt2019":                   "apart", // look-alikes and digits
++		"wom-bat":                      "",      // too short to join
++		"qzkv12":                       "apart",
++		"walla-by":                     "joined",
++		"Blue - Heron":                 "spaced",
++		"blue__heron [2]":              "spaced",
++		"9 - years old teapot":         "", // a track number
++		"[1] 9 years  old, a teapot":   "spaced",
++		"wa-lla-by":                    "joined",
++		"the-walla-by":                 "joined",
++		"w - a - l - l - a - b - y":    "joined",
++		"q z k v":                      "joined",
++		"[q.z.k.v] 3":                  "joined",
++		"w0mb4t":                       "leet",
++		"Gärtnerei":                    "plain",
++		"w.a.l.l.a.b.y":                "joined",
++		"w4ll4by2019":                  "leet",
++		"teapots 9 years old.qzkv":     "plain",
++		"9 years old.teapot":           "plain",
++		"19yearsold.tea":               "",
++		"wom6at":                       "",
++		"1mx0":                         "",
++		"9 years old, with her teapot": "plain",
++		"9 years old":                  "",
++		"teapot":                       "",
++		"19 years old teapots":         "plain",
++		// Short keywords are product names as soon as digits follow.
++		"lmx":        "plain",
++		"lmx303":     "",
++		"l m x":      "",
++		"lm-x":       "",
++		"blmx":       "",
++		"cells.lmx":  "", // a file type
++		"cells.qzkv": "plain",
++		".lmx":       "plain",
++		"combat":     "",
++		"барс":       "",
++		"Ubuntu.iso": "",
++		"":           "",
++	} {
++		assert.Equal(t, kind, m.Kind(name), "%q", name)
++	}
++	assert.True(t, m.Match("holiday", "pictures/wombat.jpg"))
++	assert.False(t, m.Match("holiday 9 years old", "pictures/teapot.jpg"), "each name on its own")
++	assert.False(t, m.Match())
++}
++
++func TestListErrorsNameNoTerm(t *testing.T) {
++	for _, list := range []string{"", "// nothing", "fine\nsecret((", "secret + secret + secret", "secret + (", "fine\n*", "secret\n(*|secret)", "* + *", "##*", "#", "#?", "x?y?"} {
++		_, err := New(nil, strings.NewReader(list))
++		require.Error(t, err, "%q", list)
++		assert.NotContains(t, err.Error(), "secret")
++	}
++}
+diff --git a/internal/banlist/sweep.go b/internal/banlist/sweep.go
+new file mode 100644
+index 0000000..e65f7e3
+--- /dev/null
++++ b/internal/banlist/sweep.go
+@@ -0,0 +1,261 @@
++package banlist
++
++import (
++	"context"
++	"crypto/sha256"
++	"database/sql"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io/fs"
++	"os"
++	"time"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
++)
++
++// Sweep looks for banned torrents in the index: it reads the tables with names in the order they lie on disk, a
++// few blocks at a time and with pauses, so it costs no random reads and little of the disk.
++type Sweep struct {
++	DB      *sql.DB
++	Matcher *Matcher
++	// BlocksPerStep are the 8 KiB table blocks of one query, MaxMiBPerSecond limits the average.
++	BlocksPerStep   int64
++	MaxMiBPerSecond int64
++	// MaxPerMille stops a purge that would remove more than this share of the names read: then the keywords are
++	// wrong, not the index.
++	MaxPerMille int64
++	read        int64
++}
++
++// table is one that holds names; each row is judged on its own.
++type table struct{ name, column string }
++
++var tables = []table{{"torrents", "name"}, {"torrent_files", "path"}}
++
++func (s *Sweep) blocks(ctx context.Context, t table) (n int64, err error) {
++	err = s.DB.QueryRowContext(ctx,
++		"SELECT pg_relation_size($1::regclass) / current_setting('block_size')::int", t.name).Scan(&n)
++	return n, err
++}
++
++// run reads a table from a block on and calls found after each step with the banned torrents of it (often none)
++// and the block to go on from. It returns the first block not read.
++func (s *Sweep) run(ctx context.Context, t table, from int64, found func(hashes []protocol.ID, next int64) error) (int64, error) {
++	for {
++		// Again each time: the table grows meanwhile.
++		end, err := s.blocks(ctx, t)
++		if err != nil {
++			return from, err
++		}
++		if from >= end {
++			return from, nil
++		}
++		started := time.Now()
++		next := min(from+s.BlocksPerStep, end)
++		hashes, err := s.step(ctx, t, from, next)
++		if err != nil {
++			return from, err
++		}
++		if err := found(hashes, next); err != nil {
++			return from, err
++		}
++		pause := time.Duration(next-from) * 8 * time.Second / time.Duration(1024*s.MaxMiBPerSecond)
++		from = next
++		select {
++		case <-ctx.Done():
++			return from, ctx.Err()
++		case <-time.After(pause - time.Since(started)):
++		}
++	}
++}
++
++func (s *Sweep) step(ctx context.Context, t table, from, next int64) ([]protocol.ID, error) {
++	rows, err := s.DB.QueryContext(ctx, fmt.Sprintf(
++		"SELECT info_hash, %s FROM %s WHERE ctid >= '(%d,0)'::tid AND ctid < '(%d,0)'::tid", t.column, t.name, from, next))
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	seen := make(map[protocol.ID]struct{})
++	var hashes []protocol.ID
++	for rows.Next() {
++		s.read++
++		var hash, name sql.RawBytes
++		if err := rows.Scan(&hash, &name); err != nil {
++			return nil, err
++		}
++		var id protocol.ID
++		copy(id[:], hash)
++		if _, ok := seen[id]; !ok && s.Matcher.Match(string(name)) {
++			seen[id] = struct{}{}
++			hashes = append(hashes, id)
++		}
++	}
++	return hashes, rows.Err()
++}
++
++// CountState is what one count leaves for the next.
++type CountState struct {
++	// Hits are the banned torrents in the index, as of Time.
++	Hits int       `json:"hits"`
++	Time time.Time `json:"time"`
++	// FullTime is when all of it was read last; Files is the first block of torrent_files not read yet.
++	FullTime time.Time `json:"full_time"`
++	Files    int64     `json:"files"`
++	Matcher  string    `json:"matcher"`
++}
++
++// fullEvery is how often a count reads the whole index. In between it reads all torrent names, but of the file
++// names, over ten times as much, only those at the end of the table: most new ones, not those that took the
++// place of deleted rows.
++const fullEvery = 7 * 24 * time.Hour
++
++// Count returns how many banned torrents the index holds.
++func (s *Sweep) Count(ctx context.Context, last CountState) (CountState, error) {
++	now := CountState{Time: time.Now(), FullTime: last.FullTime, Files: last.Files, Matcher: s.Matcher.Version()}
++	// What an earlier count found is counted again until it is gone.
++	if last.Hits != 0 || last.Matcher != now.Matcher || now.Time.Sub(last.FullTime) > fullEvery {
++		now.FullTime, now.Files = now.Time, 0
++	}
++	// A rewritten table starts over.
++	if n, err := s.blocks(ctx, tables[1]); err != nil {
++		return last, err
++	} else if n < now.Files {
++		now.Files = 0
++	}
++	all := make(map[protocol.ID]struct{})
++	add := func(hashes []protocol.ID, _ int64) error {
++		for _, h := range hashes {
++			all[h] = struct{}{}
++		}
++		return nil
++	}
++	if _, err := s.run(ctx, tables[0], 0, add); err != nil {
++		return last, err
++	}
++	// The last block read may have been half full.
++	end, err := s.run(ctx, tables[1], max(now.Files-1, 0), add)
++	if err != nil {
++		return last, err
++	}
++	now.Files, now.Hits = end, len(all)
++	return now, nil
++}
++
++// PurgeState is how far a purge got. It holds no names and no hashes.
++type PurgeState struct {
++	Matcher  string    `json:"matcher"`
++	Table    int       `json:"table"`
++	Block    int64     `json:"block"`
++	Removed  int       `json:"removed"`
++	Finished time.Time `json:"finished"`
++}
++
++// Purge removes every banned torrent and blocks its hash. remove gets up to about removeAtOnce hashes: each call
++// rewrites the whole blocklist (25 MB), so they are collected over many steps. save is called with the state to go
++// on from after an interruption; what was found but not removed by then is read again. The caller sets Finished.
++func (s *Sweep) Purge(ctx context.Context, st PurgeState, remove func(context.Context, []protocol.ID) (int, error), save func(PurgeState) error) (PurgeState, error) {
++	if !st.Finished.IsZero() || st.Matcher != s.Matcher.Version() {
++		st = PurgeState{Matcher: s.Matcher.Version()}
++	}
++	for st.Table < len(tables) {
++		pending := make(map[protocol.ID]struct{})
++		found := int64(0)
++		s.read = 0
++		flush := func(next int64) error {
++			if len(pending) > 0 {
++				ids := make([]protocol.ID, 0, len(pending))
++				for id := range pending {
++					ids = append(ids, id)
++				}
++				removed, err := remove(ctx, ids)
++				if err != nil {
++					return err
++				}
++				st.Removed += removed
++				clear(pending)
++			}
++			st.Block = next
++			return save(st)
++		}
++		end, err := s.run(ctx, tables[st.Table], st.Block, func(hashes []protocol.ID, next int64) error {
++			for _, h := range hashes {
++				pending[h] = struct{}{}
++			}
++			found += int64(len(hashes))
++			if found > minSuspicious && found*1000 > s.read*s.MaxPerMille {
++				return ErrTooMany
++			}
++			if len(pending) > 0 && len(pending) < removeAtOnce {
++				return nil
++			}
++			return flush(next)
++		})
++		if err != nil {
++			return st, err
++		}
++		if err := flush(end); err != nil {
++			return st, err
++		}
++		st.Table, st.Block = st.Table+1, 0
++		if err := save(st); err != nil {
++			return st, err
++		}
++	}
++	return st, nil
++}
++
++const removeAtOnce = 200
++
++// minSuspicious hits are needed before their share counts.
++const minSuspicious = 100
++
++// ErrTooMany is a purge stopped by Sweep.MaxPerMille, before it removed what it just found.
++var ErrTooMany = errors.New("too large a share of the names is banned: check the keywords; nothing more is removed")
++
++// Version changes with the keywords and with how they are matched.
++func (m *Matcher) Version() string {
++	h := sha256.New()
++	fmt.Fprintln(h, viewsVersion)
++	for _, r := range m.words {
++		fmt.Fprintln(h, r)
++	}
++	for _, p := range m.pairs {
++		fmt.Fprintln(h, p[0], p[1])
++	}
++	return hex.EncodeToString(h.Sum(nil))[:16]
++}
++
++// LoadState reads a state file; a missing or broken one is an empty state.
++func LoadState[T any](path string) (st T, err error) {
++	b, err := os.ReadFile(path)
++	if errors.Is(err, fs.ErrNotExist) {
++		return st, nil
++	}
++	if err != nil {
++		return st, err
++	}
++	if json.Unmarshal(b, &st) != nil {
++		var empty T
++		return empty, nil
++	}
++	return st, nil
++}
++
++func SaveState(path string, st any) error {
++	b, err := json.Marshal(st)
++	if err != nil {
++		return err
++	}
++	return WriteFile(path, b)
++}
++
++// WriteFile replaces a file in one step.
++func WriteFile(path string, b []byte) error {
++	if err := os.WriteFile(path+".tmp", b, 0o644); err != nil {
++		return err
++	}
++	return os.Rename(path+".tmp", path)
++}
+diff --git a/internal/banlist/sweep_test.go b/internal/banlist/sweep_test.go
+new file mode 100644
+index 0000000..bca54bb
+--- /dev/null
++++ b/internal/banlist/sweep_test.go
+@@ -0,0 +1,118 @@
++package banlist
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"fmt"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
++	_ "github.com/jackc/pgx/v5/stdlib"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestSweep(t *testing.T) {
++	dsn := os.Getenv("BANLIST_TEST_DSN")
++	if dsn == "" {
++		t.Skip("no BANLIST_TEST_DSN")
++	}
++	ctx := context.Background()
++	db, err := sql.Open("pgx", dsn)
++	require.NoError(t, err)
++	defer db.Close()
++	exec := func(stmt string, args ...any) {
++		t.Helper()
++		_, err := db.Exec(stmt, args...)
++		require.NoError(t, err)
++	}
++	exec("DROP SCHEMA public CASCADE")
++	exec("CREATE SCHEMA public")
++	exec("CREATE TABLE torrents (info_hash bytea PRIMARY KEY, name text)")
++	exec("CREATE TABLE torrent_files (info_hash bytea REFERENCES torrents ON DELETE CASCADE, path text)")
++	exec(`INSERT INTO torrents SELECT decode(lpad(to_hex(i), 40, '0'), 'hex'),
++		CASE WHEN i % 10 = 0 THEN 'wallaby2019 ' || i ELSE 'garden ' || i END FROM generate_series(1, 6000) i`)
++	// 300 more only by a file, 30 by both.
++	exec(`INSERT INTO torrent_files SELECT decode(lpad(to_hex(i), 40, '0'), 'hex'),
++		CASE WHEN i % 20 = 1 OR i % 200 = 0 THEN 'album/qzkv.jpg' ELSE 'album/tree.jpg' END FROM generate_series(1, 6000) i`)
++	s := &Sweep{DB: db, Matcher: testMatcher(t), BlocksPerStep: 3, MaxMiBPerSecond: 1000, MaxPerMille: 20}
++
++	first, err := s.Count(ctx, CountState{})
++	require.NoError(t, err)
++	assert.Equal(t, 900, first.Hits)
++	assert.Equal(t, first.Time, first.FullTime)
++
++	// The purge stops in the middle, in each table, and goes on.
++	var saved PurgeState
++	save := func(st PurgeState) error { saved = st; return nil }
++	removals, stopAt := 0, map[int]bool{2: true, 5: true}
++	remove := func(_ context.Context, ids []protocol.ID) (int, error) {
++		removals++
++		if stopAt[removals] {
++			return 0, errors.New("the server went away")
++		}
++		n := 0
++		for _, id := range ids {
++			r, err := db.Exec("DELETE FROM torrents WHERE info_hash = $1", id[:])
++			if err != nil {
++				return n, err
++			}
++			k, _ := r.RowsAffected()
++			n += int(k)
++		}
++		return n, nil
++	}
++	never := func(context.Context, []protocol.ID) (int, error) { t.Error("removed"); return 0, nil }
++	_, err = s.Purge(ctx, PurgeState{}, never, save)
++	require.ErrorIs(t, err, ErrTooMany, "one in ten is no index, but a wrong keyword")
++	s.MaxPerMille = 500
++	_, err = s.Purge(ctx, PurgeState{}, remove, save)
++	require.Error(t, err)
++	assert.Equal(t, 0, saved.Table)
++	assert.Positive(t, saved.Block)
++	_, err = s.Purge(ctx, saved, remove, save)
++	require.Error(t, err)
++	assert.Equal(t, 1, saved.Table)
++	st, err := s.Purge(ctx, saved, remove, save)
++	require.NoError(t, err)
++	assert.Equal(t, 900, st.Removed)
++	assert.Equal(t, st, saved)
++	assert.Less(t, removals, 12, "each rewrites the blocklist")
++	var left int
++	require.NoError(t, db.QueryRow("SELECT count(*) FROM torrents").Scan(&left))
++	assert.Equal(t, 5100, left)
++
++	// After a count that found some everything is read again, then only what is new.
++	second, err := s.Count(ctx, first)
++	require.NoError(t, err)
++	assert.Zero(t, second.Hits)
++	assert.Equal(t, second.Time, second.FullTime)
++	for i, path := range []string{"album/a.jpg", "album/wallaby.jpg"} {
++		id := protocol.ID{1, byte(i)}
++		exec("INSERT INTO torrents VALUES ($1, 'new')", id[:])
++		exec("INSERT INTO torrent_files VALUES ($1, $2)", id[:], path)
++	}
++	third, err := s.Count(ctx, second)
++	require.NoError(t, err)
++	assert.Equal(t, 1, third.Hits)
++	assert.Equal(t, second.FullTime, third.FullTime)
++	// A week later, or with other keywords, in full.
++	second.FullTime = second.FullTime.Add(-8 * 24 * time.Hour)
++	fourth, err := s.Count(ctx, second)
++	require.NoError(t, err)
++	assert.Equal(t, fourth.Time, fourth.FullTime)
++
++	// Stopped while it waits: no long wait for it.
++	s.MaxMiBPerSecond = 1
++	s.BlocksPerStep = 1000
++	stop, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
++	defer cancel()
++	started := time.Now()
++	_, err = s.Count(stop, CountState{})
++	require.Error(t, err)
++	assert.Less(t, time.Since(started), 5*time.Second)
++	assert.NotContains(t, fmt.Sprint(err), "wallaby")
++}
+diff --git a/internal/banlist/views.go b/internal/banlist/views.go
+new file mode 100644
+index 0000000..bbf3377
+--- /dev/null
++++ b/internal/banlist/views.go
+@@ -0,0 +1,313 @@
++package banlist
++
++import (
++	"strings"
++	"unicode"
++	"unicode/utf8"
++
++	"golang.org/x/text/unicode/norm"
++)
++
++// view is one way to read a name. Keywords are matched in each of them.
++type view struct {
++	kind string
++	text string
++}
++
++// viewsVersion: raise it when this file reads names differently, so that the index is checked again in full.
++const viewsVersion = 1
++
++// minWordLen is the shortest run of letters that counts as a word of its own inside a longer token ("word2010"):
++// shorter keywords are also product and model names ("abc303").
++const minWordLen = 4
++
++// views returns the readings of a name: as it is, with look-alike letters of other scripts read as Latin, with
++// words glued to digits or to each other taken apart, with words that were split or spelled out put together, and
++// with digits that stand for letters read as those.
++func views(name string) []view {
++	base := normalize(name)
++	out := []view{{"plain", strings.ToLower(base)}}
++	add := func(kind, text string) {
++		if text != "" {
++			out = append(out, view{kind, strings.ToLower(text)})
++		}
++	}
++	if folded := foldLookalikes(base); folded != base {
++		base = folded
++		add("lookalike", base)
++	}
++	tokens := tokenize(base)
++	add("spaced", singleSpaced(tokens))
++	add("apart", takeApart(tokens))
++	add("joined", joinSplit(tokens))
++	add("leet", readLeet(base))
++	return out
++}
++
++var latinLetters = map[rune]rune{
++	'ø': 'o', 'Ø': 'O', 'ı': 'i', 'ł': 'l', 'Ł': 'L', 'đ': 'd', 'Đ': 'D', 'ħ': 'h', 'Ħ': 'H', 'ŧ': 't', 'Ŧ': 'T',
++}
++
++// normalize applies NFKC (full width, mathematical and other styled letters), drops invisible characters and the
++// accents of Latin letters. Marks of other scripts stay: they make other letters there.
++func normalize(s string) string {
++	ascii := true
++	for i := 0; i < len(s); i++ {
++		if s[i] >= utf8.RuneSelf {
++			ascii = false
++			break
++		}
++	}
++	if ascii {
++		return s
++	}
++	var b strings.Builder
++	latin := false
++	for _, r := range norm.NFKD.String(s) {
++		switch {
++		case unicode.Is(unicode.Cf, r):
++			continue
++		case unicode.Is(unicode.M, r) && latin:
++			continue
++		case !unicode.Is(unicode.M, r):
++			latin = unicode.Is(unicode.Latin, r)
++		}
++		if l, ok := latinLetters[r]; ok {
++			r = l
++		}
++		b.WriteRune(r)
++	}
++	return norm.NFC.String(b.String())
++}
++
++// lookalikes are the Cyrillic, Greek and Armenian letters drawn like a Latin one. Case matters: a Cyrillic capital
++// te is a T, the small one is not.
++var lookalikes = func() map[rune]rune {
++	m := make(map[rune]rune)
++	for _, p := range [][2]string{
++		{"АВЕКМНОРСТХУІЈЅԚԜҮаеорсхуіјѕԛԝһӏкмтп", "ABEKMHOPCTXYIJSQWYaeopcxyijsqwhlkmtn"},
++		{"ΑΒΕΖΗΙΚΜΝΟΡΤΥΧαιονρυκτ", "ABEZHIKMNOPTYXaiovpukt"},
++		{"ՕՏԼօսոհց", "OSLounhg"},
++	} {
++		to := []rune(p[1])
++		for i, r := range []rune(p[0]) {
++			m[r] = to[i]
++		}
++	}
++	return m
++}()
++
++// foldLookalikes reads the words as Latin that mix scripts or consist of look-alikes only.
++func foldLookalikes(s string) string {
++	rs := []rune(s)
++	changed := false
++	for i := 0; i < len(rs); {
++		if !unicode.IsLetter(rs[i]) {
++			i++
++			continue
++		}
++		j, latin, others, foldable := i, 0, 0, 0
++		for ; j < len(rs) && unicode.IsLetter(rs[j]); j++ {
++			if unicode.Is(unicode.Latin, rs[j]) {
++				latin++
++			} else if _, ok := lookalikes[rs[j]]; ok {
++				foldable++
++			} else {
++				others++
++			}
++		}
++		if foldable > 0 && others == 0 {
++			for k := i; k < j; k++ {
++				if l, ok := lookalikes[rs[k]]; ok {
++					rs[k] = l
++				}
++			}
++			changed = true
++		}
++		i = j
++	}
++	if !changed {
++		return s
++	}
++	return string(rs)
++}
++
++// token is a run of letters and digits and the separator before it.
++type token struct {
++	sep  string
++	text string
++}
++
++func isWordRune(r rune) bool { return unicode.IsLetter(r) || (r >= '0' && r <= '9') }
++
++func tokenize(s string) []token {
++	var out []token
++	sepStart, start := 0, -1
++	for i, r := range s {
++		if isWordRune(r) {
++			if start < 0 {
++				start = i
++			}
++		} else if start >= 0 {
++			out = append(out, token{s[sepStart:start], s[start:i]})
++			sepStart, start = i, -1
++		}
++	}
++	if start >= 0 {
++		out = append(out, token{s[sepStart:start], s[start:]})
++	}
++	return out
++}
++
++// takeApart separates words from digits and from a word starting with a capital ("word2010", "myWord").
++func takeApart(tokens []token) string {
++	var b strings.Builder
++	for _, t := range tokens {
++		segs := segments(t.text)
++		if len(segs) < 2 {
++			continue
++		}
++		short := false
++		for _, seg := range segs {
++			long := !unicode.IsDigit(rune(seg[0])) && utf8.RuneCountInString(seg) >= minWordLen
++			if long || !short {
++				b.WriteByte(' ')
++			}
++			b.WriteString(seg)
++			short = !long
++		}
++		b.WriteString(" .")
++	}
++	return b.String()
++}
++
++func segments(s string) []string {
++	var out []string
++	start := 0
++	var prev rune
++	for i, r := range s {
++		if i > 0 && (unicode.IsDigit(prev) != unicode.IsDigit(r) || (unicode.IsLower(prev) && unicode.IsUpper(r))) {
++			out = append(out, s[start:i])
++			start = i
++		}
++		prev = r
++	}
++	return append(out, s[start:])
++}
++
++// singleSpaced puts one space between all words if more stood somewhere ("blue - word"): a space in a keyword
++// stands for one separator. Not behind a number: that is a track or a part ("11 - Title"), not an age.
++func singleSpaced(tokens []token) string {
++	long := false
++	var b strings.Builder
++	for i, t := range tokens {
++		b.WriteByte(' ')
++		if i > 0 && utf8.RuneCountInString(t.sep) > 1 {
++			long = true
++			if strings.Trim(tokens[i-1].text, "0123456789") == "" {
++				b.WriteString(". ")
++			}
++		}
++		b.WriteString(t.text)
++	}
++	if !long {
++		return ""
++	}
++	return b.String()
++}
++
++// joinSplit puts together words split by marks that are not usual word separators ("wo-rd", "w-or-d"), if they are
++// long, and words spelled out letter by letter ("w o r d", "w - o - r - d").
++func joinSplit(tokens []token) string {
++	var b strings.Builder
++	join := func(ts []token, minLen int) {
++		var w strings.Builder
++		for _, t := range ts {
++			w.WriteString(t.text)
++		}
++		if utf8.RuneCountInString(w.String()) >= minLen {
++			b.WriteString(w.String())
++			b.WriteString(" . ")
++		}
++	}
++	for i := 0; i < len(tokens); {
++		j := i + 1
++		for j < len(tokens) && splits(tokens[j].sep) {
++			j++
++		}
++		if j-i >= 2 {
++			join(tokens[i:j], minSplitLen)
++		}
++		// Two parts of a longer run, too: "the-wo-rd".
++		for k := i; j-i > 2 && k+1 < j; k++ {
++			join(tokens[k:k+2], minSplitLen)
++		}
++		i = j
++	}
++	for i := 0; i < len(tokens); {
++		j := i
++		for j < len(tokens) && isSingleLetter(tokens[j].text) && (j == i || utf8.RuneCountInString(tokens[j].sep) <= 3) {
++			j++
++		}
++		if j > i {
++			join(tokens[i:j], minWordLen)
++		}
++		i = max(j, i+1)
++	}
++	return b.String()
++}
++
++// minSplitLen: shorter words come about by chance when two parts are joined.
++const minSplitLen = 7
++
++func splits(sep string) bool {
++	switch sep {
++	case "-", "~", "*", "+", "|", "'", "`", "^", "=", "·":
++		return true
++	}
++	return false
++}
++
++func isSingleLetter(s string) bool {
++	r, n := utf8.DecodeRuneInString(s)
++	return n == len(s) && unicode.IsLetter(r)
++}
++
++// readLeet reads 0, 1, 3, 4, 5, 7, @ and $ as letters in tokens that are otherwise mostly letters.
++func readLeet(s string) string {
++	var b strings.Builder
++	for _, t := range strings.FieldsFunc(s, func(r rune) bool { return !isWordRune(r) && r != '@' && r != '$' }) {
++		// "w0rd2019": a number behind it is no part of the word.
++		if w := strings.TrimRight(t, "0123456789"); len(t)-len(w) >= 2 {
++			t = w
++		}
++		letters, leet, n := 0, 0, 0
++		for _, r := range t {
++			n++
++			if unicode.IsLetter(r) {
++				letters++
++			} else if strings.ContainsRune("013457@$", r) {
++				leet++
++			}
++		}
++		// A digit in front is a number or a product code ("0abc").
++		if first, _ := utf8.DecodeRuneInString(t); first >= '0' && first <= '9' {
++			continue
++		}
++		if leet == 0 || letters+leet != n || letters*2 < n || n < minWordLen || n > 20 {
++			continue
++		}
++		b.WriteString(leetI.Replace(t))
++		b.WriteString(" . ")
++		if strings.ContainsRune(t, '1') {
++			b.WriteString(leetL.Replace(t))
++			b.WriteString(" . ")
++		}
++	}
++	return b.String()
++}
++
++var (
++	leetI = strings.NewReplacer("0", "o", "1", "i", "3", "e", "4", "a", "5", "s", "7", "t", "@", "a", "$", "s")
++	leetL = strings.NewReplacer("0", "o", "1", "l", "3", "e", "4", "a", "5", "s", "7", "t", "@", "a", "$", "s")
++)
+diff --git a/internal/database/dao/torrents_delete_block.go b/internal/database/dao/torrents_delete_block.go
+index 54dc4f1..4f8b8c3 100644
+--- a/internal/database/dao/torrents_delete_block.go
++++ b/internal/database/dao/torrents_delete_block.go
+@@ -8,20 +8,35 @@ import (
+ 	"github.com/bitmagnet-io/bitmagnet/internal/model"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+ 	"gorm.io/gorm"
++	"gorm.io/gorm/clause"
+ )
+ 
+ const blockedTorrentsBloomFilterKey = "blocked_torrents"
+ 
+ func (q *Query) DeleteAndBlockTorrents(ctx context.Context, infoHashes []protocol.ID) (model.BloomFilter, error) {
++	bf, _, err := q.deleteAndBlockTorrents(ctx, infoHashes)
++	return bf, err
++}
++
++// CountDeleteAndBlockTorrents returns how many of the torrents were there.
++func (q *Query) CountDeleteAndBlockTorrents(ctx context.Context, infoHashes []protocol.ID) (int, error) {
++	_, deleted, err := q.deleteAndBlockTorrents(ctx, infoHashes)
++	return deleted, err
++}
++
++func (q *Query) deleteAndBlockTorrents(ctx context.Context, infoHashes []protocol.ID) (model.BloomFilter, int, error) {
+ 	var valuers []driver.Valuer
+ 	for _, infoHash := range infoHashes {
+ 		valuers = append(valuers, infoHash)
+ 	}
+ 	var bf model.BloomFilter
++	deleted := 0
+ 	if txErr := q.Transaction(func(tx *Query) error {
+-		if _, deleteErr := tx.Torrent.WithContext(ctx).Where(tx.Torrent.InfoHash.In(valuers...)).Delete(); deleteErr != nil {
++		info, deleteErr := tx.Torrent.WithContext(ctx).Where(tx.Torrent.InfoHash.In(valuers...)).Delete()
++		if deleteErr != nil {
+ 			return deleteErr
+ 		}
++		deleted = int(info.RowsAffected)
+ 		pBf, txErr := blockTx(ctx, tx, infoHashes)
+ 		if txErr != nil {
+ 			return txErr
+@@ -29,9 +44,9 @@ func (q *Query) DeleteAndBlockTorrents(ctx context.Context, infoHashes []protoco
+ 		bf = *pBf
+ 		return nil
+ 	}); txErr != nil {
+-		return bf, txErr
++		return bf, 0, txErr
+ 	}
+-	return bf, nil
++	return bf, deleted, nil
+ }
+ 
+ func (q *Query) BlockTorrents(ctx context.Context, infoHashes []protocol.ID) (model.BloomFilter, error) {
+@@ -50,7 +65,12 @@ func (q *Query) BlockTorrents(ctx context.Context, infoHashes []protocol.ID) (mo
+ }
+ 
+ func blockTx(ctx context.Context, tx *Query, infoHashes []protocol.ID) (*model.BloomFilter, error) {
+-	bf, bfErr := tx.BloomFilter.WithContext(ctx).Where(
++	query := tx.BloomFilter.WithContext(ctx)
++	if len(infoHashes) > 0 {
++		// Another process may add hashes too (`bitmagnet banlist purge`): without the lock one of them is lost.
++		query = query.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate})
++	}
++	bf, bfErr := query.Where(
+ 		tx.BloomFilter.Key.Eq(blockedTorrentsBloomFilterKey),
+ 	).First()
+ 	if errors.Is(bfErr, gorm.ErrRecordNotFound) {
+diff --git a/internal/processor/banned_test.go b/internal/processor/banned_test.go
+new file mode 100644
+index 0000000..00be1dc
+--- /dev/null
++++ b/internal/processor/banned_test.go
+@@ -0,0 +1,164 @@
++package processor
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/banlist"
++	"github.com/bitmagnet-io/bitmagnet/internal/blocking"
++	"github.com/bitmagnet-io/bitmagnet/internal/classifier"
++	"github.com/bitmagnet-io/bitmagnet/internal/classifier/classification"
++	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
++	"github.com/bitmagnet-io/bitmagnet/internal/database/query"
++	"github.com/bitmagnet-io/bitmagnet/internal/database/search"
++	"github.com/bitmagnet-io/bitmagnet/internal/model"
++	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
++	migrationssql "github.com/bitmagnet-io/bitmagnet/migrations"
++	_ "github.com/jackc/pgx/v5/stdlib"
++	"github.com/pressly/goose/v3"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"golang.org/x/sync/semaphore"
++	"gorm.io/driver/postgres"
++	"gorm.io/gorm"
++)
++
++// indexSearch answers the two queries of Process from the database.
++type indexSearch struct {
++	search.Search
++	dao *dao.Query
++}
++
++func (s indexSearch) TorrentsWithMissingInfoHashes(ctx context.Context, ids []protocol.ID, _ ...query.Option) (search.TorrentsWithMissingInfoHashesResult, error) {
++	var r search.TorrentsWithMissingInfoHashesResult
++	for _, id := range ids {
++		t, err := s.dao.Torrent.WithContext(ctx).Where(s.dao.Torrent.InfoHash.Eq(id)).Preload(s.dao.Torrent.Files.RelationField).First()
++		if errors.Is(err, gorm.ErrRecordNotFound) {
++			r.MissingInfoHashes = append(r.MissingInfoHashes, id)
++		} else if err != nil {
++			return r, err
++		} else {
++			r.Torrents = append(r.Torrents, *t)
++		}
++	}
++	return r, nil
++}
++
++func (s indexSearch) TorrentContent(context.Context, ...query.Option) (search.TorrentContentResult, error) {
++	return search.TorrentContentResult{}, nil
++}
++
++// rules stands for the classifier's other rules: they would keep everything but what is called "trash".
++type rules struct{ seen []string }
++
++func (r *rules) Run(_ context.Context, _ string, _ classifier.Flags, t model.Torrent) (classification.Result, error) {
++	r.seen = append(r.seen, t.Name)
++	if t.Name == "trash" {
++		return classification.Result{}, classification.RuntimeError{Cause: classification.ErrDeleteTorrent}
++	}
++	return classification.Result{}, nil
++}
++
++// blocked collects the hashes to block.
++type blocked map[protocol.ID]bool
++
++func (b blocked) Filter(_ context.Context, ids []protocol.ID) ([]protocol.ID, error) { return ids, nil }
++func (b blocked) Flush(context.Context) error                                        { return nil }
++func (b blocked) Block(_ context.Context, ids []protocol.ID) error {
++	for _, id := range ids {
++		b[id] = true
++	}
++	return nil
++}
++
++var _ blocking.Manager = blocked{}
++
++func TestBannedTorrents(t *testing.T) {
++	dsn := os.Getenv("BANLIST_TEST_DSN")
++	if dsn == "" {
++		t.Skip("no BANLIST_TEST_DSN")
++	}
++	ctx := context.Background()
++	db, err := sql.Open("pgx", dsn)
++	require.NoError(t, err)
++	defer db.Close()
++	_, err = db.Exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
++	require.NoError(t, err)
++	goose.SetBaseFS(migrationssql.FS)
++	require.NoError(t, goose.SetDialect("postgres"))
++	require.NoError(t, goose.Up(db, "."))
++	g, err := gorm.Open(postgres.New(postgres.Config{Conn: db}))
++	require.NoError(t, err)
++	d := dao.Use(g)
++	id := func(b byte) protocol.ID { return protocol.ID{b} }
++	for b, name := range map[byte]string{1: "wallaby2019", 2: "WALLABY", 3: "holiday", 4: "garden", 5: "trash", 6: "walla-by"} {
++		tor := model.Torrent{InfoHash: id(b), Name: name, FilesStatus: model.FilesStatusSingle}
++		if b == 3 {
++			tor.FilesStatus = model.FilesStatusMulti
++		}
++		require.NoError(t, d.Torrent.WithContext(ctx).Create(&tor))
++	}
++	require.NoError(t, d.TorrentFile.WithContext(ctx).Create(&model.TorrentFile{InfoHash: id(3), Path: "album/wallaby 1.jpg"}))
++	left := func() (names []string) {
++		require.NoError(t, d.Torrent.WithContext(ctx).Order(d.Torrent.Name).Pluck(d.Torrent.Name, &names))
++		return names
++	}
++	m, err := banlist.New([]string{"unused"}, strings.NewReader("wallaby"))
++	require.NoError(t, err)
++	r, b := &rules{}, blocked{}
++	p := processor{
++		search: indexSearch{dao: d}, dao: d, runner: r, blockingManager: b, banlist: m,
++		processSemaphore: semaphore.NewWeighted(1), persistSemaphore: semaphore.NewWeighted(1),
++	}
++
++	// A batch of which nothing is left.
++	require.NoError(t, p.Process(ctx, MessageParams{InfoHashes: []protocol.ID{id(1), id(2)}}))
++	assert.Equal(t, []string{"garden", "holiday", "trash", "walla-by"}, left())
++	assert.Equal(t, blocked{id(1): true, id(2): true}, b)
++	// One whose files give it away, next to one that stays.
++	require.NoError(t, p.Process(ctx, MessageParams{InfoHashes: []protocol.ID{id(3), id(4)}}))
++	assert.Equal(t, []string{"garden", "trash", "walla-by"}, left())
++	assert.Equal(t, []string{"garden"}, r.seen, "the other rules never see a banned one")
++	// What another rule deletes, alone in its batch.
++	require.NoError(t, p.Process(ctx, MessageParams{InfoHashes: []protocol.ID{id(5)}}))
++	assert.Equal(t, []string{"garden", "walla-by"}, left())
++	// Next to one that is gone from the database: deleted all the same, and the missing one tried again.
++	require.NoError(t, p.Process(ctx, MessageParams{InfoHashes: []protocol.ID{id(6), id(9)}}))
++	assert.Equal(t, []string{"garden"}, left())
++	assert.True(t, b[id(6)])
++
++	// Two processes add to the blocklist at the same time: both stay.
++	_, err = d.BlockTorrents(ctx, []protocol.ID{id(100)})
++	require.NoError(t, err)
++	done := make(chan error, 2)
++	tx, err := db.Begin()
++	require.NoError(t, err)
++	_, err = tx.Exec("SELECT 1 FROM bloom_filters FOR UPDATE")
++	require.NoError(t, err)
++	for i := range byte(2) {
++		go func() {
++			_, err := d.BlockTorrents(ctx, []protocol.ID{id(101 + i)})
++			done <- err
++		}()
++	}
++	// Both wait for the lock; without it in BlockTorrents both read the old list now.
++	require.Eventually(t, func() bool {
++		var n int
++		_ = db.QueryRow("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'").Scan(&n)
++		return n == 2
++	}, 20*time.Second, 50*time.Millisecond)
++	require.NoError(t, tx.Rollback())
++	require.NoError(t, <-done)
++	require.NoError(t, <-done)
++	bf, err := d.BlockTorrents(ctx, nil)
++	require.NoError(t, err)
++	for i := range byte(3) {
++		h := id(100 + i)
++		assert.True(t, bf.Filter.Test(h[:]), "%d", i)
++	}
++}
+diff --git a/internal/processor/factory.go b/internal/processor/factory.go
+index e288077..7069cef 100644
+--- a/internal/processor/factory.go
++++ b/internal/processor/factory.go
+@@ -1,6 +1,7 @@
+ package processor
+ 
+ import (
++	"github.com/bitmagnet-io/bitmagnet/internal/banlist"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/blocking"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/boilerplate/lazy"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/classifier"
+@@ -18,6 +19,7 @@ type Params struct {
+ 	Workflow         lazy.Lazy[classifier.Runner]
+ 	Dao              lazy.Lazy[*dao.Query]
+ 	BlockingManager  lazy.Lazy[blocking.Manager]
++	Banlist          *banlist.Matcher
+ 	Logger           *zap.SugaredLogger
+ }
+ 
+@@ -49,6 +51,7 @@ func New(p Params) Result {
+ 				dao:              d,
+ 				search:           s,
+ 				blockingManager:  bm,
++				banlist:          p.Banlist,
+ 				runner:           w,
+ 				processSemaphore: semaphore.NewWeighted(3),
+ 				persistSemaphore: semaphore.NewWeighted(1),
+diff --git a/internal/processor/persist.go b/internal/processor/persist.go
+index 69207b9..a380728 100644
+--- a/internal/processor/persist.go
++++ b/internal/processor/persist.go
+@@ -6,7 +6,9 @@ import (
+ 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/model"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
++	"gorm.io/gorm"
+ 	"gorm.io/gorm/clause"
++	gormlogger "gorm.io/gorm/logger"
+ )
+ 
+ type persistPayload struct {
+@@ -92,7 +94,8 @@ func (c processor) persist(ctx context.Context, payload persistPayload) error {
+ 			for _, infoHash := range payload.deleteInfoHashes {
+ 				valuers = append(valuers, infoHash)
+ 			}
+-			if _, deleteErr := tx.Torrent.WithContext(ctx).Where(
++			// Without gorm's logger: it would log a failed statement with the hashes.
++			if _, deleteErr := tx.Torrent.WithContext(ctx).Session(&gorm.Session{Logger: gormlogger.Discard}).Where(
+ 				c.dao.Torrent.InfoHash.In(valuers...),
+ 			).Delete(); deleteErr != nil {
+ 				return deleteErr
+diff --git a/internal/processor/processor.go b/internal/processor/processor.go
+index 19844d5..d8f8413 100644
+--- a/internal/processor/processor.go
++++ b/internal/processor/processor.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"github.com/bitmagnet-io/bitmagnet/internal/banlist"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/blocking"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/classifier"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/classifier/classification"
+@@ -27,6 +28,7 @@ type processor struct {
+ 	runner           classifier.Runner
+ 	dao              *dao.Query
+ 	blockingManager  blocking.Manager
++	banlist          *banlist.Matcher
+ 	processSemaphore *semaphore.Weighted
+ 	persistSemaphore *semaphore.Weighted
+ }
+@@ -105,6 +107,10 @@ func (c processor) Process(ctx context.Context, params MessageParams) error {
+ 				foundMatch = true
+ 			}
+ 		}
++		if c.banned(torrent) {
++			infoHashesToDelete = append(infoHashesToDelete, torrent.InfoHash)
++			continue
++		}
+ 		cl, classifyErr := c.runner.Run(ctx, workflowName, params.ClassifierFlags, torrent)
+ 		if classifyErr != nil {
+ 			if errors.Is(classifyErr, classification.ErrDeleteTorrent) {
+@@ -128,7 +134,7 @@ func (c processor) Process(ctx context.Context, params MessageParams) error {
+ 		}
+ 	}
+ 	if len(failedHashes) > 0 {
+-		if len(tcs) == 0 {
++		if len(tcs) == 0 && len(infoHashesToDelete) == 0 {
+ 			return errors.Join(errs...)
+ 		}
+ 		republishJob, republishJobErr := NewQueueJob(MessageParams{
+@@ -146,7 +152,7 @@ func (c processor) Process(ctx context.Context, params MessageParams) error {
+ 			return errors.Join(append(errs, err)...)
+ 		}
+ 	}
+-	if len(tcs) == 0 {
++	if len(tcs) == 0 && len(infoHashesToDelete) == 0 {
+ 		return nil
+ 	}
+ 	if persistErr := c.persist(ctx, persistPayload{
+@@ -160,6 +166,19 @@ func (c processor) Process(ctx context.Context, params MessageParams) error {
+ 	return nil
+ }
+ 
++// banned judges the name and the stored file names, before any other rule.
++func (c processor) banned(t model.Torrent) bool {
++	if c.banlist.Match(t.Name) {
++		return true
++	}
++	for _, f := range t.Files {
++		if c.banlist.Match(f.Path) {
++			return true
++		}
++	}
++	return false
++}
++
+ func newTorrentContent(t model.Torrent, c classification.Result) model.TorrentContent {
+ 	var filesCount model.NullUint
+ 	if t.FilesCount.Valid {

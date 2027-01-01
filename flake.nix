@@ -267,6 +267,11 @@
           bitmagnet = import ./modules/nixos/bitmagnet/test.nix {
             pkgs = checkPkgs;
           };
+          # Banned names stay out of bitmagnet's index: count, purge, alert
+          # (modules/nixos/bitmagnet/banlist.nix; VM).
+          bitmagnet-banlist = import ./modules/nixos/bitmagnet/banlist-test.nix {
+            pkgs = checkPkgs;
+          };
           # som's Webtor front: app behind pocket-id, ungated Stremio add-on
           # and signed file links, API-only LAN port.
           webtor = import ./modules/nixos/webtor/test.nix {
