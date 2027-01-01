@@ -1,0 +1,2209 @@
+diff --git a/assets/src/js/lib/actionBusy.test.js b/assets/src/js/lib/actionBusy.test.js
+index 073627e..5465561 100644
+--- a/assets/src/js/lib/actionBusy.test.js
++++ b/assets/src/js/lib/actionBusy.test.js
+@@ -1,6 +1,9 @@
+ import test from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { simulateTime, pass } from '../test/time.mjs';
++
++simulateTime();
+ 
+ const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://webtor.io/' });
+ global.window = dom.window;
+@@ -90,7 +93,7 @@ test('the safety timeout ends a busy state nobody else ended', async () => {
+     const p = card();
+     markBusy(p.stream, { timeoutMs: 20 });
+     assert.equal(isBusy(p.stream), true);
+-    await new Promise((r) => setTimeout(r, 50));
++    await pass(50);
+     assert.equal(isBusy(p.stream), false, 'a job that died quietly must not leave a dead button');
+     assert.equal(p.btn.classList.contains('btn-busy'), false);
+     // Long by default: a stream job may legitimately run for minutes.
+diff --git a/assets/src/js/lib/asyncBusy.test.js b/assets/src/js/lib/asyncBusy.test.js
+index 58f2eea..408cbb4 100644
+--- a/assets/src/js/lib/asyncBusy.test.js
++++ b/assets/src/js/lib/asyncBusy.test.js
+@@ -3,6 +3,9 @@
+ import test from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { simulateTime, pass } from '../test/time.mjs';
++
++simulateTime();
+ 
+ const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://webtor.io/' });
+ global.window = dom.window;
+@@ -37,10 +40,7 @@ bindAsync({
+ });
+ 
+ const form = document.querySelector('form.stream');
+-// Timer hops in sequence, not one 20 ms wait: the re-submit after a token is
+-// a chain of timers, and on a loaded machine one long wait could fire before
+-// the chain's later links were even scheduled (full-suite flake, 2026-10-14).
+-const settle = async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 2)); };
++const settle = () => pass(20);
+ 
+ test('a refused start (400, no job) releases its button and shows the card', async () => {
+     answer = { status: 400, body: '<div class="progress-alert closeable" role="alert"><pre>refused</pre></div>' };
+diff --git a/assets/src/js/lib/auth/errors.test.js b/assets/src/js/lib/auth/errors.test.js
+index 479ae4a..05b9c3f 100644
+--- a/assets/src/js/lib/auth/errors.test.js
++++ b/assets/src/js/lib/auth/errors.test.js
+@@ -1,6 +1,9 @@
+ import test from 'node:test';
+ import assert from 'node:assert/strict';
+ import {isCsrfMismatch, claimReload, describeAuthError} from './errors.js';
++import { simulateTime, pass } from '../../test/time.mjs';
++
++simulateTime();
+ 
+ const i18n = {t: (k) => k, tf: (k, ...a) => `${k}:${a.join(',')}`};
+ 
+@@ -36,7 +39,7 @@ test('a mismatch reloads the page once', async () => {
+     const env = {storage: memStorage(), now: 1_000_000, reload: () => reloads++, reloadDelayMs: 0};
+     const res = await describeAuthError(response(400, 'CSRF token mismatch'), i18n, env);
+     assert.deepEqual(res, {message: 'auth.progress.sessionExpiredReloading', reloading: true});
+-    await new Promise((r) => setTimeout(r, 5));
++    await pass(5);
+     assert.equal(reloads, 1);
+ });
+ 
+@@ -48,7 +51,7 @@ test('a second mismatch within a minute asks the viewer instead of reloading', a
+     await describeAuthError(response(400, 'CSRF token mismatch'), i18n, {...base, now: 1_000_000});
+     const res = await describeAuthError(response(400, 'CSRF token mismatch'), i18n, {...base, now: 1_030_000});
+     assert.deepEqual(res, {message: 'auth.progress.sessionExpired', reloading: false});
+-    await new Promise((r) => setTimeout(r, 5));
++    await pass(5);
+     assert.equal(reloads, 1);
+     assert.equal(claimReload(storage, 1_061_000), true);
+ });
+diff --git a/assets/src/js/lib/discover/components/DiscoverApp.catalogParam.test.js b/assets/src/js/lib/discover/components/DiscoverApp.catalogParam.test.js
+index ef702eb..7a3692a 100644
+--- a/assets/src/js/lib/discover/components/DiscoverApp.catalogParam.test.js
++++ b/assets/src/js/lib/discover/components/DiscoverApp.catalogParam.test.js
+@@ -12,6 +12,7 @@
+ import { test, after, beforeEach } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { until } from '../../../test/time.mjs';
+ 
+ const SECRET = 'debrid-secret';
+ const ADDON = `https://addon.test/${SECRET}`;
+@@ -79,13 +80,6 @@ const { urlKey } = await import('../client.js');
+ const KEY = urlKey(ADDON);
+ await init();
+ 
+-const until = async (cond, what, ms = 3000) => {
+-    const t0 = Date.now();
+-    while (!cond()) {
+-        if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}`);
+-        await new Promise((r) => setTimeout(r, 10));
+-    }
+-};
+ const param = () => new URLSearchParams(w.location.search).get('catalog-base');
+ const leaked = () => written.filter((u) => decodeURIComponent(u).includes('addon.test'));
+ 
+diff --git a/assets/src/js/lib/discover/components/DiscoverApp.playback.test.js b/assets/src/js/lib/discover/components/DiscoverApp.playback.test.js
+index a8578b2..19028cf 100644
+--- a/assets/src/js/lib/discover/components/DiscoverApp.playback.test.js
++++ b/assets/src/js/lib/discover/components/DiscoverApp.playback.test.js
+@@ -13,6 +13,7 @@
+ import { test, after } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { until } from '../../../test/time.mjs';
+ 
+ const ADDON = 'https://addon.test';
+ const FILM = 'tt0000001';
+@@ -79,14 +80,6 @@ const { init } = await import('../i18n.js');
+ const { DiscoverApp } = await import('./DiscoverApp.jsx');
+ await init();
+ 
+-const until = async (cond, what, ms = 3000) => {
+-    const t0 = Date.now();
+-    while (!cond()) {
+-        if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}`);
+-        await new Promise((r) => setTimeout(r, 10));
+-    }
+-};
+-
+ test('Discover hands the browser\'s answer to the stream modal: HEVC off where the probe says the browser decodes none', async () => {
+     const root = document.getElementById('root');
+     render(h(DiscoverApp, { addonUrls: [ADDON], addonSeeds: [], hasCustomAddons: true }), root);
+@@ -97,7 +90,7 @@ test('Discover hands the browser\'s answer to the stream modal: HEVC off where t
+     await until(() => hevc(), 'the streams view with its HEVC switch');
+     // Let the list settle on the probe's answer; if it never does, the
+     // assertions below say what is wrong.
+-    await until(() => w.__wtDecode && w.__wtDecode.fresh && hevc().checked === false, 'the answer to reach the modal', 2000).catch(() => {});
++    await until(() => w.__wtDecode && w.__wtDecode.fresh && hevc().checked === false, 'the answer to reach the modal').catch(() => {});
+     // audio: [] -- every browser but one opted out (?audio=off) may declare
+     // aac51, so the page's one probe asks the audio part too; jsdom answers
+     // none, and Discover reads the video part only.
+diff --git a/assets/src/js/lib/discover/components/StreamModal.credits.test.js b/assets/src/js/lib/discover/components/StreamModal.credits.test.js
+index 31e581d..b34195b 100644
+--- a/assets/src/js/lib/discover/components/StreamModal.credits.test.js
++++ b/assets/src/js/lib/discover/components/StreamModal.credits.test.js
+@@ -7,6 +7,9 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { simulateTime, pass } from '../../../test/time.mjs';
++
++simulateTime();
+ 
+ const dom = new JSDOM('<!doctype html><html lang="en"><body><div id="root"></div></body></html>', {
+     url: 'https://webtor.io/discover',
+@@ -47,7 +50,7 @@ globalThis.fetch = window.fetch = async (url, opts) => {
+     return { ok: true, json: async () => ({}) };
+ };
+ 
+-const settle = () => new Promise(r => setTimeout(r, 40));
++const settle = () => pass(40);
+ const root = document.getElementById('root');
+ const show = modal => render(h(StreamModal, {
+     modal, onClose: () => {}, onStreamClick: () => {}, hasCustomAddons: true,
+diff --git a/assets/src/js/lib/discover/components/StreamModal.filters.test.js b/assets/src/js/lib/discover/components/StreamModal.filters.test.js
+index 941ba70..fee19c4 100644
+--- a/assets/src/js/lib/discover/components/StreamModal.filters.test.js
++++ b/assets/src/js/lib/discover/components/StreamModal.filters.test.js
+@@ -7,6 +7,9 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { simulateTime, pass } from '../../../test/time.mjs';
++
++simulateTime();
+ 
+ const dom = new JSDOM('<!doctype html><html lang="en"><body><div id="root"></div></body></html>', {
+     url: 'https://webtor.io/discover',
+@@ -47,7 +50,7 @@ const stream = (name, title) => ({
+ });
+ 
+ 
+-const settle = () => new Promise((r) => setTimeout(r, 30));
++const settle = () => pass(30);
+ const ALL = { caps: 'on', decodes: EVERYTHING, part: true, declared: EVERYTHING };
+ 
+ async function mount(streams, prefs) {
+diff --git a/assets/src/js/lib/discover/components/StreamModal.switches.test.js b/assets/src/js/lib/discover/components/StreamModal.switches.test.js
+index fb8ac4a..9f4f4c0 100644
+--- a/assets/src/js/lib/discover/components/StreamModal.switches.test.js
++++ b/assets/src/js/lib/discover/components/StreamModal.switches.test.js
+@@ -12,6 +12,9 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { simulateTime, pass } from '../../../test/time.mjs';
++
++simulateTime();
+ 
+ const dom = new JSDOM('<!doctype html><html lang="en"><body><div id="root"></div></body></html>', {
+     url: 'https://webtor.io/discover',
+@@ -61,7 +64,7 @@ const S = {
+     uhdAv1: () => stream('Addon\n4k', 'Movie.2023.2160p.WEB-DL.AV1-GRP'),
+ };
+ 
+-const settle = () => new Promise((r) => setTimeout(r, 30));
++const settle = () => pass(30);
+ 
+ let events;
+ async function mount(streams, playback, prefs) {
+diff --git a/assets/src/js/lib/discover/usePlaybackContext.test.js b/assets/src/js/lib/discover/usePlaybackContext.test.js
+index 75f38b8..45bedc2 100644
+--- a/assets/src/js/lib/discover/usePlaybackContext.test.js
++++ b/assets/src/js/lib/discover/usePlaybackContext.test.js
+@@ -6,6 +6,9 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { simulateTime, pass } from '../../test/time.mjs';
++
++simulateTime();
+ 
+ const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+     url: 'https://webtor.io/discover',
+@@ -19,7 +22,7 @@ globalThis.cancelAnimationFrame = dom.window.cancelAnimationFrame.bind(dom.windo
+ const { h, render } = await import('preact');
+ const { usePlaybackContext } = await import('./usePlaybackContext.js');
+ 
+-const settle = () => new Promise((r) => setTimeout(r, 30));
++const settle = () => pass(30);
+ 
+ // A browser whose probe answers when the test says so.
+ function browser({ tokens = ['hevc8', 'hevc10'], cached = null, throws = false } = {}) {
+diff --git a/assets/src/js/lib/extDownload.test.js b/assets/src/js/lib/extDownload.test.js
+index d78ea69..2ab25df 100644
+--- a/assets/src/js/lib/extDownload.test.js
++++ b/assets/src/js/lib/extDownload.test.js
+@@ -1,6 +1,9 @@
+ import test from 'node:test';
+ import assert from 'node:assert/strict';
+ import { receiveTorrent, ExtDownloadError } from './extDownload.js';
++import { simulateTime, during } from '../test/time.mjs';
++
++simulateTime();
+ 
+ const bytes = [100, 56, 58, 97, 110, 110, 111, 117, 110, 99, 101];
+ 
+@@ -35,7 +38,7 @@ function extension(win, reply, { announce = true } = {}) {
+ test('the handshake hands over the bytes', async () => {
+     const win = fakeWindow();
+     extension(win, (id) => ({ torrent: { data: bytes }, ver: '0.1.13', id }));
+-    const got = await receiveTorrent(win, 7, 1000);
++    const got = await during(receiveTorrent(win, 7, 1000));
+     assert.deepEqual(Array.from(got), bytes);
+     assert.deepEqual(win.sent.find((d) => 'downloadId' in d), { downloadId: 7 });
+ });
+@@ -44,26 +47,26 @@ test('an extension already injected is not waited for', async () => {
+     const win = fakeWindow();
+     win.__webtorInjected = true;
+     extension(win, { torrent: bytes }, { announce: false });
+-    assert.deepEqual(Array.from(await receiveTorrent(win, 1, 1000)), bytes);
++    assert.deepEqual(Array.from(await during(receiveTorrent(win, 1, 1000))), bytes);
+ });
+ 
+ test('no extension: it gives up instead of waiting forever', async () => {
+     const win = fakeWindow();
+-    await assert.rejects(receiveTorrent(win, 1, 30), (e) => e instanceof ExtDownloadError && /did not announce/.test(e.message));
++    await assert.rejects(during(receiveTorrent(win, 1, 30)), (e) => e instanceof ExtDownloadError && /did not announce/.test(e.message));
+     assert.equal(win.listeners.size, 0, 'the listener must go');
+ });
+ 
+ test('an extension that never answers the download', async () => {
+     const win = fakeWindow();
+     extension(win, undefined);
+-    await assert.rejects(receiveTorrent(win, 1, 50), (e) => e instanceof ExtDownloadError && /sent no torrent/.test(e.message));
++    await assert.rejects(during(receiveTorrent(win, 1, 50)), (e) => e instanceof ExtDownloadError && /sent no torrent/.test(e.message));
+ });
+ 
+ test('an answer without bytes fails at once, not at the deadline', async () => {
+     const win = fakeWindow();
+     extension(win, { torrent: { data: [] }, ver: '9.9.9' });
+     const started = Date.now();
+-    await assert.rejects(receiveTorrent(win, 1, 5000), (e) => e instanceof ExtDownloadError && /without bytes, ver=9\.9\.9/.test(e.message));
++    await assert.rejects(during(receiveTorrent(win, 1, 5000)), (e) => e instanceof ExtDownloadError && /without bytes, ver=9\.9\.9/.test(e.message));
+     assert.ok(Date.now() - started < 1000, 'it waited for the deadline');
+     assert.equal(win.listeners.size, 1, 'only the fake extension may still listen');
+ });
+@@ -74,5 +77,5 @@ test('messages from another source are ignored', async () => {
+     // a frame posts a torrent: not the extension, not this page
+     setTimeout(() => { for (const fn of [...win.listeners]) fn({ source: {}, data: { torrent: [1, 2, 3] } }); }, 0);
+     extension(win, { torrent: bytes }, { announce: false });
+-    assert.deepEqual(Array.from(await receiveTorrent(win, 1, 1000)), bytes);
++    assert.deepEqual(Array.from(await during(receiveTorrent(win, 1, 1000))), bytes);
+ });
+diff --git a/assets/src/js/lib/player/Player.wiring.test.js b/assets/src/js/lib/player/Player.wiring.test.js
+index b85a7f6..4806d7c 100644
+--- a/assets/src/js/lib/player/Player.wiring.test.js
++++ b/assets/src/js/lib/player/Player.wiring.test.js
+@@ -28,6 +28,9 @@ import { readFileSync } from 'node:fs';
+ import { fileURLToPath } from 'node:url';
+ import path from 'node:path';
+ import { JSDOM } from 'jsdom';
++import { simulateTime, pass, during, jump } from '../../test/time.mjs';
++
++simulateTime();
+ 
+ const HERE = path.dirname(fileURLToPath(import.meta.url));
+ const DIALOG = readFileSync(path.join(HERE, '__fixtures__/subtitles-dialog.html'), 'utf8');
+@@ -283,10 +286,10 @@ function makeHls({ video = null, subtitleTrack = -1, subtitleDisplay = true } =
+ // A real click, so the delegation does the work: the listener is on the
+ // dialog, not on the chip.
+ const click = (el) => el.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+-const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
++const flush = () => pass(0);
+ // settle waits past an animation frame: preact's effect scheduler runs
+ // there, so anything a mount does asynchronously has happened by now.
+-const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
++const settle = () => pass(50);
+ const active = (el) => el.classList.contains('track-chip-active');
+ 
+ // ---- selecting a track ----------------------------------------------
+@@ -624,7 +627,7 @@ test('a 503 on the PUT is retried once, and the retry lands', async () => {
+         : { ok: true, status: 200 }));
+ 
+     const startedAt = Date.now();
+-    await markTrack(p.container, p.chip('os-os-en'), 'subtitle');
++    await during(markTrack(p.container, p.chip('os-os-en'), 'subtitle'));
+ 
+     const puts = p.puts();
+     assert.equal(puts.length, 2, 'the choice is not lost to an edge blip');
+@@ -643,7 +646,7 @@ test('a network error is retried once too, and a second failure gives up', async
+     const restore = globalThis.fetch;
+     globalThis.fetch = window.fetch = rejecting;
+     try {
+-        await markTrack(p.container, p.chip('os-os-en'), 'subtitle');
++        await during(markTrack(p.container, p.chip('os-os-en'), 'subtitle'));
+     } finally {
+         // Put it back rather than leaving a permanently rejecting fetch
+         // installed. Every later test calls mount() first today, so this
+@@ -660,7 +663,7 @@ test('a 4xx is an answer, not a blip: no retry', async () => {
+     p.wire();
+     p.setResponse(() => ({ ok: false, status: 403 }));
+ 
+-    await markTrack(p.container, p.chip('os-os-en'), 'subtitle');
++    await during(markTrack(p.container, p.chip('os-os-en'), 'subtitle'));
+ 
+     assert.equal(p.puts().length, 1, 'repeating a refused request gets it refused again');
+ });
+@@ -681,7 +684,7 @@ test('a retry stands down when a newer choice has already been written', async (
+     const second = markTrack(p.container, p.chip('os-os-ru'), 'subtitle');
+     // Awaiting both is already past the point A's retry would have fired:
+     // the returned promise resolves after the delay, having decided.
+-    await Promise.all([first, second]);
++    await during(Promise.all([first, second]));
+ 
+     const puts = p.puts();
+     assert.equal(puts.length, 2, 'two clicks, two writes -- the stale retry was skipped');
+@@ -696,7 +699,7 @@ test('a retry does not outlive the player that queued it', async () => {
+ 
+     const done = markTrack(p.container, p.chip('os-os-en'), 'subtitle');
+     destroyPlayer();
+-    await done;
++    await during(done);
+ 
+     assert.equal(p.puts().length, 1, 'a write queued by a page the viewer left must not land');
+ });
+@@ -711,7 +714,7 @@ test('audio and subtitle are sequenced apart', async () => {
+ 
+     const audio = markTrack(p.container, p.audioChip('mp-1'), 'audio');
+     const subtitle = markTrack(p.container, p.chip('os-os-en'), 'subtitle');
+-    await Promise.all([audio, subtitle]);
++    await during(Promise.all([audio, subtitle]));
+ 
+     const puts = p.puts();
+     assert.equal(puts.length, 3, 'the audio retry still fires');
+@@ -733,7 +736,7 @@ test('a persisted pick carries the saved mark; a rule\'s activation does not', a
+     p.wire();
+     const saved = () => Array.from(p.modal.querySelectorAll('.subtitle[data-saved="true"]')).map((el) => el.getAttribute('data-id'));
+ 
+-    await markTrack(p.container, p.chip('os-os-en'), 'subtitle');
++    await during(markTrack(p.container, p.chip('os-os-en'), 'subtitle'));
+     assert.deepEqual(saved(), ['os-os-en'], 'the viewer\'s pick is the one saved track');
+     assert.equal(readCarry(p.modal)['carry-sub-lang'], 'en', 'and it travels');
+ 
+@@ -746,15 +749,15 @@ test('a persisted pick carries the saved mark; a rule\'s activation does not', a
+     // Pressing the chip the rule turned on is not a new choice either:
+     // markTrack returns before the PUT (the server saves nothing), and the
+     // mark agrees with the server.
+-    await markTrack(p.container, p.chip('os-os-ru'), 'subtitle');
++    await during(markTrack(p.container, p.chip('os-os-ru'), 'subtitle'));
+     assert.deepEqual(saved(), ['os-os-en']);
+     assert.equal(p.puts().length, 1, 'one PUT: the first pick');
+ 
+-    await markTrack(p.container, p.chip('os-os-de'), 'subtitle');
++    await during(markTrack(p.container, p.chip('os-os-de'), 'subtitle'));
+     assert.deepEqual(saved(), ['os-os-de'], 'the next choice moves it');
+     assert.equal(readCarry(p.modal)['carry-sub-lang'], 'de');
+ 
+-    await markTrack(p.container, p.chip('none'), 'subtitle');
++    await during(markTrack(p.container, p.chip('none'), 'subtitle'));
+     assert.deepEqual(saved(), ['none'], 'an explicit off is a choice too');
+     assert.equal(readCarry(p.modal)['carry-sub'], 'off');
+ });
+@@ -1684,7 +1687,7 @@ test('a translation saved in an earlier session comes back once, unpersisted', a
+ // 3 s default), so seeing that a tick did NOT happen means outwaiting one
+ // whole interval. Everything else here is immediate.
+ const POLL_INTERVAL_WINDOW_MS = 3300;
+-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
++const wait = pass;
+ // jsdom has no way to change visibility, and `hidden` is a prototype
+ // getter; an own configurable property shadows it, and `delete` in the
+ // test's t.after puts jsdom's back.
+@@ -2071,7 +2074,7 @@ test('a seek re-applies the picker’s current answer, not the one it started wi
+     // And the cue/mode snapshot restored on `playing` does not undo it
+     // either: it is the cues that have to survive a seek, not the modes.
+     p.video.dispatchEvent(new dom.window.Event('playing'));
+-    await seeking;
++    await during(seeking);
+     assert.equal(p.mode('os-os-ru'), 'showing');
+     assert.deepEqual(p.hlsModes(), ['disabled']);
+     assert.equal(hls.subtitleTrack, -1);
+@@ -2110,7 +2113,7 @@ test('a side-loaded track picked after a seek is fetched again; one left off is
+     await flush();
+     hls.emit(Hls.Events.SUBTITLE_TRACKS_UPDATED, {});
+     p.video.dispatchEvent(new dom.window.Event('playing'));
+-    await seeking;
++    await during(seeking);
+ 
+     click(p.chip('os-os-ru'));
+     await flush();
+@@ -2150,7 +2153,7 @@ test('a <track> added while the seek POST is in flight is refetched when picked'
+     await flush();
+     hls.emit(Hls.Events.SUBTITLE_TRACKS_UPDATED, {});
+     p.video.dispatchEvent(new dom.window.Event('playing'));
+-    await seeking;
++    await during(seeking);
+ 
+     click(p.chip('os-os-en'));
+     await flush();
+@@ -2181,7 +2184,7 @@ test('a seek whose play() is refused settles instead of latching', async (t) =>
+ 
+     p.video.dispatchEvent(new dom.window.Event('canplay'));
+     await flush();
+-    await seeking;
++    await during(seeking);
+     assert.equal(plays, 2, 'tried once more when the new source can play');
+     assert.equal(seeker.isSeeking(), false, 'refused twice: settled paused, seeking unlocked');
+     assert.deepEqual(changes, [true, false]);
+@@ -2398,7 +2401,7 @@ test('a film the viewer had paused stays paused after the answer', async (t) =>
+     p.video.currentTime = 31;
+     // After the player's clock has read 0:31 in this frame, before the
+     // effect that puts the popup up runs in the next one.
+-    await new Promise((resolve) => requestAnimationFrame(() => { p.video.pause(); resolve(); }));
++    await during(new Promise((resolve) => requestAnimationFrame(() => { p.video.pause(); resolve(); })));
+     await settle();
+     assert.ok(popupUp(), 'fixture: the popup came up over a film the viewer paused');
+     assert.equal(log.pause, 1, 'their pause, and no other');
+@@ -2660,7 +2663,7 @@ test('a held seek through hls.js settles paused on canplay; one that lands pause
+     p.video.dispatchEvent(new dom.window.Event('canplay'));
+     await flush();
+     assert.equal(seeker.isSeeking(), false, 'settled when it could play');
+-    await seeking;
++    await during(seeking);
+     assert.equal(p.video.paused, true);
+     assert.equal(hold.release(), true);
+     assert.equal(p.video.paused, false, 'the answer starts it');
+@@ -2702,7 +2705,7 @@ test('a seek whose play() the popup aborted settles paused at canplay', async (t
+     await flush();
+     assert.equal(plays, 1, 'the retry asked the hold and did not play');
+     assert.equal(seeker.isSeeking(), false, 'settled');
+-    await seeking;
++    await during(seeking);
+     assert.equal(hold.held(), true, 'the answer will start it');
+ });
+ 
+@@ -2724,7 +2727,7 @@ test('a refused seek does not restart the film behind the popup', async (t) => {
+     hold.start(); // the popup, up while the POST is out
+     await flush();
+     refuse();
+-    await seeking;
++    await during(seeking);
+     assert.equal(seeker.isSeeking(), false);
+     assert.equal(log.play, 0, 'not restarted behind the popup');
+     assert.equal(p.video.paused, true);
+@@ -3485,7 +3488,7 @@ test('a refused seek POST moves nothing: no offset change, no reload, no frozen
+     const orig = console.error;
+     console.error = () => {};
+     t.after(() => { console.error = orig; });
+-    await seeker.seek(120);
++    await during(seeker.seek(120));
+     assert.deepEqual(offsets, [], 'the offset stays with the run the transcoder is still on');
+     assert.equal(loads, 0, 'no reload');
+     assert.deepEqual(seeking, [true, false], 'and the seek is over');
+@@ -3638,7 +3641,7 @@ test('the seek uses the offset the transcoder answers, not its own quantized gue
+     await flush();
+     window.hlsPlayer.emit(Hls.Events.SUBTITLE_TRACKS_UPDATED, {});
+     p.video.dispatchEvent(new dom.window.Event('playing'));
+-    await seeking;
++    await during(seeking);
+     assert.deepEqual(offsets, [115.633], 'the answered real start, not 120 quantized to 120');
+ });
+ 
+@@ -3658,7 +3661,7 @@ test('a transcoder that does not answer an offset leaves the quantized guess in
+     await flush();
+     window.hlsPlayer.emit(Hls.Events.SUBTITLE_TRACKS_UPDATED, {});
+     p.video.dispatchEvent(new dom.window.Event('playing'));
+-    await seeking;
++    await during(seeking);
+     assert.deepEqual(offsets, [120], 'floor(125/30)*30, as before the transcoder said');
+ });
+ 
+@@ -3709,7 +3712,7 @@ test('a seek answer whose body never completes does not lock seeking', { timeout
+     await wait(3500);
+     window.hlsPlayer.emit(Hls.Events.SUBTITLE_TRACKS_UPDATED, {});
+     p.video.dispatchEvent(new dom.window.Event('playing'));
+-    await seeking;
++    await during(seeking);
+     assert.deepEqual(offsets, [120], 'the stalled body is abandoned and the quantized fallback applies');
+     assert.equal(seeker.isSeeking(), false, 'and the seek completes');
+ });
+@@ -4292,7 +4295,7 @@ test('a seek pauses the run it leaves and plays the one it starts', { timeout: 5
+     await wait(150);
+     assert.ok(log.play > playsDuringPost, 'played again once the new source is loading');
+     p.video.dispatchEvent(new dom.window.Event('playing'));
+-    await done;
++    await during(done);
+     assert.equal(seeker.isSeeking(), false);
+ });
+ 
+@@ -4310,7 +4313,7 @@ test('a seek on a paused film starts nothing, unless the caller says the pause w
+     await wait(60);
+     assert.ok(log.play >= 1, 'the new run is started');
+     p.video.dispatchEvent(new dom.window.Event('playing'));
+-    await done;
++    await during(done);
+ });
+ 
+ test('a refused seek gives the film back as it was: playing', { timeout: 5000 }, async (t) => {
+@@ -4319,7 +4322,7 @@ test('a refused seek gives the film back as it was: playing', { timeout: 5000 },
+     console.error = () => {};
+     t.after(() => { console.error = orig; });
+     p.video.paused = false;
+-    await seeker.seek(120);
++    await during(seeker.seek(120));
+     assert.ok(log.pause >= 1);
+     assert.equal(p.video.paused, false, 'the pause the seek made is undone with it');
+ });
+@@ -6000,26 +6003,17 @@ test('no audio token declared, no audio guard: the element gets the listeners it
+ // dead-player.js in the player: asked to play, nothing for DEAD_AFTER_MS --
+ // one player-dead; a restart the passthrough guard has begun is the guard's.
+ // jsdom plays nothing: no hls.js, no source, readyState 0 -- a dead player.
+-// The clock goes in the watch's own steps: a mocked tick runs every interval
+-// due in it with Date.now() already at its end.
+-const tickBy = (t, ms, step = 2000) => { for (let d = 0; d < ms; d += step) t.mock.timers.tick(step); };
+-// The mocked clock only around `fn`: the player's teardown (t.after) must
+-// clear its intervals with the real clearInterval, or the ones made at mount
+-// outlive the test and the process never exits.
+-const mockClock = (t, fn) => {
+-    t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1000000 });
+-    try { fn(); } finally { t.mock.timers.reset(); }
+-};
++// The clock goes in the watch's own steps: a tick runs every interval due in
++// it with Date.now() already at its end.
++const tickBy = (ms) => jump(ms, 2000);
+ test('a player asked to play that shows nothing sends player-dead, with its route', async (t) => {
+     t.after(() => destroyPlayer());
+     const p = await mountPlayer(passthroughPlayer);
+-    mockClock(t, () => {
+-        p.video.paused = false;
+-        p.video.dispatchEvent(new dom.window.Event('play'));
+-        tickBy(t, 28000);
+-        assert.equal(p.events.find((e) => e.name === 'player-dead'), undefined, 'not before the quiet');
+-        tickBy(t, 4000);
+-    });
++    p.video.paused = false;
++    p.video.dispatchEvent(new dom.window.Event('play'));
++    tickBy(28000);
++    assert.equal(p.events.find((e) => e.name === 'player-dead'), undefined, 'not before the quiet');
++    tickBy(4000);
+     const ev = p.events.filter((e) => e.name === 'player-dead');
+     assert.equal(ev.length, 1);
+     assert.equal(ev[0].data.route, 'passthrough');
+@@ -6034,11 +6028,9 @@ test('player-dead of a passthrough with Dolby carries its audio class', async (t
+         page.video.setAttribute('data-decode', 'hevc8,hevc10,hevc8-2160,hevc10-2160,hdr-pq,aac51,ac3,ec3');
+         page.video.setAttribute('data-audio-class', 'dolby');
+     });
+-    mockClock(t, () => {
+-        p.video.paused = false;
+-        p.video.dispatchEvent(new dom.window.Event('play'));
+-        tickBy(t, 32000);
+-    });
++    p.video.paused = false;
++    p.video.dispatchEvent(new dom.window.Event('play'));
++    tickBy(32000);
+     const ev = p.events.filter((e) => e.name === 'player-dead');
+     assert.equal(ev.length, 1);
+     assert.equal(ev[0].data.audio, 'dolby');
+@@ -6054,12 +6046,10 @@ test('a passthrough the guard gave up on is not a dead player', async (t) => {
+     });
+     p.video.paused = false;
+     Object.defineProperty(p.video, 'error', { value: { code: 3 }, configurable: true });
+-    mockClock(t, () => {
+-        p.video.dispatchEvent(new dom.window.Event('play'));
+-        p.video.dispatchEvent(new dom.window.Event('error'));
+-        assert.equal(rec.got.length, 1, 'the restart on the old route');
+-        tickBy(t, 60000);
+-    });
++    p.video.dispatchEvent(new dom.window.Event('play'));
++    p.video.dispatchEvent(new dom.window.Event('error'));
++    assert.equal(rec.got.length, 1, 'the restart on the old route');
++    tickBy(60000);
+     assert.equal(p.events.find((e) => e.name === 'player-dead'), undefined);
+ });
+ 
+@@ -6348,7 +6338,7 @@ test('another 4xx: no retry, the card at once (reason network)', async (t) => {
+     window.hlsPlayer.startLoad = () => { startLoads++; };
+     window.hlsPlayer.trigger(Hls.Events.ERROR, { ...deadFragment(410, ''), frag: { url: 'https://api.test/x/movie.mp4', type: 'main' }, response: { url: 'https://api.test/x/movie.mp4', code: 410 } });
+     await settle();
+-    await new Promise((r) => setTimeout(r, 1200));
++    await pass(1200);
+     assert.equal(startLoads, 0);
+     assert.ok(p.container.querySelector('.wt-recover'));
+     assert.deepEqual(p.events.find((e) => e.name === 'player-recover-card-shown').data, { reason: 'network', status: 410 });
+@@ -6364,7 +6354,7 @@ test('unmounted with a retry pending: its timer goes with the instance', async (
+     hls.startLoad = () => { startLoads++; };
+     hls.trigger(Hls.Events.ERROR, deadFragment(502, 'bad gateway'));
+     destroyPlayer();
+-    await new Promise((r) => setTimeout(r, 1300));
++    await pass(1300);
+     assert.equal(startLoads, 0, 'no startLoad on a destroyed instance');
+     assert.equal(p.events.filter((e) => e.name.startsWith('player-recover')).length, 0);
+ });
+@@ -6739,10 +6729,10 @@ test('the restarted player goes to the exact place inside the quantized run, wit
+     p.video.currentTime = 0.5;
+     p.video.dispatchEvent(new dom.window.Event('playing'));
+     produced(p.video, 10);
+-    await new Promise((r) => setTimeout(r, 650));
++    await pass(650);
+     assert.equal(p.video.currentTime, 0.5, 'not written yet: it waits');
+     produced(p.video, 30);
+-    await new Promise((r) => setTimeout(r, 650));
++    await pass(650);
+     assert.equal(p.video.currentTime, 12, 'at 1872: 1860 + 12');
+     assert.equal(seekPosts(p).length, 1, 'no second session seek');
+ });
+@@ -6777,7 +6767,7 @@ test('the restarted player\'s exact place: a seek of the viewer\'s wins', async
+     handlers.seekto({ seekTime: 1863 });
+     assert.equal(p.video.currentTime, 3, 'a plain seek inside the run');
+     produced(p.video, 60);
+-    await new Promise((r) => setTimeout(r, 650));
++    await pass(650);
+     assert.equal(p.video.currentTime, 3, 'where the viewer went, not the restart\'s place');
+ });
+ 
+@@ -6802,14 +6792,14 @@ test('the restarted player\'s exact place: not measured while the resume\'s seek
+     // The render's own run (from 0) has written the place already.
+     p.video.currentTime = 0.2;
+     produced(p.video, 40);
+-    await new Promise((r) => setTimeout(r, 650));
++    await pass(650);
+     assert.equal(p.video.currentTime, 0.2, 'not while the seek is out');
+     answer({ ok: true, status: 200, json: async () => ({ offset: 0 }) });
+     await settle();
+     p.video.paused = false;
+     p.video.currentTime = 0.3;
+     p.video.dispatchEvent(new dom.window.Event('playing'));
+-    await new Promise((r) => setTimeout(r, 650));
++    await pass(650);
+     assert.equal(p.video.currentTime, 21.2, 'the new run: the exact place');
+ });
+ 
+@@ -6827,7 +6817,7 @@ test('the restarted player\'s exact place: native HLS is left as it was', async
+     p.video.currentTime = 0.5;
+     p.video.dispatchEvent(new dom.window.Event('playing'));
+     produced(p.video, 60);
+-    await new Promise((r) => setTimeout(r, 650));
++    await pass(650);
+     assert.equal(p.video.currentTime, 0.5);
+ });
+ 
+@@ -6891,11 +6881,9 @@ test('player-dead has declared the player dead: a dead session after it is not r
+         sessionPlayer(page);
+         pageStartForm(page, 'item');
+     });
+-    mockClock(t, () => {
+-        p.video.paused = false;
+-        p.video.dispatchEvent(new dom.window.Event('play'));
+-        tickBy(t, 32000);
+-    });
++    p.video.paused = false;
++    p.video.dispatchEvent(new dom.window.Event('play'));
++    tickBy(32000);
+     assert.equal(p.events.filter((e) => e.name === 'player-dead').length, 1);
+     window.hlsPlayer.trigger(Hls.Events.ERROR, deadGap());
+     window.hlsPlayer.trigger(Hls.Events.ERROR, deadFragment());
+@@ -6916,11 +6904,9 @@ test('player-dead, then it played after all: a later dead session restarts', asy
+         sessionPlayer(page);
+         pageStartForm(page, 'item');
+     });
+-    mockClock(t, () => {
+-        p.video.paused = false;
+-        p.video.dispatchEvent(new dom.window.Event('play'));
+-        tickBy(t, 32000);
+-    });
++    p.video.paused = false;
++    p.video.dispatchEvent(new dom.window.Event('play'));
++    tickBy(32000);
+     p.video.dispatchEvent(new dom.window.Event('playing'));
+     assert.deepEqual(p.events.filter((e) => e.name.startsWith('player-')).map((e) => e.name).filter((n) => n === 'player-dead' || n === 'player-revived'),
+         ['player-dead', 'player-revived']);
+@@ -6985,15 +6971,13 @@ test('a manifest the server holds for a minute, or for 165 s: no player-dead whi
+         held.length = 0;
+         const p = await mountPlayer(sessionPlayer);
+         assert.deepEqual(held.map((r) => r.context.type), ['manifest'], 'loadSource asked for it at mount');
+-        mockClock(t, () => {
+-            playAsked(p);
+-            tickBy(t, heldS * 1000);
+-            assert.deepEqual(verdicts(p), [], `${heldS} s held: waiting, not dead`);
+-            answer(held[0], MASTER);
+-            assert.deepEqual(held.map((r) => r.context.type), ['manifest', 'level'], 'parsed, and the level asked for');
+-            tickBy(t, 2000);
+-            p.video.dispatchEvent(new dom.window.Event('playing'));
+-        });
++        playAsked(p);
++        tickBy(heldS * 1000);
++        assert.deepEqual(verdicts(p), [], `${heldS} s held: waiting, not dead`);
++        answer(held[0], MASTER);
++        assert.deepEqual(held.map((r) => r.context.type), ['manifest', 'level'], 'parsed, and the level asked for');
++        tickBy(2000);
++        p.video.dispatchEvent(new dom.window.Event('playing'));
+         assert.deepEqual(verdicts(p), [], `${heldS} s held`);
+         destroyPlayer();
+     }
+@@ -7007,12 +6991,10 @@ test('hls.js that never asks for its manifest is still player-dead', async (t) =
+     withHlsJs(t);
+     t.after(() => destroyPlayer());
+     const p = await mountPlayer(sessionPlayer);
+-    mockClock(t, () => {
+-        playAsked(p);
+-        tickBy(t, 28000);
+-        assert.deepEqual(verdicts(p), [], 'not before the quiet');
+-        tickBy(t, 4000);
+-    });
++    playAsked(p);
++    tickBy(28000);
++    assert.deepEqual(verdicts(p), [], 'not before the quiet');
++    tickBy(4000);
+     const ev = verdicts(p);
+     assert.equal(ev.length, 1);
+     assert.equal(ev[0].name, 'player-dead');
+@@ -7023,13 +7005,11 @@ test('hls.js that never asks for its manifest is still player-dead', async (t) =
+ test('a held manifest does not hide a real error: MediaError 4 that holds for the quiet is player-dead', async (t) => {
+     withHeldRequests(t);
+     const p = await mountPlayer(sessionPlayer);
+-    mockClock(t, () => {
+-        playAsked(p);
+-        tickBy(t, 10000);
+-        Object.defineProperty(p.video, 'error', { value: { code: 4 }, configurable: true });
+-        p.video.dispatchEvent(new dom.window.Event('error'));
+-        tickBy(t, 32000);
+-    });
++    playAsked(p);
++    tickBy(10000);
++    Object.defineProperty(p.video, 'error', { value: { code: 4 }, configurable: true });
++    p.video.dispatchEvent(new dom.window.Event('error'));
++    tickBy(32000);
+     const ev = verdicts(p);
+     assert.equal(ev.length, 1);
+     assert.deepEqual([ev[0].data.why, ev[0].data.err, ev[0].data.path], ['error', 4, 'hlsjs']);
+@@ -7043,11 +7023,9 @@ test('a held manifest that ends in a give-up: the card, not held back by a verdi
+     cleanRestart();
+     t.after(() => cleanRestart());
+     const p = await mountPlayer(sessionPlayer);
+-    mockClock(t, () => {
+-        playAsked(p);
+-        tickBy(t, 120000);
+-        refuse(held[0], 410);
+-    });
++    playAsked(p);
++    tickBy(120000);
++    refuse(held[0], 410);
+     await settle();
+     assert.deepEqual(verdicts(p), []);
+     assert.ok(p.container.querySelector('.wt-recover'), 'the card');
+@@ -7068,10 +7046,8 @@ test('a new source before the start: the new instance is heard from its own mani
+     assert.notEqual(window.hlsPlayer, first, 'a new instance');
+     assert.equal(held.length, 2);
+     assert.equal(held[1].context.url, 'https://api.test/x/next.mkv~hls/session/0b5e11aa/index.m3u8');
+-    mockClock(t, () => {
+-        playAsked(p);
+-        tickBy(t, 90000);
+-    });
++    playAsked(p);
++    tickBy(90000);
+     assert.deepEqual(verdicts(p), []);
+ });
+ 
+@@ -7091,24 +7067,22 @@ test('native HLS, a pause, a hidden tab: watched as before', async (t) => {
+         Object.defineProperty(document, 'hidden', { value: h, configurable: true });
+         document.dispatchEvent(new dom.window.Event('visibilitychange'));
+     };
+-    mockClock(t, () => {
+-        playAsked(p);
+-        tickBy(t, 90000);
+-        assert.deepEqual(verdicts(p), [], 'the element loading');
+-        ns = 1;
+-        p.video.paused = true;
+-        p.video.dispatchEvent(new dom.window.Event('pause'));
+-        tickBy(t, 120000);
+-        assert.deepEqual(verdicts(p), [], 'paused');
+-        playAsked(p);
+-        setHidden(true);
+-        tickBy(t, 120000);
+-        assert.deepEqual(verdicts(p), [], 'hidden');
+-        setHidden(false);
+-        tickBy(t, 28000);
+-        assert.deepEqual(verdicts(p), [], 'not before the quiet');
+-        tickBy(t, 4000);
+-    });
++    playAsked(p);
++    tickBy(90000);
++    assert.deepEqual(verdicts(p), [], 'the element loading');
++    ns = 1;
++    p.video.paused = true;
++    p.video.dispatchEvent(new dom.window.Event('pause'));
++    tickBy(120000);
++    assert.deepEqual(verdicts(p), [], 'paused');
++    playAsked(p);
++    setHidden(true);
++    tickBy(120000);
++    assert.deepEqual(verdicts(p), [], 'hidden');
++    setHidden(false);
++    tickBy(28000);
++    assert.deepEqual(verdicts(p), [], 'not before the quiet');
++    tickBy(4000);
+     const ev = verdicts(p);
+     assert.equal(ev.length, 1);
+     assert.equal(ev[0].data.path, 'native');
+@@ -7123,14 +7097,12 @@ test('a restart of ours gone out: the old player is not reported dead while the
+         sessionPlayer(page);
+         pageStartForm(page, 'item');
+     });
+-    mockClock(t, () => {
+-        p.video.paused = false;
+-        p.video.dispatchEvent(new dom.window.Event('play'));
+-        window.hlsPlayer.trigger(Hls.Events.ERROR, deadGap());
+-        assert.equal(p.events.filter((e) => e.name === 'player-recover-restart').length, 1, 'the restart');
+-        // The job runs a median 58 s; the old player is still on the page.
+-        tickBy(t, 60000);
+-    });
++    p.video.paused = false;
++    p.video.dispatchEvent(new dom.window.Event('play'));
++    window.hlsPlayer.trigger(Hls.Events.ERROR, deadGap());
++    assert.equal(p.events.filter((e) => e.name === 'player-recover-restart').length, 1, 'the restart');
++    // The job runs a median 58 s; the old player is still on the page.
++    tickBy(60000);
+     await settle();
+     assert.equal(rec.got.length, 1);
+     assert.equal(p.events.find((e) => e.name === 'player-dead'), undefined);
+@@ -7618,7 +7590,7 @@ test('a paused restart goes to the exact place with the viewer\'s Play: not befo
+     await newRunCanPlay(p);
+     assert.equal(p.video.dataset.runOffset, '1860', 'the run starts 12 s early');
+     produced(p.video, 30);
+-    await new Promise((r) => setTimeout(r, 650));
++    await pass(650);
+     assert.equal(p.video.currentTime, 0, 'paused: the film stays where the seek landed it');
+     // Three minutes away: past the two minutes the place is looked for.
+     const realNow = Date.now;
+@@ -7645,7 +7617,7 @@ test('a paused restart: a seek of the viewer\'s before their Play is the place -
+     handlers.seekto({ seekTime: 1863 });
+     assert.equal(p.video.currentTime, 3, 'a plain seek inside the run');
+     click(p.container.querySelector('.wt-player-big-play'));
+-    await new Promise((r) => setTimeout(r, 650));
++    await pass(650);
+     assert.equal(p.video.currentTime, 3, 'where the viewer went, not the restart\'s place');
+ });
+ 
+@@ -7670,7 +7642,7 @@ test('a paused seek on an element without autoplay settles at canplay; with auto
+     p.video.dispatchEvent(new dom.window.Event('canplay'));
+     await flush();
+     assert.equal(a.isSeeking(), false, 'settled paused');
+-    await first;
++    await during(first);
+     assert.equal(log.play, 0);
+     p.video.autoplay = true;
+     const b = seeker();
+@@ -7683,7 +7655,7 @@ test('a paused seek on an element without autoplay settles at canplay; with auto
+     p.video.dispatchEvent(new dom.window.Event('playing'));
+     await flush();
+     assert.equal(b.isSeeking(), false);
+-    await second;
++    await during(second);
+ });
+ 
+ // 2. A card due before the first frame: the resource page keeps the rendered
+@@ -8041,12 +8013,10 @@ test('an nginx-vod stream the guard gave up on is not a dead player', async (t)
+     const hls = window.hlsPlayer;
+     hls.recoverMediaError = () => {};
+     p.video.paused = false;
+-    mockClock(t, () => {
+-        p.video.dispatchEvent(new dom.window.Event('play'));
+-        raise(hls, codecRefusal());
+-        assert.equal(rec.got.length, 1, 'fixture: the restart to the transcoder');
+-        tickBy(t, 60000);
+-    });
++    p.video.dispatchEvent(new dom.window.Event('play'));
++    raise(hls, codecRefusal());
++    assert.equal(rec.got.length, 1, 'fixture: the restart to the transcoder');
++    tickBy(60000);
+     assert.equal(p.events.find((e) => e.name === 'player-dead'), undefined);
+ });
+ 
+@@ -8247,7 +8217,7 @@ test('a transition whose stage disappears during initialization does not registe
+     const p = mount();
+     const stage = document.createElement('div'); p.container.append(stage);
+     const pending = initPlayer(p.container, { stage });
+-    stage.remove(); await pending;
++    stage.remove(); await during(pending);
+     assert.equal(p.video.parentNode, p.container);
+     assert.equal(stage.children.length, 0);
+ });
+diff --git a/assets/src/js/lib/player/decode-declaration.test.js b/assets/src/js/lib/player/decode-declaration.test.js
+index 87335dd..0859e0b 100644
+--- a/assets/src/js/lib/player/decode-declaration.test.js
++++ b/assets/src/js/lib/player/decode-declaration.test.js
+@@ -9,6 +9,9 @@ import {
+     setPendingFallback, clearPendingFallback, declaresAudio, isAudioClass,
+ } from './decode-declaration.js';
+ import { DECODE_TOKENS, DECODE_VIDEO_TOKENS, DECODE_AUDIO_TOKENS } from './codec-support.js';
++import { simulateTime, pass, during } from '../../test/time.mjs';
++
++simulateTime();
+ 
+ const UA_A = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0';
+ const UA_B = 'Mozilla/5.0 (Macintosh) Safari/605.1.15';
+@@ -50,7 +53,7 @@ function fakeProbe({ hevc = ALL, pq = true, audio = [] } = {}) {
+     };
+ }
+ 
+-const tick = () => new Promise((r) => setTimeout(r, 0));
++const tick = () => pass(0);
+ 
+ function startForm(win, { action = '/ru/stream-video', rid = 'res1', iid = 'item1' } = {}) {
+     const f = win.document.createElement('form');
+@@ -251,7 +254,7 @@ test('whenDeclared: the probe\'s answer when it comes within the wait, else the
+     startProbe(win, p);
+     setTimeout(() => p.answerPQ(true), 100);
+     const t0 = Date.now();
+-    await whenDeclared(win, 300);
++    await during(whenDeclared(win, 300));
+     const waited = Date.now() - t0;
+     assert.ok(waited >= 80 && waited < 290, `waited ${waited} ms`);
+     assert.equal(declarationFor(win, {}), 'hevc8,hevc10,hevc8-2160,hevc10-2160,hdr-pq');
+@@ -260,13 +263,13 @@ test('whenDeclared: the probe\'s answer when it comes within the wait, else the
+     optIn(win2);
+     startProbe(win2, fakeProbe({ pq: 'never' }));
+     const t1 = Date.now();
+-    await whenDeclared(win2, 120);
++    await during(whenDeclared(win2, 120));
+     assert.ok(Date.now() - t1 >= 110, 'a silent probe is waited for, up to the limit');
+     assert.equal(declarationFor(win2, {}), 'unknown');
+ 
+     const win3 = page();
+     const t2 = Date.now();
+-    await whenDeclared(win3, 5000);
++    await during(whenDeclared(win3, 5000));
+     assert.ok(Date.now() - t2 < 100, 'no probe: nothing to wait for');
+ });
+ 
+@@ -368,7 +371,7 @@ for (const order of ['hook first', 'turnstile first']) {
+         // Between the passes the probe answers: the second pass says so.
+         p.answerPQ(true);
+         await win.__wtDecode.probe;
+-        await new Promise((r) => setTimeout(r, 10));
++        await pass(10);
+         assert.deepEqual(through, ['hevc8,hevc10,hevc8-2160,hevc10-2160,hdr-pq']);
+         installSubmitHook(win.document, win);
+         f.dataset.ready = '1';
+@@ -454,7 +457,7 @@ test('initDecodeDeclaration never throws into the layout', () => {
+ // ---- the audio part (aac51, ac3, ec3: multichannel audio) --------------------
+ 
+ const VIDEO_ALL = 'hevc8,hevc10,hevc8-2160,hevc10-2160,hdr-pq';
+-const settledIn = (p, ms = 50) => Promise.race([p.then(() => 'settled'), new Promise((r) => setTimeout(() => r('pending'), ms))]);
++const settledIn = (p, ms = 50) => during(Promise.race([p.then(() => 'settled'), new Promise((r) => setTimeout(() => r('pending'), ms))]));
+ 
+ test('the audio part follows the video part, and is cached for this browser on its own', async () => {
+     const win = page();
+@@ -550,7 +553,7 @@ test('whenDeclared waits for both parts, within the limit', async () => {
+     startProbe(win, p);
+     setTimeout(() => p.answerAudio(['aac51']), 100);
+     const t0 = Date.now();
+-    await whenDeclared(win, 300);
++    await during(whenDeclared(win, 300));
+     const waited = Date.now() - t0;
+     assert.ok(waited >= 80 && waited < 290, `waited ${waited} ms`);
+     assert.equal(declarationFor(win, {}), `${VIDEO_ALL},aac51`);
+@@ -559,7 +562,7 @@ test('whenDeclared waits for both parts, within the limit', async () => {
+     optInBoth(win2);
+     startProbe(win2, fakeProbe({ audio: 'never' }));
+     const t1 = Date.now();
+-    await whenDeclared(win2, 120);
++    await during(whenDeclared(win2, 120));
+     assert.ok(Date.now() - t1 >= 110, 'a silent audio check is waited for, up to the limit');
+     assert.equal(declarationFor(win2, {}), VIDEO_ALL);
+ });
+@@ -576,7 +579,7 @@ test('whenDeclared: a cached audio answer is not waited for; without one the ans
+     cached(win, { ua: UA_A, tokens: ['aac51'], at: Date.now() - 1000 });
+     startProbe(win, fakeProbe({ audio: 'never' }));
+     let t0 = Date.now();
+-    await whenDeclared(win, 300);
++    await during(whenDeclared(win, 300));
+     assert.ok(Date.now() - t0 < 100, `waited ${Date.now() - t0} ms for an audio answer this browser has`);
+     assert.equal(declarationFor(win, {}), `${VIDEO_ALL},aac51`);
+     // A browser that answered "none" before has an answer too.
+@@ -585,7 +588,7 @@ test('whenDeclared: a cached audio answer is not waited for; without one the ans
+     cached(win, { ua: UA_A, tokens: [], at: Date.now() - 1000 });
+     startProbe(win, fakeProbe({ audio: 'never' }));
+     t0 = Date.now();
+-    await whenDeclared(win, 300);
++    await during(whenDeclared(win, 300));
+     assert.ok(Date.now() - t0 < 100);
+     assert.equal(declarationFor(win, {}), VIDEO_ALL);
+     // The video part is still waited for, cache or not.
+@@ -596,7 +599,7 @@ test('whenDeclared: a cached audio answer is not waited for; without one the ans
+     startProbe(win, p);
+     setTimeout(() => p.answerPQ(true), 80);
+     t0 = Date.now();
+-    await whenDeclared(win, 300);
++    await during(whenDeclared(win, 300));
+     const waited = Date.now() - t0;
+     assert.ok(waited >= 60 && waited < 250, `waited ${waited} ms`);
+     // No usable cache: the audio answer is waited for, up to the limit.
+@@ -606,7 +609,7 @@ test('whenDeclared: a cached audio answer is not waited for; without one the ans
+         cached(win, c);
+         startProbe(win, fakeProbe({ audio: 'never' }));
+         t0 = Date.now();
+-        await whenDeclared(win, 120);
++        await during(whenDeclared(win, 120));
+         assert.ok(Date.now() - t0 >= 110, `${c.ua === UA_A ? 'an old cache' : 'another browser\'s cache'}: waited ${Date.now() - t0} ms`);
+         assert.equal(declarationFor(win, {}), VIDEO_ALL, 'no answer by then: no audio token');
+     }
+@@ -618,7 +621,7 @@ test('an audio part that rejects, or a probe without one, answers none', async (
+     await startProbe(win, fakeProbe({ audio: Promise.reject(new Error('nope')) }));
+     await win.__wtDecode.audio;
+     assert.equal(declarationFor(win, {}), VIDEO_ALL);
+-    await whenDeclared(win, 5000);
++    await during(whenDeclared(win, 5000));
+ 
+     win = page();
+     optInBoth(win);
+@@ -994,13 +997,13 @@ test('whenDeclared: a page opted out of audio waits for the video part only', as
+     startProbe(win, p);
+     setTimeout(() => p.answerPQ(true), 60);
+     const t0 = Date.now();
+-    await whenDeclared(win, 300);
++    await during(whenDeclared(win, 300));
+     const waited = Date.now() - t0;
+     assert.ok(waited >= 40 && waited < 200, `waited ${waited} ms, not the 300 ms an unasked audio part would cost`);
+     assert.equal(declarationFor(win, {}), VIDEO_ALL);
+     // Settled already: at once.
+     const t1 = Date.now();
+-    await whenDeclared(win, 300);
++    await during(whenDeclared(win, 300));
+     assert.ok(Date.now() - t1 < 50);
+ });
+ 
+diff --git a/assets/src/js/lib/player/embed-declaration.test.js b/assets/src/js/lib/player/embed-declaration.test.js
+index 6adf648..817529a 100644
+--- a/assets/src/js/lib/player/embed-declaration.test.js
++++ b/assets/src/js/lib/player/embed-declaration.test.js
+@@ -1,6 +1,7 @@
+ import { test, after } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { until } from '../../test/time.mjs';
+ 
+ // The embed (app/embed/check.js; this test lives here because every .js
+ // under app/ is a webpack entry) takes part in the HEVC passthrough
+@@ -21,12 +22,9 @@ async function embedPage(url, optin) {
+     }
+     w._id = 'e1';
+     // A fresh instance of the module for each page. Its first lines run
+-    // once the import resolves -- in a few ms, or far more in a loaded test
+-    // run, where a fixed 50 ms wait failed: waited for, up to 5 s.
++    // once the import resolves.
+     import(`../../app/embed/check.js?page=${doms.length}`).catch(() => {});
+-    for (let waited = 0; !w.__wtDecode && waited < 5000; waited += 10) {
+-        await new Promise((r) => setTimeout(r, 10));
+-    }
++    await until(() => w.__wtDecode, 'the first lines of check.js');
+     await new Promise((r) => setTimeout(r, 10));
+     return w;
+ }
+diff --git a/assets/src/js/lib/player/hooks/useHls.test.js b/assets/src/js/lib/player/hooks/useHls.test.js
+index de52c01..f50cfa9 100644
+--- a/assets/src/js/lib/player/hooks/useHls.test.js
++++ b/assets/src/js/lib/player/hooks/useHls.test.js
+@@ -8,6 +8,9 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { simulateTime, pass } from '../../../test/time.mjs';
++
++simulateTime();
+ 
+ const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'https://webtor.io/res', pretendToBeVisual: true });
+ globalThis.window = dom.window;
+@@ -27,7 +30,7 @@ Hls.prototype.attachMedia = function () {};
+ let recovered = 0;
+ Hls.prototype.recoverMediaError = function () { recovered++; };
+ 
+-const settle = () => new Promise((r) => setTimeout(r, 50));
++const settle = () => pass(50);
+ const FATAL_MEDIA = { type: Hls.ErrorTypes.MEDIA_ERROR, details: Hls.ErrorDetails.BUFFER_STALLED_ERROR, fatal: true };
+ 
+ async function mountHls(opts) {
+diff --git a/assets/src/js/lib/player/layout-declaration.test.js b/assets/src/js/lib/player/layout-declaration.test.js
+index 2e251fe..f20e1d4 100644
+--- a/assets/src/js/lib/player/layout-declaration.test.js
++++ b/assets/src/js/lib/player/layout-declaration.test.js
+@@ -1,6 +1,7 @@
+ import { test, after } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { until } from '../../test/time.mjs';
+ 
+ // The layout sets up the HEVC passthrough declaration before Turnstile and
+ // the async navigation (app/layout.js). In a browser whose localStorage
+@@ -50,8 +51,8 @@ test('with a throwing localStorage the layout still binds the async navigation a
+     // request waits for the script (it fails closed only SCRIPT_WAIT_MS after
+     // the page loaded).
+     form.requestSubmit();
++    await until(() => w.document.querySelector('#log-1 [data-turnstile-step]'), 'Turnstile\'s step: the submit went through it');
+     await new Promise((r) => setTimeout(r, 50));
+-    assert.ok(w.document.querySelector('#log-1 [data-turnstile-step]'), 'the submit went through Turnstile');
+     assert.equal(fetched.filter((f) => f.url.includes('stream-video')).length, 0, 'held for the token');
+     // And the declaration took part (the switch held for the page).
+     assert.equal(w.__wtDecode.optin, 'on');
+diff --git a/assets/src/js/lib/player/network-recovery.hls.test.js b/assets/src/js/lib/player/network-recovery.hls.test.js
+index 0492772..85ac2e4 100644
+--- a/assets/src/js/lib/player/network-recovery.hls.test.js
++++ b/assets/src/js/lib/player/network-recovery.hls.test.js
+@@ -15,6 +15,7 @@ import { test, after } from 'node:test';
+ import assert from 'node:assert/strict';
+ import http from 'node:http';
+ import { JSDOM } from 'jsdom';
++import { until } from '../../test/time.mjs';
+ 
+ const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'https://webtor.io/res', pretendToBeVisual: true });
+ globalThis.window = dom.window;
+@@ -94,11 +95,15 @@ await new Promise((r) => server.listen(0, '127.0.0.1', r));
+ const base = `http://127.0.0.1:${server.address().port}`;
+ after(() => server.close());
+ 
++// Only for what must NOT happen: no request, no retry in that time.
+ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
++const isGone = (r) => r.gone.length > 0;
+ 
+ // run starts a real instance on `path` with hls-manager's own error
+-// handling and the given recovery options, and reports what happened.
+-async function run(path, recovery = {}, { waitMs = 600, config = {} } = {}) {
++// handling and the given recovery options, and reports what happened: until
++// `ready(report)` holds -- the requests are real and take their own time --
++// and for `waitMs` after it, in which nothing more may come.
++async function run(path, recovery = {}, { ready, waitMs = 600, config = {} } = {}) {
+     // No retries of hls.js's own on 5xx: the fatal comes at once.
+     const hls = new Hls({ manifestLoadingMaxRetry: 0, levelLoadingMaxRetry: 0, ...config });
+     const startLoads = [];
+@@ -118,13 +123,20 @@ async function run(path, recovery = {}, { waitMs = 600, config = {} } = {}) {
+         ...recovery,
+     });
+     hls.loadSource(`${base}${path}`);
++    const report = { hls, startLoads, fatal, gone, goneInfo, gaveUp, nonFatal };
++    try {
++        await until(() => ready(report), `${path}: what hls.js makes of the answers`);
++    } catch (e) {
++        hls.destroy(); // no caller to do it; its retries would hold the process
++        throw e;
++    }
+     await wait(waitMs);
+-    return { hls, startLoads, fatal, gone, goneInfo, gaveUp, nonFatal };
++    return report;
+ }
+ 
+ test('real hls.js: a level playlist\'s 404 "session not found" is fatal, read as the session gone, and not asked again', async () => {
+     hits.clear();
+-    const r = await run('/live/session/abc/index.m3u8');
++    const r = await run('/live/session/abc/index.m3u8', {}, { ready: isGone });
+     try {
+         assert.equal(r.fatal.length, 1, 'hls.js made it fatal itself (error-controller onErrorOut)');
+         assert.equal(r.fatal[0].details, Hls.ErrorDetails.LEVEL_LOAD_ERROR);
+@@ -143,8 +155,8 @@ test('real hls.js: a level playlist\'s 404 "session not found" is fatal, read as
+ 
+ test('real hls.js: the master\'s 404 and 403 are the session gone; nothing is asked again', async () => {
+     hits.clear();
+-    const a = await run('/gone/session/abc/index.m3u8');
+-    const b = await run('/expired/session/abc/index.m3u8');
++    const a = await run('/gone/session/abc/index.m3u8', {}, { ready: isGone });
++    const b = await run('/expired/session/abc/index.m3u8', {}, { ready: isGone });
+     try {
+         assert.deepEqual(a.gone, [['404', 404]]);
+         assert.deepEqual(b.gone, [['403', 403]]);
+@@ -164,7 +176,7 @@ test('real hls.js: 429 waits the default 5 s (Retry-After is not exposed cross-o
+     const r = await run('/limited/session/abc/index.m3u8', {
+         setTimer: (fn, ms) => { timers.push(ms); return setTimeout(fn, 0); },
+         clearTimer: (id) => clearTimeout(id),
+-    });
++    }, { ready: () => hits.get('/limited/session/abc/index.m3u8') >= 2 });
+     try {
+         assert.equal(r.fatal[0].response.code, 429);
+         assert.equal(/retry-after/i.test(r.fatal[0].networkDetails.getAllResponseHeaders()), false, 'not readable here, as in the browser');
+@@ -180,12 +192,21 @@ test('real hls.js: 429 waits the default 5 s (Retry-After is not exposed cross-o
+ test('real hls.js: a master\'s 502 is loaded again on the backoff (loadSource), and destroy stops it', async () => {
+     hits.clear();
+     const timers = [];
++    // The fourth retry waits for the test: at the destroy a retry is pending
++    // and no request is out that could still reach the server after it.
++    let held = null;
+     const r = await run('/broken/session/abc/index.m3u8', {
+-        setTimer: (fn, ms) => { timers.push(ms); return setTimeout(fn, 5); },
+-        clearTimer: (id) => clearTimeout(id),
+-    }, { waitMs: 400 });
+-    r.hls.destroy();
++        setTimer: (fn, ms) => {
++            timers.push(ms);
++            if (timers.length < 4) return setTimeout(fn, 5);
++            held = fn;
++            return 'held';
++        },
++        clearTimer: (id) => { if (id === 'held') held = null; else clearTimeout(id); },
++    }, { ready: () => held, waitMs: 0 });
+     const n = hits.get('/broken/session/abc/index.m3u8');
++    r.hls.destroy();
++    if (held) held();
+     assert.ok(n >= 3, `asked again: ${n}`);
+     assert.deepEqual(timers.slice(0, 3), [1000, 2000, 4000], 'the backoff, not reset by its own reload');
+     assert.equal(r.startLoads.length, 0);
+@@ -215,7 +236,7 @@ test('real hls.js: a 503 for good reaches the card after maxAttempts requests pa
+         maxAttempts,
+         roundMs: 0,
+         onGiveUp: (status) => { r0.gaveUp.push(status); at.push(hits.get('/limit/session/abc/v0-720.m3u8')); },
+-    }, { waitMs: 800, config: { levelLoadingMaxRetry: 10, levelLoadingRetryDelay: 1, levelLoadingMaxRetryTimeout: 1 } });
++    }, { ready: (r) => r.fatal.length >= 2, waitMs: 800, config: { levelLoadingMaxRetry: 10, levelLoadingRetryDelay: 1, levelLoadingMaxRetryTimeout: 1 } });
+     try {
+         assert.deepEqual(r0.gaveUp, [503]);
+         assert.deepEqual(at, [11 + maxAttempts], `hls.js's 1 + 10, then ${maxAttempts} of ours and its own together`);
+@@ -250,7 +271,7 @@ for (const [kind, file, loader, reason] of [
+ ]) {
+     test(`real hls.js, the player's retry policy: the ${loader} playlist's non-fatal ${reason} is the session gone at the first answer`, async () => {
+         hits.clear();
+-        const r = await run(`/${kind}/session/abc/index.m3u8`, {}, { waitMs: 700, config: { ...HLS_CONFIG } });
++        const r = await run(`/${kind}/session/abc/index.m3u8`, {}, { ready: isGone, waitMs: 700, config: { ...HLS_CONFIG } });
+         try {
+             assert.ok(r.nonFatal.length >= 1, 'hls.js would ask again: not fatal');
+             assert.equal(r.fatal.length, 0, 'and it never went fatal');
+@@ -270,7 +291,7 @@ for (const [kind, file, loader, reason] of [
+ // init: while hls.js asks again, it is hls.js's.
+ test('real hls.js: a non-fatal "init not found" is left to hls.js\'s own retries', async () => {
+     hits.clear();
+-    const r = await run('/deadinit/session/abc/index.m3u8', {}, { waitMs: 2500, config: { ...HLS_CONFIG } });
++    const r = await run('/deadinit/session/abc/index.m3u8', {}, { ready: (r) => r.nonFatal.length >= 2, waitMs: 2500, config: { ...HLS_CONFIG } });
+     try {
+         assert.ok(r.nonFatal.length >= 2, `hls.js asked again: ${r.nonFatal.length}`);
+         assert.deepEqual(r.gone, []);
+diff --git a/assets/src/js/lib/player/preferred-lang.test.js b/assets/src/js/lib/player/preferred-lang.test.js
+index c3a1ea7..fd61f50 100644
+--- a/assets/src/js/lib/player/preferred-lang.test.js
++++ b/assets/src/js/lib/player/preferred-lang.test.js
+@@ -1,6 +1,9 @@
+ import test from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { simulateTime, pass, during } from '../../test/time.mjs';
++
++simulateTime();
+ 
+ const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://x.test/' });
+ global.window = dom.window;
+@@ -32,7 +35,7 @@ const pick = (page, value) => {
+     select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+     return select;
+ };
+-const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
++const flush = () => pass(0);
+ 
+ test('a change is stored first, then the position is saved and the stream asked for again', async () => {
+     const page = mount('en');
+@@ -133,13 +136,13 @@ const jobLog = '<template data-async-fragment="main"><div data-async-progress-lo
+ test('the fresh dialog comes from the job\u2019s last message, off the page', async () => {
+     const form = streamForm();
+     const calls = [];
+-    const fresh = await fetchFreshDialog(form, {
++    const fresh = await during(fetchFreshDialog(form, {
+         fetchImpl: async (url, params) => { calls.push({ url, params }); return { ok: true, text: async () => jobLog }; },
+         EventSourceImpl: fakeEventSource([
+             { level: 'inprogress', message: 'exporting' },
+             { level: 'rendertemplate', body: '<div><video class="player"></video><dialog id="subtitles" data-preferred-lang="kk"><div class="modal-box">new</div></dialog></div>' },
+         ]),
+-    });
++    }));
+     assert.ok(fresh, 'a dialog');
+     assert.equal(fresh.getAttribute('data-preferred-lang'), 'kk');
+     assert.equal(calls[0].params.method, 'POST');
+@@ -150,9 +153,9 @@ test('the fresh dialog comes from the job\u2019s last message, off the page', as
+ test('an answer that is not a rendered player is left to the visible path', async () => {
+     const form = streamForm();
+     const fetchImpl = async () => ({ ok: true, text: async () => jobLog });
+-    assert.equal(await fetchFreshDialog(form, { fetchImpl, EventSourceImpl: fakeEventSource([{ level: 'custom', body: 'cap modal' }]) }), null);
+-    assert.equal(await fetchFreshDialog(form, { fetchImpl, EventSourceImpl: fakeEventSource([]), timeoutMs: 30 }), null, 'a silent job');
+-    assert.equal(await fetchFreshDialog(form, { fetchImpl: async () => ({ ok: false, status: 403 }), EventSourceImpl: fakeEventSource([]) }), null, 'a refused start');
++    assert.equal(await during(fetchFreshDialog(form, { fetchImpl, EventSourceImpl: fakeEventSource([{ level: 'custom', body: 'cap modal' }]) })), null);
++    assert.equal(await during(fetchFreshDialog(form, { fetchImpl, EventSourceImpl: fakeEventSource([]), timeoutMs: 30 })), null, 'a silent job');
++    assert.equal(await during(fetchFreshDialog(form, { fetchImpl: async () => ({ ok: false, status: 403 }), EventSourceImpl: fakeEventSource([]) })), null, 'a refused start');
+ });
+ 
+ test('the quiet swap is tried first; the restart is what is left when it cannot be done', async () => {
+@@ -172,7 +175,7 @@ test('the quiet swap is tried first; the restart is what is left when it cannot
+     page.insertAdjacentHTML('beforeend', '<div id="log-1"></div><form action="https://x.test/stream-video" data-async-target="#log-1"></form>');
+     wirePreferredLang(page, opts(true, true));
+     pick(page, 'kk');
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.deepEqual(order, ['swap'], 'swapped: no save, no restart, the player is never touched');
+ });
+ 
+@@ -187,7 +190,7 @@ test('a viewer Turnstile wants a click from gets the visible restart', async ()
+         restart: () => order.push('restart'),
+     });
+     pick(page, 'kk');
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.deepEqual(order, ['save', 'restart']);
+ });
+ 
+diff --git a/assets/src/js/lib/player/subtitle-progress.test.js b/assets/src/js/lib/player/subtitle-progress.test.js
+index 91fe063..b8de561 100644
+--- a/assets/src/js/lib/player/subtitle-progress.test.js
++++ b/assets/src/js/lib/player/subtitle-progress.test.js
+@@ -1,6 +1,9 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { parseProgress, withRev, pollProgress, progressText, POLL_TIMEOUT_MS, QUEUE_HINT_MS } from './subtitle-progress.js';
++import { simulateTime, pass } from '../../test/time.mjs';
++
++simulateTime();
+ 
+ // headers builds the HEAD response the translate service answers with.
+ // `status` is X-Subtitle-Status, absent unless a case sets it.
+@@ -50,7 +53,7 @@ test('pollProgress reports changes and stops when final', async () => {
+     const seen = [];
+     let done = false;
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 1, onProgress: (p) => seen.push(p.done), onDone: () => { done = true; } });
+-    await new Promise((r) => setTimeout(r, 30));
++    await pass(30);
+     stop();
+     assert.deepEqual(seen, [3, 10]);
+     assert.equal(done, true);
+@@ -66,7 +69,7 @@ test('pollProgress keeps polling while X-Subtitle-Live is set', async () => {
+     const seen = [];
+     let done = false;
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 1, onProgress: (p) => seen.push([p.done, p.live]), onDone: () => { done = true; } });
+-    await new Promise((r) => setTimeout(r, 30));
++    await pass(30);
+     stop();
+     assert.deepEqual(seen, [[1, true], [2, false]]);
+     assert.equal(done, true);
+@@ -77,7 +80,7 @@ test('pollProgress stops on a non-200', async () => {
+     const fetchImpl = async () => { calls++; return { status: 502, headers: { get: () => null } }; };
+     let err = null;
+     pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 1, onError: (s) => { err = s; } });
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.equal(err, 502);
+     assert.equal(calls, 1);
+ });
+@@ -87,7 +90,7 @@ test('pollProgress keeps polling while the header says 0/0', async () => {
+     const fetchImpl = async () => { calls++; return { status: 200, headers: { get: () => '0/0' } }; };
+     let done = false;
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 1, onDone: () => { done = true; } });
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     stop();
+     assert.equal(done, false);
+     assert.ok(calls > 1, `expected repeated polls, got ${calls}`);
+@@ -97,10 +100,10 @@ test('stop() ends the poll', async () => {
+     let calls = 0;
+     const fetchImpl = async () => { calls++; return { status: 200, headers: { get: () => '1/10' } }; };
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 1 });
+-    await new Promise((r) => setTimeout(r, 10));
++    await pass(10);
+     stop();
+     const after = calls;
+-    await new Promise((r) => setTimeout(r, 10));
++    await pass(10);
+     assert.equal(calls, after);
+ });
+ 
+@@ -109,10 +112,10 @@ test('pollProgress gives up after the timeout and reports it', async () => {
+     const fetchImpl = async () => { calls++; return { status: 200, headers: { get: () => '1/10' } }; };
+     let err = null;
+     pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 1, timeoutMs: 5, onError: (c) => { err = c; } });
+-    await new Promise((r) => setTimeout(r, 30));
++    await pass(30);
+     assert.equal(err, 'timeout');
+     const after = calls;
+-    await new Promise((r) => setTimeout(r, 10));
++    await pass(10);
+     assert.equal(calls, after, 'polling must stop at the deadline');
+ });
+ 
+@@ -143,7 +146,7 @@ test('a live run that keeps producing cues outlives the timeout', async () => {
+         onError: (c) => { err = c; },
+         onDone: () => { done = true; },
+     });
+-    await new Promise((r) => setTimeout(r, 400));
++    await pass(400);
+     stop();
+     // 40 ticks at ~1 ms each span several 25 ms windows; each one moved
+     // the deadline because `done` moved with it.
+@@ -162,10 +165,10 @@ test('a wedged live run still times out', async () => {
+     };
+     let err = null;
+     pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 1, timeoutMs: 20, onError: (c) => { err = c; } });
+-    await new Promise((r) => setTimeout(r, 120));
++    await pass(120);
+     assert.equal(err, 'timeout');
+     const after = calls;
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.equal(calls, after, 'polling must stop at the deadline');
+ });
+ 
+@@ -185,7 +188,7 @@ test('a live tick that brings no new cue does not extend the cap', async () => {
+         fetchImpl, intervalMs: 5, timeoutMs: 300,
+         onError: (c) => { if (c === 'timeout' && !at) at = Date.now() - t0; },
+     });
+-    await new Promise((r) => setTimeout(r, 700));
++    await pass(700);
+     assert.ok(at > 0, 'the wedged run must still time out');
+     assert.ok(at < 400, `the live flip must not have bought a second window (timed out at ${at}ms)`);
+ });
+@@ -202,19 +205,19 @@ test('suspend() stops the polling without reporting anything, resume() picks it
+         onProgress: (p) => seen.push(p.done),
+         onError: (c) => { err = c; },
+     });
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.ok(calls > 1, `expected the run to be polling, got ${calls}`);
+     stop.suspend();
+     // Past the in-flight request too: a fetch that lands after suspend()
+     // must not schedule the next tick.
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     const asleep = calls;
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.equal(calls, asleep, 'a suspended run polls nothing');
+     assert.equal(err, null, 'suspending is not an error — the chip keeps its count');
+ 
+     stop.resume();
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.ok(calls > asleep, 'resume() wakes the same run');
+     stop();
+ });
+@@ -224,13 +227,13 @@ test('a suspended run does not spend its deadline asleep', async () => {
+     const fetchImpl = async () => { calls++; return { status: 200, headers: { get: () => '1/10' } }; };
+     let err = null;
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 1, timeoutMs: 40, onError: (c) => { err = c; } });
+-    await new Promise((r) => setTimeout(r, 10));
++    await pass(10);
+     stop.suspend();
+     // Longer than the whole cap: a viewer who pauses for an hour and comes
+     // back must not be told the translation timed out.
+-    await new Promise((r) => setTimeout(r, 60));
++    await pass(60);
+     stop.resume();
+-    await new Promise((r) => setTimeout(r, 10));
++    await pass(10);
+     assert.equal(err, null, 'the sleep did not count against the cap');
+     stop();
+ });
+@@ -239,11 +242,11 @@ test('resume() after stop() stays stopped', async () => {
+     let calls = 0;
+     const fetchImpl = async () => { calls++; return { status: 200, headers: { get: () => '1/10' } }; };
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 1 });
+-    await new Promise((r) => setTimeout(r, 10));
++    await pass(10);
+     stop();
+     const after = calls;
+     stop.resume();
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.equal(calls, after, 'a stopped run is gone, not asleep');
+ });
+ 
+@@ -262,14 +265,14 @@ test('kick() ticks at once instead of waiting out the interval, and marks the ch
+     const fetchImpl = async () => { calls++; return { status: 200, headers: { get: () => header } }; };
+     const seen = [];
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 200, onProgress: (p) => seen.push(p) });
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.equal(calls, 1, 'one tick at start');
+     assert.deepEqual(seen.map((p) => p.done), [3]);
+ 
+     // The service has produced more by the time the seek lands.
+     header = '7/10';
+     stop.kick();
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     stop();
+ 
+     assert.ok(calls >= 2, `kick() must tick at once rather than wait out the 200 ms interval, got ${calls} calls in ~20 ms`);
+@@ -287,12 +290,12 @@ test('a kick that finds nothing new yet still marks the change that follows', as
+     const fetchImpl = async () => { calls++; return { status: 200, headers: { get: () => header } }; };
+     const seen = [];
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 5, onProgress: (p) => seen.push(p) });
+-    await new Promise((r) => setTimeout(r, 10));
++    await pass(10);
+     stop.kick();
+     // Several unchanged ticks pass before the count actually moves.
+-    await new Promise((r) => setTimeout(r, 15));
++    await pass(15);
+     header = '6/10';
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     stop();
+ 
+     assert.deepEqual(seen.map((p) => p.done), [3, 6], 'no report for the unchanged ticks in between');
+@@ -310,12 +313,12 @@ test('a frontier move after a kick does not spend the mark: the first new count
+     const fetchImpl = async () => ({ status: 200, headers: { get: (k) => (k === 'X-Subtitle-Pending-From' ? pending : progress) } });
+     const seen = [];
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 5, onProgress: (p) => seen.push(p) });
+-    await new Promise((r) => setTimeout(r, 10));
++    await pass(10);
+     stop.kick();
+     pending = '40.000';
+-    await new Promise((r) => setTimeout(r, 15));
++    await pass(15);
+     progress = '6/10';
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     stop();
+ 
+     assert.deepEqual(seen.map((p) => [p.done, p.pendingFrom]), [[3, 100], [3, 40], [6, 40]]);
+@@ -327,20 +330,20 @@ test('kick() does nothing once the run is stopped or asleep', async () => {
+     let calls = 0;
+     const fetchImpl = async () => { calls++; return { status: 200, headers: { get: () => '1/10' } }; };
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 200 });
+-    await new Promise((r) => setTimeout(r, 10));
++    await pass(10);
+ 
+     stop.suspend();
+     const asleep = calls;
+     stop.kick();
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.equal(calls, asleep, 'kick() must not wake a suspended run — that defeats the reason it is asleep');
+ 
+     stop.resume();
+-    await new Promise((r) => setTimeout(r, 10));
++    await pass(10);
+     stop();
+     const after = calls;
+     stop.kick();
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.equal(calls, after, 'kick() on a stopped run polls nothing');
+ });
+ 
+@@ -356,13 +359,13 @@ test('a run that reported done is terminal: resume() polls nothing', async () =>
+     const fetchImpl = async () => { calls++; return { status: 200, headers: { get: () => '10/10' } }; };
+     let done = 0;
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 1, onDone: () => { done++; } });
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.equal(done, 1);
+     const after = calls;
+ 
+     stop.suspend();
+     stop.resume();
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.equal(calls, after, 'a finished run is gone, not asleep');
+     assert.equal(done, 1, 'and it does not report a second time');
+ });
+@@ -376,12 +379,12 @@ test('a run that reported an error is terminal too, timeout included', async ()
+         const counted = async (...a) => { calls++; return fetchImpl(...a); };
+         const errs = [];
+         const stop = pollProgress('https://x/a.vtt', { fetchImpl: counted, intervalMs: 1, onError: (c) => errs.push(c) });
+-        await new Promise((r) => setTimeout(r, 20));
++        await pass(20);
+         assert.deepEqual(errs, [want], what);
+         const after = calls;
+         stop.suspend();
+         stop.resume();
+-        await new Promise((r) => setTimeout(r, 20));
++        await pass(20);
+         assert.equal(calls, after, `${what}: resume() must not re-poll a failed run`);
+         assert.deepEqual(errs, [want], `${what}: and must not report twice`);
+     }
+@@ -393,12 +396,12 @@ test('a run that reported an error is terminal too, timeout included', async ()
+     const fetchImpl = async () => { calls++; return { status: 200, headers: { get: () => '1/10' } }; };
+     const errs = [];
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 1, timeoutMs: 15, onError: (c) => errs.push(c) });
+-    await new Promise((r) => setTimeout(r, 40));
++    await pass(40);
+     assert.deepEqual(errs, ['timeout']);
+     const after = calls;
+     stop.suspend();
+     stop.resume();
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.equal(calls, after, 'a timed-out run must not poll again');
+     assert.deepEqual(errs, ['timeout'], 'and must not emit a second timeout');
+ });
+@@ -440,7 +443,7 @@ test('pollProgress stops a live run on status done, count or no count', async (t
+         let done = null;
+         const errs = [];
+         running.push(pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 1, onDone: (p) => { done = p; }, onError: (c) => errs.push(c) }));
+-        await new Promise((r) => setTimeout(r, 20));
++        await pass(20);
+         assert.ok(done, `${header}: the run must finish`);
+         assert.equal(done.done, want);
+         assert.deepEqual(errs, [], 'finishing is not failing');
+@@ -461,7 +464,7 @@ test('pollProgress reports status stopped once, after the last count', async (t)
+         onError: (c) => errs.push(c),
+     });
+     t.after(() => stop());
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     // The counts in a stopped response are the last ones there will be, so
+     // the chip is painted with them before the run is reported dead.
+     assert.deepEqual(seen, [11]);
+@@ -472,7 +475,7 @@ test('pollProgress reports status stopped once, after the last count', async (t)
+     // Terminal, like every other error path.
+     stop.suspend();
+     stop.resume();
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.equal(calls, after, 'a stopped run must not poll again');
+     assert.deepEqual(errs, ['stopped'], 'and must not report twice');
+ });
+@@ -488,7 +491,7 @@ test('without the header the counts decide alone', async (t) => {
+     const errs = [];
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl: live, intervalMs: 1, onDone: () => { done++; }, onError: (c) => errs.push(c) });
+     t.after(() => stop());
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     stop();
+     assert.equal(done, 0, 'a live run is never final on its counts');
+     assert.deepEqual(errs, []);
+@@ -496,7 +499,7 @@ test('without the header the counts decide alone', async (t) => {
+ 
+     let doneBatch = 0;
+     pollProgress('https://x/a.vtt', { fetchImpl: async () => answer('9/9'), intervalMs: 1, onDone: () => { doneBatch++; } });
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.equal(doneBatch, 1, 'a batch run still finishes on done >= total');
+ });
+ 
+@@ -531,7 +534,7 @@ test('pollProgress says "queued" after QUEUE_HINT_MS of 0/0, once', async (t) =>
+         onProgress: (p) => seen.push(p.queued === true),
+     });
+     t.after(() => stop());
+-    await new Promise((r) => setTimeout(r, 60));
++    await pass(60);
+     // The first report is the ordinary 0/0; exactly one queued report
+     // follows, however many polls happen after the threshold.
+     assert.deepEqual(seen.slice(0, 2), [false, true], `reports: ${JSON.stringify(seen)}`);
+@@ -549,7 +552,7 @@ test('the queue hint clears on the first real count', async (t) => {
+         onProgress: (p) => seen.push([p.done, p.total, Boolean(p.queued)]),
+     });
+     t.after(() => stop());
+-    await new Promise((r) => setTimeout(r, 60));
++    await pass(60);
+     assert.deepEqual(seen[0], [0, 0, false]);
+     assert.ok(seen.some((r) => r[2]), 'the hint was shown');
+     const last = seen[seen.length - 1];
+@@ -567,7 +570,7 @@ test('a total appearing is a change worth reporting', async (t) => {
+     const seen = [];
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 1, onProgress: (p) => seen.push([p.done, p.total]) });
+     t.after(() => stop());
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.deepEqual(seen, [[0, 0], [0, 900]]);
+ });
+ 
+@@ -580,15 +583,15 @@ test('time asleep does not count toward the queue hint', async (t) => {
+         onProgress: (p) => seen.push(Boolean(p.queued)),
+     });
+     t.after(() => stop());
+-    await new Promise((r) => setTimeout(r, 10));
++    await pass(10);
+     stop.suspend();
+-    await new Promise((r) => setTimeout(r, 50));
++    await pass(50);
+     stop.resume();
+-    await new Promise((r) => setTimeout(r, 10));
++    await pass(10);
+     // 20 ms of polling either side of a 50 ms sleep: a run asleep is not a
+     // run queued, so the hint is not due yet.
+     assert.deepEqual(seen.filter(Boolean), [], `reports: ${JSON.stringify(seen)}`);
+-    await new Promise((r) => setTimeout(r, 40));
++    await pass(40);
+     assert.deepEqual(seen.filter(Boolean), [true], 'and it still arrives once the waking run has waited');
+ });
+ 
+@@ -636,7 +639,7 @@ test('onTick fires on every 200, onProgress only on a change', async (t) => {
+         onTick: (p) => ticks.push(p.pendingFrom),
+     });
+     t.after(() => stop());
+-    await new Promise((r) => setTimeout(r, 25));
++    await pass(25);
+     stop();
+     assert.deepEqual(changes, [3], 'the same answer is one change');
+     assert.ok(ticks.length > 2, `every answer is a tick, got ${ticks.length} for ${calls} polls`);
+@@ -653,9 +656,9 @@ test('a pendingFrom that moves on its own is a change', async (t) => {
+     const seen = [];
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 1, onProgress: (p) => seen.push(p.pendingFrom) });
+     t.after(() => stop());
+-    await new Promise((r) => setTimeout(r, 15));
++    await pass(15);
+     pending = '900';
+-    await new Promise((r) => setTimeout(r, 15));
++    await pass(15);
+     stop();
+     assert.deepEqual(seen, [60, 900]);
+ });
+@@ -668,11 +671,11 @@ test('the header appearing and disappearing are both changes', async (t) => {
+     const seen = [];
+     const stop = pollProgress('https://x/a.vtt', { fetchImpl, intervalMs: 1, onProgress: (p) => seen.push(p.pendingFrom) });
+     t.after(() => stop());
+-    await new Promise((r) => setTimeout(r, 15));
++    await pass(15);
+     pending = '90';
+-    await new Promise((r) => setTimeout(r, 15));
++    await pass(15);
+     pending = null;
+-    await new Promise((r) => setTimeout(r, 15));
++    await pass(15);
+     stop();
+     assert.deepEqual(seen, [null, 90, null]);
+ });
+@@ -691,7 +694,7 @@ test('onTick does not fire for a tick that never got a 200', async (t) => {
+         onError: (c) => errs.push(c),
+     });
+     t.after(() => stop());
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     assert.deepEqual(ticks, []);
+     assert.deepEqual(errs, [404]);
+ });
+@@ -708,9 +711,9 @@ test('a live poll names the session offset it watches; a batch one does not', as
+     let offset = 0;
+     const fetchImpl = async (url) => { urls.push(url); return answer('3/10', { live }); };
+     const stop = pollProgress('https://x/a.vtt?token=t', { fetchImpl, intervalMs: 5, sessionOffset: () => offset });
+-    await new Promise((r) => setTimeout(r, 12));
++    await pass(12);
+     offset = 720;
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     stop();
+     assert.equal(urls[0], 'https://x/a.vtt?token=t', 'the first poll does not know the source is live yet');
+     assert.ok(urls.some((u) => u === 'https://x/a.vtt?token=t&sof=0'), `the live answer turns it on: ${urls}`);
+@@ -719,7 +722,7 @@ test('a live poll names the session offset it watches; a batch one does not', as
+     const batch = [];
+     live = false;
+     const stop2 = pollProgress('https://x/b.vtt', { fetchImpl: async (url) => { batch.push(url); return answer('3/10'); }, intervalMs: 5, sessionOffset: () => 720 });
+-    await new Promise((r) => setTimeout(r, 25));
++    await pass(25);
+     stop2();
+     assert.ok(batch.length > 1 && batch.every((u) => u === 'https://x/b.vtt'), `a batch source never gets it: ${batch}`);
+ });
+@@ -732,11 +735,11 @@ test('the answer carries the session offset it was computed against, when the se
+         intervalMs: 5,
+         onTick: (p) => seen.push(p.sessionOffset),
+     });
+-    await new Promise((r) => setTimeout(r, 12));
++    await pass(12);
+     so = null;
+-    await new Promise((r) => setTimeout(r, 15));
++    await pass(15);
+     so = 'garbage';
+-    await new Promise((r) => setTimeout(r, 15));
++    await pass(15);
+     stop();
+     assert.equal(seen[0], 720);
+     assert.ok(seen.includes(null), 'no header is null: an older service');
+@@ -749,10 +752,10 @@ test('every poll carries the playhead, whole seconds, live or not', async () =>
+     let t = 12.34;
+     const fetchImpl = async (url) => { urls.push(url); return answer('3/10', { live }); };
+     const stop = pollProgress('https://x/a.vtt?token=t', { fetchImpl, intervalMs: 5, position: () => t, sessionOffset: () => 30 });
+-    await new Promise((r) => setTimeout(r, 12));
++    await pass(12);
+     live = true;
+     t = 640.7;
+-    await new Promise((r) => setTimeout(r, 20));
++    await pass(20);
+     stop();
+     assert.equal(urls[0], 'https://x/a.vtt?token=t&pos=12', 'from the very first poll, rounded to a second');
+     assert.ok(urls.at(-1).includes('pos=640'), `and it follows the playhead, floored — half a second the viewer has not reached would sort the next cue into the backlog: ${urls.at(-1)}`);
+@@ -760,7 +763,7 @@ test('every poll carries the playhead, whole seconds, live or not', async () =>
+ 
+     const bad = [];
+     const stop2 = pollProgress('https://x/b.vtt', { fetchImpl: async (u) => { bad.push(u); return answer('3/10'); }, intervalMs: 5, position: () => NaN });
+-    await new Promise((r) => setTimeout(r, 12));
++    await pass(12);
+     stop2();
+     assert.equal(bad[0], 'https://x/b.vtt', 'a playhead that is not a time is not sent');
+ });
+@@ -777,13 +780,13 @@ test('a throttled poll (429/503) is a missed tick, not the end of the run', asyn
+         onProgress: (p) => seen.push(p.done),
+         onError: (c) => errors.push(c),
+     });
+-    await new Promise((r) => setTimeout(r, 12));
++    await pass(12);
+     status = 429;
+-    await new Promise((r) => setTimeout(r, 15));
++    await pass(15);
+     status = 200;
+-    await new Promise((r) => setTimeout(r, 15));
++    await pass(15);
+     status = 404;
+-    await new Promise((r) => setTimeout(r, 15));
++    await pass(15);
+     stop();
+     assert.deepEqual(errors, [404], 'only a real answer ends the run');
+     assert.deepEqual(seen, [3], 'and the run kept polling through the throttle');
+diff --git a/assets/src/js/lib/player/subtitle-track-reload.test.js b/assets/src/js/lib/player/subtitle-track-reload.test.js
+index 4f1ee38..ac29d81 100644
+--- a/assets/src/js/lib/player/subtitle-track-reload.test.js
++++ b/assets/src/js/lib/player/subtitle-track-reload.test.js
+@@ -1,6 +1,9 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { reloadSubtitleTrack, dropDeletedTracks, markUnsnapshottedTracksStale, refreshStaleTrack, loadSettle } from './subtitle-track-reload.js';
++import { simulateTime, pass } from '../../test/time.mjs';
++
++simulateTime();
+ 
+ // A <track> element stand-in with faithful add/removeEventListener
+ // semantics — the whole point of the test is which listeners are attached
+@@ -381,7 +384,7 @@ test('a load that never settles does not hold the swap for ever', async () => {
+         el.setAttribute('src', 'https://x/a.vtt');
+         el.readyState = LOADING;
+         reloadSubtitleTrack(videoWith(el), 'tr-kk', 'https://x/a.vtt?rev=5');
+-        await new Promise((r) => setTimeout(r, 60));
++        await pass(60);
+         assert.equal(el.getAttribute('src'), 'https://x/a.vtt?rev=5');
+     } finally {
+         loadSettle.maxMs = max;
+diff --git a/assets/src/js/lib/stickyStatus.test.js b/assets/src/js/lib/stickyStatus.test.js
+index 74b0421..df4924a 100644
+--- a/assets/src/js/lib/stickyStatus.test.js
++++ b/assets/src/js/lib/stickyStatus.test.js
+@@ -1,6 +1,9 @@
+ import test from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { simulateTime, pass } from '../test/time.mjs';
++
++simulateTime();
+ 
+ const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://webtor.io/' });
+ global.window = dom.window;
+@@ -48,7 +51,7 @@ function page() {
+     return { stop, bar: document.querySelector('#torrent-status-sticky'), io: observers[0] };
+ }
+ const status = (detail) => document.dispatchEvent(new dom.window.CustomEvent('torrent-status', { detail }));
+-const settle = () => new Promise((r) => setTimeout(r, 5));
++const settle = () => pass(5);
+ 
+ test('the mirror needs both: the status out of view AND a transfer moving', async () => {
+     const p = page();
+@@ -193,12 +196,12 @@ test('it slides out before it is hidden, and a quick return cancels the hiding',
+     // And down again before the slide ended: it must come back, not stay
+     // parked off-screen, and the pending hide must not fire later.
+     io.fire(false, -100);
+-    await new Promise((r) => setTimeout(r, 80));
++    await pass(80);
+     assert.equal(bar.hidden, false, 'the cancelled hide never lands');
+     assert.equal(bar.classList.contains('-translate-y-full'), false, 'and it is back in view');
+ 
+     io.fire(true, 100);
+-    await new Promise((r) => setTimeout(r, 80));
++    await pass(80);
+     assert.equal(bar.hidden, true, 'left alone, the slide ends in hidden');
+     stop();
+ });
+diff --git a/assets/src/js/lib/turnstileAction.test.js b/assets/src/js/lib/turnstileAction.test.js
+index 5560492..ef1b759 100644
+--- a/assets/src/js/lib/turnstileAction.test.js
++++ b/assets/src/js/lib/turnstileAction.test.js
+@@ -3,6 +3,9 @@
+ import test from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { simulateTime, pass, jump } from '../test/time.mjs';
++
++simulateTime();
+ 
+ const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://webtor.io/' });
+ global.window = dom.window;
+@@ -47,10 +50,7 @@ function watchSecondPass(form) {
+     });
+     return seen;
+ }
+-// Timer hops in sequence, not one 20 ms wait: the re-submit after a token is
+-// a chain of timers, and on a loaded machine one long wait could fire before
+-// the chain's later links were even scheduled (full-suite flake, 2026-10-14).
+-const settle = async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 2)); };
++const settle = () => pass(20);
+ 
+ test('a form outside its log gets the check written into the log, then goes out', async () => {
+     const form = document.getElementById('watch');
+@@ -141,14 +141,9 @@ test('on a narrow phone the live checkbox is the compact one', async () => {
+     await settle();
+ });
+ 
+-// The answer resolves a promise and the re-submit is a timer of its own: let
+-// the promise jobs run (setImmediate is not mocked), then fire the timer.
+-const resubmit = async (t) => { await new Promise((r) => setImmediate(r)); t.mock.timers.tick(0); };
+-
+-test('silent past the deadline: a widget the person can see, not a refusal; its token says so', async (t) => {
++test('silent past the deadline: a widget the person can see, not a refusal; its token says so', async () => {
+     // 2026-10-23: a person on a slow phone was refused twice at 15 s, then
+     // passed the support form's visible widget.
+-    t.mock.timers.enable({ apis: ['setTimeout'] });
+     silent = true;
+     document.getElementById('log-1').innerHTML = '';
+     const form = document.getElementById('watch');
+@@ -156,31 +151,30 @@ test('silent past the deadline: a widget the person can see, not a refusal; its
+     form.requestSubmit();
+     const step = document.querySelector('#log-1 [data-turnstile-step]');
+     const before = widgets.length;
+-    t.mock.timers.tick(15000);
++    jump(15000);
+     assert.deepEqual(seen, [], 'not sent at 15 s');
+     assert.equal(widgets.length, before + 1, 'a live widget');
+     const live = widgets.at(-1);
+     assert.equal(live.appearance, 'always');
+     assert.equal(step.querySelector('.job-stage-title').textContent, 'Checking that you are not a robot', 'no click asked for yet');
+     live.callback('tok-late');
+-    await resubmit(t);
++    await settle();
+     assert.deepEqual(seen, [{ ready: true, connected: true }]);
+     assert.equal(form.querySelector('[name="cf-turnstile-response"]').value, 'tok-late');
+     assert.match(form.querySelector('[name="cf-turnstile-reason"]').value, /^silent-fallback:\d+$/);
+ });
+ 
+-test('a fallback nobody answers is refused after two minutes, and says which wait ran out', async (t) => {
+-    t.mock.timers.enable({ apis: ['setTimeout'] });
++test('a fallback nobody answers is refused after two minutes, and says which wait ran out', async () => {
+     silent = true;
+     document.getElementById('log-1').innerHTML = '';
+     const form = document.getElementById('watch');
+     const seen = watchSecondPass(form);
+     form.requestSubmit();
+-    t.mock.timers.tick(15000);
+-    t.mock.timers.tick(119000);
++    jump(15000);
++    jump(119000);
+     assert.deepEqual(seen, [], 'still waiting at 2:14');
+-    t.mock.timers.tick(1000);
+-    await resubmit(t);
++    jump(1000);
++    await settle();
+     assert.deepEqual(seen, [{ ready: true, connected: true }]);
+     assert.equal(form.querySelector('[name="cf-turnstile-response"]').value, '');
+     assert.match(form.querySelector('[name="cf-turnstile-reason"]').value, /^fallback-timeout:\d+$/);
+diff --git a/assets/src/js/lib/turnstileBusy.test.js b/assets/src/js/lib/turnstileBusy.test.js
+index af5bcf5..2caf348 100644
+--- a/assets/src/js/lib/turnstileBusy.test.js
++++ b/assets/src/js/lib/turnstileBusy.test.js
+@@ -4,6 +4,9 @@
+ import test from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { simulateTime, pass } from '../test/time.mjs';
++
++simulateTime();
+ 
+ const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://webtor.io/' });
+ global.window = dom.window;
+@@ -55,10 +58,7 @@ bindAsync({
+ });
+ 
+ const watch = document.getElementById('watch');
+-// Timer hops in sequence, not one 20 ms wait: the re-submit after a token is
+-// a chain of timers, and on a loaded machine one long wait could fire before
+-// the chain's later links were even scheduled (full-suite flake, 2026-10-14).
+-const settle = async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 2)); };
++const settle = () => pass(20);
+ 
+ test('the button is busy from the press, through the check, and the token still goes out', async () => {
+     watch.requestSubmit();
+@@ -115,22 +115,20 @@ test('the check is written under the button and brought into view', async () =>
+     clearBusy(watch);
+ });
+ 
+-test('an answer that comes at once is re-submitted in a task of its own, not inside the press', async (t) => {
++test('an answer that comes at once is re-submitted in a task of its own, not inside the press', async () => {
+     // No script yet / a widget that throws: getToken resolves synchronously,
+     // and a re-submit as a microtask would run inside the press's own submit
+     // dispatch, where a browser ignores requestSubmit() (jsdom does not, so
+     // this pins the task boundary itself).
+-    t.mock.timers.enable({ apis: ['setTimeout'] });
+     const was = global.turnstile.execute;
+     global.turnstile.execute = () => { throw new Error('widget failed'); };
+     const before = posts.length;
+     watch.requestSubmit();
+     for (let i = 0; i < 5; i++) await Promise.resolve();
+     assert.equal(posts.length, before, 'nothing re-submitted inside the press');
+-    t.mock.timers.tick(0);
++    await pass(0);
+     assert.equal(posts.length, before + 1, 'the re-submit, a task later');
+     global.turnstile.execute = was;
+-    t.mock.timers.reset();
+     await settle();
+     clearBusy(watch);
+ });
+diff --git a/assets/src/js/lib/turnstileScript.test.js b/assets/src/js/lib/turnstileScript.test.js
+index 6c76f5d..a484fd8 100644
+--- a/assets/src/js/lib/turnstileScript.test.js
++++ b/assets/src/js/lib/turnstileScript.test.js
+@@ -4,6 +4,9 @@
+ import test from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
++import { simulateTime, pass } from '../test/time.mjs';
++
++simulateTime();
+ 
+ const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://webtor.io/' });
+ global.window = dom.window;
+@@ -29,7 +32,7 @@ document.addEventListener('submit', (e) => {
+         passes.push({ id: e.target.id, token: e.target.querySelector('input[name="cf-turnstile-response"]')?.value });
+     }
+ });
+-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
++const wait = pass;
+ 
+ // A widget that vouches silently once it exists; one that never answers.
+ const widgets = [];
+diff --git a/assets/src/js/lib/umami.test.js b/assets/src/js/lib/umami.test.js
+index bef20c2..d0d6377 100644
+--- a/assets/src/js/lib/umami.test.js
++++ b/assets/src/js/lib/umami.test.js
+@@ -2,6 +2,7 @@ import test from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
+ import { init } from './umami.js';
++import { until } from '../test/time.mjs';
+ 
+ // Umami keys the session by payload.id when it is present, else by
+ // ip+UA+month. Every send — the automatic pageview, track() and identify() —
+@@ -35,8 +36,6 @@ function setup({ id, autoTrack = false, reply, url = 'https://webtor.io/', refer
+     return { umami, sent, headers, window };
+ }
+ 
+-const settle = () => new Promise(r => setTimeout(r, 20));
+-
+ test('track() carries the same id as identify()', async () => {
+     const { umami, sent } = setup({ id: SESSION });
+     await umami.track('x');
+@@ -83,7 +82,8 @@ test('a reply without cache (bot) and an identify with another id drop the token
+ 
+ test('the first automatic pageview carries the id', async () => {
+     const { sent } = setup({ id: SESSION, autoTrack: true });
+-    await settle();
++    await until(() => sent.length, 'the pageview');
++    await new Promise((r) => setTimeout(r, 20)); // and no second one
+     assert.equal(sent.length, 1);
+     assert.equal(sent[0].type, 'event');
+     assert.equal(sent[0].payload.name, undefined);
+@@ -161,10 +161,10 @@ test('every other page keeps its query', async () => {
+ // itself.
+ test('a click on a text-only <summary> is counted with its props', async () => {
+     const { sent, window } = setup({ autoTrack: true });
+-    await settle();
++    await until(() => sent.length, 'the pageview');
+     window.document.body.innerHTML = '<div><details><summary data-umami-event="summary-click" data-umami-event-tier="free">Open</summary><p>Body</p></details></div>';
+     window.document.querySelector('summary').click();
+-    await settle();
++    await until(() => sent.length > 1, 'the click');
+     const ev = sent.at(-1).payload;
+     assert.equal(ev.name, 'summary-click');
+     assert.equal(ev.data.tier, 'free');
+diff --git a/assets/src/js/lib/waitForElement.test.js b/assets/src/js/lib/waitForElement.test.js
+index 1e50d39..95ba28d 100644
+--- a/assets/src/js/lib/waitForElement.test.js
++++ b/assets/src/js/lib/waitForElement.test.js
+@@ -2,6 +2,9 @@ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { JSDOM } from 'jsdom';
+ import { waitForElement } from './waitForElement.js';
++import { simulateTime, during } from '../test/time.mjs';
++
++simulateTime();
+ 
+ function dom() {
+     const { window } = new JSDOM('<body><div id="root"></div></body>');
+@@ -19,13 +22,13 @@ test('resolves when the element appears later', async () => {
+     const w = dom();
+     const p = waitForElement(() => w.document.querySelector('form.stream'), { root: w.document.body, observe: w.MutationObserver, timeoutMs: 2000 });
+     setTimeout(() => { w.document.getElementById('root').innerHTML = '<form class="stream"></form>'; }, 30);
+-    const el = await p;
++    const el = await during(p);
+     assert.ok(el, 'the late element must be found');
+     assert.equal(el.className, 'stream');
+ });
+ 
+ test('resolves null on timeout', async () => {
+     const w = dom();
+-    const el = await waitForElement(() => w.document.querySelector('form.stream'), { root: w.document.body, observe: w.MutationObserver, timeoutMs: 50 });
++    const el = await during(waitForElement(() => w.document.querySelector('form.stream'), { root: w.document.body, observe: w.MutationObserver, timeoutMs: 50 }));
+     assert.equal(el, null);
+ });
+diff --git a/assets/src/js/test/time.mjs b/assets/src/js/test/time.mjs
+new file mode 100644
+index 0000000..403cb95
+--- /dev/null
++++ b/assets/src/js/test/time.mjs
+@@ -0,0 +1,82 @@
++// Time for tests, so that none depends on how busy the machine is. A test that
++// sleeps a fixed 20 or 50 ms of real time and then looks is right on a quiet
++// machine only: on a busy one the timers of the code under test come late.
++//
++// simulateTime(), called once at the top of a test file, replaces setTimeout,
++// setInterval, Date and performance.now for the whole file (node's own mock
++// timers; every test file is a process of its own). jsdom's window timers and
++// its requestAnimationFrame are made of the same globals and follow. Time then
++// stands still except inside pass(), during() and jump().
++//
++// Work that is not a timer (a real request, WebCrypto, a module being loaded)
++// takes its own real time, and a simulated minute is over in milliseconds:
++// pass() and during() do not wait for it. until() does, for what it leads to.
++import { mock } from 'node:test';
++
++const realSetTimeout = globalThis.setTimeout;
++const realNow = performance.now.bind(performance);
++// One turn of the event loop: promise jobs run, and what they queued.
++const turn = () => new Promise((r) => setImmediate(r));
++let simulated = false;
++
++export function simulateTime() {
++    const start = Date.now();
++    const perf0 = realNow();
++    mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: start });
++    // Node's mock puts a timer without a delay (preact: setTimeout(fn)) into
++    // its queue with a due time of NaN, and the queue is out of order from
++    // then on. As node's real timers: what is no delay is 1 ms.
++    for (const api of ['setTimeout', 'setInterval']) {
++        const mocked = globalThis[api];
++        globalThis[api] = (fn, ms, ...args) => mocked(fn, ms >= 1 && ms <= 0x7fffffff ? Math.trunc(ms) : 1, ...args);
++    }
++    performance.now = () => perf0 + (Date.now() - start);
++    simulated = true;
++}
++
++function tick(ms) {
++    if (!simulated) throw new Error('simulateTime() first');
++    mock.timers.tick(ms);
++}
++
++// pass lets `ms` go by, one at a time: what a millisecond's timers started has
++// run before the next one. pass(0) is a setTimeout(0), which is 1 ms in node.
++export async function pass(ms) {
++    await turn();
++    for (let i = 0; i < Math.max(ms, 1); i++) {
++        tick(1);
++        await turn();
++    }
++}
++
++// during lets time go by until `promise` is settled and hands on its result:
++// for a promise that a timer of the code under test settles. `limit` is
++// simulated time.
++export async function during(promise, limit = 60000) {
++    let settled = false;
++    const done = () => { settled = true; };
++    Promise.resolve(promise).then(done, done);
++    await turn();
++    for (let i = 0; !settled; i++) {
++        if (i >= limit) throw new Error(`not settled after ${limit} ms of simulated time`);
++        tick(1);
++        await turn();
++    }
++    return promise;
++}
++
++// jump lets `ms` go by at once, in steps of `step`, and gives promises no
++// turn: for synchronous code that counts minutes on its timers.
++export function jump(ms, step = 1000) {
++    for (let left = ms; left > 0; left -= step) tick(Math.min(step, left));
++}
++
++// until waits, in real time, for cond() to hold. `limit` only ends a wait for
++// something that never comes: no test may pass or fail by its length.
++export async function until(cond, what, limit = 30000) {
++    const t0 = realNow();
++    while (!cond()) {
++        if (realNow() - t0 > limit) throw new Error(`timed out waiting for ${what}`);
++        await new Promise((r) => realSetTimeout(r, 5));
++    }
++}

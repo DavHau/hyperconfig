@@ -56,7 +56,8 @@
 #     front page), an async link records where its redirect landed, closing
 #     a title pushes instead of replacing, and a torrent page opened from
 #     Discover has "‹ Back to Discover" to the exact view (lib/discoverReturn.js);
-#     its JS tests (npm test, upstream's and ours) are checks.webtor-web-ui-js.
+#     its JS tests (npm test, upstream's and ours) are checks.webtor-web-ui-js,
+#     which puts ./web-ui-js-tests.patch on top: tests only, never shipped.
 #   - ./web-ui-latency.patch (Dave 2026-12-20: Dune's list took 8 s, a
 #     torrent page failed then opened on the third click):
 #     - a stream list waits for an indexer TORZNAB_WAIT, not its whole

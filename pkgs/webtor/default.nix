@@ -91,8 +91,7 @@ let
     # the web-ui build's patches (Discover's JS and the locales:
     # web-ui-discover.patch). Its JS tests are `passthru.tests.npm`
     # (checks.webtor-web-ui-js), not this build's check: som deploys this
-    # derivation, and upstream has timing-sensitive tests that fail under
-    # load (20-30 ms windows in its player tests).
+    # derivation, and a change to a test should not rebuild it.
     inherit (webUiBin) patches;
     npmDepsHash = "sha256-nBUnElng7lREW3KcSfwU9eI6jvraNf+WXse9FKRAyhQ=";
     npmBuildScript = "build";
@@ -245,17 +244,21 @@ lib.recurseIntoAttrs rec {
       unwrapped = webUiBin;
       assets = webUiAssets;
       # the patched tree's JS tests (package.json's `npm test`), checks.webtor-web-ui-js
-      tests.npm = webUiAssets.overrideAttrs {
+      tests.npm = webUiAssets.overrideAttrs (old: {
         pname = "webtor-web-ui-js-tests";
+        # Test files only, so here and not in web-ui.nix's `patches`: what is
+        # shipped stays the same derivation. Upstream's tests slept a fixed
+        # 5 to 50 ms and expected every other timer to have fired by then,
+        # which a busy builder does not keep. Now time is simulated
+        # (assets/src/js/test/time.mjs), and real work is waited for.
+        patches = old.patches ++ [ ../../modules/nixos/webtor/web-ui-js-tests.patch ];
         doCheck = true;
-        # upstream's player tests have 20-30 ms timing windows: run on a
-        # quiet builder (they fail while VM tests load it)
         checkPhase = ''
           runHook preCheck
           npm test
           runHook postCheck
         '';
-      };
+      });
     };
     meta.mainProgram = "web-ui";
   } ''
