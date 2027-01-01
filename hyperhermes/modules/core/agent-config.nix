@@ -252,7 +252,9 @@ rec {
   # the same arguments ($0 is the wrapper's path, as for any script), so
   # tools are the kernel OOM killer's choice before the gateway whose
   # cgroup they share (options.nix). -p: the wrapper itself reads no
-  # $BASH_ENV or imported functions; the real bash does, as before. A
+  # $BASH_ENV or imported functions; the real bash does, as before. Not in
+  # a job that is to be ended last (AGENT_RUN_LAST, ./long-jobs/agent-run.py):
+  # it is no part of the gateway's cgroup and has its own value. A
   # login shell named "-bash" by its caller becomes a plain one.
   toolBash = pkgs.writeTextFile {
     name = "hermes-tool-bash";
@@ -260,7 +262,7 @@ rec {
     executable = true;
     text = ''
       #!${pkgs.bash}/bin/bash -p
-      if read -r __adj < /proc/self/oom_score_adj 2>/dev/null && [ "$__adj" -lt ${toString cfg.oom.toolScoreAdjust} ]; then
+      if [ -z "''${AGENT_RUN_LAST:-}" ] && read -r __adj < /proc/self/oom_score_adj 2>/dev/null && [ "$__adj" -lt ${toString cfg.oom.toolScoreAdjust} ]; then
         echo ${toString cfg.oom.toolScoreAdjust} > /proc/self/oom_score_adj 2>/dev/null || :
       fi
       unset __adj

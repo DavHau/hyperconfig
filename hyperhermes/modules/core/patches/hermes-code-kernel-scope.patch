@@ -7,9 +7,9 @@ were two subagents' kernels going through their data files, not the
 dashboard. Out of memory in a cell hit the host's cgroup as well.
 
 - A gateway's and a dashboard's kernels start through the same transient
-  scope as a gateway's foreground commands (hermes-fg-<pid>-*), without a
-  memory cap and as the kernel's first choice when the machine runs out of
-  memory. Cells do not get the user bus systemd-run needs. Without a user
+  scope as a gateway's foreground commands (hermes-fg-<pid>-*), with the
+  memory limit of ../long-jobs/unit.nix and the OOM score of a terminal
+  command (300). Cells do not get the user bus systemd-run needs. Without a user
   manager the kernel starts as before.
 - systemd-run execs in place, so pid, pipes, process group and the
   supervision that ends a kernel with its host stay as they are. What a cell
@@ -67,7 +67,7 @@ index c52c344e..1a916636 100644
          return args, None, run_env
      # Past this point the command is *meant* to be isolated, so every fallback is a
      # degraded failure domain and must be reported (once), not silently degraded.
-@@ -1453,6 +1458,30 @@ def _foreground_scope_argv(args: list[str], run_env: dict) -> "tuple[list[str],
+@@ -1453,6 +1458,34 @@ def _foreground_scope_argv(args: list[str], run_env: dict) -> "tuple[list[str],
      return scoped, f"{_FOREGROUND_SCOPE_PREFIX}-{suffix}.scope", bus_env
  
  
@@ -86,7 +86,11 @@ index c52c344e..1a916636 100644
 +    names = ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "INVOCATION_ID")
 +    restore = [env_bin, *(x for n in names if n not in child_env for x in ("-u", n)),
 +               *(f"{n}={child_env[n]}" for n in names if n in child_env)]
-+    scoped, unit, env = _foreground_scope_argv([*restore, *args], child_env, dashboard_host=True)
++    # The host's own low OOM score is not for cells: at least what a terminal command has (oom.toolScoreAdjust), else
++    # they outlive every other job when memory runs out. (choom would do it, but is not on the units' PATH.)
++    raised = ["/bin/sh", "-c", 'read -r n </proc/self/oom_score_adj && [ "$n" -ge 300 ] || '
++              'echo 300 >/proc/self/oom_score_adj; exec "$@"', "sh"]
++    scoped, unit, env = _foreground_scope_argv([*restore, *raised, *args], child_env, dashboard_host=True)
 +    if not unit:
 +        return args, child_env
 +    # As in the units (hyperhermes agents.nix): one process of a cell killed for memory must not stop the scope, and

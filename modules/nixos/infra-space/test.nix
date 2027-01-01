@@ -169,7 +169,9 @@ let
         daemonTest.hostModule
       ];
       # the container runs hermes' gateway and dashboard
-      virtualisation.memorySize = 3072;
+      virtualisation.memorySize = if me == "memberA" then 4096 else 3072;
+      # jobs are killed for memory below; the test driver's default panics
+      boot.kernel.sysctl."vm.panic_on_oom" = lib.mkForce 0;
       virtualisation.cores = 2;
       # som's and amy's TPM, for infra's age identity
       virtualisation.tpm.enable = true;
@@ -224,6 +226,12 @@ let
           space.decisions.ediHost = "managed";
           # the stub model's failed runs must not start real repair runs
           infraSpace.jobDoctor.maxStartsPerDay = 0;
+          # a size this VM has (the memory subtests below)
+          services.hyperhermes.longJobs.memory = {
+            max = lib.mkForce "600M";
+            most = lib.mkForce "800M";
+          };
+          infraSpace.jobsMemory = "1300M";
           # the kernel check, with managed as its one host (by the fleet's key)
           infraSpace.patchWatch = {
             machines = [ "managed" ];
@@ -980,6 +988,77 @@ pkgs.testers.runNixOSTest {
           out = guest(memberA, call("process_manage", action="wait", session_id=named.group(1), timeout=60)
                       + f" --resume {chat.group(1)}")
           assert "COMMAND-OUTPUT" in out and re.search(r'"exit_code": 7\b', out), out
+
+      def job_log(name):
+          return f"/home/infra/.local/state/agent-run/{name}.log"
+
+      def job_says(name, pattern):
+          memberA.wait_until_succeeds(
+              f"nixos-container run infra-space -- grep -qE '{pattern}|^agent-run: ended' {job_log(name)}", timeout=120)
+          out = guest(memberA, f"cat {job_log(name)}")
+          assert re.search(pattern, out, re.M), out
+          return out
+
+      def hosts():
+          return guest_root(memberA, "systemctl show -p MainPID --value hermes-agent-infra.service hermes-dashboard-infra.service")
+
+      def hold(name, mib):
+          """A job that fills that many MiB and keeps them."""
+          code = f"import time; x = b'x' * ({mib} << 20); print('held', flush=True); time.sleep(900)"
+          # (runuser keeps root's directory, which infra can't enter)
+          guest(memberA, f"cd ~ && agent-run --name {name} -- ${pkgs.python3}/bin/python3 -c " + shlex.quote(code))
+
+      def running(name):
+          return guest(memberA, f"XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user is-active {name}", check=False)[0] == 0
+
+      with subtest("a job that takes too much memory ends alone and says so"):
+          before = hosts()
+          hold("mem-small", 100)
+          job_says("mem-small", "^held")
+          hold("mem-big", 900)
+          out = job_says("mem-big", "^(held|agent-run: ended)")
+          assert "ended, oom-kill: out of memory: the job reached its own limit of 0.6G" in out, out
+          out = guest(memberA, "agent-run --list")
+          assert re.search(r"^mem-big  ended, oom-kill: out of memory", out, re.M), out
+          assert running("mem-small") and hosts() == before
+          # the scopes of hermes' own commands have the limit too, and
+          # execute_code's python the OOM score of a terminal command
+          cell = (
+              "own = open('/proc/self/cgroup').read().strip()[3:]\n"
+              "print('LIMIT', open('/sys/fs/cgroup' + own + '/memory.max').read(), 'SCORE', open('/proc/self/oom_score_adj').read())\n"
+              "from hermes_tools import terminal\n"
+              "print('COMMAND', terminal('c=$(cut -d: -f3 /proc/self/cgroup); echo $c; cat /sys/fs/cgroup$c/memory.max')['output'])\n"
+          )
+          out = guest(memberA, call("execute_code", code=cell))
+          assert re.search(r"LIMIT 629145600\D+SCORE 300\b", out), out
+          assert re.search(r"COMMAND \S*/hermes-(worker|fg)-\S+?\.scope\D+629145600\b", out), out
+
+      with subtest("when all jobs together take too much, a deploy, the gateway and the dashboard go on"):
+          slice_ = "user-${toString nodes.memberA.containers.infra-space.config.space.uid}.slice"
+          assert guest_root(memberA, f"systemctl show -p MemoryMax --value {slice_}").strip() == str(1300 << 20)
+          hold("mem-ship", 450)
+          job_says("mem-ship", "^held")
+          hold("mem-one", 400)
+          job_says("mem-one", "^held")
+          hold("mem-two", 500)
+          memberA.wait_until_succeeds(
+              f"nixos-container run infra-space -- grep -q '^agent-run: ended' {job_log('mem-one')} {job_log('mem-two')}", timeout=120)
+          out = guest(memberA, "agent-run --list")
+          assert "out of memory: not by its own limit of 0.6G" in out, out
+          assert running("mem-ship") and hosts() == before, out
+          guest(memberA, "export XDG_RUNTIME_DIR=/run/user/$(id -u); for j in small ship one two; do systemctl --user stop mem-$j || true; done")
+
+      with subtest("a hermes that execute_code starts through agent-run finds its home"):
+          cell = (
+              "import subprocess\n"
+              "print(subprocess.run(['/run/current-system/sw/bin/agent-run', '--name', 'cell-hermes', '--',"
+              " 'sh', '-c', 'echo MANAGED=$HERMES_MANAGED_DIR; hermes chat -Q -q ping'], capture_output=True, text=True))\n"
+          )
+          out = guest(memberA, call("execute_code", code=cell))
+          assert "cell-hermes.log" in out, out
+          out = job_says("cell-hermes", "^agent-run: ended")
+          assert "locked-pong" in out and "ended, exit 0" in out, out
+          assert re.search(r"^MANAGED=/nix/store/\S+-hermes-managed-infra$", out, re.M), out
 
       with subtest("the nightly bump: memberA's timer only; a run without a verdict fails"):
           memberB.fail("nixos-container run infra-space -- systemctl cat nixpkgs-bump.timer")

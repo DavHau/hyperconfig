@@ -201,6 +201,8 @@ pkgs.runCommand "nix-slots-test"
     [ "$base" -lt 1000 ] || { echo "FAILED: this builder's oom_score_adj is $base, the test shows nothing"; exit 1; }
     [ "$(cat "/build/adj/eval after-spawn")" = 1000 ] || { echo "FAILED: eval oom_score_adj $(cat "/build/adj/eval after-spawn")"; exit 1; }
     [ "$(cat "/build/adj/copy rc7")" = "$base" ] || { echo "FAILED: copy raised to $(cat "/build/adj/copy rc7")"; exit 1; }
+    AGENT_RUN_LAST=1 nix eval of-a-deploy
+    [ "$(cat "/build/adj/eval of-a-deploy")" = "$base" ] || { echo "FAILED: a deploy job's eval raised to $(cat "/build/adj/eval of-a-deploy")"; exit 1; }
     nix build long-o1 & r1=$!
     nix build long-o2 & r2=$!
     started "build long-o1"; started "build long-o2"

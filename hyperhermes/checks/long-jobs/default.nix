@@ -38,8 +38,10 @@ pkgs.testers.runNixOSTest {
         alice("agent-run --name good --repeat -- true")
         alice("agent-run --name bad --repeat -- bash -c 'echo out; exit 3'")
         alice("agent-run --name missing -- no-such-program")
+        # on a host the user manager may not lower the OOM score: it runs all the same
+        alice("agent-run --name some-ship -- true")
         alice("agent-run --name byhand --repeat -- sleep 600; systemctl --user stop byhand")
-        for name, end in (("good", "exit 0"), ("bad", "exit 3"), ("missing", "exit 127"), ("byhand", "stopped")):
+        for name, end in (("good", "exit 0"), ("some-ship", "exit 0"), ("bad", "exit 3"), ("missing", "exit 127"), ("byhand", "stopped")):
             wait_log(name, f"^agent-run: ended, {end}$")
         assert "out" in job_log("bad"), job_log("bad")
         alice("cd /tmp; agent-run --name again --repeat -E X='a b' -- bash -c " + shlex.quote(SLOW) + " _ '$HOME %h \"q\"'")

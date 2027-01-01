@@ -20,8 +20,8 @@
   maxDeploy ? 8 * 3600,
   # seconds between the turns of one owner's queued runs, about one run's time
   turn ? 600,
-  # The container's memory limit in GiB (0: none known; the guest can't read
-  # it, its own cgroup shows "max") and what one more run is expected to
+  # The memory limit in GiB of the cgroup whose memory.stat `memStat` is (the
+  # agents' jobs together, ./guest.nix; 0: none) and what one more run is expected to
   # take: evals of som take 6-12 GiB. A bigger one has the swap as its margin.
   limitGiB ? 0,
   runGiB ? 12,

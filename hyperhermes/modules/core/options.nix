@@ -236,7 +236,7 @@ in
             the units' PATH and $SHELL is a wrapper that raises it before
             running the real bash. Raising needs no privilege; a tool can't
             go below the gateway's value. execute_code's python runs in
-            its own systemd scope at +1000
+            its own systemd scope at +300 at least
             (patches/hermes-code-kernel-scope.patch). Not covered, keeping
             the gateway's value: MCP servers, which hermes starts directly.
           '';

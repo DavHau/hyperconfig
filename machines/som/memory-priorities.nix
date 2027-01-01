@@ -20,7 +20,7 @@
        containers stay at 0.
     T2 expendable: what the agents spawn (terminal commands, foreground
        and background, and everything under them at +300 via hyperhermes'
-       tool bash; execute_code's python in its own scope at +1000; not MCP
+       tool bash; execute_code's python in its own scope at +300; not MCP
        servers, which keep the gateway's -100; browsers in
        hermes-camofox.slice; agents' user managers in user.slice), the
        asof-agents slot (swarm sessions, evals, builds: +500),
@@ -32,7 +32,11 @@
        one costs a rerun, not a session. The infra-space container
        itself runs at -100 (T1, its gateways): it has its own user
        namespace, so nothing inside can go below the container's value
-       (the gateways' own -100 is ignored there); at +700 the infra
+       (the gateways' own -100 is ignored there). Inside, infra's jobs share
+       a limit 4G below the container's, so they never take the gateways'
+       memory (modules/nixos/infra-space/guest.nix, jobsGiB), each job has
+       its own (services.hyperhermes.longJobs.memory), and deploys and
+       landings (agent-run's *-ship, *-land) come late. At +700 the infra
        gateway would be killed right after the evals.
     Guards (`capped` below, runtime too): infra-space and nix-daemon, the
        two units whose agents' evals/builds reach tens of GB, get
@@ -225,13 +229,18 @@ in
     };
   };
 
+  # One job or command of an agent on som itself. Above the default of 24G:
+  # two of dave-hermes' commands needed 24.1 and 29.1 GiB and finished (30
+  # days to 2027-01-01). It is there for a runaway only.
+  services.hyperhermes.longJobs.memory.max = "32G";
+
   # The ZFS cache. Max: it had grown to ~19 GiB of the 64 GiB, more than any
   # slot. Min: agents' jobs (single processes of up to 25 GiB, two at once)
   # pushed it to 2 GiB. Measured over 97 min on 2026-12-29: below 3 GiB the
   # whole host read some 875 GB/h from disk, at 5-6 GiB 260 (few samples),
   # above that 90-200. It was below 6 GiB for 15 % of the time, 4.3 GiB
   # short at most: up to that much more goes to swap (27 GiB were free then).
-  # The jobs themselves stay without a limit. A MemoryHigh is out for the
+  # The limits of the jobs (longJobs.memory) only end a runaway. A MemoryHigh is out for the
   # reason in the header, and it would leave containers and nix builds free
   # to do the same. In a VM at 1:16 (two runs each; the times don't carry
   # over) 24G made such jobs 1.4 times as slow, 16G 7-9 times, and at 31G

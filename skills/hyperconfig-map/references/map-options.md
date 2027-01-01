@@ -219,6 +219,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - services.hyperhermes.desktop: hyperhermes/modules/desktop/default.nix
 - services.hyperhermes.exposure: hyperhermes/modules/exposure.nix
 - services.hyperhermes.localContainer: hyperhermes/modules/local-container/default.nix
+- services.hyperhermes.longJobs.memory: hyperhermes/modules/core/long-jobs.nix
 - services.hyperhermes.longJobs.skill: hyperhermes/modules/core/long-jobs.nix
 - services.hyperhermes.mail: hyperhermes/modules/clan.nix
 - services.hyperhermes.publish: hyperhermes/modules/publish/default.nix

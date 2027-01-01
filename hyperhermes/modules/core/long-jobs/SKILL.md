@@ -27,7 +27,17 @@ and, with `--repeat`, starts the command again from its beginning (at most
   off too.
 - Several steps: put them into a script. A script that keeps its own status
   file starts that file anew, since a repeat begins at the first step.
-- `-p MemoryMax=8G` limits it, `-E NAME=VALUE` sets environment (never a
+- Every job has a memory limit (`agent-run --help` shows it). One that needs
+  more ends alone, and its log and `--list` say `ended, oom-kill: out of
+  memory: ...` with whose limit it was. First look for why it is so big:
+  one `nix eval` over many attributes (`mapAttrs` over all checks or
+  machines) keeps them all in memory until it ends, so loop over the names
+  with one nix process each. A measured need beyond that: `--memory 20G`.
+- Names of deploys and landings end in `-ship`, `-land` or `-deploy`: when
+  all jobs together run out of memory, those are spared as long as others
+  hold much.
+- A `hermes` in the job finds your home and configuration by itself.
+- `-E NAME=VALUE` sets environment (never a
   secret: it is kept in a file), `--cwd DIR` sets the directory.
 - `agent-run --list` shows your jobs, `systemctl --user stop <topic>` ends
   one for good.

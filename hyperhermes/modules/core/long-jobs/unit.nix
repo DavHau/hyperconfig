@@ -1,15 +1,41 @@
 # agent-run on PATH and its user unit, which looks after the jobs a restart
 # cut off when a user's manager comes up. (../long-jobs.nix; on its own in
 # ../../../checks/long-jobs.)
-{ config, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
-  tool = import ./package.nix {
-    inherit pkgs;
-    systemd = config.systemd.package;
-  };
+  tool = import ./package.nix (
+    {
+      inherit pkgs;
+      systemd = config.systemd.package;
+    }
+    # (not declared when the check imports this file alone)
+    // config.services.hyperhermes.longJobs.memory or { }
+  );
 in
 {
   environment.systemPackages = [ tool ];
+  # The same limit for the commands hermes itself puts into scopes: background
+  # ones and those of a restart-safe host (hermes-worker-*), foreground ones
+  # and execute_code's python (hermes-fg-*).
+  systemd.user.units =
+    lib.genAttrs
+      [
+        "hermes-worker-.scope"
+        "hermes-fg-.scope"
+      ]
+      (_: {
+        overrideStrategy = "asDropin";
+        text = ''
+          [Scope]
+          MemoryMax=${tool.memory.max}
+          MemorySwapMax=${tool.memory.swapMax}
+        '';
+      });
   systemd.user.services.agent-run-resume = {
     description = "Jobs of agent-run that a restart cut off: start again or note it";
     wantedBy = [ "default.target" ];

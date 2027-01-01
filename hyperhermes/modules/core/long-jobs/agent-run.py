@@ -1,20 +1,25 @@
 """agent-run: a long job as a user unit that does not vanish without a word when the host or container restarts.
 
-usage: agent-run --name NAME [--repeat] [--log FILE] [--cwd DIR] [-E NAME=VALUE]... [-p PROPERTY=VALUE]... -- COMMAND [ARG]...
+usage: agent-run --name NAME [--repeat] [--memory SIZE] [--log FILE] [--cwd DIR] [-E NAME=VALUE]... [-p PROPERTY=VALUE]... -- COMMAND [ARG]...
        agent-run --list
 
 Starts COMMAND as the systemd user unit NAME.service and returns. All its output goes to the log (default
 ~/.local/state/agent-run/NAME.log, begun anew by every agent-run), whose last line tells how it ended:
 
-  agent-run: ended, exit 0                     (or: exit N, killed by SIGNAL, oom-kill, stopped, timeout)
+  agent-run: ended, exit 0                     (or: exit N, killed by SIGNAL, stopped, timeout)
+  agent-run: ended, oom-kill: out of memory ...  (whose limit it was, and the job's peak)
   agent-run: cut off by a restart ...          (then "not repeated", or "started again")
 
 --repeat  the job may run twice: after a restart that cut it off it starts again from its beginning, at most
           3 times and only within 2 days. Never for deploys, sends, or anything else that must happen once.
--E        environment, besides PATH, TMPDIR and HERMES_SESSION_ID (whose job it is), which are taken over. Kept in a file: no secrets.
--p        as systemd-run's, e.g. MemoryMax=8G (not those that change when the unit counts as ended;
+--memory  the most memory the job may use, e.g. 20G. Without it the default below holds: a job that needs more is
+          ended, alone, before it takes the memory of everybody else's. Raise it only for a measured need.
+-E        environment, besides PATH, TMPDIR, HERMES_SESSION_ID (whose job it is) and what a hermes started in the job
+          finds its home and configuration by (HERMES_HOME, ...), which are taken over. Kept in a file: no secrets.
+-p        as systemd-run's, e.g. CPUQuota=400% (not those that change when the unit counts as ended;
           the unit must be able to write its log and ~/.local/state/agent-run).
 Stop it with `systemctl --user stop NAME`; it is not started again then.
+When all jobs together run out of memory, those named *-ship, *-land or *-deploy are spared as long as others hold much.
 """
 from __future__ import annotations
 
@@ -22,6 +27,7 @@ import argparse
 import fcntl
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -34,6 +40,19 @@ STATE = os.path.expanduser("~/.local/state/agent-run")
 MAX_REPEATS = 3
 REPEAT_WITHIN = 2 * 86400
 KEEP_RECORDS = 14 * 86400
+# (./package.nix; the machine's values: services.hyperhermes.longJobs.memory)
+MEMORY_MAX = os.environ.get("AGENT_RUN_MEMORY_MAX", "24G")
+SWAP_MAX = os.environ.get("AGENT_RUN_SWAP_MAX", "4G")
+MEMORY_MOST = os.environ.get("AGENT_RUN_MEMORY_MOST", "")      # no job may ask for more; "": no such bound
+# Which hermes home this is, and the mark of a subagent's processes, which must go wherever HERMES_HOME goes
+# (hermes' tools/code_execution_env.py). Names and paths, no secrets.
+TAKEN_OVER = ("PATH", "TMPDIR", "HERMES_SESSION_ID", "HERMES_HOME", "HERMES_PROFILE", "HERMES_CONFIG", "HERMES_ENV",
+              "HERMES_DELEGATED_CHILD_CONTEXT")
+# What else this user's hermes runs with (../agents.nix): execute_code's python doesn't have it to pass on, and it
+# names store paths, so it is read when the job starts, also when that is a repeat after an update.
+AGENT_ENV = "/etc/hyperhermes/agent-env"
+# Ended last when the jobs' common memory runs out.
+LAST = re.compile(r"-(ship|land|deploy)[0-9]*$")
 # With these the unit's end is no longer the job's end.
 REFUSED = ("remainafterexit", "restart", "restartforceexitstatus", "killmode", "type", "execstoppost", "execstart", "sendsigkill")
 KEYS = {"name", "argv", "cwd", "env", "properties", "repeat", "repeats", "state", "log", "started"}
@@ -115,10 +134,27 @@ def manager_state(which: str) -> str:
     return ""
 
 
+def size(text: str) -> int | None:
+    """Bytes of a systemd size such as 16G; None for what is none (infinity, a percentage)."""
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([KMGT]?)", text.strip())
+    return int(float(m[1]) * 1024 ** " KMGT".index(m[2] or " ")) if m else None
+
+
+def limits(rec: dict) -> list[str]:
+    """The properties every job gets, unless its own say otherwise. Not kept in the record: a job that starts again
+    after an update gets the limits of then."""
+    own = {p.partition("=")[0].strip().lower() for p in rec["properties"]}
+    # 300 as an agent's other commands (the default of hyperhermes' oom.toolScoreAdjust), so among them the size decides; its big nix
+    # runs are at 700 (infra-space). A value below what the user manager may set is ignored by systemd.
+    given = (("MemoryMax", MEMORY_MAX), ("MemorySwapMax", SWAP_MAX),
+             ("OOMScoreAdjust", "0" if LAST.search(rec["name"]) else "300"))
+    return [f"{k}={v}" for k, v in given if v and k.lower() not in own]
+
+
 def launch(rec: dict) -> None:
     subprocess.run(
         [SYSTEMD_RUN, "--user", "--quiet", "--collect", f"--unit={rec['name']}", "--description=agent-run job",
-         *(f"--property={p}" for p in rec["properties"]), f"--property=ExecStopPost={SELF} _end {rec['name']}",
+         *(f"--property={p}" for p in (*limits(rec), *rec["properties"])), f"--property=ExecStopPost={SELF} _end {rec['name']}",
          SELF, "_exec", rec["name"]],
         check=True, timeout=90, stdin=subprocess.DEVNULL)
 
@@ -129,14 +165,24 @@ def start(args) -> int:
     for p in args.property:
         if p.partition("=")[0].strip().lower() in REFUSED:
             sys.exit(f"agent-run: -p {p}: not possible, agent-run needs the unit to end with the job")
-    env = {k: os.environ[k] for k in ("PATH", "TMPDIR", "HERMES_SESSION_ID") if k in os.environ}
+    if args.memory and not size(args.memory):
+        sys.exit(f"agent-run: --memory {args.memory}: a size such as 20G (K, M, G or T)")
+    properties = [*args.property, *([f"MemoryMax={args.memory}"] if args.memory else [])]
+    for p in properties:
+        key, _, value = p.partition("=")
+        if key.strip().lower() != "memorymax":
+            continue
+        if MEMORY_MOST and not 0 < (size(value) or 0) <= size(MEMORY_MOST):
+            sys.exit(f"agent-run: {p}: at most {MEMORY_MOST} for one job here, the others need the rest. Split the "
+                     "work, e.g. one nix process per attribute instead of one for all.")
+    env = {k: os.environ[k] for k in TAKEN_OVER if k in os.environ}
     for e in args.env:
         key, eq, value = e.partition("=")
         if not key or not eq:
             sys.exit(f"agent-run: -E {e}: NAME=VALUE")
         env[key] = value
     rec = {"name": args.name, "argv": args.command, "cwd": os.path.abspath(args.cwd), "env": env,
-           "properties": args.property, "repeat": args.repeat, "repeats": 0, "state": "running",
+           "properties": properties, "repeat": args.repeat, "repeats": 0, "state": "running",
            "log": os.path.abspath(args.log or f"{STATE}/{args.name}.log"), "started": time.time()}
     try:
         alive(args.name)
@@ -164,6 +210,17 @@ def start(args) -> int:
     return 0
 
 
+def agent_env() -> dict:
+    try:
+        with open(f"{AGENT_ENV}/{pwd.getpwuid(os.getuid()).pw_name}.json") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}       # no agent's account
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"agent-run: {AGENT_ENV}: {exc}", file=sys.stderr)
+        return {}
+
+
 def run_job(name: str) -> int:
     """The unit's process: becomes the job."""
     rec = load(name)
@@ -174,11 +231,43 @@ def run_job(name: str) -> int:
     try:
         os.chdir(rec["cwd"])
         # AGENT_RUN_SELF stays in the job's environment: the store cleanup then keeps this program for _end.
-        env = {**os.environ, **rec["env"]}
+        env = {**os.environ, **agent_env(), **rec["env"]}
+        if LAST.search(name):
+            env["AGENT_RUN_LAST"] = "1"     # the agents' bash and nix then don't raise their OOM score
         os.execvpe(rec["argv"][0], rec["argv"], env)
     except OSError as exc:
         print(f"agent-run: {exc}", file=sys.stderr)
         return 127
+
+
+def out_of_memory(name: str) -> str:
+    """Whose limit ended processes of this unit, from its cgroup (ExecStopPost runs in it); "" if none did."""
+    try:
+        with open("/proc/self/cgroup") as f:
+            path = next(line[3:].strip() for line in f if line.startswith("0::"))
+        # systemd may run this in a sub-cgroup of the unit's; above it is the user manager's, user@<uid>.service
+        above, own, _ = f"{path}/".rpartition(f"/{name}.service/")
+        if not own:
+            return ""
+        unit = f"/sys/fs/cgroup{above}/{name}.service"
+        with open(f"{unit}/memory.events") as f:
+            events = {k: int(v) for k, v in (line.split() for line in f)}
+        if not events.get("oom_kill"):
+            return ""
+        figures = []
+        for name in ("memory.peak", "memory.max"):
+            with open(f"{unit}/{name}") as f:
+                text = f.read().strip()
+            figures.append(f"{int(text) / 2**30:.1f}G" if text.isdigit() else "none")
+    except (OSError, ValueError, StopIteration) as exc:
+        print(f"agent-run: memory figures: {exc}", file=sys.stderr)
+        return ""
+    peak, most = figures
+    # "oom" counts where the limit was reached: here, or only further up
+    if events.get("oom"):
+        return f"out of memory: the job reached its own limit of {most} (split the work, or --memory for more)"
+    return (f"out of memory: not by its own limit of {most} (it had used up to {peak}): all jobs together reached "
+            "theirs, or the machine ran out")
 
 
 def end(name: str) -> int:
@@ -198,6 +287,9 @@ def end(name: str) -> int:
             rec["state"] = f"ended, exit {status}"
         else:
             rec["state"] = "ended, stopped" if result == "success" else f"ended, killed by {status or 'a signal'}"
+        memory = out_of_memory(name)
+        if memory:
+            rec["state"] += f": {memory}"
         if not manager:
             rec["state"] += " (perhaps by a restart: the user manager did not answer)"
         say(rec, rec["state"])      # first: a full disk may fail the record, which then only repeats the job
@@ -243,11 +335,13 @@ def main() -> int:
         return run_job(sys.argv[2]) if sys.argv[1] == "_exec" else end(sys.argv[2])
     if sys.argv[1:] == ["_resume"]:
         return resume()
-    ap = argparse.ArgumentParser(prog="agent-run", usage="see below", description=__doc__,
+    here = f"Default limit here: {MEMORY_MAX} and {SWAP_MAX} of swap" + (f"; --memory up to {MEMORY_MOST}." if MEMORY_MOST else ".")
+    ap = argparse.ArgumentParser(prog="agent-run", usage="see below", description=f"{__doc__}{here}\n",
                                  formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     ap.add_argument("--name")
     ap.add_argument("--repeat", action="store_true")
     ap.add_argument("--log")
+    ap.add_argument("--memory")
     ap.add_argument("--cwd", default=".")
     ap.add_argument("-E", dest="env", action="append", default=[])
     ap.add_argument("-p", dest="property", action="append", default=[])

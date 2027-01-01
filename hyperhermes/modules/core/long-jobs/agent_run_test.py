@@ -1,4 +1,5 @@
 """./agent-run.py's records and verdicts with a stubbed systemd (run when ./package.nix builds it)."""
+import io
 import os
 import shutil
 import tempfile
@@ -36,7 +37,8 @@ class Jobs(unittest.TestCase):
     def end(self, name, manager, **env):
         self.running.discard(name)
         done = mock.Mock(stdout=manager + "\n")
-        with mock.patch.dict(os.environ, env), mock.patch.object(ar.subprocess, "run", return_value=done):
+        with mock.patch.dict(os.environ, env), mock.patch.object(ar.subprocess, "run", return_value=done), \
+                mock.patch.object(ar, "out_of_memory", return_value=""):
             ar.end(name)
 
     def log(self, name):
@@ -142,6 +144,56 @@ class Jobs(unittest.TestCase):
                 ar.subprocess, "run", side_effect=lambda argv, **_: mock.Mock(stdout=states[argv[1]])):
             ar.end("a")
         self.assertEqual(self.restart(), ["a"])
+
+    def test_limits(self):
+        self.start("a")
+        self.assertEqual(ar.limits(ar.load("a")), ["MemoryMax=24G", "MemorySwapMax=4G", "OOMScoreAdjust=300"])
+        self.start("b", "--memory", "30G", "-p", "OOMScoreAdjust=7")
+        self.assertEqual((ar.load("b")["properties"], ar.limits(ar.load("b"))),
+                         (["OOMScoreAdjust=7", "MemoryMax=30G"], ["MemorySwapMax=4G"]))
+        for name, score in (("x-ship", 0), ("x-ship2", 0), ("x-land", 0), ("x-deploy", 0), ("x-shipping", 300), ("ship-x", 300)):
+            self.start(name)
+            self.assertIn(f"OOMScoreAdjust={score}", ar.limits(ar.load(name)), name)
+        self.refused("c", "--memory", "much")
+        with mock.patch.object(ar, "MEMORY_MOST", "24G"):
+            self.start("d", "--memory", "24G")
+            for more in (("--memory", "25G"), ("-p", "MemoryMax=infinity"), ("-p", "MemoryMax=90%")):
+                self.refused("e", *more)
+
+    def refused(self, name, *flags):
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            self.start(name, *flags)
+
+    def test_hermes_home_goes_along(self):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": "/h", "HERMES_MANAGED_DIR": "/old", "HERMES_RPC_TOKEN": "secret"}):
+            self.start("a", "-E", "X=own")
+        kept = ar.load("a")["env"]
+        self.assertEqual((kept["HERMES_HOME"], kept["X"]), ("/h", "own"))
+        self.assertFalse({"HERMES_RPC_TOKEN", "HERMES_MANAGED_DIR"} & kept.keys())
+        # the rest as it is when the job starts; what the caller had wins
+        seen = {}
+        user = ar.pwd.getpwuid(os.getuid()).pw_name
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ar, "AGENT_ENV", d), mock.patch.object(ar.os, "dup2"), \
+                mock.patch.object(ar.os, "execvpe", side_effect=lambda f, a, env: seen.update(env)):
+            with open(f"{d}/{user}.json", "w") as f:
+                f.write('{"HERMES_HOME": "/default", "HERMES_MANAGED_DIR": "/new", "X": "theirs"}')
+            ar.run_job("a")
+        self.assertEqual((seen["HERMES_HOME"], seen["HERMES_MANAGED_DIR"], seen["X"]), ("/h", "/new", "own"))
+
+    def test_memory_reason(self):
+        manager = "/user.slice/user-1.slice/user@1.service"
+        for events, text in (("oom 2\noom_kill 1\n", "reached its own limit of 16.0G"),
+                             ("oom 0\noom_kill 1\n", "used up to 2.0G.*all jobs together"), ("oom 0\noom_kill 0\n", "^$")):
+            for below in ("", "/.control"):
+                files = {"/proc/self/cgroup": f"0::{manager}/app.slice/a.service{below}\n"}
+                # the manager's own figures count every job's: not to be read
+                for unit, ev, peak, most in ((f"{manager}/app.slice/a.service", events, 2 << 30, 16 << 30),
+                                             (manager, "oom 5\noom_kill 9\n", 30 << 30, "max")):
+                    files |= {f"/sys/fs/cgroup{unit}/memory.events": ev, f"/sys/fs/cgroup{unit}/memory.peak": f"{peak}\n",
+                              f"/sys/fs/cgroup{unit}/memory.max": f"{most}\n"}
+                with mock.patch("builtins.open", side_effect=lambda path, *_: io.StringIO(files[path])):
+                    self.assertRegex(ar.out_of_memory("a"), text)
+                    self.assertEqual(ar.out_of_memory("other"), "")
 
     def test_names_and_double_start(self):
         with self.assertRaises(SystemExit):

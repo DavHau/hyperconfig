@@ -61,7 +61,7 @@
 #
 # Memory: places count runs, but one `nix build` of five systems took 17 GB
 # on 2026-12-28 and the container hit its limit. So an agent's heavy run
-# also waits until what the container can't give back (anonymous, shared and
+# also waits until what the agents' jobs can't give back (anonymous, shared and
 # kernel memory) plus @runGiB@ GiB for itself, and as much again for each run
 # that started under 2 min ago and has not grown yet, fits its limit of
 # @limitGiB@ GiB (0: no limit known, no check). Deploys never look at it. Not
@@ -160,7 +160,7 @@ fresh() {
   done
   echo "$n"
 }
-# room: the container has memory for one more heavy run (header). Else 1,
+# room: the agents' jobs have memory for one more heavy run (header). Else 1,
 # and $tight says why.
 room() {
   local key value used=0 others
@@ -221,7 +221,7 @@ roomy() {
   if room && { [ -e "$spent" ] || host_room; }; then return 0; fi
   [ -n "$tight_since" ] || tight_since=$SECONDS
   [ $((SECONDS - tight_since)) -ge @tightMax@ ] || return 1
-  # after that time a full host holds nobody up; the container's limit does
+  # after that time a full host holds nobody up; the jobs' limit does
   # while another agent's run goes: beyond it something is killed
   if room; then
     [ -z "$spent" ] || { : >"$spent"; } 2>/dev/null
@@ -401,7 +401,8 @@ heavy_run() {
     # memory-priorities.nix, T3), not the wrappers that wait or watch: they
     # hold no memory to win back. Raising needs no privilege; never lowers
     # a higher one.
-    if read -r adj </proc/self/oom_score_adj 2>/dev/null && [ "$adj" -lt "$adj_max" ]; then
+    # Not in a deploy or landing of agent-run: those end last.
+    if [ -z "${AGENT_RUN_LAST:-}" ] && read -r adj </proc/self/oom_score_adj 2>/dev/null && [ "$adj" -lt "$adj_max" ]; then
       echo "$adj_max" >/proc/self/oom_score_adj 2>/dev/null || :
     fi
     trap - TERM INT HUP

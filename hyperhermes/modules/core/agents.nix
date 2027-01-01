@@ -520,6 +520,7 @@ let
         '';
     in
     {
+      inherit unitEnv;
       # The parent is root's, 0711, so the owner's units can traverse it
       # and no other uid can list it.
       tmpfiles = [
@@ -910,9 +911,20 @@ in
     environment.systemPackages = [ hermesShim ];
     # agents.<name>.extraPackages, by the path the units' PATH names
     # (./agent-config.nix, agentTools).
-    environment.etc = lib.mapAttrs' (
-      user: ucfg: lib.nameValuePair (ac.agentToolsEtc user) { source = ac.agentTools user ucfg; }
-    ) (lib.filterAttrs (_: a: a.extraPackages != [ ]) cfg.agents);
+    environment.etc =
+      lib.mapAttrs' (
+        user: ucfg: lib.nameValuePair (ac.agentToolsEtc user) { source = ac.agentTools user ucfg; }
+      ) (lib.filterAttrs (_: a: a.extraPackages != [ ]) cfg.agents)
+      # HERMES_* of the units, for a hermes in a job of agent-run
+      # (./long-jobs/agent-run.py); names and paths, no secrets.
+      // lib.mapAttrs' (
+        user: u:
+        lib.nameValuePair "hyperhermes/agent-env/${user}.json" {
+          text = builtins.toJSON (
+            lib.mapAttrs (_: toString) (lib.filterAttrs (n: v: v != null && lib.hasPrefix "HERMES_" n) u.unitEnv)
+          );
+        }
+      ) users;
     environment.extraInit = lib.concatMapStrings (u: u.loginInit) (lib.attrValues users);
     # The venv's manylinux wheels dlopen host libraries; nix-ld serves the
     # standalone executables pip installs.

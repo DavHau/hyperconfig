@@ -94,11 +94,20 @@ let
   # agent, its subagents and jobs: som's heavy evaluators). One is always
   # left for deploys, so agents' own runs get nixSlots - 1.
   nixSlots = 3;
+  # What all of infra's jobs may use together: agent-run's, the agents'
+  # commands and execute_code run below its user manager. The gateway and
+  # the dashboard (system.slice) have the rest of the container's memory, so
+  # jobs that run out of it end each other, not those two. (Together they
+  # stayed under 2 GiB since execute_code left their cgroups.) Exceptions,
+  # in the dashboard's own unit: its chats' pty commands, and MCP servers.
+  jobsGiB = if cfg.memoryLimitGiB > 8 then cfg.memoryLimitGiB - 4 else cfg.memoryLimitGiB;
+  jobsSlice = "user-${toString config.space.uid}";
   slotNix = import ./nix-slots.nix {
     inherit pkgs;
     nix = config.nix.package;
     slots = nixSlots;
-    limitGiB = cfg.memoryLimitGiB;
+    limitGiB = jobsGiB;
+    memStat = "/sys/fs/cgroup/user.slice/${jobsSlice}.slice/memory.stat";
   };
   pushUnit = "infra-space-secrets-push.service";
   runbook = ''the infra-space skill (modules/nixos/infra-space/hermes-skill/SKILL.md), section "Secrets store conflict"'';
@@ -434,6 +443,12 @@ in
       default = 0;
       description = "This container's memory limit on its host, in GiB (the host's hyper.infraSpace.memoryLimitGiB); 0: none.";
     };
+    jobsMemory = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = if cfg.memoryLimitGiB > 0 then "${toString jobsGiB}G" else null;
+      defaultText = lib.literalMD "4 GiB less than `memoryLimitGiB`, null without one";
+      description = "MemoryMax= of all of infra's jobs together (its user slice); null: none. The nix line (./nix-slots.sh) goes by `memoryLimitGiB`.";
+    };
     slotNix = lib.mkOption {
       type = lib.types.package;
       readOnly = true;
@@ -510,6 +525,14 @@ in
 
     # hyperconfig's devshell clan hands over to this path (header)
     environment.etc."infra-space/clan".source = lib.getExe clanWrapper;
+    systemd.slices.${jobsSlice} = lib.mkIf (cfg.jobsMemory != null) {
+      sliceConfig = {
+        MemoryMax = cfg.jobsMemory;
+        # of the container's 8 (som's memory-priorities.nix)
+        MemorySwapMax = "7G";
+      };
+    };
+
     environment.systemPackages = [
       clanWrapper
       secretsSync

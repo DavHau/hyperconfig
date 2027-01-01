@@ -495,6 +495,15 @@ in
         # No shedding budget of ours: the admin agents run whole-fleet evals
         # and deploys in their own units (GBs); hermes' "auto" applies.
         memoryBudget = null;
+        # One job, out of what all may use together (./guest.nix, jobsGiB).
+        # Of 1419 jobs of agent-run in 30 days all but the evaluation of every
+        # check at once stayed under 8.3 GiB, of 12000 background commands 3
+        # passed 15 (builds of several systems with VM tests). Two can fill
+        # the 30 GiB: then ./nix-slots.sh's order says who ends.
+        longJobs.memory = {
+          max = "16G";
+          most = "24G";
+        };
 
         # p0, as on som (machines/som/hermes-inference.nix): the provider
         # entry, Qwen with thinking as the model, titles from it too.
