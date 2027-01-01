@@ -1,0 +1,551 @@
+What upstream lacks (hermes-agent, legacy dashboard): `/stop` in one chat ends
+only that chat's background work.
+
+Both ways a dashboard runs it, the `process.stop` RPC (Desktop, TUI) and the
+live half of the slash worker's `/stop`, called the registry-wide kill_all():
+the jobs of every chat ended, those of their running subagents included,
+while the chat's own background subagents went on without their jobs.
+
+Now `/stop` does what the gateway's does (gateway/stop_processes.py):
+- it ends the chat's jobs, also those started before a compression, those its
+  subagents started or handed over, and persist_on_release ones;
+- it stops the chat's background subagents first and cancels the automatic
+  resume of those that wait for one. They report "interrupted" and can be
+  continued by hand;
+- it ends the command of an execute_code cell that it interrupted, which
+  hermes-cell-command-handover.patch otherwise moves to the background;
+- jobs of a turn that starts after it are kept.
+Without a known session id it is refused (4001) and ends nothing. The Stop
+button, an edit and a new message end no job, as before. The slash worker's
+`/stop` now answers with both counts, not "nothing runs" from the worker's own
+empty registry, and names a job that did not end. A job that a nested subagent hands to its parent, a subagent,
+too, stays keyed by the chat, so the chat lists and stops it. The gateway's
+process.stop interrupts the subagents before it ends their jobs, too.
+Limits: work is matched by its stored session id, as in process.list; the same
+id live in two profiles of one process (a copied store) is one chat to it. With
+dashboard.turn_isolation (off by default) the work is in another process, which
+`/stop` does not reach, as upstream.
+
+process.stop now runs on the RPC pool: each kill waits for its process. The
+generated contract in apps/shared (its text only) is not part of the wheel and
+stays as is.
+Test: tests/tui_gateway/test_stop_own_chat_only.py.
+
+diff --git a/gateway/session_ancillary.py b/gateway/session_ancillary.py
+index 334e4dd7..c6ac489e 100644
+--- a/gateway/session_ancillary.py
++++ b/gateway/session_ancillary.py
+@@ -591,8 +591,12 @@ async def stop_processes(connection, ref, params):
+         results = [registry.kill_process(pid, source='process.stop', consume_output=False) for pid in targets]
+         return sum(r.get('status') in {'killed', 'already_exited'} and 'scope_stop_failed' not in r
+                    for r in results)
+-    killed = await asyncio.to_thread(kill) if targets else 0
+-    return {'killed': killed, 'delegations': await asyncio.to_thread(_interrupt_delegations, connection.authority, ref)}
++    # hyperhermes: the subagents first, or one whose job ends starts it again
++    try:
++        delegations = await asyncio.to_thread(_interrupt_delegations, connection.authority, ref)
++    finally:  # the listed jobs end even if the chat was retired meanwhile
++        killed = await asyncio.to_thread(kill) if targets else 0
++    return {'killed': killed, 'delegations': delegations}
+ 
+ 
+ def _interrupt_delegations(authority, ref):
+diff --git a/tests/tui_gateway/test_stop_own_chat_only.py b/tests/tui_gateway/test_stop_own_chat_only.py
+new file mode 100644
+index 00000000..f98de321
+--- /dev/null
++++ b/tests/tui_gateway/test_stop_own_chat_only.py
+@@ -0,0 +1,268 @@
++"""hyperhermes: ``/stop`` in one chat of a dashboard ends that chat's background work and nothing of another chat's.
++
++Before, ``process.stop`` and the slash command's live half ended every job of the process, those of other chats'
++running subagents included, while the chat's own subagents ran on without their jobs. Real delegations, real
++processes and the real RPC; only the children's model is scripted.
++"""
++import contextlib
++import json
++import threading
++from types import SimpleNamespace
++from unittest.mock import MagicMock, patch
++
++import pytest
++
++from agent.subagents import background
++from terminal_backends.process_registry import process_registry
++from tests.fixtures.storage_seed import seed_session
++from tests.tools.test_delegate_continue import _parent
++from tests.tui_gateway.test_tui_gateway_server_deep_truncate import _session
++from tests.waiting import wait_until
++from tui_gateway import server
++
++pytestmark = [pytest.mark.platforms("linux"), pytest.mark.timeout(120)]
++
++
++def _spawn(key, owner, **kw):
++    return process_registry.spawn_local("sleep 300", cwd="/", task_id=owner, owner_task_id=owner, session_key=key, **kw)
++
++
++class _Child:
++    """A subagent that starts a job and works until it is interrupted."""
++
++    def __init__(self, key):
++        self.key, self.job, self.interrupted = key, None, threading.Event()
++
++    def __call__(self, **kw):
++        child = MagicMock(_delegate_continue_history=None)
++        child.session_id, child.model, child.provider = f"child-of-{self.key}", kw.get("model"), kw.get("provider")
++        child._parent_session_id = kw.get("parent_session_id")
++        child.get_activity_summary.return_value = {"api_call_count": 1, "current_tool": None, "last_activity_ts": 0}
++        child.interrupt.side_effect = child.hard_interrupt.side_effect = lambda *a, **k: self.interrupted.set()
++
++        def run_conversation(user_message, task_id=None, **_):
++            self.job = _spawn(self.key, task_id)
++            self.interrupted.wait(60)
++            return {"final_response": "ended", "completed": False, "interrupted": True, "api_calls": 1}
++        child.run_conversation.side_effect = run_conversation
++        self.agent = child
++        return child
++
++
++def _chat(name):
++    """A dashboard chat with a job of its own, one that outlives its session, and a running background subagent."""
++    from agent.subagents.spawn import delegate_task
++    parent, child = _parent(session_id=f"key-{name}"), _Child(f"key-{name}")
++    parent._current_task_id = f"key-{name}"
++    session = server._sessions[f"sid-{name}"] = _session(agent=parent, session_key=f"key-{name}")
++    jobs = [_spawn(f"key-{name}", f"key-{name}"), _spawn(f"key-{name}", f"key-{name}", persist_on_release=True)]
++    with patch("run_agent.AIAgent", side_effect=child):
++        unit = json.loads(delegate_task(tasks=[{"goal": name}], background=True, parent_agent=parent))["delegation_id"]
++        wait_until(lambda: child.job is not None, what="the subagent's job")
++    return SimpleNamespace(sid=f"sid-{name}", session=session, parent=parent, child=child, unit=unit,
++                           jobs=[*jobs, child.job])
++
++
++def _running(chat):
++    return [not job.exited for job in chat.jobs]
++
++
++@pytest.fixture
++def chats(monkeypatch):
++    monkeypatch.setattr(server, "_session_db", lambda session: contextlib.nullcontext(
++        session["agent"]._session_db if session.get("agent") else None))
++    made = []
++    try:
++        for name in ("mine", "other"):
++            made.append(_chat(name))
++        yield made
++    finally:
++        for chat in made:
++            chat.child.interrupted.set()
++        for job in [s for s in process_registry._running.values() if str(s.session_key).startswith("key-")]:
++            process_registry.kill_process(job.id)
++        for name in ("mine", "other"):
++            server._sessions.pop(f"sid-{name}", None)
++        wait_until(lambda: not background.active_count(), what="the subagents to end")
++
++
++def _rpc(method, **params):
++    return server.handle_request({"id": "1", "method": method, "params": params})
++
++
++def _process_stop(chat):
++    return _rpc("process.stop", session_id=chat.sid)["result"]
++
++
++def _slash_stop(chat):
++    # The worker runs in the unfixed state only: it finds nothing in its own registry, the live half did the rest.
++    chat.session["slash_worker"] = SimpleNamespace(run=lambda cmd: "", close=lambda: None)
++    return _rpc("slash.exec", session_id=chat.sid, command="/stop")["result"]
++
++
++@pytest.mark.parametrize("stop", [_process_stop, _slash_stop])
++def test_stop_ends_this_chats_jobs_and_subagents_only(chats, stop):
++    mine, other = chats
++    assert _running(mine) == _running(other) == [True, True, True]
++    answer = stop(mine)
++    assert _running(other) == [True, True, True], "another chat's jobs"
++    assert not other.child.interrupted.is_set()
++    assert _running(mine) == [False, False, False]
++    assert mine.child.interrupted.is_set(), "a subagent without its job would only start it again"
++    assert "warning" not in answer
++    if stop is _process_stop:
++        assert answer == {"killed": 3, "delegations": 1}
++    else:
++        assert "Stopped 3 background process(es) and 1 background subagent(s)" in answer["output"]
++
++
++@pytest.mark.parametrize("params", [{}, {"session_id": ""}, {"session_id": "sid-gone"}])
++def test_stop_without_a_known_chat_ends_nothing(chats, params):
++    answer = _rpc("process.stop", **params)
++    assert [_running(chat) for chat in chats] == [[True] * 3] * 2
++    assert answer["error"]["code"] == 4001
++
++
++@pytest.mark.parametrize("agent_built", [True, False])
++def test_work_started_before_a_compression_is_the_chats_too(chats, monkeypatch, agent_built):
++    """The chat continues under a new id; its jobs and subagents keep the one they were started under."""
++    mine, other = chats
++    store = mine.parent._session_db
++    store.sessions.end("key-mine", "compression")
++    seed_session(store, "key-tip", "cli", parent_session_id="key-mine")
++    mine.parent.session_id = "key-tip"
++    monkeypatch.setattr(server, "_session_db", lambda session: contextlib.nullcontext(store))
++    server._sessions["sid-new"] = {**_session(session_key="key-tip"), "agent": mine.parent if agent_built else None}
++    try:
++        answer = _rpc("process.stop", session_id="sid-new")
++    finally:
++        server._sessions.pop("sid-new")
++    assert answer["result"] == {"killed": 3, "delegations": 1}
++    assert _running(mine) == [False] * 3 and _running(other) == [True] * 3 and not other.child.interrupted.is_set()
++
++
++@pytest.mark.parametrize("store_opens", [True, False])
++def test_an_unreadable_store_does_not_hide_work_from_before_a_compression(chats, monkeypatch, store_opens):
++    mine, other = chats
++    mine.session.update(session_key="key-tip", _rotated_from={"key-mine"})
++    mine.parent.session_id = "key-tip"
++    if not store_opens:
++        monkeypatch.setattr(server, "_session_db", lambda session: contextlib.nullcontext(None))
++    assert _process_stop(mine) == {"killed": 3, "delegations": 1}
++    assert _running(other) == [True] * 3
++
++
++def test_what_starts_while_it_stops(chats, monkeypatch):
++    """A job the chat's subagent starts, or hands to the chat, after the list was taken ends as well; one of a turn
++    that starts meanwhile goes on."""
++    mine, other = chats
++    started, real = {}, background.interrupt_for_session
++    subagent = mine.child.job.owner_task_id
++
++    def interrupt(**kw):
++        if not started:
++            started["subagent's"] = _spawn("key-mine", subagent, persist_on_release=True)
++            started["handed over"] = _spawn("key-mine", "key-mine", persist_on_release=True)
++            started["new turn's"] = _spawn("key-mine", "key-mine")
++            mine.child.agent._handed_off_processes = [{"session_id": started["handed over"].id}]
++        count = real(**kw)
++        if count:  # the unit has forgotten its subagents before the jobs are read again
++            wait_until(lambda: "_children" not in background._records.get(mine.unit, {}), what="the unit's end")
++        return count
++    monkeypatch.setattr(background, "interrupt_for_session", interrupt)
++    assert _process_stop(mine) == {"killed": 5, "delegations": 1}
++    assert {name: job.exited for name, job in started.items()} == {
++        "subagent's": True, "handed over": True, "new turn's": False}
++    assert _running(other) == [True] * 3
++
++
++def test_a_nested_subagents_handed_over_job_stays_the_chats(chats):
++    from agent.subagents.registry import _register_subagent, _unregister_subagent
++    from tools.process_registry_handoff import handoff_process
++    mine, other = chats
++    orchestrator = SimpleNamespace(session_id="orchestrator", _current_task_id="sa-orch",
++                                   _delegate_parent_ref=lambda: mine.parent)
++    nested = SimpleNamespace(_delegate_parent_ref=lambda: orchestrator)
++    _register_subagent({"subagent_id": "sa-nested", "goal": "g", "status": "running", "agent": nested})
++    try:
++        job = _spawn("key-mine", "sa-nested", persist_on_release=True)
++        assert handoff_process(job.id, {"data": "watch it"}, "sa-nested")["status"] == "handed_off"
++        assert job.owner_task_id == "sa-orch"
++        assert job.id in {row["session_id"] for row in _rpc("process.list", session_id=mine.sid)["result"]["processes"]}
++        assert _process_stop(mine)["killed"] == 4 and job.exited and _running(other) == [True] * 3
++    finally:
++        _unregister_subagent("sa-nested")
++
++
++def test_it_ends_the_command_of_a_cell_it_interrupted(chats, monkeypatch):
++    """The cell's command becomes a job only after the list was taken."""
++    from terminal_backends import cell_command_handover as ch
++    mine, other = chats
++    monkeypatch.setenv("HERMES_SESSION_KEY", "key-mine")
++    cell, late = ch.CellCommand("call"), []
++    monkeypatch.setenv("HERMES_SESSION_KEY", "key-other")
++    others_cell = ch.CellCommand("call")
++    real = background.interrupt_for_session
++
++    def interrupt(**kw):
++        if not late:
++            late.append(_spawn("key-mine", "key-mine"))
++            cell.close()
++            assert cell.moved_to(late[0])
++            others_cell.close()
++        return real(**kw)
++    monkeypatch.setattr(background, "interrupt_for_session", interrupt)
++    assert _process_stop(mine)["killed"] == 4 and late[0].exited
++    assert cell.stopped and not others_cell.stopped and _running(other) == [True] * 3
++
++
++def test_a_subagent_that_waits_to_resume_does_not(tmp_path):
++    from tests.tools.test_delegate_auto_resume import _enable
++    from tests.tools.test_delegate_auto_resume_parent_wins import _limited_child
++    from tests.tools.test_delegate_resumable import _db_rows
++    _enable()
++    parent = _parent()
++    waiting, _first = _limited_child(tmp_path, parent)
++    server._sessions["sid-waits"] = _session(agent=parent, session_key=parent.session_id)
++    try:
++        assert _db_rows(parent)[waiting][0] == "resumable"
++        assert _rpc("process.stop", session_id="sid-waits")["result"] == {"killed": 0, "delegations": 0}
++        assert _db_rows(parent)[waiting][0] == "superseded"
++    finally:
++        server._sessions.pop("sid-waits")
++
++
++def test_a_job_that_does_not_end_is_named(chats, monkeypatch):
++    mine, _other = chats
++    stubborn, real = mine.jobs[0], process_registry.kill_process
++    monkeypatch.setattr(process_registry, "kill_process", lambda job, **kw: (
++        {"status": "error", "error": "survivors"} if job == stubborn.id else real(job, **kw)))
++    text = _slash_stop(mine)["output"]
++    monkeypatch.undo()
++    assert "Stopped 2 background process(es)" in text and f"Could NOT stop: {stubborn.id}." in text
++
++
++@pytest.mark.parametrize("fails", [False, True])
++def test_the_gateways_stop_ends_the_subagents_before_their_jobs(monkeypatch, fails):
++    import asyncio
++    from gateway import session_ancillary
++    order = []
++
++    async def targets(*_a, **_kw):
++        order.append("list")
++        return SimpleNamespace(kill_process=lambda *_a, **_kw: order.append("kill") or {"status": "killed"}), ["proc_1"]
++
++    def interrupt(*_a):
++        order.append("interrupt")
++        if fails:
++            raise KeyError("the chat was retired")
++        return 1
++    monkeypatch.setattr(session_ancillary, "_owned_targets", targets)
++    monkeypatch.setattr(session_ancillary, "_interrupt_delegations", interrupt)
++    stop = session_ancillary.stop_processes(SimpleNamespace(authority=None), SimpleNamespace(session_id="s"), {})
++    if fails:
++        with pytest.raises(KeyError):
++            asyncio.run(stop)
++    else:
++        assert asyncio.run(stop) == {"killed": 1, "delegations": 1}
++    assert order == ["list", "interrupt", "kill"]
+diff --git a/tools/process_registry_handoff.py b/tools/process_registry_handoff.py
+index 20c11a4c..d2b1a0d0 100644
+--- a/tools/process_registry_handoff.py
++++ b/tools/process_registry_handoff.py
+@@ -34,10 +34,14 @@ def handoff_process(session_id: str, args: dict, task_id: Optional[str]) -> dict
+     note = str(args.get("data") or "").strip()
+     if not note:
+         return {"error": "handoff requires `data`: one sentence saying what the process is for and what the parent should do with its result."}
++    # hyperhermes: a nested subagent's parent is a subagent, too. The job stays keyed by the chat they work for, or its
++    # list and its /stop would not find it.
++    grandparent_ref = getattr(parent, "_delegate_parent_ref", None)
++    job = process_registry.get(session_id) if callable(grandparent_ref) and grandparent_ref() is not None else None
+     session = process_registry.transfer_ownership(
+         session_id, from_owner=str(task_id or ""), to_owner=parent_owner,
+         to_task_id=_resolve_container_task_id(parent_owner),
+-        to_session_key=str(getattr(parent, "session_id", "") or ""), note=note)
++        to_session_key=(job.session_key if job else "") or str(getattr(parent, "session_id", "") or ""), note=note)
+     if session is None:
+         return {"error": f"cannot hand off {session_id}: not a running process you own (already exited? read its result "
+                          "with poll/log and report it instead)."}
+diff --git a/tui_gateway/contracts/tools_commands.py b/tui_gateway/contracts/tools_commands.py
+index 56b6624f..1ecd40e6 100644
+--- a/tui_gateway/contracts/tools_commands.py
++++ b/tui_gateway/contracts/tools_commands.py
+@@ -64,8 +64,8 @@ class ProcessStopResult(Result):
+ 
+ 
+ method("process.stop", params=ProcessStopParams, result=ProcessStopResult,
+-       doc="``/stop``: on the shared owner, kill the background processes ``session_id`` owns (required); a "
+-           "standalone sidecar kills every process it holds. Answers the count killed.")
++       doc="``/stop``: end the background processes and background subagents ``session_id`` owns (required). "
++           "Answers both counts.")
+ 
+ 
+ class AgentsListParams(Params):
+diff --git a/tui_gateway/methods_slash.py b/tui_gateway/methods_slash.py
+index 55b8f586..8fa6c8de 100644
+--- a/tui_gateway/methods_slash.py
++++ b/tui_gateway/methods_slash.py
+@@ -409,6 +409,7 @@ _LIVE_SLASH_OUTPUT = {
+     "context": ("Conversation is empty (no messages yet).", _format_live_context_output),
+     "tools": ("No tools available.", _format_live_tools_output),
+     "help": (None, _format_live_help_output),
++    "stop": ("No running background processes.", lambda sid, session, arg: _format_live_stop_output(sid, session, arg)),
+     "clear": (None, "Screen clear is terminal-only; desktop/TUI chat left unchanged."),
+     "models": (None, "Use /model to view or switch the current model; desktop users can also open the model picker."),
+     "rename": (None, "Use /title <name> to rename this session."),
+@@ -524,11 +525,12 @@ def _mirror_fast(sid, session, agent, arg) -> None:
+         _emit("session.info", sid, _session_info(agent, session))
+ 
+ 
+-def _mirror_stop(sid, session, agent, arg) -> None:
+-    from terminal_backends.process_registry import process_registry
+-    # Deliberate user stop: an explicit source keeps it reaching
+-    # persist_on_release jobs (#41225).
+-    process_registry.kill_all(source="slash.stop")
++def _format_live_stop_output(sid, session, arg) -> str:
++    """hyperhermes: this chat's work, not every chat's (methods_tools_processes.py). Not through the slash worker: it
++    looks into its own, always empty registry and reports that nothing runs."""
++    done, left = _stop_session_work(sid, session)
++    text = f"Stopped {done['killed']} background process(es) and {done['delegations']} background subagent(s) of this chat."
++    return text + (f" Could NOT stop: {', '.join(sorted(left))}." if left else "")
+ 
+ 
+ # name → mirror(sid, session, agent, arg); a falsy return means "no warning".
+@@ -550,7 +552,6 @@ _SLASH_MIRRORS = {
+     "compress": lambda sid, session, agent, arg: (
+         _compress_live_with_feedback(sid, session, agent, arg, snapshot_kwargs=False) if agent else ""),
+     "fast": _mirror_fast,
+-    "stop": _mirror_stop,
+     "autoprune": _mirror_autoprune}
+ 
+ 
+diff --git a/tui_gateway/methods_tools.py b/tui_gateway/methods_tools.py
+index f3805ef2..5d494a1d 100644
+--- a/tui_gateway/methods_tools.py
++++ b/tui_gateway/methods_tools.py
+@@ -264,8 +264,6 @@ def _(rid, params: dict) -> dict:
+ 
+ # One-expression handlers: name → (fail_code, payload builder(params)).
+ _SIMPLE_RPCS = {
+-    # Session-scoped view of the background process registry (desktop status stack).
+-    "process.stop": (5010, lambda params: {"killed": _tools_mod("terminal_backends.process_registry").process_registry.kill_all(source="process.stop")}),
+     # Re-read ``~/.hermes/.env`` (CLI ``/reload`` parity); built agents keep their pool, ``/new`` resolves fresh.
+     "reload.env": (5015, lambda params: {"updated": int(_tools_mod("hermes_cli.config").reload_env())}),
+     "plugins.list": (5032, lambda params: {"plugins": [
+@@ -281,13 +279,23 @@ for _name, (_code, _build) in _SIMPLE_RPCS.items():
+     # Look the builder up at call time: bind_module rebinds the table's lambdas onto server globals.
+     _rpc(_name, _code)(lambda rid, params, _n=_name: _ok(rid, _SIMPLE_RPCS[_n][1](params)))
+ del _name, _code, _build
++
++
++@_rpc("process.stop", 5010)
++def _(rid, params: dict) -> dict:
++    """``/stop``: this chat's jobs and background subagents. Without a known chat it is refused, never everybody's."""
++    session, err = _sess_nowait(params, rid)
++    return err or _ok(rid, _stop_session_work(str(params.get("session_id") or ""), session)[0])
++
++
++# Session-scoped view of the background process registry (desktop status stack).
+ _rpc("process.list", 5010, live_session=True)(
+     lambda rid, params, session: _ok(rid, {"processes": _session_processes(session)}))
+ 
+ 
+ @_rpc("process.kill", live_session=True, fail_code=5010)
+ def _(rid, params: dict, session) -> dict:
+-    """Kill ONE background process, scoped to the caller's session (unlike process.stop's kill_all)."""
++    """Kill ONE background process, scoped to the caller's session."""
+     proc_id = str(params.get("process_id") or "")
+     if not proc_id:
+         return _err(rid, 4012, "process_id required")
+diff --git a/tui_gateway/methods_tools_processes.py b/tui_gateway/methods_tools_processes.py
+index efbde08d..db539609 100644
+--- a/tui_gateway/methods_tools_processes.py
++++ b/tui_gateway/methods_tools_processes.py
+@@ -1,4 +1,5 @@
+-"""Which background processes belong to a session, for ``process.list`` / ``process.kill`` (``methods_tools``).
++"""Which background work belongs to a session, for ``process.list`` / ``process.kill`` / ``process.stop``
++(``methods_tools``) and the slash worker's ``/stop`` (``methods_slash``).
+ 
+ Bodies are rebound onto server.py's globals (method_ctx.bind_module) and reference them bare.
+ """
+@@ -33,5 +34,76 @@ def _session_processes(session: dict) -> list:
+     return owned
+ 
+ 
++def _session_work_ids(session: dict) -> frozenset:
++    """Every id this chat's jobs and background subagents were started under: its key and its agent's current id, each
++    with the ids it continues by compression. Read from the chat's own store, so a chat whose agent is not built yet
++    (reopened after a restart) is complete as well."""
++    from gateway.session_ancillary import _compression_lineage
++    ids = {i for i in (session.get("session_key"), getattr(session.get("agent"), "session_id", None))
++           if i and isinstance(i, str)}
++    found = {*ids, *session.get("_rotated_from", ())}  # the ids this process saw it leave, whatever the store says
++    try:
++        with _session_db(session) as db, _persistence_for(db) as persistence:
++            if persistence is None:
++                raise RuntimeError("no session store")
++            for i in ids:
++                found |= _compression_lineage(persistence, i)
++    except Exception:  # health: allow BLE001 -- a store that can't be read must not keep a person from stopping
++        logger.warning("/stop: compression lineage unreadable; work from before a compression goes on", exc_info=True)
++    return frozenset(found)
++
++
++def _with_subagents_below(agents: dict) -> dict:
++    """``{id(agent): agent}`` of these subagents and of every running one they started, at any depth."""
++    from agent.subagents.registry import _active_subagents, _active_subagents_lock, ancestors
++    with _active_subagents_lock:
++        live = [record.get("agent") for record in _active_subagents.values()]
++    return {**agents, **{id(a): a for a in live if a is not None and any(id(up) in agents for up in ancestors(a))}}
++
++
++def _jobs_of_subagents(agents: dict) -> set:
++    """The running jobs of these subagents: still their own, or handed over by them."""
++    from terminal_backends.process_registry import process_registry
++    owners = {getattr(a, "_subagent_id", None) for a in agents.values()} - {None, ""}
++    handed = [getattr(a, "_handed_off_processes", None) for a in agents.values()]
++    named = {h.get("session_id") for entries in handed if isinstance(entries, list) for h in entries}
++    with process_registry._lock:
++        return {p.id for p in process_registry._running.values()
++                if not p.exited and (p.owner_task_id in owners or p.id in named)}
++
++
++def _stop_session_work(sid: str, session: dict) -> tuple[dict, list]:
++    """hyperhermes: ``/stop`` in a dashboard chat ends the chat's background work, as the gateway's does: its jobs, its
++    subagents (also those waiting to resume) and their jobs; never another chat's. Upstream ended every job of the
++    process and left the subagents running. The answer of ``process.stop``, and the ids of jobs that did not end.
++
++    The jobs are listed first, so that a turn that starts meanwhile keeps its own; only what the stopped subagents
++    started in between is added. The subagents stop before their jobs do, or they would start them again. A deliberate
++    stop reaches ``persist_on_release`` jobs, too (#41225)."""
++    from agent.subagents import background
++    from gateway.stop_processes import chat_process_ids
++    from terminal_backends.cell_command_handover import stop_cells
++    from terminal_backends.process_registry import process_registry
++    with _session_profile_runtime_scope(session, hydrate_secrets=False):  # whose resumes are cancelled
++        ids = _session_work_ids(session)
++        jobs = chat_process_ids(ids)
++        empty = {"session_key": "", "origin_ui_session_id": "", "parent_session_id": ""}
++        selectors = [{**empty, "origin_ui_session_id": sid},
++                     *({**empty, "session_key": i, "parent_session_id": i} for i in ids)]
++        units = {record["delegation_id"]: record for selector in selectors
++                 for record in background._session_records(background._ACTIVE_STATES, **selector)}
++        # now: a unit forgets its subagents as it ends
++        agents = _with_subagents_below({id(a): a for unit in units.values() for a in unit.get("_children") or ()})
++        for selector in selectors:
++            background.interrupt_for_session(**selector, reason="/stop")
++        # and a command that an interrupted cell is just moving to the background
++        jobs |= _jobs_of_subagents(_with_subagents_below(agents)) | stop_cells(ids)
++        results = {job: process_registry.kill_process(job, source="process.stop", consume_output=False) for job in jobs}
++    left = [job for job, r in results.items()
++            if r.get("status") not in {"killed", "already_exited", "not_found"} or "scope_stop_failed" in r]
++    return {"killed": sum(r.get("status") != "not_found" for r in results.values()) - len(left),
++            "delegations": len(units)}, left
++
++
+ def register(server) -> None:
+     bind_module(globals(), server)
+diff --git a/tui_gateway/server.py b/tui_gateway/server.py
+index c3032056..6a6e90e4 100644
+--- a/tui_gateway/server.py
++++ b/tui_gateway/server.py
+@@ -196,7 +196,7 @@ _LONG_HANDLERS = frozenset({
+     "pet.cells", "pet.gallery", "pet.generate", "pet.hatch", "pet.info", "pet.select", "pet.thumb",
+     "image.render", "learning.frames", "plugins.manage", "plugins.catalog.lookup", "reload.mcp", "mcp.servers.test",
+     "mcp.servers.oauth.start",
+-    "process.list", "profiles.configure", "profiles.create", "profiles.describe", "profiles.get_asset",
++    "process.list", "process.stop", "profiles.configure", "profiles.create", "profiles.describe", "profiles.get_asset",
+     "profiles.list", "profiles.set_asset", "bot_relay.roster.sync", "bot_relay.outbox.drain",
+     "bot_relay.deliver", "bot_relay.reply", "image.generate", "projects.discover_repos",
+     "projects.record_repos", "projects.for_cwd", "projects.tree", "projects.project_sessions",
+diff --git a/tui_gateway/ws_legacy_fallback.py b/tui_gateway/ws_legacy_fallback.py
+index c48d691f..18360117 100644
+--- a/tui_gateway/ws_legacy_fallback.py
++++ b/tui_gateway/ws_legacy_fallback.py
+@@ -36,7 +36,7 @@ _SESSION_FALLBACK_ALLOWED = frozenset({
+ })
+ # Sidecar verbs whose handler acts on PROCESS-global state. In a TUI's own sidecar that state was
+ # that TUI's alone; on the shared owner it is every chat's, Desktop window's and served profile's:
+-# ``process.stop`` = ``kill_all`` over the whole registry (persisted jobs included),
++# ``process.stop`` knows only the sidecar's own sessions (upstream: ``kill_all`` over the whole registry),
+ # ``delegation.pause`` = the global spawn gate, ``reload.mcp`` = tear down and rediscover every MCP
+ # server, ``reload.env`` = rewrite ``os.environ`` from the launch profile's ``.env``, ``agents.list``
+ # = every chat's process commands. The owner serves the session-scoped ``process.stop`` itself

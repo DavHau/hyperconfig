@@ -299,5 +299,8 @@
     # interrupted-call-names (effect_describe.py): the terminal command an
     # execute_code cell waited for is handed over and named after a restart.
     ./patches/hermes-cell-command-handover.patch
+    # After both: /stop in a dashboard chat ends that chat's jobs and
+    # subagents, no longer the jobs of every chat.
+    ./patches/hermes-stop-own-chat-only.patch
   ];
 }

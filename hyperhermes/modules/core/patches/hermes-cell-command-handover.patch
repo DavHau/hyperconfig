@@ -19,6 +19,12 @@ only ran on unseen. The job outlives the close of its agent
 (persist_on_release), also of the chat's own. A subagent's goes to the chat it
 works for, as by process_manage(action="handoff"): listed and stoppable there,
 its end is reported there, and the subagent's result names it as handed off.
+The parent of a nested subagent, a subagent itself, is told that the job is the
+chat's. In a run without a session key (cron) the job gets the id the run's
+turn acts under, the only one by which it may read it. What a handed-off job is
+for is kept in the checkpoint, so the notice says it after a restart, too.
+`/stop` in a dashboard chat does end the command of a cell it interrupted
+(stop_cells, used by hermes-stop-own-chat-only.patch): nothing else sends it.
 A messaging /stop lists the chat's jobs before it interrupts the turn, so it
 does not end a command that only then becomes a job; a second /stop does.
 Not covered: a cell that runs into its own time limit and a cell on a remote
@@ -61,6 +67,22 @@ index 93dfb4db..c0001815 100644
                              tool_result = {**tool_result, "effect_disposition": disposition, "content": content}
                          cleaned.append(tool_result)
                  else:
+diff --git a/agent/completion_notices/rendering.py b/agent/completion_notices/rendering.py
+index 417cbd28..f72b6969 100644
+--- a/agent/completion_notices/rendering.py
++++ b/agent/completion_notices/rendering.py
+@@ -343,8 +343,9 @@ def _process_accounting_lines(r: dict) -> list:
+     completion lands here) and what it left running (terminated at teardown — never trust a child's "watcher running")."""
+     lines = []
+     for h in r.get("handed_off_processes") or []:
+-        lines.append(f"Handed off to you: {h.get('session_id')} ({h.get('command', '')[:120]}) — {h.get('note', '')}. "
+-                     "You own it now; its completion notice will arrive here.")
++        owner = h.get("ownership")  # hyperhermes: not the reader's (terminal_backends/cell_command_handover.py)
++        lines.append(f"Handed off{'' if owner else ' to you'}: {h.get('session_id')} ({h.get('command', '')[:120]}) — "
++                     f"{h.get('note', '')}. {owner or 'You own it now; its completion notice will arrive here.'}")
+     orphans = r.get("orphaned_processes") or []
+     if orphans:
+         lines.append(f"Child left {len(orphans)} background process(es) running that were TERMINATED with it "
 diff --git a/agent/subagents/resume_in_place.py b/agent/subagents/resume_in_place.py
 index 619c0486..520cc400 100644
 --- a/agent/subagents/resume_in_place.py
@@ -78,10 +100,10 @@ index 619c0486..520cc400 100644
          out.append(make_tool_result_message(name, text, cid, effect_disposition="unknown" if effect else "none"))
 diff --git a/terminal_backends/cell_command_handover.py b/terminal_backends/cell_command_handover.py
 new file mode 100644
-index 00000000..ac94858d
+index 00000000..d22f4ca7
 --- /dev/null
 +++ b/terminal_backends/cell_command_handover.py
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,306 @@
 +"""hyperhermes: the terminal command of an execute_code cell that is interrupted, by a restart or otherwise.
 +
 +The cell itself ends and is never run again. A command it had started runs on, but its output went to the cell: nobody
@@ -92,7 +114,8 @@ index 00000000..ac94858d
 +crash.
 +
 +An interrupt never ends the command, not even a Stop: an edited message, "Send now" and some new messages reach the
-+turn as the same explicit stop. Upstream's Stop did not end it either, it only ran on unseen.
++turn as the same explicit stop. Upstream's Stop did not end it either, it only ran on unseen. Only ``/stop`` in a
++dashboard chat, which nothing else sends, ends the commands of the cells it interrupts (``stop_cells``).
 +"""
 +
 +from __future__ import annotations
@@ -103,6 +126,7 @@ index 00000000..ac94858d
 +import re
 +import threading
 +import time
++import weakref
 +from collections.abc import Callable
 +from pathlib import Path
 +from typing import Any, Optional
@@ -112,6 +136,8 @@ index 00000000..ac94858d
 +_MOVE_WAIT_S = 2.5  # the move to the background lets the output drain first
 +_ASK_AGAIN_S = 5.0
 +_HANDOFF_NOTE = "a command its interrupted execute_code cell was waiting for; do not run it again"
++_CHATS_JOB = "It belongs to the chat you work for, not to you: its completion notice goes there."
++_CHATS_JOB_READ = " To read its result yourself, use process_manage(action='wait')."
 +_PROCESS_ID = re.compile(r"proc_[0-9a-f]{12}")
 +RESULT_FIELD = "command_handover"
 +
@@ -121,8 +147,12 @@ index 00000000..ac94858d
 +
 +    def __init__(self, call_id: str, task_id: str = "") -> None:
 +        from tools.context import acting_for_tid
++        from tools.process_registry_access import caller_session_key
 +        self.call_id = call_id
-+        self.subagent, self.chat = _chat_of(task_id)  # now: it may be gone when its command is moved
++        self.session_key = caller_session_key()
++        self.stopped = False  # a person's /stop: its command ends
++        self.job: Any = None  # what its command became
++        self.subagent, self.chat, self.nested = _chat_of(task_id)  # now: it may be gone when its command is moved
 +        # Where an interrupt of the cell arrives: its own thread, or the tool worker it was moved from.
 +        self.cell_threads = (threading.get_ident(), acting_for_tid.get())
 +        self.process: Any = None  # the running terminal command (environment.py)
@@ -134,6 +164,8 @@ index 00000000..ac94858d
 +        self._lock = threading.Lock()
 +        self._thread: Optional[int] = None
 +        self._tool = ""
++        with _cells_lock:
++            _cells.add(self)
 +
 +    @contextlib.contextmanager
 +    def running(self, tool: str, command: str = ""):
@@ -173,14 +205,38 @@ index 00000000..ac94858d
 +            self._signalled = True
 +            if self._thread is None or self._tool != "terminal":
 +                return ""
-+            if _host_stops():
++            if _host_stops() and not self.stopped:
 +                set_interrupt(True, self._thread, reason="gateway shutdown")
 +                return "restart"
-+            if self.process is not None:
++            if self.process is not None and not self.stopped:
 +                request_yield(self._thread)
-+            else:  # it has not started and need not
++            else:  # it has not started and need not, or a person stopped it
 +                set_interrupt(True, self._thread)
 +            return "interrupt"
++
++    def stop(self) -> Optional[str]:
++        """``/stop``: its command ends, if the cell was interrupted (one whose turn goes on is left alone). The id of
++        the job the command has become already, for the caller to end; a later one is ended as it is registered."""
++        from terminal_backends.process_registry import process_registry
++        from tools.context import set_interrupt
++        with self._lock:
++            if not (self.interrupted or self.handover_pending()) or _host_stops():
++                return None
++            self.stopped = True
++            if self._signalled and self._thread is not None and self._tool == "terminal":
++                set_interrupt(True, self._thread)
++            job = self.job
++            return job.id if job is not None and not job.exited and process_registry.get(job.id) is job else None
++
++    def moved_to(self, job: Any) -> bool:
++        """The command is *job* now. False: a person stopped it meanwhile, and it has been ended."""
++        from terminal_backends.process_registry import process_registry
++        with self._lock:
++            self.job = job
++            if not self.stopped:
++                return True
++        process_registry.kill_process(job.id, source="process.stop", consume_output=True)
++        return False
 +
 +    def move_failed(self) -> None:
 +        """Nobody waits for the command any more, so ask again until it is a listed job."""
@@ -202,23 +258,39 @@ index 00000000..ac94858d
 +        from tools.context import request_yield, set_interrupt
 +        with self._lock:
 +            self.process = process
-+            if self._signalled and self._thread is not None and not _host_stops():
++            if self._signalled and self._thread is not None and not self.stopped and not _host_stops():
 +                set_interrupt(False, self._thread)
 +                request_yield(self._thread)
 +
 +
-+def _chat_of(task_id: str) -> tuple[Any, str]:
-+    """``(subagent, session id of the chat it works for)`` when *task_id* is a running subagent's, else (None, "")."""
++_cells: "weakref.WeakSet[CellCommand]" = weakref.WeakSet()
++_cells_lock = threading.Lock()
++
++
++def stop_cells(session_keys: Any) -> set[str]:
++    """``/stop``, after it interrupted the chat's subagents (and its client the turn): end the commands the interrupted
++    cells of the chat were waiting for, as a direct ``terminal`` call's ends. The ids of those that are jobs already."""
++    with _cells_lock:
++        cells = [cell for cell in _cells if cell.session_key and cell.session_key in session_keys]
++    return {job for cell in cells if (job := cell.stop())}
++
++
++def _chat_of(task_id: str) -> tuple[Any, str, bool]:
++    """``(subagent, owner id of the jobs of the chat it works for, another subagent started it)`` when *task_id* is a
++    running subagent's, else (None, "", False). The id is the chat's session id, by which its list finds a job. Without
++    a session key (a cron run) only the id its turn runs under gives access to one (process_registry_access.py)."""
++    from tools.process_registry_access import caller_session_key
 +    from agent.subagents.registry import _active_subagents, _active_subagents_lock, ancestors
 +    with _active_subagents_lock:
 +        child = (_active_subagents.get(task_id) or {}).get("agent")
 +    if child is None:
-+        return None, ""
-+    top = None
-+    for top in ancestors(child):
-+        pass
-+    chat = getattr(top, "session_id", None) or getattr(child, "_parent_session_id", None)
-+    return child, chat if isinstance(chat, str) else ""
++        return None, "", False
++    above = list(ancestors(child))
++    top = above[-1] if above else None
++    turn = None if caller_session_key() else getattr(top, "_current_task_id", None)
++    chat = next((c for c in (turn, getattr(top, "session_id", None), getattr(child, "_parent_session_id", None))
++                 if c and isinstance(c, str)), "")
++    return child, chat, len(above) > 1
 +
 +
 +def moved_job_fields() -> dict[str, Any]:
@@ -240,12 +312,15 @@ index 00000000..ac94858d
 +def tell_parent(job: Any) -> None:
 +    """Name a subagent's moved job in its result, which would otherwise not mention it."""
 +    cell = current()
-+    if cell is None or not cell.interrupted or not cell.chat:
++    if cell is None or not cell.interrupted or not cell.moved_to(job) or not cell.chat:
 +        return
 +    handed = getattr(cell.subagent, "_handed_off_processes", None)
 +    if handed is None:
 +        handed = cell.subagent._handed_off_processes = []
-+    handed.append({"session_id": job.id, "command": job.command, "note": _HANDOFF_NOTE})
++    entry = {"session_id": job.id, "command": job.command, "note": _HANDOFF_NOTE}
++    if cell.nested:  # its parent is a subagent, too, and gets neither the job nor the notice
++        entry["ownership"] = _CHATS_JOB + (_CHATS_JOB_READ if job.session_key else "")
++    handed.append(entry)
 +
 +
 +_current: contextvars.ContextVar[Optional[CellCommand]] = contextvars.ContextVar("hermes_cell_command", default=None)
@@ -288,6 +363,8 @@ index 00000000..ac94858d
 +def _moved(cell: CellCommand) -> dict[str, Any]:
 +    """It becomes a job that reports its end. {}: it has just ended, or a remote backend, where it runs on unseen."""
 +    _wait(lambda: not cell.busy() or _adopted(cell.process), _MOVE_WAIT_S)
++    if cell.stopped:
++        return {}
 +    if _adopted(cell.process):
 +        return _named(str(cell.process._hermes_handover["id"]), cell.command_text, "interrupt")
 +    try:
@@ -362,10 +439,20 @@ index 500f180b..593b5d65 100644
                      drain_thread = _start_drain_thread(proc, output, drain_stop)
                  if time.monotonic() > deadline:
 diff --git a/terminal_backends/process_registry.py b/terminal_backends/process_registry.py
-index 60bc7e5c..e79041c4 100644
+index 60bc7e5c..afc27a68 100644
 --- a/terminal_backends/process_registry.py
 +++ b/terminal_backends/process_registry.py
-@@ -848,13 +848,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+@@ -247,7 +247,8 @@ _CHECKPOINT_FIELDS = (
+     "started_at", "task_id", "owner_task_id", "session_key",
+     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
+     "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
+-    "heartbeat_seconds", "persist_on_release", "output_log", "restart_safe")
++    "heartbeat_seconds", "persist_on_release", "output_log", "restart_safe",
++    "handoff_note")  # hyperhermes: the notice after a restart says what the job is for, too
+ _CHECKPOINT_DEFAULTS = {
+     f.name: ([] if f.name == "watch_patterns" else f.default)
+     for f in ProcessSession.__dataclass_fields__.values()
+@@ -848,13 +849,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
      def adopt_local(
          self, proc: subprocess.Popen, *, command: str, cwd: Optional[str], task_id: str = "",
          session_key: str = "", owner_task_id: str = "", output_so_far: str = "",
@@ -381,8 +468,30 @@ index 60bc7e5c..e79041c4 100644
          session.process = proc
          session.pid = proc.pid
          session.host_start_time = self._safe_host_start_time(session.pid)
+@@ -2011,7 +2012,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+             session.task_id = to_task_id
+             session.session_key = to_session_key
+             session.handoff_note = note
+-            return session
++        self._write_checkpoint()  # hyperhermes: after a crash, too, it is the new owner's
++        return session
+ 
+     def has_active_for_session(self, session_key: str, max_active_age: Optional[float] = None) -> bool:
+         """Active processes for a gateway session key. Processes older than
+diff --git a/terminal_backends/process_registry_checkpoint.py b/terminal_backends/process_registry_checkpoint.py
+index 52dac97d..984afd10 100644
+--- a/terminal_backends/process_registry_checkpoint.py
++++ b/terminal_backends/process_registry_checkpoint.py
+@@ -60,6 +60,7 @@ class ProcessCheckpointMixin:
+                     # PID, never re-runs it), so masking is lossless.
+                     # See #77484.
+                     entry["command"] = redact_sensitive_text(s.command, code_file=True)
++                    entry["handoff_note"] = redact_sensitive_text(s.handoff_note, code_file=True)
+                     entry["owner_task_id"] = s.owner_task_id or s.task_id
+                     entry["owner_pid"] = owner_pid
+                     entries.append(entry)
 diff --git a/terminal_backends/process_registry_restart.py b/terminal_backends/process_registry_restart.py
-index cfb1909d..6b09fc7a 100644
+index cfb1909d..e07b5f27 100644
 --- a/terminal_backends/process_registry_restart.py
 +++ b/terminal_backends/process_registry_restart.py
 @@ -353,8 +353,10 @@ def prepare_foreground(args: list[str], run_env: dict, *, login: bool, stdin_dat
@@ -406,6 +515,15 @@ index cfb1909d..6b09fc7a 100644
      proc._hermes_tee_given_up = True  # an output reader still at it: the log goes now, that is no tee still to come
      # Also a command this call stopped (timeout, a person's stop): it is not the next host's to report.
      log = Path(info["log"])
+@@ -429,7 +434,7 @@ def hand_over_foreground(proc: Any) -> Optional[dict]:
+     """The wait was interrupted: while this host shuts down, the running command becomes a restart-safe job of the
+     registry (checkpointed, re-adopted by the next host) instead of being killed. The result for the call, or None."""
+     info = getattr(proc, "_hermes_handover", None)
+-    if not info or proc.poll() is not None:
++    if not info or proc.poll() is not None or getattr(getattr(proc, "_hermes_cell", None), "stopped", False):
+         return None
+     from terminal_backends.process_registry import process_registry
+     if not getattr(process_registry, "_host_shutting_down", False):
 @@ -464,7 +469,8 @@ def adopt_restart_foreground(registry: Any, proc: Any, info: dict) -> Any:
          cwd=str(info.get("cwd") or "") or None, pid=proc.pid, host_start_time=info.get("host_start_time"),
          systemd_unit=str(info.get("unit") or ""), started_at=float(info.get("started_at") or time.time()),
@@ -457,10 +575,10 @@ index cfb1909d..6b09fc7a 100644
          logger.debug("restart-safe yield of %s failed", info.get("id"), exc_info=True)
 diff --git a/tests/tools/test_cell_command_handover.py b/tests/tools/test_cell_command_handover.py
 new file mode 100644
-index 00000000..6a56b74c
+index 00000000..d6f3a2f2
 --- /dev/null
 +++ b/tests/tools/test_cell_command_handover.py
-@@ -0,0 +1,360 @@
+@@ -0,0 +1,483 @@
 +"""hyperhermes: an interrupt or a restart during an execute_code cell keeps the terminal command it was waiting for.
 +
 +Before: the command ran on in its own scope, its output and exit status reached nobody, and the agent read only that
@@ -487,7 +605,10 @@ index 00000000..6a56b74c
 +    pr, rs, reg = _host(monkeypatch, tmp_path)
 +    param = getattr(request, "param", "")
 +    task = "sa-0-cell0001" if "subagent" in param else "sess"
-+    monkeypatch.setenv("HERMES_SESSION_KEY", "route")
++    if "cron" in param:
++        monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
++    else:
++        monkeypatch.setenv("HERMES_SESSION_KEY", "route")
 +    if "no record" in param:  # a host without restart-safe jobs, the classic CLI
 +        monkeypatch.setattr(rs, "prepare_foreground", lambda *a, **kw: None)
 +    from tools import code_kernel
@@ -525,8 +646,9 @@ index 00000000..6a56b74c
 +        set_interrupt(False, out["tid"])
 +        assert not thread.is_alive()
 +        return json.loads(out["raw"])
-+    chat = SimpleNamespace(session_id="chat")
-+    child = SimpleNamespace(_delegate_parent_ref=lambda: chat)
++    chat = SimpleNamespace(session_id="chat", _current_task_id="cron:job:1")
++    orchestrator = SimpleNamespace(session_id="orchestrator", _delegate_parent_ref=lambda: chat)
++    child = SimpleNamespace(_delegate_parent_ref=lambda: orchestrator if "nested" in param else chat)
 +    if task != "sess":
 +        from agent.subagents.registry import _register_subagent, _unregister_subagent
 +        _register_subagent({"subagent_id": task, "goal": "g", "status": "running", "agent": child})
@@ -729,6 +851,125 @@ index 00000000..6a56b74c
 +    assert [(row["session_id"], row["status"]) for row in rows] == [(sid, "running")]
 +    killed = cell.reg.kill_process(sid)
 +    assert killed["status"] == "killed", killed
++
++
++@pytest.mark.live_system_guard_bypass
++@pytest.mark.parametrize("cell", ["", "subagent", "no record"], indirect=True)
++@pytest.mark.parametrize("when", ["before the move", "during the move", "after the move"])
++def test_a_persons_stop_command_ends_it(cell, when, monkeypatch):
++    """Only ``/stop`` does, which no edit or message sends; at whatever moment of the move it comes."""
++    from terminal_backends import cell_command_handover as ch
++    monkeypatch.setattr(cell.reg, "_stop_scope", lambda session: True)
++    proc, jobs = _process(), set()
++    assert ch.stop_cells({"route"}) == set() and proc.poll() is None  # its turn goes on, so does its command
++    real_end, real_moved = ch.end_command, ch.CellCommand.moved_to
++    if when == "before the move":
++        monkeypatch.setattr(ch, "end_command", lambda c: (jobs.update(ch.stop_cells({"route"})), real_end(c))[-1])
++    if when == "during the move":
++        monkeypatch.setattr(ch.CellCommand, "moved_to",
++                            lambda c, job: (jobs.update(ch.stop_cells({"route"})), real_moved(c, job))[-1])
++    _agent(cell).hard_interrupt()
++    cell.thread.join(15)
++    result = json.loads(cell.out["raw"])
++    assert ch.stop_cells({"another chat"}) == set()
++    if when == "after the move":
++        assert proc.poll() is None
++        jobs |= ch.stop_cells({"route"})
++        assert jobs == {result["command_handover"]["session_id"]}
++        cell.reg.kill_process(*jobs)
++    else:
++        assert "command_handover" not in result and jobs == set()
++    assert _wait(lambda: proc.poll() is not None, timeout=10)
++    assert cell.runs.read_text().split() == ["command"]
++    assert not getattr(cell.child, "_handed_off_processes", None) or when == "after the move"
++
++
++@pytest.mark.live_system_guard_bypass
++@pytest.mark.parametrize("shutdown", ["before the kernel is gone", "before the wait sees it"])
++def test_a_shutdown_right_after_a_persons_stop_does_not_revive_it(cell, shutdown, monkeypatch):
++    from terminal_backends import cell_command_handover as ch
++    from tools import context
++    proc, real = _process(), ch.end_command
++    cell.reg._stop_scope = lambda session: True
++
++    def end(command):
++        ch.stop_cells({"route"})
++        if shutdown == "before the kernel is gone":
++            cell.rs.begin_host_shutdown(cell.reg)
++            return real(command)
++        request = context.set_interrupt
++
++        def set_interrupt(on, *a, **kw):
++            if on:
++                cell.rs.begin_host_shutdown(cell.reg)
++            return request(on, *a, **kw)
++        monkeypatch.setattr(context, "set_interrupt", set_interrupt)
++        return real(command)
++    monkeypatch.setattr(ch, "end_command", end)
++    _agent(cell).hard_interrupt()
++    cell.thread.join(15)
++    assert "command_handover" not in json.loads(cell.out["raw"])
++    assert _wait(lambda: proc.poll() is not None, timeout=10) and not cell.reg._running
++
++
++def _handed_off_line(cell):
++    from agent.completion_notices.rendering import _process_accounting_lines
++    from agent.subagents.child_run import _ChildRun
++    entry: dict = {}
++    _ChildRun.account_background_processes(SimpleNamespace(child=cell.child, child_task_id=cell.task), entry)
++    return "".join(_process_accounting_lines(entry))
++
++
++@pytest.mark.parametrize("cell", ["subagent", "nested subagent", "nested subagent, cron"], indirect=True)
++def test_only_the_new_owner_is_told_that_it_owns_the_job(cell, request):
++    """A nested subagent's parent is a subagent; the job and its notice go to the chat."""
++    _agent(cell).hard_interrupt()
++    cell.thread.join(15)
++    job, line = cell.reg.get(json.loads(cell.out["raw"])["command_handover"]["session_id"]), _handed_off_line(cell)
++    nested = "nested" in request.node.callspec.params["cell"]
++    assert job.id in line and "do not run it again" in line
++    assert ("You own it now" in line) is not nested
++    assert ("It belongs to the chat you work for, not to you" in line) is nested
++    from tools.process_registry_access import session_action_allowed
++    readable = session_action_allowed(job, "sa-0-orchestrator", job.session_key)
++    assert ("process_manage(action='wait')" in line) is (nested and readable)
++
++
++@pytest.mark.parametrize("cell", ["subagent", "subagent, cron", "subagent, cron, no record"], indirect=True)
++def test_the_parent_can_read_the_moved_job(cell):
++    """A cron run has no session key: it is known by the id its turn runs under alone."""
++    from tools.process_registry_access import resolve_actionable
++    _agent(cell).hard_interrupt()
++    cell.thread.join(15)
++    sid = json.loads(cell.out["raw"])["command_handover"]["session_id"]
++    assert resolve_actionable(sid, cell.chat._current_task_id) == (True, sid)
++
++
++@pytest.mark.parametrize("cell", ["subagent"], indirect=True)
++def test_the_purpose_of_a_moved_job_survives_a_restart(cell, monkeypatch):
++    from agent.completion_notices.rendering import format_process_notification
++    _agent(cell).hard_interrupt()
++    cell.thread.join(15)
++    sid = json.loads(cell.out["raw"])["command_handover"]["session_id"]
++    cell.rs.begin_host_shutdown(cell.reg)
++    new = _next_host(cell, monkeypatch)
++    cell.go.write_text("")
++    assert _wait(lambda: not new.completion_queue.empty())
++    notice = format_process_notification(new.completion_queue.get_nowait())
++    assert sid in notice and "do not run it again" in notice
++
++
++def test_a_hand_off_is_in_the_checkpoint_at_once(cell):
++    """Also the one a subagent makes itself: after a crash the job is the new owner's, and no secret is stored."""
++    _agent(cell).hard_interrupt()
++    cell.thread.join(15)
++    sid = json.loads(cell.out["raw"])["command_handover"]["session_id"]
++    secret = "ghp_" + "a1B2" * 9
++    assert cell.reg.transfer_ownership(sid, from_owner=cell.reg.get(sid).owner_task_id, to_owner="new", to_task_id="new",
++                                       to_session_key="new-key", note=f"watch it with {secret}")
++    stored, = json.loads(cell.pr._checkpoint_path().read_text())
++    assert (stored["owner_task_id"], stored["session_key"]) == ("new", "new-key")
++    assert stored["handoff_note"].startswith("watch it") and secret not in stored["handoff_note"]
 +
 +
 +def test_a_failed_move_is_tried_again(cell, monkeypatch):

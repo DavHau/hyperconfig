@@ -114,6 +114,12 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/tui_gateway/test_job_stop_confirmed.py"
     "tests/hermes_cli/test_gateway_tools.py"
     "tests/gateway/test_desktop_process_verbs.py"
+    # hermes-stop-own-chat-only.patch, and upstream's tests of the gateway's /stop and of what belongs to a chat
+    "tests/tui_gateway/test_stop_own_chat_only.py"
+    "tests/gateway/test_stop_kills_chat_processes.py"
+    "tests/gateway/test_session_process_lineage.py"
+    "tests/tui_gateway/test_subagent_process_notice_stays_out_of_parent.py"
+    "tests/tools/test_persist_on_release.py"
     # hermes-dispatch-evidence-test-deadline.patch
     "tests/agent/test_tool_dispatch_evidence.py"
     # hermes-scope-probe-test-isolation.patch, and upstream's test that the leftover broke
