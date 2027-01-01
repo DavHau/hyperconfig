@@ -23,7 +23,10 @@
 # reaches the app, Discover's nav has the magnet/upload forms; an episode request through
 # the add-on, against a Torznab stub answering with neighbour episodes, a
 # season pack and another season, lists only that episode and the pack
-# (links carrying s/e for the file pick), the query sending season+ep;
+# (links carrying s/e for the file pick), the query sending season+ep; a
+# torrent bitmagnet never matched, which only its text search answers, is
+# listed by its mangled name and its files (./web-ui-unmatched.patch), not
+# another show's, another episode's or a sound-only one beside it;
 # /resolve accepts links signed with the
 # webtor-session clan var's SESSION_SECRET and refuses others (401), and
 # a held link still verifies after a web-ui restart (the podman image's
@@ -84,10 +87,24 @@ let
   torznabStub = pkgs.writeText "torznab-stub.py" ''
     import http.server, urllib.parse
     ITEMS = [("S01E01", "1"), ("S01E05", "5"), ("S01E02", "2"), ("Season 1", "f"), ("S02E02", "c")]
+    # infohash -> (name, files): a mangled name (archive.org's), another show,
+    # another episode, sound only
+    UNMATCHED = {
+        "7" * 40: ("nathan.for.-you.-s-01-e-02.1080p.-web-dl", ["Nathan.for.You.S01E02.1080p.WEB-DL.mp4", "Nathan.for.You.S01E02.1080p.WEB-DL.mkv"]),
+        "8" * 40: ("Nathan for You Confidential S01E02 1080p", ["Nathan.for.You.Confidential.S01E02.1080p.mkv"]),
+        "9" * 40: ("nathan.for.-you.-s-01-e-03.1080p.-web-dl", ["Nathan.for.You.S01E03.1080p.WEB-DL.mkv"]),
+        "6" * 40: ("Nathan for You S01E02 FLAC", ["Nathan for You S01E02.flac"]),
+    }
     def feed(q):
         p = urllib.parse.parse_qs(q)
         strict = "imdbid" in p and "ep" in p
         out = ['<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>']
+        if p.get("t") == ["search"]:
+            # bitmagnet's text search: also what it never matched to a work,
+            # which no id query above answers
+            items = [(t, h) for h, (t, _) in UNMATCHED.items()]
+            out += [f'<item><title>{t}</title><size>1500000000</size><torznab:attr name="infohash" value="{h}"/></item>' for t, h in items]
+            return "".join(out + ["</channel></rss>"]).encode()
         for n, (tag, h) in enumerate(ITEMS):
             if strict and tag.startswith("Season"):
                 continue
@@ -132,7 +149,13 @@ let
             items = []
             if body["variables"]["h"] == ["a" * 40]:
                 items = [{"contentType": "movie", "content": {"attributes": [{"source": "imdb", "key": "id", "value": "tt0133093"}]}}]
-            self.reply({"data": {"torrentContent": {"search": {"items": items}}}})
+            files = []
+            for h in body["variables"]["h"]:
+                if h in UNMATCHED and "f" in body["variables"]:
+                    items.append({"infoHash": h, "contentType": None, "contentId": None, "content": None, "torrent": {"filesStatus": "multi"}})
+                    files += [{"infoHash": h, "path": f, "size": 600000000 + n, "fileType": None if f.endswith("flac") else "video"}
+                              for n, f in enumerate(UNMATCHED[h][1])]
+            self.reply({"data": {"torrentContent": {"search": {"items": items}}, "torrent": {"files": {"items": files}}}})
         def do_GET(self):
             if self.path.startswith("/cinemeta/"):
                 r = cinemeta(self.path)
@@ -751,17 +774,28 @@ pkgs.testers.runNixOSTest {
         assert code(f"{lh} {lan}/ea69e4ca8642766ba3bfa2b0267e2cc53777afb2") == "403"
 
     with subtest("episode request: other episodes' results dropped, the pack kept"):
-        # the stub answers every search with E01, E05, E02, the season pack
+        # the stub answers every id query with E01, E05, E02, the season pack
         # and S02E02; only E02 and the pack may be offered for 1:2, the
-        # pack's link carrying the episode so /resolve picks its file
-        out = som.succeed(f"curl -sf -m 60 {ph} '{pub}/token/{tok}/stremio/stream/series/tt2297757:1:2.json'")
-        streams = json.loads(out)["streams"]
+        # pack's link carrying the episode so /resolve picks its file. Of
+        # what only its text search finds (UNMATCHED) the mangled S01E02
+        # alone joins them, with its mkv. The first list may go out before
+        # that search ends (no internet here: the lookup of the series' other
+        # names fails first); its answer then serves a list a minute later.
+        def episode_streams():
+            out = som.succeed(f"curl -sf -m 60 {ph} '{pub}/token/{tok}/stremio/stream/series/tt2297757:1:2.json'")
+            return json.loads(out)["streams"]
+        mangled = "nathan.for.-you.-s-01-e-02.1080p.-web-dl"
+        with som.nested("waiting for the unmatched torrent"):
+            retry(lambda _: any(s["title"].startswith(mangled) for s in episode_streams()), timeout_seconds=150)
+        streams = episode_streams()
         titles = sorted(s["title"].split("\n")[0] for s in streams)
-        assert len(titles) == 2 and "S01E02" in titles[0] + titles[1] and any("Season 1" in t for t in titles), titles
+        assert len(titles) == 3 and mangled in titles and any("S01E02" in t for t in titles) and any("Season 1" in t for t in titles), titles
         for s in streams:
             payload = s["url"].rsplit("/", 1)[1].split(".")[1]
             c = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
             assert c.get("s") == 1 and c.get("e") == 2 and "idx" not in c, (s["title"], c)
+            if s["title"].startswith(mangled):
+                assert c.get("fn") == "Nathan.for.You.S01E02.1080p.WEB-DL.mkv", c
         q = som.succeed("cat /tmp/torznab-queries")
         assert "season=1" in q and "ep=2" in q, q
         # the pack came from the season-only twin of the id query (the

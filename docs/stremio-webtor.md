@@ -193,5 +193,35 @@ is not empty just because bigger, better seeded releases took the cap.
   re-upload "Attack On Titan US"). Without Wikidata names: 40 wrong
   kept, 88 right dropped. Dropped results are logged at debug level
   with the reason.
+- bitmagnet answers an IMDb id only with torrents it matched to it itself;
+  a mangled name ("the.-title.of.-it.-s-01-e-01") or a site's
+  name in front ("www.UIndex.org - ...") leaves one unmatched. A list
+  therefore also searches bitmagnet's text index by the work's names
+  (`web-ui-unmatched.patch`). Nothing vouches for such a result, and a wrong
+  entry is worse than a missing one, so it is listed only on proof: the
+  full title (Cinemeta's, or one of the two names most languages use, of two
+  words or more) at the start of the name; for a film its exact year next
+  to the title and a file named after it; for an episode a video file whose
+  own name says so, by marker or by Cinemeta's name of the episode; and no
+  other work of the same name it could be (then the exact year or the
+  episode's name must decide). Not listed: anything unclear, music, several
+  films in one torrent, trailers and extras, what bitmagnet matched to
+  another work. Of an mkv and an mp4 of one episode the larger plays. The
+  list waits at most 2 s for this search; a later answer serves the lists
+  of the next ten minutes. Why a torrent is not listed is logged at debug
+  level ("unmatched torrent not listed"). A film's name of one word ("Star")
+  also needs bitmagnet's own match of another torrent of that name. The
+  release mails (the poller) do not use this search: its finds are mostly
+  old and would be mailed as new.
+- A site without IMDb ids (Jackett's trackers) is searched by title; its
+  results pass the same proof as far as a name can give it ("title-search
+  result not listed"), since nobody has seen their files.
+- Whatever an indexer answers, also by IMDb id, is held against the files
+  bitmagnet knows of that torrent and against its own name: trailers, games,
+  torrents without a video, files of another film or show, another year,
+  country or longer title ("Law and Order LA") are not listed ("result not
+  listed"). This also loses some right ones: a season with a title of its
+  own before the marker, an author's name in front of the title. If bitmagnet does not answer,
+  the last good list is served.
 - An episode's list keeps only results naming that episode, a range or
   season pack holding it (the player picks the file), or none.

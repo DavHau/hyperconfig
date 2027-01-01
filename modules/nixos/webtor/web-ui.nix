@@ -112,6 +112,20 @@
 #     links that name their file take the same path.
 #     Warm-ups: at most 10 fetches at once over all lists, one per torrent,
 #     .torrent files only, and never every store slot.
+#   - ./web-ui-unmatched.patch (2027-01-01: bitmagnet has all 52 episodes of
+#     a series, Webtor listed 12): beside the id query, an indexer
+#     that is the bitmagnet of `vaultCatalog.bitmagnetUrl` is searched by the
+#     work's names (Cinemeta's and the two most languages use, one page each,
+#     with the episode or the year in the query) for torrents it never matched
+#     to an IMDb id: mangled names ("s-01-e-01"), site prefixes, packs. A wrong
+#     entry is worse than a missing one, so each is listed only on proof:
+#     full title, exact year (films), the episode's own file saying so, no
+#     other work of that name (Cinemeta's search) it could be; anything
+#     unclear is dropped (services/stremio/unmatched.go has the rules). The
+#     list waits at most 2 s for it; the answer then serves the next lists.
+#     It replaces the looser title query there, and a site's title-search
+#     results (Jackett) need the same proof by their names. Cinemeta is asked at
+#     STREMIO_VAULT_CINEMETA_URL for all of this.
 #   - ./web-ui-vault-partial.patch (2027-01-01, with
 #     ../../../pkgs/webtor/vault-partial.patch): a torrent the vault holds
 #     only some files of says so ("41 of 52 files stored", how many wait for
@@ -164,6 +178,7 @@ buildGoModule (finalAttrs: {
     ./web-ui-cold.patch
     ./web-ui-vault-partial.patch
     ./web-ui-vault-files.patch
+    ./web-ui-unmatched.patch
   ];
 
   vendorHash = "sha256-60tbZF2DukYZd2FN8OwuFWY3VwMhPyWqR0luNT+tdWQ=";
@@ -233,6 +248,8 @@ buildGoModule (finalAttrs: {
   # every Torznab page read (page two's release kept, dedupe, slow pages cut),
   # season packs in episode lists (Pumuckl's S2_Pack1 on S02E04-E14 only,
   # by its E30-E40 file names, its file passed to /resolve),
+  # torrents bitmagnet never matched found by name (mangled names,
+  # a whole run by its file names) and the other works' ones refused,
   # DV/HDR10+ named HDR, UHD kept, other episodes and other works dropped, Wikidata names,
   # a slow indexer's late answer serving the next list, the magnet wait
   # retrying a failed store and finding late metadata, no replayed dead card, no open-instance banner with
