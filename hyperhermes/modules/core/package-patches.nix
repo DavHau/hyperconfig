@@ -288,5 +288,8 @@
     # hermes' own re-runs after 5, 15 and 30 minutes. Last: made on top of all
     # the patches above; store-contention edits turn_tool_round.py, too.
     ./patches/hermes-cron-lost-before-model.patch
+    # After the resume patches (registry.py, spawn.py): the subagent lists and
+    # events name the model a child runs on now, a fallback included.
+    ./patches/hermes-subagent-live-model.patch
   ];
 }

@@ -33,6 +33,8 @@
 #   - after a backend restart the subagent rows of the chat's previous
 #     runtime end with their runs instead of showing as running
 #     (./patches/desktop-superseded-subagents.patch);
+#   - each row of the subagent list above the composer names its model
+#     (./patches/desktop-subagent-model.patch);
 #   - a queue the user's Stop paused goes on with their next message in the
 #     chat, oldest first, and an Esc that closes something else neither stops
 #     the turn nor pauses the queue
@@ -139,6 +141,14 @@ let
         apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx
       install -m644 ${hermesSrc}/apps/desktop/src/app/chat/session-tile-actions.test.ts \
         apps/desktop/src/app/chat/session-tile-actions.test.ts
+      # ./patches/desktop-subagent-model.patch: its popover test, and upstream's
+      # tests of the rows, the roster and the summary it extends.
+      for t in app/chat/sidebar/portal/portal-subagent-popover.test.tsx \
+        app/chat/composer/status-stack/subagent-section.test.tsx \
+        app/chat/composer/status-stack/durable-projection.test.tsx \
+        store/live-work-roster.test.ts store/session-subagent-summary.test.ts; do
+        install -m644 ${hermesSrc}/apps/desktop/src/$t apps/desktop/src/$t
+      done
       # ./patches/desktop-queue-unpark-on-send.patch updates the paused label
       # in one of upstream's queue tests; the others guard what it builds on.
       for t in store/composer-queue.test.ts app/chat/composer/queue-slot.test.tsx \
@@ -183,6 +193,9 @@ let
       ./patches/desktop-queue-pause-all-windows.patch
       # A queued message being steered is not sent again by another window.
       ./patches/desktop-queue-steer-all-windows.patch
+      # Each subagent row names the model it runs on. Server half:
+      # ../../modules/core/patches/hermes-subagent-live-model.patch.
+      ./patches/desktop-subagent-model.patch
     ];
 
     buildPhase = ''
@@ -260,6 +273,15 @@ let
         node node_modules/vitest/vitest.mjs run --project ui \
           src/store/superseded-subagents.test.ts \
           src/app/chat/composer/status-stack/superseded-subagents.test.tsx
+        # ./patches/desktop-subagent-model.patch: live, queued and seeded rows
+        # name their model, follow a change of it, and show none when unknown.
+        node node_modules/vitest/vitest.mjs run --project ui --project ui-node \
+          src/app/chat/composer/status-stack/subagent-model.test.tsx \
+          src/app/chat/composer/status-stack/subagent-section.test.tsx \
+          src/app/chat/composer/status-stack/durable-projection.test.tsx \
+          src/app/chat/sidebar/portal/portal-subagent-popover.test.tsx \
+          src/store/live-work-roster.test.ts \
+          src/store/session-subagent-summary.test.ts
         # ./patches/desktop-queue-unpark-on-send.patch: any message of the
         # user's own releases a paused queue in order; Stop still holds it;
         # an Esc that closes something else does neither.

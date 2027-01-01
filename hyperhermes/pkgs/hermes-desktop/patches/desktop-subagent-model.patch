@@ -1,0 +1,330 @@
+The subagent list above the composer names the model each subagent runs on.
+
+What upstream lacks (hermes-agent v1.1.2, apps/desktop): the store keeps each
+child's model, but a row of the list shows only goal, activity, branch and timer;
+the model appears after a click, in the row's detail. Rows painted from the
+live-work roster (after a chat switch, before the live data) never had it.
+
+The short name (displayModelName, as in the model menus) stands quietly before
+the timer, the full id is its tooltip. It keeps its place: the goal gives way
+first, down to 3rem, then the branch. Nothing is shown while the model is
+unknown, e.g. rows seeded by an older server. The sidebar popover names it too.
+
+Server half: ../../../modules/core/patches/hermes-subagent-live-model.patch.
+Tests: src/app/chat/composer/status-stack/subagent-model.test.tsx, and one in
+upstream's portal-subagent-popover.test.tsx.
+
+diff --git a/apps/desktop/src/app/chat/composer/status-stack/subagent-model.test.tsx b/apps/desktop/src/app/chat/composer/status-stack/subagent-model.test.tsx
+new file mode 100644
+index 00000000..70e863b9
+--- /dev/null
++++ b/apps/desktop/src/app/chat/composer/status-stack/subagent-model.test.tsx
+@@ -0,0 +1,110 @@
++// @vitest-environment jsdom
++import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
++import { MemoryRouter } from 'react-router'
++import { afterEach, beforeEach, expect, it, vi } from 'vitest'
++
++import { $liveWorkRoster, setLiveWorkRosterRoutes, setLiveWorkRosterSource } from '@/store/live-work-roster'
++import { setSessions } from '@/store/session'
++import { $sessionStates } from '@/store/session-states'
++import { $subagentsBySession, reconcileSubagentSnapshot, upsertSubagent } from '@/store/subagents'
++
++import { ComposerStatusStack } from './index'
++
++vi.stubGlobal(
++  'ResizeObserver',
++  class {
++    disconnect() {}
++    observe() {}
++    unobserve() {}
++  }
++)
++
++const STORED = 'stored-model'
++
++const reset = () => {
++  $sessionStates.set({})
++  $subagentsBySession.set({})
++  setSessions([])
++  $liveWorkRoster.set({})
++  setLiveWorkRosterRoutes({})
++}
++
++beforeEach(reset)
++afterEach(() => {
++  cleanup()
++  reset()
++})
++
++function open(sessionId: null | string) {
++  const view = render(
++    <MemoryRouter initialEntries={[sessionId ? '/settings' : `/${STORED}`]}>
++      <ComposerStatusStack queue={null} sessionId={sessionId} />
++    </MemoryRouter>
++  )
++
++  fireEvent.click(screen.getByRole('button', { name: /\d Subagent/ }))
++
++  return () =>
++    [...view.container.querySelectorAll('[data-slot="composer-subagent-model"]')].map(node => node.textContent)
++}
++
++const roster = (model: unknown, at: number) =>
++  setLiveWorkRosterSource(
++    'ambient',
++    [
++      {
++        background: 0,
++        session_id: STORED,
++        subagents: 1,
++        tasks: [{ goal: 'Roster task', model, started_at: 1, status: 'running', subagent_id: 's1' }]
++      }
++    ],
++    at,
++    [STORED]
++  )
++
++it('shows the short model name in a live row without a click, the full id in its tooltip', async () => {
++  upsertSubagent('rt', { goal: 'Task', model: 'anthropic/claude-haiku-4-5', subagent_id: 'one' }, true, 'subagent.start')
++  const models = open('rt')
++  expect(models()).toEqual(['Haiku 4.5'])
++
++  fireEvent.pointerMove(screen.getByText('Haiku 4.5'), { pointerType: 'mouse' })
++  expect((await screen.findByRole('tooltip')).textContent).toContain('anthropic/claude-haiku-4-5')
++})
++
++it('shows the model of a queued child, which has no timer yet', () => {
++  upsertSubagent('rt', { goal: 'Task', model: 'gpt-5.5', status: 'queued', subagent_id: 'one' })
++  expect(open('rt')()).toEqual(['GPT-5.5'])
++})
++
++it('follows a fallback to another model during the run, by event and by snapshot', () => {
++  upsertSubagent('rt', { goal: 'Task', model: 'claude-opus-4-8', subagent_id: 'one' }, true, 'subagent.start')
++  const models = open('rt')
++  act(() => upsertSubagent('rt', { model: 'gpt-5.5', subagent_id: 'one' }, false, 'subagent.tool'))
++  expect(models()).toEqual(['GPT-5.5'])
++
++  // An older server's event without a model keeps the one known.
++  act(() => upsertSubagent('rt', { subagent_id: 'one' }, false, 'subagent.progress'))
++  expect(models()).toEqual(['GPT-5.5'])
++
++  act(() => reconcileSubagentSnapshot('rt', [{ goal: 'Task', model: 'claude-haiku-4-5', subagent_id: 'one' }]))
++  expect(models()).toEqual(['Haiku 4.5'])
++})
++
++it('shows nothing for an unknown model, in a live row and in a seeded one', () => {
++  upsertSubagent('rt', { goal: 'Task', subagent_id: 'one' })
++  expect(open('rt')()).toEqual([])
++  cleanup()
++
++  roster(undefined, 1_000)
++  expect(open(null)()).toEqual([])
++})
++
++it('shows the model in a row seeded from the roster, and a later change of only the model', () => {
++  roster('claude-opus-4-8', 1_000)
++  const models = open(null)
++  expect(models()).toEqual(['Opus 4.8'])
++
++  act(() => roster('gpt-5.5', 2_000))
++  expect(models()).toEqual(['GPT-5.5'])
++})
+diff --git a/apps/desktop/src/app/chat/composer/status-stack/subagent-section.tsx b/apps/desktop/src/app/chat/composer/status-stack/subagent-section.tsx
+index 8ba73959..ea0d28e6 100644
+--- a/apps/desktop/src/app/chat/composer/status-stack/subagent-section.tsx
++++ b/apps/desktop/src/app/chat/composer/status-stack/subagent-section.tsx
+@@ -6,9 +6,10 @@ import { StatusRow } from '@/components/chat/status-row'
+ import { StatusSection } from '@/components/chat/status-section'
+ import { Codicon } from '@/components/ui/codicon'
+ import { GlyphSpinner } from '@/components/ui/glyph-spinner'
+-import { OverflowTip } from '@/components/ui/tooltip'
++import { OverflowTip, Tip } from '@/components/ui/tooltip'
+ import { useViewedInterval } from '@/hooks/use-viewed-interval'
+ import { useI18n } from '@/i18n'
++import { displayModelName } from '@/lib/model-status-label'
+ import { useSessionSlice } from '@/lib/use-session-slice'
+ import type { SubagentPopoverTask } from '@/store/session-subagent-summary'
+ import { $subagentsBySession, type SubagentProgress } from '@/store/subagents'
+@@ -30,6 +31,7 @@ interface SubagentSectionProps {
+ interface SeedRowModel {
+   goal: string
+   id: string
++  model?: string
+   startedAt: number
+   status: 'queued' | 'running'
+ }
+@@ -42,6 +44,7 @@ function seedRowModels(
+   const models: SeedRowModel[] = seedTasks.slice(0, seedCount).map(task => ({
+     goal: task.goal,
+     id: `roster-subagent:${task.id}`,
++    model: task.model,
+     startedAt: task.startedAt,
+     status: task.status === 'queued' ? 'queued' : 'running'
+   }))
+@@ -133,6 +136,7 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
+     goal: string
+     id: string
+     line: string
++    model?: string
+     onActivate?: () => void
+     startedAt?: number
+     status: 'queued' | 'running'
+@@ -149,7 +153,7 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
+       }
+       onActivate={model.onActivate}
+       trailing={
+-        model.branch === undefined && model.startedAt === undefined ? undefined : (
++        model.branch === undefined && !model.model && model.startedAt === undefined ? undefined : (
+           <>
+             {model.branch && (
+               <span
+@@ -159,6 +163,16 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
+                 {model.branch}
+               </span>
+             )}
++            {model.model && (
++              <Tip label={model.model}>
++                <span
++                  className="max-w-32 shrink-0 truncate text-[0.65rem] text-(--ui-text-tertiary)"
++                  data-slot="composer-subagent-model"
++                >
++                  {displayModelName(model.model)}
++                </span>
++              </Tip>
++            )}
+             {model.startedAt !== undefined && <ElapsedSince startedAt={model.startedAt} />}
+           </>
+         )
+@@ -181,6 +195,7 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
+       goal: item.goal,
+       id: item.id,
+       line: item.stream.at(-1)?.text || (item.status === 'queued' ? t.agents.queued : t.agents.waitingActivity),
++      model: item.model,
+       onActivate: () => setSelected(selected === item.id ? null : item.id),
+       // A waiting child has not started: no timer counting its queue wait.
+       startedAt: item.status === 'queued' ? undefined : item.startedAt,
+@@ -194,6 +209,7 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
+       goal: seed.goal || t.statusStack.subagent,
+       id: seed.id,
+       line: seed.status === 'queued' ? t.agents.queued : t.agents.waitingActivity,
++      model: seed.model,
+       startedAt: seed.status === 'running' && seed.startedAt > 0 ? seed.startedAt : undefined,
+       status: seed.status
+     })
+diff --git a/apps/desktop/src/app/chat/sidebar/portal/portal-subagent-popover.test.tsx b/apps/desktop/src/app/chat/sidebar/portal/portal-subagent-popover.test.tsx
+index cd4c1e83..3dad95ac 100644
+--- a/apps/desktop/src/app/chat/sidebar/portal/portal-subagent-popover.test.tsx
++++ b/apps/desktop/src/app/chat/sidebar/portal/portal-subagent-popover.test.tsx
+@@ -112,6 +112,14 @@ afterEach(() => {
+   $sessions.set([])
+ })
+ 
++it('names the model of each task that has one', () => {
++  mountOpenPopover(null, [{ ...task('audit', 'running'), model: 'claude-haiku-4-5' }, task('old', 'running', 1)])
++  const [known, unknown] = screen.getAllByRole('listitem')
++
++  expect(known!.textContent).toContain('Haiku 4.5')
++  expect(unknown!.textContent).toMatch(/Goal oldRunning$/)
++})
++
+ describe('Escape over the open subagent popover', () => {
+   it('closes the popover without reaching the focused composer or the window-level cancel', () => {
+     const composerEscape = vi.fn()
+diff --git a/apps/desktop/src/app/chat/sidebar/portal/portal-subagent-popover.tsx b/apps/desktop/src/app/chat/sidebar/portal/portal-subagent-popover.tsx
+index a7d52141..06fb5896 100644
+--- a/apps/desktop/src/app/chat/sidebar/portal/portal-subagent-popover.tsx
++++ b/apps/desktop/src/app/chat/sidebar/portal/portal-subagent-popover.tsx
+@@ -10,6 +10,7 @@ import { useI18n } from '@/i18n'
+ import { layoutRect, layoutViewport, onBrowserZoomSettled } from '@/lib/browser-zoom'
+ import { ESCAPE_PRIORITY, isTopEscapeLayer, pushEscapeLayer } from '@/lib/escape-layers'
+ import { OVERLAY_SURFACE } from '@/lib/keybinds/combo'
++import { displayModelName } from '@/lib/model-status-label'
+ import { useStoreSelector } from '@/lib/use-session-slice'
+ import { $findInPage } from '@/store/find-in-page'
+ import { $interfaceMode } from '@/store/interface-mode'
+@@ -451,6 +452,11 @@ export function PortalSubagentPopoverHost() {
+                 </OverflowTip>
+                 <span className="portal-subagent-popover-state">
+                   {task.status === 'queued' ? t.agents.queued : taskStatusText[glyphState]}
++                  {task.model && (
++                    <span className="block max-w-28 truncate" title={task.model}>
++                      {displayModelName(task.model)}
++                    </span>
++                  )}
+                 </span>
+               </li>
+             )
+diff --git a/apps/desktop/src/components/chat/status-stack.css b/apps/desktop/src/components/chat/status-stack.css
+index 4c129ef3..fc597473 100644
+--- a/apps/desktop/src/components/chat/status-stack.css
++++ b/apps/desktop/src/components/chat/status-stack.css
+@@ -59,6 +59,16 @@
+   align-self: start;
+ }
+ 
++/* A subagent's model and timer stay in the row: the goal gives way first, down to a few words, then the branch. */
++[data-slot='composer-status-stack'] [data-slot='composer-subagents'] .status-row {
++  grid-template-columns: var(--status-action-width) var(--status-icon-width) minmax(3rem, 1fr) auto;
++}
++
++[data-slot='composer-status-stack'] [data-slot='composer-subagents'] .status-row-actions {
++  min-width: 0;
++  gap: var(--status-gap);
++}
++
+ [data-slot='composer-status-stack'] .status-row-actions > button {
+   margin-top: -0.125rem;
+ }
+diff --git a/apps/desktop/src/store/live-work-roster.ts b/apps/desktop/src/store/live-work-roster.ts
+index 35193a92..f93c522e 100644
+--- a/apps/desktop/src/store/live-work-roster.ts
++++ b/apps/desktop/src/store/live-work-roster.ts
+@@ -20,6 +20,8 @@ export type LiveWorkKind = 'background' | 'subagents'
+ export interface RosterSubagentTask {
+   goal: string
+   id: string
++  /** The model the child runs on; absent from older backends. */
++  model?: string
+   startedAt: number
+   status: SubagentStatus
+ }
+@@ -119,6 +121,7 @@ function sameRosterTasks(
+     return (
+       left.id === right.id &&
+       left.goal === right.goal &&
++      left.model === right.model &&
+       left.status === right.status &&
+       left.startedAt === right.startedAt
+     )
+@@ -192,7 +195,9 @@ function parseRosterTasks(raw: unknown): RosterSubagentTask[] | undefined {
+ 
+     const startedAt = typeof row.started_at === 'number' && Number.isFinite(row.started_at) ? row.started_at * 1000 : 0
+ 
+-    tasks.push({ goal, id, startedAt, status })
++    const model = typeof row.model === 'string' && row.model.trim() ? row.model : undefined
++
++    tasks.push({ goal, id, ...(model ? { model } : {}), startedAt, status })
+   }
+ 
+   return tasks
+diff --git a/apps/desktop/src/store/session-subagent-summary.ts b/apps/desktop/src/store/session-subagent-summary.ts
+index d6ff75b0..d7917cf9 100644
+--- a/apps/desktop/src/store/session-subagent-summary.ts
++++ b/apps/desktop/src/store/session-subagent-summary.ts
+@@ -23,6 +23,7 @@ import {
+ export interface SubagentPopoverTask {
+   goal: string
+   id: string
++  model?: string
+   startedAt: number
+   status: SubagentStatus
+ }
+@@ -75,6 +76,7 @@ function sameTasks(a: readonly SubagentPopoverTask[], b: readonly SubagentPopove
+       left.id === right.id &&
+       left.status === right.status &&
+       left.goal === right.goal &&
++      left.model === right.model &&
+       left.startedAt === right.startedAt
+     )
+   })

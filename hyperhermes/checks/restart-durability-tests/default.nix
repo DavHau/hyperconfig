@@ -101,6 +101,12 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/agent/test_terminal_batch_device.py"
     # hermes-late-tee.patch
     "tests/tools/test_late_tee.py"
+    # hermes-subagent-live-model.patch, and upstream's tests of the lists and events it changes
+    "tests/tools/test_subagent_live_model.py"
+    "tests/tui_gateway/test_subagent_roster.py"
+    "tests/tui_gateway/test_subagent_snapshot.py"
+    "tests/agent/test_subagent_progress.py"
+    "tests/gateway/test_fanout_roster_delivery.py"
     # hermes-dispatch-evidence-test-deadline.patch
     "tests/agent/test_tool_dispatch_evidence.py"
     # hermes-scope-probe-test-isolation.patch, and upstream's test that the leftover broke

@@ -1,0 +1,272 @@
+The subagent lists and events name the model each child runs on now.
+
+What upstream lacks (v1.1.2): a child's model is noted once, in its progress
+relay (the requested one) and in its registry record, and neither moves when a
+fallback takes over during the run, so subagent.* events and both subagent.list
+answers (tui_gateway and the gateway's session authority), delegation.status and
+delegate_task's action='list' go on naming the first model. subagent.roster, which the Desktop app paints a chat's rows from before
+its live data is there and the sidebar popover from, names none at all.
+
+Now all of them read the child's own agent. The record keeps its model:
+action='continue' rebuilds the child with it. A roster task without a known
+model has no `model` key, as from an older server; an older app ignores the key.
+The generated contract in apps/shared is not part of the wheel and stays as is.
+
+Desktop half: ../../../pkgs/hermes-desktop/patches/desktop-subagent-model.patch.
+Test: tests/tools/test_subagent_live_model.py (checks/restart-durability-tests).
+
+diff --git a/agent/subagents/progress.py b/agent/subagents/progress.py
+index 7af7bc9a..4a780ca7 100644
+--- a/agent/subagents/progress.py
++++ b/agent/subagents/progress.py
+@@ -352,6 +352,11 @@ class _ChildProgressRelay:
+     def _identity_kwargs(self) -> dict[str, Any]:
+         kw: dict[str, Any] = {"task_index": self.task_index, "task_count": self.task_count, "goal": self.goal_label}
+         kw.update({k: getattr(self, k) for k in ("subagent_id", "parent_id", "depth", "model") if getattr(self, k) is not None})
++        # The child's own model once it exists: resolved at build, and moved by a fallback during the run.
++        child_ref = self.session_ref.get("_child_ref")
++        model = getattr(child_ref() if child_ref else None, "model", None)
++        if isinstance(model, str) and model:
++            kw["model"] = self.model = model
+         if self.toolsets is not None:
+             kw["toolsets"] = list(self.toolsets)
+         # child_session_id / delegation_id are filled into the shared ref once
+diff --git a/agent/subagents/registry.py b/agent/subagents/registry.py
+index b03c1483..d6569ac3 100644
+--- a/agent/subagents/registry.py
++++ b/agent/subagents/registry.py
+@@ -386,11 +386,20 @@ def snapshot_started_at(record: dict[str, Any]) -> Optional[float]:
+     started = record.get("started_at")
+     return None if record.get("status") == "queued" or not isinstance(started, (int, float)) else float(started)
+ 
++def live_model(record: dict[str, Any]) -> Optional[str]:
++    """The model the child runs on now: a fallback that takes over mid-run changes the agent, not its record
++    (which keeps the model ``action='continue'`` rebuilds it with). None when neither names one."""
++    for model in (getattr(record.get("agent"), "model", None), record.get("model")):
++        if isinstance(model, str) and model:
++            return model
++    return None
++
+ def list_active_subagents() -> list[dict[str, Any]]:
+     """Copy of the running subagent tree ({subagent_id, parent_id, depth, goal, model,
+     started_at, tool_count, status, ...}); safe from any thread."""
+     with _active_subagents_lock:
+-        return [{**{k: v for k, v in r.items() if k not in _PRIVATE_RECORD_KEYS}, "started_at": snapshot_started_at(r)}
++        return [{**{k: v for k, v in r.items() if k not in _PRIVATE_RECORD_KEYS}, "started_at": snapshot_started_at(r),
++                 "model": live_model(r)}
+                 for r in _active_subagents.values()]
+ 
+ def _is_descendant_of(child_agent: Any, parent_agent: Any) -> bool:
+@@ -455,7 +464,7 @@ def _list_payload(parent_agent: Any) -> dict[str, Any]:
+             "subagent_id": r.get("subagent_id"),
+             "parent_id": r.get("parent_id"),
+             "goal": r.get("goal"),
+-            "model": r.get("model"),
++            "model": live_model(r),
+             "status": r.get("status"),
+             "running_seconds": round(time.time() - started, 1) if isinstance(started, (int, float)) else None,
+             "accepting_steer": bool(r.get("accepting_steer", False)),
+diff --git a/agent/subagents/spawn.py b/agent/subagents/spawn.py
+index 9204a9f9..bb0a6524 100644
+--- a/agent/subagents/spawn.py
++++ b/agent/subagents/spawn.py
+@@ -393,6 +393,8 @@ def _build_child_agent(
+     # reference), and no parent teardown can close it out from under a background child (#81267).
+     child_session_ref["session_id"] = getattr(child, "session_id", "") or ""
+     child._progress_identity_ref = child_session_ref
++    with _quiet(None):  # non-weakref-able test doubles; weak, as the child itself holds this ref
++        child_session_ref["_child_ref"] = weakref.ref(child)
+     child._delegate_depth, child._delegate_role = child_depth, effective_role  # post-degrade role
+     # Plugins see one conversation per delegation tree.
+     from agent.prompt_cache_scope import conversation_id, sibling_cache_scope
+diff --git a/gateway/session_ancillary.py b/gateway/session_ancillary.py
+index d40d5c66..231f6fcd 100644
+--- a/gateway/session_ancillary.py
++++ b/gateway/session_ancillary.py
+@@ -782,9 +782,10 @@ def _compression_lineage(db, session_id):
+ def subagent_row(record):
+     """One ``subagent.list`` row; ``child_session_id`` is the child's own stored session, the one
+     ``session.transcript`` reads for its ``subagent_id``."""
+-    from agent.subagents.registry import snapshot_started_at
++    from agent.subagents.registry import live_model, snapshot_started_at
+     child = getattr(record.get('agent'), 'session_id', None)
+     return {**{key: record.get(key) for key in _SUBAGENT_FIELDS}, 'started_at': snapshot_started_at(record),
++            'model': live_model(record),
+             'child_session_id': child if isinstance(child, str) and child else None}
+ 
+ 
+diff --git a/tests/tools/test_subagent_live_model.py b/tests/tools/test_subagent_live_model.py
+new file mode 100644
+index 00000000..093074ba
+--- /dev/null
++++ b/tests/tools/test_subagent_live_model.py
+@@ -0,0 +1,103 @@
++"""The model a subagent is shown with is the one its agent runs on: at spawn, at start, after a fallback during
++the run, and when it is continued. Events, ``subagent.list`` and ``subagent.roster`` agree.
++
++Only the model is scripted; child build, registry and dispatch are the real ones.
++"""
++
++import json
++from types import SimpleNamespace
++from unittest.mock import patch
++
++from tests.tools.test_delegate_continue import _completion, _parent, _ScriptedModel, _empty_completion_queue  # noqa: F401
++from tests.tui_gateway.test_subagent_roster import roster  # noqa: F401
++
++
++class _Resolved(_ScriptedModel):
++    """AIAgent may resolve the requested model to another id; the turn then falls back to a third."""
++
++    def __call__(self, **kw):
++        child = super().__call__(**kw)
++        child.model = f"resolved-{kw.get('model')}"
++        child.tool_progress_callback = kw.get("tool_progress_callback")
++        turn = child.run_conversation.side_effect
++
++        def run_conversation(*args, **rest):
++            child.tool_progress_callback("tool.started", "read_file", "a", {})
++            child.model = "fallback-model"  # as try_activate_fallback does
++            child.tool_progress_callback("tool.started", "read_file", "b", {})
++            return turn(*args, **rest)
++        child.run_conversation.side_effect = run_conversation
++        return child
++
++
++def test_every_event_names_the_model_the_child_runs_on():
++    from agent.subagents.spawn import delegate_task
++
++    events = []
++    parent = _parent()
++    parent._delegate_spinner = None
++    parent.tool_progress_callback = lambda kind, *_a, **kw: events.append((kind, kw.get("model")))
++
++    def models():
++        seen = [e for e in events if e[0] in ("subagent.spawn_requested", "subagent.start", "subagent.tool",
++                                              "subagent.complete")]
++        events.clear()
++        return seen
++
++    with patch("run_agent.AIAgent", side_effect=_Resolved()):
++        out = json.loads(delegate_task(tasks=[{"goal": "write"}], background=True, parent_agent=parent))
++        _completion(out["delegation_id"])
++        expected = [("subagent.spawn_requested", "resolved-parent-model"), ("subagent.start", "resolved-parent-model"),
++                    ("subagent.tool", "resolved-parent-model"), ("subagent.tool", "fallback-model"),
++                    ("subagent.complete", "fallback-model")]
++        assert models() == expected
++        parent.model = "switched-model"  # a continued child keeps its own route, and is not shown with the parent's
++        again = json.loads(delegate_task(action="continue", subagent_id=out["subagent_ids"][0], message="more",
++                                         background=True, parent_agent=parent))
++        _completion(again["delegation_id"])
++        continued = models()
++    # Rebuilt with the model its record kept, not the fallback of the first run.
++    assert continued == [(k, m.replace("resolved-", "resolved-resolved-")) for k, m in expected]
++
++
++def test_the_roster_names_the_model_now_in_use_and_none_when_unknown(roster):  # noqa: F811
++    register, call, _db, _home = roster
++    record = register("c1", goal="Task", started_at=1.0)
++    assert "model" not in call()["parent-a"]["tasks"][0]
++    record["agent"].model = "first-model"
++    assert call()["parent-a"]["tasks"][0]["model"] == "first-model"
++    record["agent"].model = "fallback-model"
++    assert call()["parent-a"]["tasks"][0]["model"] == "fallback-model"
++
++
++def test_subagent_list_of_the_gateway_names_the_model_now_in_use():
++    from gateway.session_ancillary import subagent_row
++
++    record = {"subagent_id": "c1", "status": "running", "model": "first-model",
++              "agent": SimpleNamespace(model="fallback-model")}
++    assert subagent_row(record)["model"] == "fallback-model"
++    assert subagent_row({**record, "agent": None})["model"] == "first-model"
++    assert subagent_row({"subagent_id": "c1"})["model"] is None
++
++
++def test_subagent_list_of_the_tui_gateway_names_the_model_now_in_use(monkeypatch):
++    from agent.subagents import registry
++    from agent.subagents.child_run import _register_child
++    from tui_gateway import server
++
++    transport = SimpleNamespace(write=lambda frame: True)
++    owner = {"session_key": "parent", "history": [], "transport": transport}
++    monkeypatch.setattr(server, "_sessions", {"ui": owner})
++    child = SimpleNamespace(_subagent_id="live-model-child", _delegate_depth=1, model="first-model")
++    _register_child(child, None, "task", owner_session_id="ui", owner_transport=transport, owner_session_record=owner)
++    try:
++        child.model = "fallback-model"
++        subagent_list = server._methods["subagent.list"]
++        monkeypatch.setitem(subagent_list.__globals__, "_current_session_steer_authority",
++                            lambda _sid: (transport, owner))
++        rows = subagent_list(1, {"session_id": "ui"})["result"]["subagents"]
++        assert [(r["subagent_id"], r["model"]) for r in rows] == [("live-model-child", "fallback-model")]
++        active = registry.list_active_subagents()
++        assert [r["model"] for r in active if r["subagent_id"] == "live-model-child"] == ["fallback-model"]
++    finally:
++        registry._unregister_subagent("live-model-child")
+diff --git a/tui_gateway/contracts/profiles_vault_complete_foreign_subagents.py b/tui_gateway/contracts/profiles_vault_complete_foreign_subagents.py
+index 6f7c0f58..1851d601 100644
+--- a/tui_gateway/contracts/profiles_vault_complete_foreign_subagents.py
++++ b/tui_gateway/contracts/profiles_vault_complete_foreign_subagents.py
+@@ -759,6 +759,8 @@ class SubagentRosterTask(Result):
+     goal: str
+     status: SubagentStatus
+     started_at: float | None
++    #: The model the child runs on now; absent when unknown and from older backends.
++    model: str | None = None
+ 
+ 
+ class SubagentRosterEntry(Result):
+diff --git a/tui_gateway/methods_subagents.py b/tui_gateway/methods_subagents.py
+index 624556d1..8bfa0945 100644
+--- a/tui_gateway/methods_subagents.py
++++ b/tui_gateway/methods_subagents.py
+@@ -81,12 +81,12 @@ def _(rid, params):
+     transport, owner = _current_session_steer_authority(session_id)
+     if transport is None or owner is None:
+         return _err(rid, 4001, "session not found or not owned by this transport")
+-    from agent.subagents.registry import snapshot_started_at
++    from agent.subagents.registry import live_model, snapshot_started_at
+     live = _visible_subagent_records(session_id, transport, owner)
+     failed, outcomes = _finished_delegations(session_id, owner)
+     return _ok(rid, {
+         "subagents": [{**{key: r.get(key) for key in _SUBAGENT_SNAPSHOT_FIELDS}, "started_at": snapshot_started_at(r),
+-                       "child_session_id": _child_session_id(r)} for r in live],
++                       "model": live_model(r), "child_session_id": _child_session_id(r)} for r in live],
+         "delegations": failed,
+         "outcomes": outcomes,
+     })
+@@ -102,7 +102,7 @@ def _live_work_snapshot():
+     """Immutable snapshot of live top-level children and running background processes in this process.
+     Children carry their stamped ``owner_profile_home`` and ``goal_preview`` (computed at registration
+     outside the registry lock); background processes carry ``(parent_session_id, session_key)``."""
+-    from agent.subagents.registry import _active_subagents, _active_subagents_lock, snapshot_started_at
++    from agent.subagents.registry import _active_subagents, _active_subagents_lock, live_model, snapshot_started_at
+     from terminal_backends.process_registry import process_registry
+ 
+     with _active_subagents_lock:
+@@ -114,6 +114,7 @@ def _live_work_snapshot():
+                 r.get("goal_preview") if isinstance(r.get("goal_preview"), str) else "",
+                 r.get("status"),
+                 snapshot_started_at(r),
++                live_model(r),
+             )
+             for sid, r in _active_subagents.items()
+             if not r.get("depth")
+@@ -200,7 +201,7 @@ def _roster(rid, params):
+             return _ok(rid, {"sessions": []})
+         target_key = store_home_key(db)
+         if target_key is not None:
+-            for owner_sid, owner_home, sub_id, goal_preview, status, started_at in children:
++            for owner_sid, owner_home, sub_id, goal_preview, status, started_at, model in children:
+                 if not owner_home or owner_home != target_key:
+                     continue
+                 if sid := _stored_owner(db, (owner_sid, ""), namespaces):
+@@ -211,6 +212,7 @@ def _roster(rid, params):
+                         "goal": goal_preview,
+                         "status": status,
+                         "started_at": started_at,
++                        **({"model": model} if model else {}),
+                     })
+         for owner_ids in processes:
+             if sid := _stored_owner(db, owner_ids, namespaces):
