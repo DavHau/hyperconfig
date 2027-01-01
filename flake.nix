@@ -173,6 +173,8 @@
       # The checks' nixpkgs, with the fleet's build fixes.
       checkPkgs = nixpkgs.legacyPackages.x86_64-linux.appendOverlays (
         (import ./modules/nixos/nixpkgs-fixes.nix { }).nixpkgs.overlays
+        # `<check>.only.<section>`: a VM test's chosen sections, never the check
+        ++ [ (import ./hyperhermes/lib/vm-test) ]
       );
     in
     flake-parts.lib.mkFlake { inherit inputs; } {

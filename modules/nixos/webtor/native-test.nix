@@ -496,17 +496,20 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json, base64
+    ${builtins.readFile ../../../hyperhermes/lib/vm-test/units_up.py}
     som.wait_for_unit("test-vars.service")
     som.wait_for_unit("nginx.service")
-    for u in ["webtor-redis", "webtor-nats", "webtor-s3", "webtor-db", "webtor-torrent-store",
-              "webtor-magnet2torrent", "webtor-torrent-web-seeder", "webtor-torrent-web-seeder-cleaner",
-              "webtor-torrent-http-proxy", "webtor-content-transcoder", "webtor-content-prober",
-              "webtor-torrent-archiver", "webtor-srt2vtt", "webtor-external-proxy", "webtor-rest-api",
-              "webtor-vault", "webtor-web-ui", "webtor-nginx"]:
-        som.wait_for_unit(f"{u}.service", timeout=600)
-    som.wait_for_open_port(3350, timeout=300)
-    som.wait_for_open_port(3341)
-    som.wait_for_unit("webtor-provision.service", timeout=900)
+    units = ["webtor-redis", "webtor-nats", "webtor-s3", "webtor-db", "webtor-torrent-store",
+             "webtor-magnet2torrent", "webtor-torrent-web-seeder", "webtor-torrent-web-seeder-cleaner",
+             "webtor-torrent-http-proxy", "webtor-content-transcoder", "webtor-content-prober",
+             "webtor-torrent-archiver", "webtor-srt2vtt", "webtor-external-proxy", "webtor-rest-api",
+             "webtor-vault", "webtor-web-ui", "webtor-nginx"]
+    with units_up(som, *units):
+        for u in units:
+            som.wait_for_unit(f"{u}.service", timeout=600)
+        som.wait_for_open_port(3350, timeout=300)
+        som.wait_for_open_port(3341)
+        som.wait_for_unit("webtor-provision.service", timeout=900)
 
     lan = "http://127.0.0.1:3340"
     lh = "-H 'Host: som.lan'"
@@ -518,10 +521,11 @@ pkgs.testers.runNixOSTest {
     key = som.succeed("cat /run/test-vars/webtor-api/key").strip()
     tok = som.succeed("cat /run/test-vars/webtor-stremio/token").strip()
 
+    def env(u):
+        pid = som.succeed(f"systemctl show -p MainPID --value {u}.service").strip()
+        return som.succeed(f"tr '\\0' '\\n' < /proc/{pid}/environ")
+
     with subtest("swarm: seeder limits and the tracker list reach the services"):
-        def env(u):
-            pid = som.succeed(f"systemctl show -p MainPID --value {u}.service").strip()
-            return som.succeed(f"tr '\\0' '\\n' < /proc/{pid}/environ")
         e = env("webtor-torrent-web-seeder")
         for kv in ["MAX_READAHEAD=1GB", "MAX_UNVERIFIED_BYTES=512MB", "VAULT_YIELD_READAHEAD=16MB", "ESTABLISHED_CONNS_PER_TORRENT=200", "DIAL_RATE_LIMIT=60"]:
             assert kv in e.splitlines(), kv
@@ -609,12 +613,14 @@ pkgs.testers.runNixOSTest {
         assert out == {"metas": []}, out
 
     with subtest("vault: metas (Cinemeta's for vault titles, own for wtv: ids)"):
+        # needs: vault catalogs: vault items
         m = json.loads(som.succeed(f"curl -sf {ph} '{pub}/token/{tok}/stremio/meta/series/tt2297757.json'"))["meta"]
         assert m["name"] == "Nathan for You" and m["videos"][0]["id"] == "tt2297757:1:2", m
         m = json.loads(som.succeed(f"curl -sf {ph} '{pub}/token/{tok}/stremio/meta/movie/wtv:{'e' * 40}.json'"))["meta"]
         assert m["id"] == "wtv:" + "e" * 40 and m["name"] == "Qwzx Home Video", m
 
     with subtest("vault: its torrents lead the film's and the episode's stream lists"):
+        # needs: vault catalogs: vault items
         def hashes(ct, cid):
             st = json.loads(som.succeed(f"curl -sf -m 60 {ph} '{pub}/token/{tok}/stremio/stream/{ct}/{cid}.json'"))["streams"]
             return [s.get("infoHash") or s["url"] for s in st], st
@@ -860,27 +866,31 @@ pkgs.testers.runNixOSTest {
             (som.out_dir / shot).write_bytes(base64.b64decode(png))
         assert rc == 0 and "DISCOVER-BROWSER ALL OK" in out, out[-3000:]
 
+    # (outside, so that a later section alone has them: hyperhermes/lib/vm-test)
+    import re, time
+    api = f"{lh} -H 'Authorization: Bearer {key}'"
+    def dbq(db, q):
+        b = base64.b64encode(q.encode()).decode()
+        return som.succeed(f"echo {b} | base64 -d | runuser -u webtor -- psql -h /run/postgresql -d {db} -v ON_ERROR_STOP=1 -qtA").strip()
+    def run(unit):
+        # by cursor: a finished unit is unloaded with its InvocationID
+        cur = som.succeed("journalctl --sync; journalctl -n 0 --show-cursor | sed -n 's/^-- cursor: //p'").strip()
+        som.succeed(f"systemctl start --wait {unit}; journalctl --sync")
+        return som.succeed(f"journalctl -o cat --no-pager -u {unit} --after-cursor='{cur}'")
+    def state():
+        return json.loads(som.succeed("cat /var/lib/webtor-vault-gc/state.json"))
+    def put(st):
+        b = base64.b64encode(json.dumps(st).encode()).decode()
+        som.succeed(f"echo {b} | base64 -d > /var/lib/webtor-vault-gc/state.json")
+    def vault():
+        return json.loads(som.succeed(f"curl -sf {api} {lan}/api/v1/vault"))
+    def metric(name):
+        return float(som.succeed(f"grep '^webtor_vault_gc_{name} ' /run/webtor-vault-gc/webtor-vault-gc.prom").split()[1])
+    bucket = "/var/lib/webtor/state/storage/vault"
+    # the first look makes the account's points; no pledge is taken before
+    vault()
+
     with subtest("vault cleaner: one film goes, the others stay"):
-        import re, time
-        api = f"{lh} -H 'Authorization: Bearer {key}'"
-        def dbq(db, q):
-            b = base64.b64encode(q.encode()).decode()
-            return som.succeed(f"echo {b} | base64 -d | runuser -u webtor -- psql -h /run/postgresql -d {db} -v ON_ERROR_STOP=1 -qtA").strip()
-        def run(unit):
-            # by cursor: a finished unit is unloaded with its InvocationID
-            cur = som.succeed("journalctl --sync; journalctl -n 0 --show-cursor | sed -n 's/^-- cursor: //p'").strip()
-            som.succeed(f"systemctl start --wait {unit}; journalctl --sync")
-            return som.succeed(f"journalctl -o cat --no-pager -u {unit} --after-cursor='{cur}'")
-        def state():
-            return json.loads(som.succeed("cat /var/lib/webtor-vault-gc/state.json"))
-        def put(st):
-            b = base64.b64encode(json.dumps(st).encode()).decode()
-            som.succeed(f"echo {b} | base64 -d > /var/lib/webtor-vault-gc/state.json")
-        def vault():
-            return json.loads(som.succeed(f"curl -sf {api} {lan}/api/v1/vault"))
-        def metric(name):
-            return float(som.succeed(f"grep '^webtor_vault_gc_{name} ' /run/webtor-vault-gc/webtor-vault-gc.prom").split()[1])
-        bucket = "/var/lib/webtor/state/storage/vault"
         films = {n: (h, s) for n, h, s in (l.split() for l in som.succeed("${pkgs.python3}/bin/python3 ${mkFilms}").splitlines())}
         som.succeed("systemd-run --unit=web-seed --working-directory=/srv/seed ${lib.getExe pkgs.webfs} -F -p 3334 -i 127.0.0.1 -r /srv/seed")
         som.wait_for_open_port(3334)

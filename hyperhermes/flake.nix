@@ -31,7 +31,8 @@
     let
       inherit (nixpkgs) lib;
       system = "x86_64-linux";
-      pkgs = nixpkgs.legacyPackages.${system};
+      # (with `<check>.only.<section>`, a VM test's chosen sections)
+      pkgs = nixpkgs.legacyPackages.${system}.extend (import ./lib/vm-test);
       # core's default package (upstream with the wheel patches), which the
       # checks run: the dashboards' group check is one of the patches.
       hermesPackage = import ./modules/core/package.nix {
@@ -174,6 +175,8 @@
 
       checks.${system} = {
         core = import ./checks/core { inherit pkgs self; };
+        # Chosen sections of a VM test, and waits that end early (lib/vm-test).
+        vm-test = import ./checks/vm-test { inherit pkgs nixpkgs; };
         # A systemd-nspawn container, no VM: the venv's wheel libraries
         # reach its interpreter only, not the gateway, its terminal
         # commands or a login shell.

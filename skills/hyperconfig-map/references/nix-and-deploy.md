@@ -27,6 +27,11 @@
   `repo-map` (this skill's maps are fresh), `hygiene` (CONVENTIONS.md
   lint against `tools/hygiene/baseline.txt`). `nix flake check --no-build`
   evaluates all (~1.5 min). Run one VM/container test only for module logic.
+- A VM test fails in one subtest: repeat that alone with its setup,
+  `remote-check LOG COMMIT <check>.only.<section>` (section = the subtest's
+  name as a slug; list: `nix eval .#checks.x86_64-linux.<check>.only --apply
+  builtins.attrNames`). It ends with `exit=partial`, never counts as the
+  check: run the whole check once at the end (`hyperhermes/lib/vm-test/`).
 
 ## Deploy (never from a subagent unless told)
 - `clan machines update <m> --target-host root@<m>.d --build-host localhost`

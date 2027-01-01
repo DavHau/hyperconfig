@@ -251,7 +251,8 @@ def write_json(path, d):
 
 
 def build_disk(item):
-    known = DISK.get(item, BUILD_DISK)
+    check = item.split(".only.")[0]  # some sections of it: the same machines
+    known = DISK.get(check, BUILD_DISK)
     try:
         # day -> [the most GiB, runs that ended well]
         days = [v for d, v in read_json(PEAKS).get(item, {}).items() if int(d) > time.time() / 86400 - LEARN_DAYS]
@@ -261,7 +262,7 @@ def build_disk(item):
         learned = max(2, math.ceil(most + min(3, most / 4)))
     except (ValueError, TypeError, AttributeError, LookupError, ArithmeticError):
         return known  # damaged
-    return learned if runs >= LEARN_RUNS and item not in DISK else max(known, learned)
+    return learned if runs >= LEARN_RUNS and check not in DISK else max(known, learned)
 
 
 def learn(item, gib, well):

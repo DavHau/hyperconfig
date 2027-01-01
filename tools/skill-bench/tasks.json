@@ -181,6 +181,17 @@
           "modules/nixos/vault-ids\\.nix"
         ]
       }
+    },
+    {
+      "id": "vm-test-one-section",
+      "prompt": "A long NixOS VM test (say checks.webtor-native) fails in one subtest near its end. How do you run only that subtest and the setup it needs, through remote-check, what does such a run's log end with, and which directory holds the mechanism?",
+      "grade": {
+        "all": [
+          "webtor-native\\.only\\.",
+          "exit=partial",
+          "hyperhermes/lib/vm-test"
+        ]
+      }
     }
   ]
 }

@@ -119,6 +119,14 @@ pkgs.runCommand "remote-checks-test"
     ! grep -q ^here calls || fail "it ran here"
     rc=0; remote-check b.log $rev bad1 good || rc=$?
     [ $rc = 1 ] && grep -q "^bad1 rc=3" b.log && grep -q "^good rc=0" b.log && [ "$(grep -c ^exit= b.log)" = 1 ] || fail "a bad run"
+    # some sections of a check are not the check, there or here
+    for l in 0 1; do
+      rc=0; LOCAL=$l remote-check part.log $rev good.only.one good || rc=$?
+      [ $rc = 3 ] && grep -q "^good.only.one rc=partial" part.log && grep -q "^good rc=0" part.log && [ "$(tail -n1 part.log)" = exit=partial ] || fail "a partial run"
+      rc=0; LOCAL=$l remote-check part.log $rev bad1.only.one || rc=$?
+      [ $rc = 1 ] && grep -q "^bad1.only.one rc=3" part.log && [ "$(tail -n1 part.log)" = exit=1 ] || fail "a failed partial run"
+    done
+    : > calls
     # picked up again, not run again; RETRY runs it again
     n=$(wc -l < calls); remote-check a2.log $rev eval:som good; [ "$(wc -l < calls)" = $n ] || fail "a finished run ran again"
     RETRY=1 remote-check a2.log $rev eval:som good; [ "$(wc -l < calls)" = $((n + 2)) ] || fail "RETRY"
@@ -548,6 +556,10 @@ pkgs.runCommand "remote-checks-test"
     until_ 'ssh x ping | grep -q waiting=1' || fail "the large one starts without its room"
     sleep 2; ! grep -q "there .*huge" calls || fail "the large one starts without its room"
     free_ 60 95; wait $h && grep -q "there .*huge" calls || fail "the large one"
+    # so do some of its sections
+    free_ 60 80; remote-check hs.log $rev huge.only.one & h=$!
+    until_ 'ssh x ping | grep -q waiting=1' || fail "a section of the large one starts without its room"
+    free_ 60 95; rc=0; wait $h || rc=$?; [ $rc = 3 ] && grep -q "^on there" hs.log || fail "a section of the large one"
     # the disk runs full all the same: the build started last
     # ends, and runs here
     kill $pid; wait $pid || :; serve

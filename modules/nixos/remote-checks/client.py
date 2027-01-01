@@ -4,6 +4,10 @@
     eval:<machine>   that machine's toplevel, prints the drv path
     <check>          checks.x86_64-linux.<check>
     hh:<check>       the same from the hyperhermes flake (dir=hyperhermes)
+    <check>.only.<section>
+                     a VM test's setup and that subtest alone, to repeat one that
+                     fails (hyperhermes/lib/vm-test). It is not the check: one that
+                     passes says rc=partial, the run exit=partial and ends with 3
   remote-check $TMPDIR/x.log $(git rev-parse HEAD) eval:som nix-slots
 
 It runs on @host@ by default (modules/nixos/remote-checks), where it does
@@ -76,9 +80,16 @@ def main():
             end = remote(log, rev, items, repair, retry)
         if end is None:
             end = local(log, rev, items, repair)
+        if end == "0" and any(map(partial, items)):
+            end = "partial"
         if end is not None:
             log.write(f"exit={end}\n")
-        return 0 if end == "0" else 1
+        return {"0": 0, "partial": 3}.get(end, 1)
+
+
+def partial(item):
+    """Only some sections of a check: never as good as the check."""
+    return ".only." in item
 
 
 def remember(text, rev):
@@ -398,7 +409,8 @@ class Remote:
             self.new_token()
             self.maybe = self.lost = False
         self.forget()
-        self.log.write(re.sub(r"exit=[^\n]*\n$", "", out))
+        out = re.sub(r"exit=[^\n]*\n$", "", out)
+        self.log.write(re.sub(r"^(\S+\.only\.\S+ rc=)0 ", r"\1partial ", out, flags=re.M))
         remember(out, self.rev)
         return state[5:]
 
@@ -445,7 +457,7 @@ def local(log, rev, items, repair):
             rc = 127
         rc = rc if rc >= 0 else 128 - rc
         bad |= rc != 0
-        log.write(f"\n{i} rc={rc} {time.strftime('%T')}\n")
+        log.write(f"\n{i} rc={'partial' if partial(i) and not rc else rc} {time.strftime('%T')}\n")
     return str(int(bad))
 
 
