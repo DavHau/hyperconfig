@@ -31,6 +31,15 @@
 # ports stay reachable, which only software pointed at them explicitly
 # would use.
 #
+# The kernel sends some packets without the socket's uid: the last ACK of a
+# connection closed here first, the reset or ICMP error for a closed port,
+# what a closed socket still retransmits (data included) once the tunnel's
+# rules are gone. No rule by uid sees them, and the main table routes them
+# out the uplink. The `strays` chains go by their source instead: a tunnel's
+# addresses leave through a tunnel or not at all. The peer does not
+# get them (it never did: off the tunnel they carried the wrong address) and
+# times out its side of the closed connection by itself.
+#
 # The rules must not get lost while the link stays up: without its 6000
 # rule a user's LAN/mesh/ygg traffic goes into the tunnel (2026-12-12: an
 # agent lost vit.d for a day), without 6001 it has no internet (the kill
@@ -362,6 +371,21 @@ let
       gw4 = lib.filter (a: !lib.hasInfix ":" a) t.gateways;
       gw6 = lib.filter (lib.hasInfix ":") t.gateways;
 
+      # `strays` (header): this tunnel's addresses, and the interfaces they
+      # may leave through: its users' (the fallback's included: the address
+      # is wrong there, but it is no uplink), and those of a tunnel that has
+      # one of them too (a provider may give every device the same)
+      bareAddresses = tt: map (a: lib.head (lib.splitString "/" a)) tt.addresses;
+      addrs4 = lib.filter (a: !lib.hasInfix ":" a) (bareAddresses t);
+      addrs6 = lib.filter (lib.hasInfix ":") (bareAddresses t);
+      strayIfaceSet = lib.concatMapStringsSep ", " (i: ''"${i}"'') (
+        lib.unique (
+          lib.concatMap (o: o.egressInterfaces) (
+            lib.filter (o: lib.intersectLists (bareAddresses t) (bareAddresses o) != [ ]) (lib.attrValues active)
+          )
+        )
+      );
+
       endpointsOf =
         n: tt:
         map (
@@ -519,6 +543,28 @@ let
                 ${lib.optionalString (gw6 != [ ]) ''ip6 daddr { ${lib.concatStringsSep ", " gw6} } oifname != "${iface}" reject with icmpx no-route''}
               }
             ''
+            # packets without a uid, by their source (header)
+            + lib.optionalString registered (
+              let
+                rules = lib.concatStringsSep "\n  " (
+                  lib.optional (addrs4 != [ ]) ''ip saddr { ${lib.concatStringsSep ", " addrs4} } oifname != { "lo", ${strayIfaceSet} } counter drop''
+                  ++ lib.optional (addrs6 != [ ]) ''ip6 saddr { ${lib.concatStringsSep ", " addrs6} } oifname != { "lo", ${strayIfaceSet} } counter drop''
+                );
+              in
+              ''
+                chain strays {
+                  type filter hook output priority filter; policy accept;
+                  ${rules}
+                }
+
+                # This host's IPv4 ICMP errors about a packet that came back for
+                # a masqueraded container get the tunnel's address only here.
+                chain strays-nat {
+                  type filter hook postrouting priority srcnat + 1; policy accept;
+                  ${rules}
+                }
+              ''
+            )
             + lib.optionalString (uids != [ ]) ''
               chain output {
                 type filter hook output priority filter; policy accept;

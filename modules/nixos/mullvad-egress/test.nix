@@ -9,6 +9,8 @@
 # tunnel (`tunnels.crawler`, its own key, wg-mv-crawler, table 51831)
 # carries uid 1214 and arrives at the relay as 10.64.0.3: each uid leaves
 # through its own tunnel, and each tunnel's kill switch holds on its own.
+# The relay counts what reaches it over the uplink with a tunnel's source
+# address: packets the kernel sent without a uid (./egress.nix `strays`).
 { pkgs }:
 let
   # Not under .test: unbound answers that itself (RFC 6761).
@@ -27,15 +29,73 @@ let
     ipv4 = [ "http://203.0.113.10/" ];
     ipv6 = [ "http://[2001:db8:ff::10]/" ];
   };
+  # On the relay: packets from a tunnel address that came over the uplink
+  # (before any reverse-path check).
+  leakCounters = pkgs.writeText "leak-counters.nft" ''
+    table inet leak {
+      counter tcp4 { }
+      counter tcp6 { }
+      counter icmp4 { }
+      counter icmp6 { }
+      chain prerouting {
+        type filter hook prerouting priority raw; policy accept;
+        iifname != "eth1" accept
+        ip saddr { 10.64.0.2, 10.64.0.3 } ip protocol tcp counter name tcp4
+        ip saddr { 10.64.0.2, 10.64.0.3 } ip protocol icmp counter name icmp4
+        ip6 saddr { fc00:bbbb:bbbb:bb01::2, fc00:bbbb:bbbb:bb01::3 } meta l4proto tcp counter name tcp6
+        ip6 saddr { fc00:bbbb:bbbb:bb01::2, fc00:bbbb:bbbb:bb01::3 } meta l4proto ipv6-icmp counter name icmp6
+      }
+    }
+  '';
+  # `talk <address> <log>`: one connection to the relay's echo service, a
+  # line every 0.2 s, each echo noted in <log>; ends at the first error.
+  talk = pkgs.writeText "talk.py" ''
+    import socket, sys, time
+    s = socket.create_connection((sys.argv[1], 7777), timeout=10)
+    with open(sys.argv[2], "w") as log:
+        while True:
+            s.sendall(b"x\n")
+            assert s.recv(10) == b"x\n"
+            log.write(f"{s.getsockname()[1]}\n")
+            log.flush()
+            time.sleep(0.2)
+  '';
+  # `once <address>`: one line there and back, then closes first.
+  once = pkgs.writeText "once.py" ''
+    import socket, sys
+    s = socket.create_connection((sys.argv[1], 7777), timeout=10)
+    s.sendall(b"x\n")
+    assert s.recv(10) == b"x\n"
+    s.close()
+  '';
+  # `late <address> <name>`: connects, waits for /tmp/go, then sends and
+  # closes at once: the kernel is left with unacknowledged data and no owner.
+  late = pkgs.writeText "late.py" ''
+    import os, socket, sys, time
+    s = socket.create_connection((sys.argv[1], 7777), timeout=10)
+    open(f"/tmp/late-{sys.argv[2]}", "w").close()
+    while not os.path.exists("/tmp/go"):
+        time.sleep(0.1)
+    s.sendall(b"late" * 100)
+    s.close()
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "mullvad-egress";
-  globalTimeout = 900;
+  globalTimeout = 1200;
 
   # Container tests (systemd-nspawn, no VM): WireGuard links, nftables
   # and policy routing live in each container's own netns.
   containers.relay = {
     networking.firewall.enable = false;
+    # It repeats an unanswered FIN for about 2 s, not for minutes: each is
+    # one more dropped answer on the client, in some later subtest.
+    boot.kernel.sysctl."net.ipv4.tcp_orphan_retries" = 1;
+    # Sends a line every 0.2 s on [::]:7778 (v4 too), whoever connects.
+    systemd.services.ticks = {
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig.ExecStart = "${pkgs.socat}/bin/socat -U TCP6-LISTEN:7778,ipv6only=0,reuseaddr,fork EXEC:${pkgs.writeShellScript "ticks" "while ${pkgs.coreutils}/bin/sleep 0.2; do echo x; done"}";
+    };
     networking.wireguard.interfaces.wg0 = {
       # Plus the "public" addresses: local, so reached both through the
       # tunnel and over the client's default route.
@@ -83,6 +143,17 @@ pkgs.testers.runNixOSTest {
       requires = [ "wireguard-wg0.service" ];
       serviceConfig.ExecStart = "${pkgs.socat}/bin/socat UDP4-RECVFROM:9999,bind=203.0.113.10,fork SYSTEM:'echo $$SOCAT_PEERADDR | tee -a /tmp/udp.log'";
     };
+    # Echo on [::]:7777 (v4 too); closes 0.5 s after the client, whose
+    # socket is then in the kernel's hands only (no uid).
+    systemd.services.echo = {
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig.ExecStart = "${pkgs.socat}/bin/socat -t 3 TCP6-LISTEN:7777,ipv6only=0,reuseaddr,fork SYSTEM:'${pkgs.coreutils}/bin/cat; ${pkgs.coreutils}/bin/sleep 0.5'";
+    };
+    environment.systemPackages = [
+      pkgs.curl
+      pkgs.nftables
+      pkgs.socat
+    ];
     services.unbound = {
       enable = true;
       resolveLocalQueries = false;
@@ -143,6 +214,19 @@ pkgs.testers.runNixOSTest {
 
       networking.useNetworkd = true;
       networking.nftables.enable = true;
+      # 4444: nothing listens (the kernel itself answers); 4445: a host
+      # service (below)
+      networking.firewall.allowedTCPPorts = [
+        4444
+        4445
+      ];
+      networking.firewall.allowedUDPPorts = [ 4444 ];
+      systemd.services.host-service = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig = {
+          ExecStart = "${pkgs.python3}/bin/python3 -m http.server --bind :: --directory ${pkgs.writeTextDir "index.html" "host"} 4445";
+        };
+      };
       networking.defaultGateway = {
         address = "192.168.1.2";
         interface = "eth1";
@@ -356,10 +440,14 @@ pkgs.testers.runNixOSTest {
         pkgs.dig
         pkgs.socat
         pkgs.iputils
+        pkgs.python3
       ];
     };
 
   testScript = ''
+    import re
+    import time
+
     def diag():
         print(client.execute("set -x; ip route get 203.0.113.10 uid 1210; ip -6 route get 2001:db8:ff::10 uid 1210; wg show; ip -s link show wg-mullvad; nft list ruleset | grep -A8 'chain tunneled'; ip route; ip addr")[1])
         print(relay.execute("set -x; wg show; ip route; ip -6 route; ip addr; sysctl net.ipv4.conf.all.rp_filter net.ipv4.conf.wg0.rp_filter")[1])
@@ -557,6 +645,170 @@ pkgs.testers.runNixOSTest {
             assert curl(user, public[0]) == "192.168.1.1"
             assert curl(user, public[1]) == "2001:db8:1::1"
 
+    relay.succeed("nft -f ${leakCounters}")
+    relay.wait_for_unit("echo.service")
+    client.wait_for_unit("host-service.service")
+
+    def leaked():
+        """What came over the uplink with a tunnel's source address since
+        the last call."""
+        out = relay.succeed("nft reset counters table inet leak")
+        return {k: int(n) for k, n in re.findall(r"counter (\w+) \{\s+packets (\d+)", out)}
+
+    def strays(table="mullvad-egress", chain="strays"):
+        """Packets the client dropped for that, v4 and v6."""
+        out = client.execute(f"nft list chain inet {table} {chain}")[1]
+        return [int(n) for n in re.findall(r"packets (\d+)", out)]
+
+    def no_leak(what):
+        seen = leaked()
+        print(f"{what}: over the uplink {seen}, dropped {strays()} {strays('mullvad-egress-crawler')}")
+        assert seen == {"tcp4": 0, "tcp6": 0, "icmp4": 0, "icmp6": 0}, f"{what}: {seen} from a tunnel address over the uplink"
+
+    def settled(table="mullvad-egress", chain="strays"):
+        """`strays` once no earlier connection can add to it: neither side
+        still repeats anything."""
+        for node in [relay, client]:
+            node.wait_until_succeeds("test -z \"$(ss -Htan state last-ack state closing state fin-wait-1 | grep -E '10.64.0.[23]\\]?:|bb01::[23]\\]:')\"", timeout=90)
+        return strays(table, chain)
+
+    def dropped_more(since, what, table="mullvad-egress", chain="strays", v6_only=False):
+        """The case really produced such packets, v4 and v6."""
+        for _ in range(100):
+            now = strays(table, chain)
+            if len(now) == 2 and now[1] > since[1] and (v6_only or now[0] > since[0]):
+                return
+            time.sleep(0.1)
+        raise AssertionError(f"{what}: dropped {since} -> {now}, the case was not exercised")
+
+    def closes_first(user):
+        for addr in talkers.values():
+            client.succeed(f"runuser -u {user} -- ${pkgs.python3}/bin/python3 ${once} {addr}")
+        time.sleep(2)
+
+    def talking(name):
+        """The talker's local ports so far (one = never reconnected)."""
+        return client.succeed(f"cat /tmp/talk-{name}").split()
+
+    def talks_on(name):
+        n = len(talking(name))
+        client.wait_until_succeeds(f"test $(wc -l < /tmp/talk-{name}) -gt {n + 5}", timeout=30)
+
+    def start_talkers():
+        for name, addr in talkers.items():
+            client.succeed(f"rm -f /tmp/talk-{name}")
+            client.succeed(f"systemd-run --collect --unit=talk-{name} --uid=tunneled ${pkgs.python3}/bin/python3 ${talk} {addr} /tmp/talk-{name}")
+            client.wait_until_succeeds(f"test -s /tmp/talk-{name}", timeout=30)
+
+    def closes_late(what, cut, **exercised):
+        """Sockets closed with data to send after `cut`: the kernel keeps
+        sending it, without a uid."""
+        # while the tunnel still works, so that earlier sockets can finish
+        settled()
+        client.succeed("rm -f /tmp/go /tmp/late-*")
+        for name, addr in talkers.items():
+            client.succeed(f"systemd-run --collect --unit=late-{name} --uid=tunneled ${pkgs.python3}/bin/python3 ${late} {addr} {name}")
+            client.wait_until_succeeds(f"test -e /tmp/late-{name}", timeout=30)
+        no_leak(f"everything until: {what}")
+        for cmd in cut:
+            client.succeed(cmd)
+        dropped = strays()
+        client.succeed("touch /tmp/go")
+        client.wait_until_succeeds("! systemctl is-active late-v4.service late-v6.service", timeout=30)
+        time.sleep(5)
+        no_leak(what)
+        dropped_more(dropped, what, **exercised)
+
+    talkers = {"v4": "203.0.113.10", "v6": "2001:db8:ff::10"}
+
+    with subtest("no uid: the last ACK of a closed connection stays off the uplink"):
+        for user, table in [("tunneled", "mullvad-egress"), ("crawler", "mullvad-egress-crawler")]:
+            dropped = settled(table)
+            closes_first(user)
+            no_leak(f"{user} closed first")
+            dropped_more(dropped, f"{user} closed first", table)
+
+    with subtest("no uid: the answer for a closed port stays off the uplink"):
+        dropped = settled()
+        # from the relay's public addresses, through the tunnel
+        relay.execute("curl -sS --max-time 2 --interface 203.0.113.10 http://10.64.0.2:4444/")
+        relay.execute("curl -sS --max-time 2 --interface 2001:db8:ff::10 'http://[fc00:bbbb:bbbb:bb01::2]:4444/'")
+        no_leak("reset for a closed TCP port")
+        dropped_more(dropped, "reset for a closed TCP port")
+        dropped = settled()
+        relay.succeed("echo x | socat -u - UDP4-SENDTO:10.64.0.2:4444,bind=203.0.113.10")
+        relay.succeed("echo x | socat -u - 'UDP6-SENDTO:[fc00:bbbb:bbbb:bb01::2]:4444,bind=[2001:db8:ff::10]'")
+        time.sleep(1)
+        no_leak("ICMP error for a closed UDP port")
+        dropped_more(dropped, "ICMP error for a closed UDP port")
+
+    with subtest("no uid: other users and host services are left alone"):
+        dropped = settled() + settled("mullvad-egress-crawler")
+        assert len(dropped) == 4, dropped
+        for user in ["direct", "root"]:
+            for url, src in zip(public, ["192.168.1.1", "2001:db8:1::1"]):
+                assert curl(user, url) == src
+        for host in ["192.168.1.1", "[2001:db8:1::1]"]:
+            assert relay.succeed(f"curl -sS --max-time 5 http://{host}:4445/").strip() == "host"
+            # the reset for a closed port still gets out: refused (7), no timeout
+            rc = relay.execute(f"curl -sS --max-time 5 http://{host}:4444/")[0]
+            assert rc == 7, f"closed port on {host}: curl exited {rc}"
+        # their last ACKs arrived: nothing is left waiting for one
+        relay.wait_until_succeeds("test -z \"$(ss -Htan state last-ack | grep -E '192.168.1.1|2001:db8:1::1')\"", timeout=10)
+        assert strays() + strays("mullvad-egress-crawler") == dropped
+
+    with subtest("no uid: a reload keeps open connections, restarts don't leak"):
+        start_talkers()
+        # and one of the container's, masqueraded
+        client.succeed("systemd-run --collect --unit=talk-guest ${pkgs.iproute2}/bin/ip netns exec guest ${pkgs.python3}/bin/python3 ${talk} 203.0.113.10 /tmp/talk-guest")
+        client.wait_until_succeeds("test -s /tmp/talk-guest", timeout=30)
+        client.succeed("systemctl reload nftables.service")
+        for name in [*talkers, "guest"]:
+            talks_on(name)
+            assert len(set(talking(name))) == 1
+        no_leak("nftables reload")
+        client.succeed("systemctl stop talk-guest.service")
+        # a service stopped with its connection open
+        dropped = settled()
+        for name in talkers:
+            client.succeed(f"systemctl stop talk-{name}.service")
+        time.sleep(2)
+        no_leak("tunneled service stopped")
+        dropped_more(dropped, "tunneled service stopped")
+        start_talkers()
+        client.succeed("systemctl restart nftables.service")
+        client.succeed("systemctl restart systemd-networkd.service")
+        client.wait_until_succeeds("ip rule | grep -q 'uidrange 1210-1210 lookup 51830'", timeout=60)
+        client.wait_until_succeeds("runuser -u tunneled -- curl -sS --max-time 3 http://203.0.113.10/ | grep -qx 10.64.0.2", timeout=60)
+        dropped = settled()
+        # (should the restart have ended them, they are gone already)
+        client.execute("systemctl stop talk-v4.service talk-v6.service")
+        closes_first("tunneled")
+        no_leak("nftables and networkd restarted")
+        dropped_more(dropped, "nftables and networkd restarted")
+
+    with subtest("no uid: errors about a container's returning packets stay off the uplink"):
+        # the relay sends on, but the container's address is gone: a slot
+        # stopped with its connections open
+        # (IPv6 errors have the tunnel's address in the output hook already)
+        dropped = [settled(chain="strays-nat")[0], settled()[1]]
+        for name, addr in [("v4", "TCP4:203.0.113.10:7778"), ("v6", "TCP6:[2001:db8:ff::10]:7778")]:
+            client.succeed(f"systemd-run --collect --unit=ticks-{name} ${pkgs.iproute2}/bin/ip netns exec guest ${pkgs.socat}/bin/socat -u {addr} OPEN:/tmp/ticks-{name},creat")
+            client.wait_until_succeeds(f"test -s /tmp/ticks-{name}", timeout=30)
+        gone = ["-4 route {} unreachable 10.250.0.2/32", "-6 route {} unreachable fd99::2/128 metric 1"]
+        for route in gone:
+            client.succeed("ip " + route.format("add"))
+        time.sleep(5)
+        no_leak("container gone, server sends on")
+        now = [strays(chain="strays-nat")[0], strays()[1]]
+        print(f"container gone: dropped v4 after NAT, v6 {dropped} -> {now}")
+        assert now[0] > dropped[0] and now[1] > dropped[1], "the case was not exercised"
+        for route in gone:
+            client.succeed("ip " + route.format("del"))
+        client.succeed("systemctl stop ticks-v4.service ticks-v6.service")
+        assert gcurl(public[0]) == "10.64.0.2"
+        assert gcurl(public[1]) == "fc00:bbbb:bbbb:bb01::2"
+
     with subtest("LAN and excluded prefixes stay direct for the tunneled user"):
         assert curl("tunneled", "http://192.168.1.2/") == "192.168.1.1"
         assert curl("tunneled", "http://[2001:db8:1::2]/") == "2001:db8:1::1"
@@ -634,6 +886,8 @@ pkgs.testers.runNixOSTest {
         client.wait_until_succeeds(f"test $(systemctl show -p ExecMainExitTimestampMonotonic --value {unit}) != 0 && test $(systemctl show -p ActiveState --value {unit}) != activating", timeout=90)
         inv = client.succeed(f"systemctl show -p InvocationID --value {unit}").strip()
         status = client.succeed(f"systemctl show -p ExecMainStatus --value {unit}").strip()
+        # journald may not have stored its last lines yet
+        client.succeed("journalctl --sync")
         return status, client.succeed(f"journalctl _SYSTEMD_INVOCATION_ID={inv} --no-pager -o cat")
 
     with subtest("rules check: lost rules come back, a missing 6001 never leaks"):
@@ -745,8 +999,19 @@ pkgs.testers.runNixOSTest {
         after = client.succeed("ip rule; ip -6 rule")
         assert sorted(after.splitlines()) == sorted(expected.splitlines()), f"{expected}\n->\n{after}"
 
+    with subtest("no uid: data of a closed socket stays off the uplink without the tunnel's rules"):
+        closes_late(
+            "closed with data to send, rules gone",
+            [f"ip {f} rule del priority 6001 uidrange 1210-1210 table 51830" for f in ["-4", "-6"]],
+        )
+        client.succeed("systemctl start mullvad-egress-rules-check.service")
+        assert curl("tunneled", public[0]) == "10.64.0.2"
+        assert curl("tunneled", public[1]) == "fc00:bbbb:bbbb:bb01::2"
+
     with subtest("tunnel down: refused v4 and v6, no fallback to the uplink"):
-        client.succeed("ip link set wg-mullvad down")
+        # IPv4 sends nothing then (the address is gone with the link), IPv6
+        # does
+        closes_late("closed with data to send, tunnel down", ["ip link set wg-mullvad down"], v6_only=True)
         # networkd drops the link's rules: only nftables stands in the way.
         # (the crawler tunnel's own probe rule, uid 0 oif wg-mv-crawler, stays)
         client.fail("ip rule | grep uidrange | grep -v 'oif wg-mv-crawler uidrange 0-0' | grep -qv 1214-1214")
