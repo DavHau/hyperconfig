@@ -100,6 +100,44 @@ get the same 404; requests are rate-limited per address (10/s add-on,
 40/s files) and for the whole host (400/s); tv.davhau.com logs no request
 and only critical errors; every answer has `Referrer-Policy: no-referrer`.
 
+## Kodi: the vault in its library
+
+`https://tv.davhau.com/kodi/` lists the vault as folders for Kodi: `movies/`
+and `shows/<name>/`, each file with an `.nfo` (title, plot, poster, episode
+number), so Kodi's own Movies and TV shows fill without any scraping of
+release names (`modules/nixos/nuvio-addon/app/nuvio_addon/kodi.py`; the files
+come from Webtor's `vault/files.json`, `web-ui-vault-files.patch`).
+
+- **Login:** HTTP Basic, any user name, password = the person's 12-character
+  code, the last part of their address (setup page, section "Kodi"). Without
+  it: 401, from everywhere. A revoked or reset address ends it. GET and HEAD
+  only.
+- **Playing** is the original file with Range, no transcoding, from the same
+  Webtor link as in Nuvio, so it counts as watched for the vault's cleaner.
+  Listing and HEAD never reach Webtor: a library scan is not watching. Kodi
+  must not read films during a scan either: `myvideos.extractflags`,
+  `extractthumb` and `extractchapterthumbs` stay off.
+- **What is listed:** files stored in the vault, those of a torrent that is
+  still being stored too. Webtor down = 503 (Kodi keeps its library), never an
+  empty list. Names stay the same once given (only a torrent nothing had
+  identified moves to its real title), since a renamed file is a new,
+  unwatched film to Kodi; a show's folder date moves when its files change.
+  `/kodi/version` changes whenever there is something to scan.
+
+**On the TV** (`tools/tv-kodi/`): `deploy.sh setup` writes the two sources,
+the login, the home menu (Movies, TV shows, Videos, settings), English menus,
+German sound where a file has it, and no update pop-ups, into Kodi's files
+over adb. It refuses while Kodi runs, keeps a backup on som first and prints
+the way back (`deploy.sh restore <backup>`). `deploy.sh stick` does it without
+the vault. Its small service add-on (`service.vault.refresh`) asks
+`/kodi/version` every 5 minutes, scans and cleans up when it changed and
+nothing plays, and opens a USB stick plugged in on the home screen. A new
+address for the person needs `deploy.sh setup` again.
+
+Why not WebDAV (there was one until 2026-12-16): it showed the torrents' own
+names, which Kodi's scrapers guess from; `.strm` files would need a writer on
+the TV; an add-on on the Stremio address has no library, resume or "watched".
+
 ## The add-ons with shared tokens (old, still working)
 
 Until Dave's TV and phone use their own address, the three add-ons with

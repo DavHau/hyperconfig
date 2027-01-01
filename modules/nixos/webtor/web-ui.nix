@@ -117,6 +117,11 @@
 #     pieces nobody offers, that the others play) instead of "Transfer
 #     failed"; the reaper's transfer timeout (7 days funded, not vaulted)
 #     deletes nothing while the vault holds files of it or does not answer.
+#   - ./web-ui-vault-files.patch: /stremio/vault/files.json (the add-on's
+#     token): every film and episode file STORED in the vault with title,
+#     year, poster, season/episode (packEpisodeFile's reading) and its
+#     /resolve link; a torrent it could not read is named in `failed`, an
+#     unreadable vault is a 503. ../nuvio-addon makes Kodi's folders of it.
 # `templates` (passthru): upstream's templates with ./web-ui-dub.patch, the
 # "Dub (AI)" form on a video's file card (../dubbing, docs/ai-dubbing.md),
 # and ./web-ui-landing.patch, Discover's link to the old front page
@@ -157,6 +162,7 @@ buildGoModule (finalAttrs: {
     ./web-ui-packs.patch
     ./web-ui-cold.patch
     ./web-ui-vault-partial.patch
+    ./web-ui-vault-files.patch
   ];
 
   vendorHash = "sha256-60tbZF2DukYZd2FN8OwuFWY3VwMhPyWqR0luNT+tdWQ=";
@@ -239,6 +245,7 @@ buildGoModule (finalAttrs: {
       github.com/webtor-io/web-ui/services/stremio \
       github.com/webtor-io/web-ui/services/torznab \
       github.com/webtor-io/web-ui/services/auth \
+      github.com/webtor-io/web-ui/services/vault \
       github.com/webtor-io/web-ui/handlers/stremio \
       github.com/webtor-io/web-ui/handlers/discover \
       github.com/webtor-io/web-ui/jobs \

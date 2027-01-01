@@ -124,6 +124,7 @@ def render(cfg: dict, account: str, link: str | None, csrf: str, admin_rows: lis
     if link:
         parts.append(local_section(link))
         parts.append(stremio_section(link))
+        parts.append(kodi_section(link))
 
     parts.append(
         "<h2>3. Settings that matter</h2><div class=box><ul>"
@@ -243,6 +244,24 @@ def stremio_section(link: str) -> str:
         "Dubbed audio (AI) needs a player that plays HLS: not tested on TVs. "
         "Stremio keeps your address in your Stremio account: if that account is shared, "
         "so is the address.</p></div>"
+    )
+
+
+def kodi_section(link: str) -> str:
+    """The vault as folders (kodi.py): the code is the password."""
+    e = html.escape
+    base, _, code = link.rpartition("/")
+    host = base.split("://", 1)[1]
+    return (
+        "<h2>Kodi</h2><div class=box>"
+        "<p>Kodi can show the films and series of the <b>Vault</b> in its own library. Read-only.</p>"
+        "<ol><li>In Kodi: Videos, Files, Add videos, Browse, Add network location.</li>"
+        f"<li>Protocol <b>Web server directory (HTTPS)</b>, server <code>{e(host)}</code>, remote path <code>kodi/movies</code>, "
+        "user name <code>tv</code>, password:</li></ol>"
+        f"<div class=link id=kodipw>{e(code)}</div><button type=button data-copy=kodipw>Copy</button>"
+        "<ol start=3><li>This directory contains <b>Movies</b>, information provider <b>Local information only</b>.</li>"
+        "<li>The same again with <code>kodi/shows</code> and <b>TV shows</b>.</li></ol>"
+        "<p class=muted>The password is the last part of your address above: a new address is a new password.</p></div>"
     )
 
 

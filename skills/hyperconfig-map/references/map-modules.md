@@ -505,6 +505,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/nuvio-addon/test.nix — The per-person Nuvio add-on in a VM (checks.x86_64-linux.nuvio-addon): <- flake.nix
 - modules/nixos/nuvio-addon/app/nuvio_addon/__init__.py — -
 - modules/nixos/nuvio-addon/app/nuvio_addon/core.py — -
+- modules/nixos/nuvio-addon/app/nuvio_addon/kodi.py — -
 - modules/nixos/nuvio-addon/app/nuvio_addon/page.py — -
 - modules/nixos/nuvio-addon/app/nuvio_addon/server.py — -
 - modules/nixos/nuvio-addon/app/nuvio_addon/state.py — -
@@ -1103,6 +1104,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 ### tools/slot-onboard
 - tools/slot-onboard/default.nix — - <- modules/flake-parts/slot-onboard.nix
 - tools/slot-onboard/slot-onboard.sh — slot-onboard <machine> <slot> <- tools/slot-onboard/default.nix
+### tools/tv-kodi
+- tools/tv-kodi/deploy.sh — !/usr/bin/env bash Kodi on the living-room TV:
 ### tools/voice-bench
 - tools/voice-bench/bench-audio.sh — !/usr/bin/env bash Audio bench of the Sophon path, silent (no speaker):
 - tools/voice-bench/default.nix — The voice bench (./README.md) as Nix outputs: <- flake.nix, modules/flake-parts/apps.voice-bench.nix

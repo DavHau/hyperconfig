@@ -903,6 +903,32 @@ pkgs.testers.runNixOSTest {
         som.succeed(f"echo keep > {bucket}/../beside; echo keep > /srv/other")
         assert vault()["points"]["funded"] > 0
 
+        # ./web-ui-vault-files.patch: the stored files one by one, each link
+        # opens its file; a torrent that is not complete yet lists the files
+        # the vault service has
+        # (asked as ../nuvio-addon does, at Webtor's own port)
+        web = "http://127.0.0.1:3341"
+        vf = f"{web}/token/{tok}/stremio/vault/files.json"
+        def stored_files():
+            r = json.loads(som.succeed(f"curl -sf {ph} '{vf}'"))
+            assert r["failed"] == [], r
+            return {f["hash"]: f for f in r["files"]}
+        sf = stored_files()
+        assert sf.keys() == {h for h, _ in films.values()}, sf
+        for n, (h, digest) in films.items():
+            u = sf[h]["url"].replace("https://${host}", pub)
+            loc = som.succeed(f"curl -s -o /dev/null -w '%{{redirect_url}}' {ph} '{u}'").strip()
+            assert "/torrent-http-proxy/" in loc and loc.split("?")[0].endswith(sf[h]["file"]), (n, loc)
+        one = films["played"][0]
+        dbq("webtor", f"UPDATE vault.resource SET vaulted = false WHERE resource_id = '{one}'")
+        assert one in stored_files()
+        dbq("webtor_vault", f"UPDATE file SET status = 1 WHERE hash = (SELECT file_hash FROM resource_file WHERE resource_id = '{one}')")
+        assert stored_files().keys() == sf.keys() - {one}
+        dbq("webtor_vault", f"UPDATE file SET status = 2 WHERE hash = (SELECT file_hash FROM resource_file WHERE resource_id = '{one}')")
+        dbq("webtor", f"UPDATE vault.resource SET vaulted = true WHERE resource_id = '{one}'")
+        assert code(f"{ph} '{web}/token/00000000-0000-4000-8000-000000000000/stremio/vault/files.json'") in ("401", "403")
+        assert code(f"{ph} '{pub}/token/{tok}/stremio/vault/files.json'") == "307", "not past the login's gate"
+
         # the first tick: every film counts from now; then a month passes.
         # One journal file is not readable for the unit, as one that journald
         # archived on the first boot before tmpfiles set the group

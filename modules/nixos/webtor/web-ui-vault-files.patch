@@ -1,0 +1,762 @@
+diff --git a/handlers/stremio/handler.go b/handlers/stremio/handler.go
+index 90277ea0..048701cc 100644
+--- a/handlers/stremio/handler.go
++++ b/handlers/stremio/handler.go
+@@ -83,6 +83,7 @@ func RegisterHandler(c *cli.Context, r *gin.Engine, at *at.AccessToken, b *strem
+ 	grapi.GET("/catalog/:type/*id", h.catalog)
+ 	grapi.GET("/stream/:type/*id", h.stream)
+ 	grapi.GET("/meta/:type/*id", h.meta)
++	grapi.GET("/vault/files.json", h.vaultFiles)
+ 	// Stremio validates a binge stream's playback URL with a HEAD request
+ 	// before auto-playing the next episode (see stremio-core player binge
+ 	// logic). Gin does not auto-register HEAD for a GET route, so without
+@@ -167,6 +168,25 @@ func (s *Handler) catalog(c *gin.Context) {
+ 	c.JSON(http.StatusOK, resp)
+ }
+ 
++// vaultFiles lists the vault's stored films and episodes file by file, each
++// with its link (services/stremio/vault_files.go), for players that browse
++// folders instead of Stremio catalogs.
++func (s *Handler) vaultFiles(c *gin.Context) {
++	ctx, cancel := context.WithTimeout(c.Request.Context(), 25*time.Second)
++	defer cancel()
++	vs, err := s.b.BuildVaultFilesService(auth.GetUserFromContext(c), api.GetClaimsFromContext(c), c.Query(sv.AccessTokenParamName))
++	if err == nil {
++		var resp *stremio.VaultFilesResponse
++		if resp, err = vs.List(ctx); err == nil {
++			c.JSON(http.StatusOK, resp)
++			return
++		}
++	}
++	// no answer, never a short one: the reader would take films for removed
++	log.WithError(err).Warn("vault files failed")
++	c.AbortWithStatus(http.StatusServiceUnavailable)
++}
++
+ func (s *Handler) meta(c *gin.Context) {
+ 	ct := c.Param("type")
+ 	id := s.cleanResourceID(c.Param("id"))
+diff --git a/services/stremio/builder.go b/services/stremio/builder.go
+index c72c946c..ea3f2b26 100644
+--- a/services/stremio/builder.go
++++ b/services/stremio/builder.go
+@@ -16,6 +16,7 @@ import (
+ 	lr "github.com/webtor-io/web-ui/services/link_resolver"
+ 	rum "github.com/webtor-io/web-ui/services/request_url_mapper"
+ 	tn "github.com/webtor-io/web-ui/services/torznab"
++	"github.com/webtor-io/web-ui/services/vault"
+ )
+ 
+ type Builder struct {
+@@ -35,6 +36,8 @@ type Builder struct {
+ 	// packs: bitmagnet's torrent file lists (the vault catalog's
+ 	// bitmagnet URL) for the season-pack check; nil without one
+ 	packs packFileLister
++	// Vault's own API: which files of a torrent are stored
++	vaultAPI *vault.Api
+ }
+ 
+ func NewBuilder(c *cli.Context, pg *cs.PG, cl *http.Client, rapi *api.Api, requestURLMapper *rum.RequestURLMapper, tnClient *tn.Client, titles tn.TitleResolver) *Builder {
+@@ -44,7 +47,9 @@ func NewBuilder(c *cli.Context, pg *cs.PG, cl *http.Client, rapi *api.Api, reque
+ 	}
+ 	return &Builder{
+ 		packs: packs,
+-		pg:    pg,
++		// not cl: that one refuses loopback, where our Vault listens
++		vaultAPI: vault.NewApi(c, &http.Client{Timeout: 15 * time.Second}),
++		pg:       pg,
+ 		cache: lazymap.New[*StreamsResponse](&lazymap.Config{
+ 			Expire:      1 * time.Minute,
+ 			ErrorExpire: 10 * time.Second,
+@@ -98,6 +103,24 @@ func (s *Builder) BuildVaultService(u *auth.User, apiClaims *api.Claims) (*Vault
+ 	return NewVault(VaultEntriesFromDB(db, u.ID), s.vault, s.files(), apiClaims), nil
+ }
+ 
++// BuildVaultFilesService lists the vault file by file (vault_files.go).
++func (s *Builder) BuildVaultFilesService(u *auth.User, apiClaims *api.Claims, token string) (*VaultFiles, error) {
++	db := s.pg.Get()
++	if db == nil {
++		return nil, errors.New("database not initialized")
++	}
++	link := NewEnrichStream(nil, nil, u, nil, s.domain, token, s.secret)
++	return &VaultFiles{
++		vault:    NewVault(VaultEntriesFromDB(db, u.ID), s.vault, s.files(), apiClaims),
++		complete: vaultedFromDB(db),
++		stored:   s.vaultAPI.FileStored,
++		titles:   s.titles,
++		link: func(hash string, idx int) string {
++			return link.generateRedirectURL(&StreamItem{InfoHash: hash, FileIdx: idx}, "")
++		},
++	}, nil
++}
++
+ func (s *Builder) BuildCatalogService(u *auth.User) (CatalogService, error) {
+ 	db := s.pg.Get()
+ 	if db == nil {
+diff --git a/services/stremio/vault_catalog.go b/services/stremio/vault_catalog.go
+index 3293e89c..f89bdd07 100644
+--- a/services/stremio/vault_catalog.go
++++ b/services/stremio/vault_catalog.go
+@@ -139,6 +139,9 @@ func (s *VaultLookup) aliasNames(ctx context.Context, imdb string) []string {
+ 		return nil
+ 	}
+ 	a, err := s.aliases.Aliases(ctx, imdb)
++	if !errors.Is(err, tn.ErrNoWikidataItem) {
++		noteGap(ctx, err)
++	}
+ 	if err != nil || a == nil {
+ 		return nil
+ 	}
+@@ -154,6 +157,9 @@ func (s *VaultLookup) Identify(e VaultEntry) *VaultIdent {
+ 		defer cancel()
+ 		return s.identify(ctx, e)
+ 	})
++	if gap := (*gapError)(nil); errors.As(err, &gap) && gap.id != nil {
++		return gap.id
++	}
+ 	if err != nil || id == nil {
+ 		return fallbackIdent(e)
+ 	}
+@@ -172,7 +178,45 @@ func (s *VaultLookup) Known(e VaultEntry) (*VaultIdent, bool) {
+ // errVaultMiss: nothing identified the torrent (cached as a failure: briefly).
+ var errVaultMiss = errors.New("vault torrent not identified")
+ 
++// Sure reports whether id is the current identification of e and every source
++// that was asked for it answered.
++func (s *VaultLookup) Sure(e VaultEntry, id *VaultIdent) bool {
++	cur, ok := s.Known(e)
++	if !ok || cur.ID != id.ID || cur.Type != id.Type {
++		return false
++	}
++	_, err := s.idents.Get(strings.ToLower(e.Hash), func() (*VaultIdent, error) { return s.identify(context.Background(), e) })
++	return err == nil || errors.Is(err, errVaultMiss)
++}
++
++// gapError is an identification (nil: none) made while a source did not
++// answer: used like any other, but cached as briefly as a failure.
++type gapError struct {
++	id    *VaultIdent
++	cause error
++}
++
++func (e *gapError) Error() string { return "identified without all sources: " + e.cause.Error() }
++
++type gapKey struct{}
++
++// noteGap records a source that did not answer, for identify.
++func noteGap(ctx context.Context, err error) {
++	if gap, ok := ctx.Value(gapKey{}).(*error); ok && err != nil {
++		*gap = err
++	}
++}
++
+ func (s *VaultLookup) identify(ctx context.Context, e VaultEntry) (*VaultIdent, error) {
++	var gap error
++	id, err := s.identifyBySources(context.WithValue(ctx, gapKey{}, &gap), e)
++	if gap != nil && (err == nil || errors.Is(err, errVaultMiss)) {
++		return nil, &gapError{id, gap}
++	}
++	return id, err
++}
++
++func (s *VaultLookup) identifyBySources(ctx context.Context, e VaultEntry) (*VaultIdent, error) {
+ 	p := parseVaultName(e.Name)
+ 	// 1. bitmagnet
+ 	if s.bitmagnetURL != "" && e.Hash != "" {
+@@ -190,6 +234,10 @@ func (s *VaultLookup) identify(ctx context.Context, e VaultEntry) (*VaultIdent,
+ 		if err != nil && (p.title == "" || s.cinemetaURL == "") {
+ 			return nil, err
+ 		}
++		if err == nil && imdb != "" && kind != "" {
++			_, err = s.rawMeta(ctx, kind, imdb)
++		}
++		noteGap(ctx, err)
+ 	}
+ 	// 2. the name in Cinemeta (a film without a year in its name is too
+ 	// loose to match: a short title's search lists one namesake that is
+@@ -379,6 +427,9 @@ func (s *VaultLookup) bitmagnet(ctx context.Context, hash string) (string, strin
+ 	}
+ 	req.Header.Set("Content-Type", "application/json")
+ 	var out struct {
++		Errors []struct {
++			Message string `json:"message"`
++		} `json:"errors"`
+ 		Data struct {
+ 			TorrentContent struct {
+ 				Search struct {
+@@ -399,6 +450,9 @@ func (s *VaultLookup) bitmagnet(ctx context.Context, hash string) (string, strin
+ 	if err := s.do(req, &out); err != nil {
+ 		return "", "", err
+ 	}
++	if len(out.Errors) > 0 {
++		return "", "", errors.New("bitmagnet: " + out.Errors[0].Message)
++	}
+ 	items := out.Data.TorrentContent.Search.Items
+ 	if len(items) == 0 || items[0].Content == nil {
+ 		return "", "", nil
+diff --git a/services/stremio/vault_files.go b/services/stremio/vault_files.go
+new file mode 100644
+index 00000000..5002d668
+--- /dev/null
++++ b/services/stremio/vault_files.go
+@@ -0,0 +1,276 @@
++package stremio
++
++// The vault file by file (hyperconfig, web-ui-vault-files.patch), for players
++// that show a folder (Kodi) and not Stremio's catalogs: each film and each
++// episode STORED in the vault with its title, its season and episode and a
++// /stremio/resolve link of exactly that file. Identification is the vault
++// catalog's (vault_catalog.go).
++//
++// The reader drops what is missing from the answer, so what could not be read
++// this time is named in Failed. So is a torrent a source of its
++// identification did not answer for: its files are then only a guess.
++
++import (
++	"context"
++	"path"
++	"sort"
++	"strings"
++	"sync"
++
++	"github.com/go-pg/pg/v10"
++	"github.com/pkg/errors"
++	ra "github.com/webtor-io/rest-api/services"
++	"github.com/webtor-io/web-ui/services/api"
++	tn "github.com/webtor-io/web-ui/services/torznab"
++)
++
++// VaultFile is one film or episode. Season 0 with an Episode is a file of a
++// series that names no episode (Episode is then its place in the torrent).
++type VaultFile struct {
++	Type      string `json:"type"` // movie | series
++	ID        string `json:"id"`   // tt... or wtv:<infohash>
++	Name      string `json:"name"`
++	Year      string `json:"year,omitempty"`
++	Poster    string `json:"poster,omitempty"`
++	Hash      string `json:"hash"`
++	Idx       int    `json:"idx"`
++	File      string `json:"file"`
++	Size      int64  `json:"size"`
++	Added     int64  `json:"added"`
++	Label     string `json:"label,omitempty"`
++	Season    int    `json:"season,omitempty"`
++	Episode   int    `json:"episode,omitempty"`
++	EpisodeTo int    `json:"episode_to,omitempty"`
++	// Guess: Cinemeta did not answer, the numbers are the file name's own
++	Guess bool   `json:"guess,omitempty"`
++	URL   string `json:"url"`
++}
++
++type VaultFilesResponse struct {
++	Files  []VaultFile `json:"files"`
++	Failed []string    `json:"failed"`
++}
++
++type VaultFiles struct {
++	vault *Vault
++	// complete: the torrents stored as a whole
++	complete func(ctx context.Context) (map[string]bool, error)
++	stored   func(ctx context.Context, hash, path string) (bool, error)
++	titles   tn.TitleResolver
++	link     func(hash string, idx int) string
++}
++
++func vaultedFromDB(db *pg.DB) func(ctx context.Context) (map[string]bool, error) {
++	return func(ctx context.Context) (map[string]bool, error) {
++		var ids []string
++		if _, err := db.WithContext(ctx).Query(&ids, `SELECT resource_id FROM vault.resource WHERE vaulted`); err != nil {
++			return nil, errors.Wrap(err, "failed to list stored torrents")
++		}
++		out := map[string]bool{}
++		for _, id := range ids {
++			out[strings.ToLower(id)] = true
++		}
++		return out, nil
++	}
++}
++
++const vaultFilesAtOnce = 4
++
++func (s *VaultFiles) List(ctx context.Context) (*VaultFilesResponse, error) {
++	complete, err := s.complete(ctx)
++	if err != nil {
++		return nil, err
++	}
++	all, err := s.vault.identifyAll(ctx)
++	if err != nil {
++		return nil, err
++	}
++	out := &VaultFilesResponse{Files: []VaultFile{}, Failed: []string{}}
++	lists := make([][]VaultFile, len(all))
++	errs := make([]error, len(all))
++	seen := map[string]bool{}
++	sem := make(chan struct{}, vaultFilesAtOnce)
++	var wg sync.WaitGroup
++	for i, it := range all {
++		if seen[it.Hash] {
++			continue
++		}
++		seen[it.Hash] = true
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			sem <- struct{}{}
++			defer func() { <-sem }()
++			lists[i], errs[i] = s.torrent(ctx, it, complete[it.Hash])
++		}()
++	}
++	wg.Wait()
++	for i, it := range all {
++		if errs[i] != nil {
++			out.Failed = append(out.Failed, it.Hash)
++		}
++		out.Files = append(out.Files, lists[i]...)
++	}
++	return out, nil
++}
++
++func (s *VaultFiles) torrent(ctx context.Context, it identified, complete bool) ([]VaultFile, error) {
++	// not identified in time: no miss, the next answer knows more
++	if _, ok := s.vault.look.Known(it.VaultEntry); !ok {
++		return nil, errors.New("not identified yet")
++	}
++	files, err := s.videos(ctx, it.Hash, complete)
++	if err != nil || len(files) == 0 {
++		return nil, err
++	}
++	var unsure error
++	if !s.vault.look.Sure(it.VaultEntry, it.VaultIdent) {
++		unsure = errors.New("identified without all sources")
++	}
++	base := VaultFile{
++		Type: it.Type, ID: it.ID, Name: it.VaultIdent.Name, Year: it.ReleaseInfo, Poster: it.Poster,
++		Hash: it.Hash, Added: it.Added.Unix(),
++	}
++	var out []VaultFile
++	add := func(f ra.ListItem, v VaultFile) {
++		v.Idx, v.File, v.Size, v.URL = f.Index, f.Name, f.Size, s.link(it.Hash, f.Index)
++		if v.Label = releaseLabel(f.Name); v.Label == "" {
++			v.Label = releaseLabel(it.VaultEntry.Name)
++		}
++		out = append(out, v)
++	}
++	if it.Type != "series" {
++		fs := films(files)
++		for _, f := range fs {
++			v := base
++			if len(fs) > 1 {
++				// several films in one torrent: each under its own name
++				p := parseVaultName(strings.TrimSuffix(f.Name, path.Ext(f.Name)))
++				v.ID, v.Poster, v.Year = vaultIDPrefix+it.Hash, "", ""
++				v.Name = firstNonEmpty(p.title, f.Name)
++				if p.year > 0 {
++					v.Year = yearOfRe.FindString(f.Name)
++				}
++			}
++			add(f, v)
++		}
++		return out, unsure
++	}
++	eps, sure := s.episodes(ctx, it, files)
++	for i, f := range files {
++		v := base
++		v.Guess = !sure
++		v.Season, v.Episode, v.EpisodeTo = eps[i].season, eps[i].from, eps[i].to
++		if v.Episode == 0 {
++			v.Season, v.Episode, v.EpisodeTo = 0, f.Index+1, f.Index+1
++		}
++		add(f, v)
++	}
++	return out, unsure
++}
++
++// videos are the torrent's stored video files, samples left out.
++func (s *VaultFiles) videos(ctx context.Context, hash string, complete bool) ([]ra.ListItem, error) {
++	if s.vault.files == nil {
++		return nil, errors.New("no file lists")
++	}
++	var out []ra.ListItem
++	for offset := uint(0); ; {
++		r, err := s.vault.files.ListResourceContentCached(ctx, s.vault.cla, hash, &api.ListResourceContentArgs{Limit: 100, Offset: offset})
++		if err != nil {
++			return nil, err
++		}
++		if r == nil {
++			return nil, errors.New("no file list")
++		}
++		for _, f := range r.Items {
++			if f.Type != ra.ListTypeFile || f.MediaFormat != ra.Video || sampleRe.MatchString(f.Name) {
++				continue
++			}
++			if !complete {
++				ok, err := s.stored(ctx, hash, f.PathStr)
++				if err != nil {
++					return nil, err
++				}
++				if !ok {
++					continue
++				}
++			}
++			out = append(out, f)
++		}
++		offset += uint(len(r.Items))
++		if len(r.Items) == 0 || int(offset) >= r.Count {
++			return out, nil
++		}
++	}
++}
++
++// films leaves out what is small beside the largest video (trailers, extras);
++// what remains beside it is a film of its own or a part.
++func films(files []ra.ListItem) []ra.ListItem {
++	var largest int64
++	for _, f := range files {
++		largest = max(largest, f.Size)
++	}
++	var out []ra.ListItem
++	for _, f := range files {
++		if f.Size*2 >= largest {
++			out = append(out, f)
++		}
++	}
++	return out
++}
++
++// episodes tells each file's season and episode (from 0: not known) as an
++// episode request would pick it (packEpisodeFile: markers, Cinemeta's names,
++// absolute numbering); what no request would pick keeps its own marker. False
++// when Cinemeta should know the series and did not answer.
++func (s *VaultFiles) episodes(ctx context.Context, it identified, files []ra.ListItem) ([]episodeReading, bool) {
++	out, sure := make([]episodeReading, len(files)), true
++	at := map[string]int{}
++	pack := make([]packFile, len(files))
++	for i, f := range files {
++		at[f.PathStr] = i
++		pack[i] = packFile{Path: f.PathStr, Size: f.Size, Video: true}
++	}
++	if s.titles != nil && imdbRe.MatchString(it.ID) {
++		t, err := s.titles.Resolve(ctx, "series", it.ID)
++		if sure = err == nil && t != nil; sure {
++			keys := make([][2]int, 0, len(t.EpisodeNames))
++			for k := range t.EpisodeNames {
++				keys = append(keys, k)
++			}
++			sort.Slice(keys, func(a, b int) bool {
++				return keys[a][0] < keys[b][0] || keys[a][0] == keys[b][0] && keys[a][1] < keys[b][1]
++			})
++			for _, k := range keys {
++				f, v := packEpisodeFile(pack, true, k[0], k[1], t.EpisodeNames, t.SeasonEpisodes)
++				if v != packHas {
++					continue
++				}
++				switch r := &out[at[f.Path]]; {
++				case r.from == 0:
++					*r = episodeReading{k[0], k[1], k[0], k[1]}
++				case r.season == k[0] && k[1] == r.to+1:
++					r.to = k[1]
++				}
++			}
++		}
++	}
++	for i, f := range files {
++		if out[i].from > 0 {
++			continue
++		}
++		rs := episodesIn(f.Name)
++		if len(rs) == 0 && len(files) == 1 {
++			rs = episodesIn(it.VaultEntry.Name)
++		}
++		if len(rs) > 0 {
++			out[i] = rs[0]
++			if rs[0].toSeason != rs[0].season {
++				out[i].to = rs[0].from
++			}
++		}
++	}
++	return out, sure
++}
+diff --git a/services/stremio/vault_files_test.go b/services/stremio/vault_files_test.go
+new file mode 100644
+index 00000000..9cca41b2
+--- /dev/null
++++ b/services/stremio/vault_files_test.go
+@@ -0,0 +1,193 @@
++package stremio
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	ra "github.com/webtor-io/rest-api/services"
++	"github.com/webtor-io/web-ui/services/api"
++	tn "github.com/webtor-io/web-ui/services/torznab"
++)
++
++type failingFiles struct {
++	fakeFiles
++	bad string
++}
++
++func (f failingFiles) ListResourceContentCached(ctx context.Context, c *api.Claims, hash string, a *api.ListResourceContentArgs) (*ra.ListResponse, error) {
++	if hash == f.bad {
++		return nil, errors.New("rest-api down")
++	}
++	return f.fakeFiles.ListResourceContentCached(ctx, c, hash, a)
++}
++
++type nathanTitles struct{ err error }
++
++func (s nathanTitles) Resolve(context.Context, string, string) (*tn.Title, error) {
++	if s.err != nil {
++		return nil, s.err
++	}
++	return &tn.Title{Name: "Nathan for You", EpisodeNames: map[[2]int]string{
++		{1, 1}: "Yogurt Shop", {1, 2}: "Santa Mall", {1, 3}: "Clothing Store",
++	}, SeasonEpisodes: map[int]int{1: 3}}, nil
++}
++
++func testVaultFiles(t *testing.T, titles tn.TitleResolver) *VaultFiles {
++	entries := []VaultEntry{
++		{Hash: hMatrix, Name: "The.Matrix.1999.2160p.UHD.BluRay.x265", Added: time.Unix(6, 0)},
++		{Hash: hNathan, Name: "Nathan.for.You.Season.1.1080p.WEB-DL", Added: time.Unix(5, 0)},
++		{Hash: hMatrix2, Name: "The Matrix (1999) 1080p BluRay", Added: time.Unix(4, 0)},
++		{Hash: hUnknown, Name: "Qwzx Films 2003", Added: time.Unix(2, 0)},
++	}
++	v, _, _ := testVault(t, entries)
++	v.files = fakeFiles{
++		hMatrix: {sized(vid(0, "The.Matrix.1999.2160p.UHD.BluRay.x265.mkv"), 1000), sized(vid(1, "trailer.mkv"), 10), sized(vid(2, "sample.mkv"), 900),
++			{Name: "x.nfo", PathStr: "/x.nfo", Type: ra.ListTypeFile, Index: 3}},
++		hNathan:  {vid(3, "Nathan.for.You.S01E01.1080p.mkv"), vid(4, "02 Santa Mall.mkv"), vid(5, "Gag Reel.mkv"), vid(6, "Nathan.for.You.S01E03.mkv")},
++		hMatrix2: {vid(0, "The Matrix (1999) 1080p BluRay.mkv")},
++		hUnknown: {sized(vid(0, "First.Film.2001.mkv"), 100), sized(vid(1, "Second.Film.2002.mkv"), 90)},
++	}
++	return &VaultFiles{
++		vault: v,
++		complete: func(context.Context) (map[string]bool, error) {
++			return map[string]bool{hMatrix: true, hUnknown: true}, nil
++		},
++		// of the incomplete torrents only these files are stored
++		stored: func(_ context.Context, hash, p string) (bool, error) {
++			return hash == hNathan && !strings.Contains(p, "S01E03"), nil
++		},
++		titles: titles,
++		link:   func(hash string, idx int) string { return fmt.Sprintf("link/%s/%d", hash[:1], idx) },
++	}
++}
++
++func vaultFileLines(r *VaultFilesResponse) string {
++	var out []string
++	for _, f := range r.Files {
++		out = append(out, fmt.Sprintf("%s %s %s %s %d:%d-%d %s %v", f.Type, f.ID, f.Name, f.Year, f.Season, f.Episode, f.EpisodeTo, f.URL, f.Guess))
++	}
++	return strings.Join(out, "\n")
++}
++
++func TestVaultFiles(t *testing.T) {
++	r, err := testVaultFiles(t, nathanTitles{}).List(context.Background())
++	if err != nil || len(r.Failed) != 0 {
++		t.Fatal(err, r)
++	}
++	// only stored files; no sample, no trailer; an episode by its name too;
++	// several films in one torrent each under its own name
++	want := strings.Join([]string{
++		"movie tt0133093 The Matrix 1999 0:0-0 link/a/0 false",
++		"series tt2297757 Nathan for You 2013-2017 1:1-1 link/c/3 false",
++		"series tt2297757 Nathan for You 2013-2017 1:2-2 link/c/4 false",
++		"series tt2297757 Nathan for You 2013-2017 0:6-6 link/c/5 false",
++		"movie wtv:" + hUnknown + " First Film 2001 0:0-0 link/e/0 false",
++		"movie wtv:" + hUnknown + " Second Film 2002 0:0-0 link/e/1 false",
++	}, "\n")
++	if got := vaultFileLines(r); got != want {
++		t.Errorf("got\n%s\nwant\n%s", got, want)
++	}
++	if r.Files[0].Label != "4k" && !strings.Contains(r.Files[0].Label, "2160p") {
++		t.Errorf("label %q", r.Files[0].Label)
++	}
++}
++
++func TestVaultFilesSayWhatTheyCouldNotRead(t *testing.T) {
++	s := testVaultFiles(t, nathanTitles{err: errors.New("cinemeta down")})
++	s.vault.files = failingFiles{s.vault.files.(fakeFiles), hMatrix}
++	s.stored = func(_ context.Context, hash, _ string) (bool, error) {
++		if hash == hMatrix2 {
++			return false, errors.New("vault down")
++		}
++		return true, nil
++	}
++	r, err := s.List(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if strings.Join(r.Failed, ",") != hMatrix+","+hMatrix2 {
++		t.Errorf("failed = %v", r.Failed)
++	}
++	if !strings.Contains(vaultFileLines(r), "1:1-1 link/c/3 true") {
++		t.Errorf("numbers without Cinemeta must say so:\n%s", vaultFileLines(r))
++	}
++	s.complete = func(context.Context) (map[string]bool, error) { return nil, errors.New("database down") }
++	if _, err := s.List(context.Background()); err == nil {
++		t.Error("an unreadable vault answered a list")
++	}
++}
++
++type aliasStub struct{ down, none bool }
++
++func (a aliasStub) Aliases(context.Context, string) (*tn.Aliases, error) {
++	if a.down {
++		return nil, errors.New("wikidata returned HTTP 429")
++	}
++	if a.none {
++		return nil, fmt.Errorf("tt7777777: %w", tn.ErrNoWikidataItem)
++	}
++	return &tn.Aliases{Names: []string{"Example Pack"}}, nil
++}
++
++// A pack whose name has no season mark is a series by bitmagnet's word only:
++// with a source silent it looks like one film, which must not pass for the
++// vault having lost the other files.
++func TestVaultFilesWithASilentSource(t *testing.T) {
++	h := strings.Repeat("9", 40)
++	const classified = `{"data":{"torrentContent":{"search":{"items":[{"contentType":"tv_show","content":{"attributes":[{"source":"imdb","key":"id","value":"tt7777777"}]}}]}}}}`
++	const namesake = `{"id":"tt8888888","name":"Example Pack","releaseInfo":"2010"}`
++	for _, c := range []struct {
++		label, torrent, name, search, bitmagnet string
++		status                                  int
++		aliases                                 tn.AliasResolver
++		sure                                    bool
++	}{
++		{"all answer", "Example.Pack.1080p.WEB", "Example Pack", "", classified, 200, nil, true},
++		{"bitmagnet down", "Example.Pack.1080p.WEB", "Example Pack", "", "", 502, nil, false},
++		{"bitmagnet reports an error", "Example.Pack.1080p.WEB", "Example Pack", "", `{"errors":[{"message":"no database"}],"data":null}`, 200, nil, false},
++		{"bitmagnet down, a film of that name", "Example.Pack.2010.1080p.WEB", "Example Pack", namesake, "", 502, nil, false},
++		{"another name, Wikidata knows", "Example.Pack.1080p.WEB", "Ganz Anders", "", classified, 200, aliasStub{}, true},
++		{"another name, Wikidata down", "Example.Pack.1080p.WEB", "Ganz Anders", "", classified, 200, aliasStub{down: true}, false},
++		{"no item in Wikidata is an answer", "Example.Pack.S01.1080p.WEB", "Ganz Anders", "", classified, 200, aliasStub{none: true}, true},
++	} {
++		bm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			w.WriteHeader(c.status)
++			_, _ = w.Write([]byte(c.bitmagnet))
++		}))
++		cm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			if strings.Contains(r.URL.Path, "/meta/series/tt7777777") {
++				_, _ = w.Write([]byte(`{"meta":{"id":"tt7777777","name":"` + c.name + `","releaseInfo":"2010-2011"}}`))
++				return
++			}
++			_, _ = w.Write([]byte(`{"metas":[` + c.search + `]}`))
++		}))
++		look := NewVaultLookup(bm.URL, cm.URL, nil)
++		if c.aliases != nil {
++			look.WithAliases(c.aliases)
++		}
++		v := NewVault(func(context.Context) ([]VaultEntry, error) {
++			return []VaultEntry{{Hash: h, Name: c.torrent, Added: time.Unix(1, 0)}}, nil
++		}, look, fakeFiles{h: []ra.ListItem{sized(vid(0, "Example.Pack.S01E01.mkv"), 1000), sized(vid(1, "Example.Pack.S01E02.mkv"), 400), sized(vid(2, "Example.Pack.S01E03.mkv"), 400)}}, nil)
++		s := &VaultFiles{
++			vault:    v,
++			complete: func(context.Context) (map[string]bool, error) { return map[string]bool{h: true}, nil },
++			titles:   nathanTitles{},
++			link:     func(string, int) string { return "l" },
++		}
++		r, err := s.List(context.Background())
++		if err != nil {
++			t.Fatal(err)
++		}
++		if c.sure != (len(r.Failed) == 0) || c.sure && len(r.Files) != 3 {
++			t.Errorf("%s: failed=%v\n%s", c.label, r.Failed, vaultFileLines(r))
++		}
++		bm.Close()
++		cm.Close()
++	}
++}
+diff --git a/services/torznab/aliases.go b/services/torznab/aliases.go
+index 1acce62e..2b827bf2 100644
+--- a/services/torznab/aliases.go
++++ b/services/torznab/aliases.go
+@@ -113,8 +113,15 @@ func (s *WikidataAliases) get(ctx context.Context, params url.Values, out any) e
+ 	return errors.Wrap(json.Unmarshal(body, out), "failed to decode wikidata response")
+ }
+ 
++// ErrNoWikidataItem: Wikidata answered, and has no item for the id.
++var ErrNoWikidataItem = errors.New("no wikidata item")
++
+ func (s *WikidataAliases) fetch(ctx context.Context, imdbID string) (*Aliases, error) {
+ 	var search struct {
++		// the API reports its own trouble with HTTP 200
++		Error *struct {
++			Code string `json:"code"`
++		} `json:"error"`
+ 		Query struct {
+ 			Search []struct {
+ 				Title string `json:"title"`
+@@ -129,11 +136,14 @@ func (s *WikidataAliases) fetch(ctx context.Context, imdbID string) (*Aliases, e
+ 	}, &search); err != nil {
+ 		return nil, err
+ 	}
++	if search.Error != nil {
++		return nil, errors.Errorf("wikidata reports %q", search.Error.Code)
++	}
+ 	out := &Aliases{}
+ 	if len(search.Query.Search) == 0 {
+ 		// no item: nothing to add. An error, so it is cached for a
+ 		// minute only (a transient search miss must not stick a day)
+-		return nil, errors.Errorf("no wikidata item for %s", imdbID)
++		return nil, errors.Wrap(ErrNoWikidataItem, imdbID)
+ 	}
+ 	qid := search.Query.Search[0].Title
+ 	if !qidRe.MatchString(qid) {
+diff --git a/services/vault/api.go b/services/vault/api.go
+index 3baa8067..d4ceeee4 100644
+--- a/services/vault/api.go
++++ b/services/vault/api.go
+@@ -7,6 +7,8 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"net/url"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/pkg/errors"
+@@ -191,6 +193,35 @@ func (s *Api) GetResourceCached(ctx context.Context, resourceID string) (*Resour
+ 	})
+ }
+ 
++// FileStored asks Vault whether one file of a torrent (path as rest-api lists
++// it) is stored: it answers for files of a torrent that is not complete too.
++func (s *Api) FileStored(ctx context.Context, resourceID, path string) (bool, error) {
++	if s == nil {
++		return false, errors.New("vault is not configured")
++	}
++	segs := strings.Split(strings.Trim(path, "/"), "/")
++	for i, seg := range segs {
++		segs[i] = url.PathEscape(seg)
++	}
++	u := s.url + "/webseed/" + url.PathEscape(resourceID) + "/" + strings.Join(segs, "/")
++	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
++	if err != nil {
++		return false, err
++	}
++	res, err := s.cl.Do(req)
++	if err != nil {
++		return false, errors.Wrap(err, "failed to ask vault for a file")
++	}
++	_ = res.Body.Close()
++	switch res.StatusCode {
++	case http.StatusOK:
++		return true, nil
++	case http.StatusNotFound:
++		return false, nil
++	}
++	return false, errors.Errorf("vault answers %d for a file", res.StatusCode)
++}
++
+ // uidsRequest is the pledgers' uids Vault signs with, in the order it tries
+ // them.
+ type uidsRequest struct {

@@ -94,6 +94,8 @@ let
         subs = 6;
         subfile = 25;
         internet = 8;
+        # every stored file of the vault (kodi.py)
+        files = 30;
         # Cinemeta's runtime for the bitrate in stream rows
         runtime = 4;
       };

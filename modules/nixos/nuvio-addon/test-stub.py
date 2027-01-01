@@ -124,6 +124,10 @@ class Webtor(H):
                 {"name": "[WT]\nThe Pirate Bay\n1080p", "title": "Show.S01E02.1080p\n👤 5 💾 2 GB", "url": f"{dom}/token/{t}/stremio/resolve/{JWT_EP}"},
                 {"name": "[WT]\nYTS\n1080p", "title": "Show.S01E02.REPACK.1080p", "url": f"{dom}/token/{t}/stremio/resolve/{JWT_NOHASH}"},
             ]})
+        if r == "vault/files.json":
+            # what ./test.nix put there, {T} for the token
+            with open("/run/stub-vault") as f:
+                return self.send(200, f.read().replace("{T}", t).replace("{J}", JWT))
         if r.startswith("resolve/") and r[len("resolve/"):] in JWTS:
             return self.send(302, "", "text/plain", {"Location": f"{dom}/torrent-http-proxy/ab12/Some%20Film/film.mkv?api-key={FILE_KEY}&download=true&token={FILE_TOKEN}"})
         if r.startswith("catalog/series/webtor-vault"):
@@ -211,6 +215,9 @@ class Internet(H):
             return self.send(200, {"metas": [{"id": "tt0000001", "type": "movie", "name": "Some Film"}]})
         if p == "/cinemeta/meta/movie/tt0000001.json":
             return self.send(200, {"meta": {"id": "tt0000001", "type": "movie", "name": "Some Film", "runtime": "166 min"}})
+        if p == "/cinemeta/meta/series/tt0000004.json":
+            return self.send(200, {"meta": {"id": "tt0000004", "type": "series", "name": "Some Show", "description": "About a show.", "videos": [
+                {"season": 1, "episode": n, "name": f"Chapter {n}", "overview": "What happens.", "released": "2014-03-09T00:00:00Z"} for n in (1, 2, 3)]}})
         if p.startswith("/os/subtitles/movie/tt0000001"):
             return self.send(200, {"subtitles": [
                 {"id": "1", "url": "https://dl.opensubtitles.example/ger.srt", "lang": "ger"},

@@ -18,6 +18,11 @@
 #     Encoded dots/slashes and dot segments are refused (400). Rate limits
 #     per client address (add-on requests and the streamed files apart) and
 #     one for the whole host; wrong codes are counted by the add-on itself.
+#     /kodi/ is the vault as folders (app/nuvio_addon/kodi.py): HTTP Basic
+#     checked by the add-on, which names the film's link in X-Nuvio-Upstream;
+#     nginx then streams it from the internal /.nuvio-kodi. Kodi drops films
+#     from its library when a request fails, so there the rate limit delays
+#     and does not refuse.
 #   - `gateway` (127.0.0.1:`gatewayPort`, only root and the add-on's uid may
 #     dial it, only nginx answers there: ./default.nix's nftables): the
 #     backends' add-on routes with their shared tokens, which only the
@@ -100,6 +105,7 @@ in
     }
     limit_req_zone $nuvio_client zone=nuvio_addon:4m rate=10r/s;
     limit_req_zone $nuvio_client zone=nuvio_files:4m rate=40r/s;
+    limit_req_zone $nuvio_client zone=nuvio_kodi:4m rate=200r/s;
     limit_req_zone $server_name zone=nuvio_host:64k rate=400r/s;
     # the gateway's path without its /webtor or /subs prefix, as sent
     # (still encoded: a rewrite would pass nginx's decoded form)
@@ -150,6 +156,29 @@ in
           proxy_set_header Host ${webtorHost};
         '';
       };
+      # Kodi's folders and, through the next one, its films
+      "^~ /kodi/" = {
+        proxyPass = "http://unix:${addonSocket}:";
+        recommendedProxySettings = false;
+        extraConfig = noTraversal + hide + ''
+          limit_except GET HEAD { deny all; }
+          limit_req zone=nuvio_kodi burst=5000;
+          proxy_set_header Cookie "";
+          proxy_set_header X-Nuvio-Account "";
+          proxy_set_header X-Original-URI "";
+          proxy_read_timeout 60s;
+        '';
+      };
+      "= /.nuvio-kodi" = {
+        proxyPass = "http://${webtorBackend}$nuvio_film";
+        recommendedProxySettings = false;
+        extraConfig = ''
+          internal;
+          set $nuvio_film $upstream_http_x_nuvio_upstream;
+        '' + clean + hide + stream + ''
+          proxy_set_header Host ${webtorHost};
+        '';
+      };
       # a dub's HLS segment
       "~ \"^/${codeRe}/d/[0-9]+/(video|dub)/[A-Za-z0-9._-]+$\"" = {
         proxyPass = "http://unix:${dubSocket}:$nuvio_upstream";
@@ -192,7 +221,7 @@ in
 
   gatewayLocations = {
     "/".return = "404";
-    "~ \"^/webtor/token/${uuidRe}/stremio/(catalog|stream|meta|resolve)/\"" = {
+    "~ \"^/webtor/token/${uuidRe}/stremio/(catalog|stream|meta|resolve|vault)/\"" = {
       proxyPass = "http://${webtorBackend}$nuvio_gateway_rest";
       recommendedProxySettings = false;
       extraConfig = noTraversal + ''

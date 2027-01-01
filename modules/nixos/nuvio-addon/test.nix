@@ -24,6 +24,9 @@
 # OPTIONS refused) and the page's Stremio section; the rate limit; each backend down, the others answer;
 # no code or token in nginx's log or the journal; the gateway only for root
 # and the service; state.json 0600 without codes.
+# Kodi's folders (/kodi/): nothing without a code, no write, the list as
+# Webtor has it, HEAD without a request to Webtor, Range through nginx, a new
+# and a removed title, a Webtor that does not answer.
 # Not covered: real Webtor, subtitle-ai and dubd (their own tests), TLS
 # and ACME, the Mullvad tunnel (`tunnel` off), Nuvio itself.
 { pkgs }:
@@ -445,6 +448,95 @@ pkgs.testers.runNixOSTest {
         # a forged blob: refused
         assert req(re.sub(r"/f/[^/]+/", "/f/" + "A" * 80 + "/", file_a))[0] == 404
 
+    with subtest("Kodi: the vault as folders"):
+        k = f"{short}/kodi"
+        au = lambda link: "-u tv:" + link.rsplit("/", 1)[1]
+        def vfile(**kw):
+            return {"type": "movie", "id": "tt0000001", "name": "Some Film", "year": "2021", "hash": "ab" * 20, "idx": 0, "file": "film.mkv",
+                    "size": 1048576, "added": 1700000000, "label": "2160p", "url": "https://webtor.example/token/{T}/stremio/resolve/{J}"} | kw
+        def episode(n):
+            return vfile(type="series", id="tt0000004", name="Some Show", year="2014-2015", hash="cd" * 20, idx=n, season=1, episode=n, episode_to=n)
+        def put(files, failed=[]):
+            som.succeed("cat > /run/stub-vault <<'EOF'\n" + json.dumps({"files": files, "failed": failed}) + "\nEOF")
+        def again():
+            # the list is read at most once a minute, a start allowed five
+            # times in ten seconds
+            som.succeed("systemctl reset-failed nuvio-addon; systemctl restart nuvio-addon")
+        def names(path, link=A):
+            st, h, b = req(f"{k}/{path}", au(link))
+            assert st == 200 and h["content-type"].startswith("text/html"), (path, st, h)
+            return [x for x in re.findall(r'<a href="[^"]*">([^<]*)</a>', b.decode())]
+        def asked():
+            return som.succeed("grep '^webtor ' /run/stub-requests || true").count("\n")
+        film = "movies/Some%20Film%20%282021%29%20%5B2880154539-0%5D"
+
+        # the vault unread so far: an error, never an empty list
+        som.succeed("rm -f /run/stub-vault; touch /run/stub-down/webtor")
+        assert req(f"{k}/movies/", au(A))[0] == 503
+        som.succeed("rm /run/stub-down/webtor")
+        put([vfile(), episode(1)])
+        again()
+        assert names("") == ["movies/", "shows/"]
+        assert names("movies/") == ["Some Film (2021) [2880154539-0].mkv", "Some Film (2021) [2880154539-0].nfo"]
+        assert names("shows/") == ["Some Show (2014) [tt0000004]/"]
+        show = "shows/Some%20Show%20%282014%29%20%5Btt0000004%5D/"
+        assert len(names(show)) == 3, names(show)
+        _, _, b = req(f"{k}/{film}.nfo", au(A))
+        assert b"<title>Some Film</title>" in b, b
+        _, _, b = req(f"{k}/{show}S01E01%20Some%20Show%20%5B3452816845-1%5D.nfo", au(A))
+        assert b"<title>Chapter 1</title>" in b and b"<season>1</season>" in b, b
+
+        # the code as tools/tv-kodi/deploy.sh gets it
+        unit = som.succeed("systemctl show nuvio-addon -P ExecStart | grep -o 'argv\\[\\]=[^;]*' | cut -d= -f2-").strip()
+        got = som.succeed(f"{unit} --credentials /run/credentials/nuvio-addon.service --code philon").strip()
+        assert got in [x.rsplit("/", 1)[1] for x in (A, B)], "printed code"
+        som.fail(f"{unit} --credentials /run/credentials/nuvio-addon.service --code nobody")
+
+        # only with an active person's code, and only to read
+        for p in ["", "movies/", "version", f"{film}.nfo", f"{film}.mkv", "nothing"]:
+            for a in ["", "-u tv:abcdefghjkmn", "-u tv:", "-H 'Authorization: Basic !'", "-H 'Authorization: Bearer x'"]:
+                st, h, b = req(f"{k}/{p}", a)
+                assert st == 401 and h["www-authenticate"].startswith("Basic") and b"Some" not in b, (p, a, st)
+        for m in ["PUT", "DELETE", "POST", "MKCOL", "MOVE", "PROPFIND", "OPTIONS"]:
+            assert req(f"{k}/{film}.mkv", f"{au(A)} -X {m}")[0] == 403, m
+        for p in ["movies/../../kodi.json", "%2e%2e/", "movies/%2e%2e/", "movies/x/", "x"]:
+            assert req(f"{k}/{p}", f"--path-as-is {au(A)}")[0] in (400, 404), p
+        assert req(f"{short}/.nuvio-kodi")[0] == 404
+
+        # HEAD is answered here: Webtor's log, the cleaner's source, stays as it is
+        n = asked()
+        st, h, b = req(f"{k}/{film}.mkv", f"{au(A)} -I")
+        assert st == 200 and h["content-length"] == "1048576" and h["accept-ranges"] == "bytes", (st, h)
+        assert asked() == n
+        # a film, from any place, straight from Webtor's file link
+        st, h, b = req(f"{k}/{film}.mkv", f"{au(A)} -H 'Range: bytes=256-511'")
+        assert st == 206 and h["content-range"] == "bytes 256-511/1048576" and b == bytes(range(256)), (st, h)
+        st, _, b = req(f"{k}/{film}.mkv", au(A))
+        assert st == 200 and len(b) == 1048576
+        assert asked() > n
+
+        # a new episode moves the show's date; what goes, goes
+        _, _, before = req(f"{k}/shows/", au(A))
+        v = req(f"{k}/version", au(A))[2]
+        put([vfile(), episode(1), episode(2)])
+        again()
+        assert len(names(show)) == 5 and req(f"{k}/shows/", au(A))[2] != before and req(f"{k}/version", au(A))[2] != v
+        put([episode(1), episode(2)])
+        again()
+        assert names("movies/") == [] and req(f"{k}/{film}.mkv", f"{au(A)} -I")[0] == 404
+        # Webtor down, or unable to read one torrent: everything stays
+        som.succeed("touch /run/stub-down/webtor")
+        again()
+        assert len(names(show)) == 5
+        som.succeed("rm /run/stub-down/webtor")
+        put([vfile()], ["cd" * 20])
+        again()
+        assert len(names(show)) == 5 and len(names("movies/")) == 2
+
+        # a library scan asks for every file at once: slowed down, never refused
+        out = som.succeed(f"seq 600 | xargs -P 20 -I{{}} curl -s -o /dev/null -w '%{{http_code}}\\n' {sh} {au(B)} -I '{k}/{film}.mkv' | sort | uniq -c")
+        assert out.split() == ["600", "200"], out
+
     with subtest("dubs: playlists per person, segments served"):
         st, _, b = req(dub_master)
         assert st == 200, st
@@ -486,6 +578,7 @@ pkgs.testers.runNixOSTest {
         assert req(f"{local(A)}/manifest.json")[0] == 404
         assert req(file_a, "-H 'Range: bytes=0-9'")[0] == 404
         assert req(dub_master)[0] == 404
+        assert req(f"{k}/{film}.mkv", au(A))[0] == 401 and req(f"{k}/movies/", au(B))[0] == 200
         st, _, _ = req(file_b, "-H 'Range: bytes=0-9'")
         assert st == 206, st
         assert req(f"{local(B)}/manifest.json")[0] == 200
@@ -530,7 +623,9 @@ pkgs.testers.runNixOSTest {
         codes = [u.rsplit("/", 1)[1] for u in (A, B, D, A3, B2)]
         for t in secrets + codes:
             assert t not in logs, t
-        assert som.succeed("stat -c %a /var/lib/nuvio-addon/state.json").strip() == "600"
+        assert som.succeed("stat -c %a /var/lib/nuvio-addon/state.json /var/lib/nuvio-addon/kodi.json").split() == ["600", "600"]
+        for t in secrets:
+            som.fail(f"grep -qF -- '{t}' /var/lib/nuvio-addon/kodi.json")
         state = som.succeed("cat /var/lib/nuvio-addon/state.json")
         for c in codes:
             assert c not in state

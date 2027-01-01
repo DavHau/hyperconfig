@@ -19,6 +19,7 @@ Add-on routes, all under /<code>/ (unknown and revoked codes: the same 404):
   f/... and d/<job>/<track>/<segment>: nginx streams them after asking
   GET /auth (X-Original-URI), which answers the upstream path in
   X-Nuvio-Upstream.
+/kodi/... (HTTP Basic, the code as password): the vault as folders, kodi.py.
 
 Backends through the nginx gateway on loopback (`gateway`): /webtor/
 (Webtor's add-on), /subs/ (subtitle-ai), /dub/ (dubd); Cinemeta and
@@ -38,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import hmac
 import ipaddress
 import json
@@ -55,7 +57,7 @@ import aiohttp.abc
 import aiohttp.resolver
 from aiohttp import web
 
-from . import core, page
+from . import core, kodi, page
 from .state import State
 
 log = logging.getLogger("nuvio-addon")
@@ -218,6 +220,9 @@ class App:
         self.looking: set[str] = set()
         self.lookups = asyncio.Semaphore(4)
         self.alive = 0.0
+        self.kodi = kodi.Library(os.path.join(cfg["stateDir"], "kodi.json"))
+        self.kodi_at = -1e9  # last try to read the vault's list
+        self.kodi_task: asyncio.Task | None = None
 
     async def start(self, _app) -> None:
         self.http = aiohttp.ClientSession(
@@ -433,6 +438,8 @@ class App:
         raw = request.raw_path.split("?", 1)[0]
         if raw == "/auth":
             return await self.auth(request)
+        if raw.startswith("/kodi/"):
+            return await self.kodi_request(request, raw[len("/kodi/"):])
         m = ADDON_ROUTE.match(raw)
         if not m:
             return not_found()
@@ -690,17 +697,8 @@ class App:
         elif not waited and self.gave_up.get(jwt, 0) > now:
             return web.Response(status=404, text="not playable yet\n", headers={"Cache-Control": "no-store"})
         else:
-            link = None
             try:
-                async with self.http.get(
-                    self.webtor_url(f"resolve/{jwt}"),
-                    timeout=aiohttp.ClientTimeout(total=self.t["resolve"]),
-                    allow_redirects=False,
-                ) as r:
-                    loc = r.headers.get("Location", "")
-                    if r.status in (301, 302, 303, 307, 308):
-                        link = core.split_file_link(loc, self.webtor_host)
-                    status = r.status
+                link, status = await self.resolve(jwt)
             except TimeoutError:
                 return await not_yet()
             except Exception as e:  # noqa: BLE001
@@ -711,13 +709,127 @@ class App:
             if link is None:
                 log.warning("backend webtor resolve: HTTP %d, no file link", status)
                 return web.Response(status=404 if status in (403, 404) else 502, text="not playable now\n", headers={"Cache-Control": "no-store"})
-            self.resolved[jwt] = (now + 600, link)
         d, name, query = link
         blob = core.seal(self.blob_key, account, nonce, f"{d}/{name}", query, self.cfg.get("fileTtl", 43200))
         return web.Response(
             status=302,
             headers={"Location": f"{base}/f/{blob}/{name}", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
         )
+
+    async def resolve(self, jwt: str) -> tuple[tuple[str, str, str] | None, int]:
+        """Webtor's file link of a play token, and its status."""
+        link = None
+        async with self.http.get(
+            self.webtor_url(f"resolve/{jwt}"),
+            timeout=aiohttp.ClientTimeout(total=self.t["resolve"]),
+            allow_redirects=False,
+        ) as r:
+            if r.status in core.REDIRECT_STATUS:
+                link = core.split_file_link(r.headers.get("Location", ""), self.webtor_host)
+            if link:
+                self.resolved[jwt] = (time.time() + 600, link)
+            return link, r.status
+
+    # --- the vault as folders for Kodi (kodi.py) ---------------------------
+
+    async def kodi_request(self, request: web.Request, path: str) -> web.Response:
+        h = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        try:
+            scheme, _, cred = request.headers.get("Authorization", "").partition(" ")
+            code = base64.b64decode(cred, validate=True).decode().partition(":")[2] if scheme.lower() == "basic" else ""
+        except ValueError:
+            code = "?"
+        who = self.lookup(code.lower()) if code else None
+        if who is None:
+            return web.Response(status=401, text="login needed\n", headers=h | {"WWW-Authenticate": 'Basic realm="Vault"'})
+        self.state.touch(who[0])
+        head = request.method == "HEAD"
+        folder = path == "version" or path == "" or path.endswith("/")
+        if folder:
+            await self.kodi_fresh(60)
+        if self.kodi.tree is None:
+            # Kodi keeps its library when a source does not answer
+            return web.Response(status=503, text="the vault does not answer\n", headers=h)
+        if path == "version":
+            return web.Response(text=self.kodi.version(), headers=h)
+        segs = [unquote(x) for x in path.rstrip("/").split("/")] if path else []
+        node = self.kodi.find(segs)
+        if node is None or isinstance(node, str) != folder:
+            return web.Response(status=404, text=NOT_FOUND, headers=h)
+        if isinstance(node, str):
+            return web.Response(text=node, content_type="text/html", charset="utf-8", headers=h)
+        if "text" in node:
+            return web.Response(text=node["text"], content_type="text/xml", charset="utf-8", headers=h)
+        e = node["entry"]
+        ctype = kodi.TYPES.get(e["ext"], "application/octet-stream")
+        if head:
+            # answered here: Kodi asks for every film at each clean-up, and
+            # what reaches Webtor counts as watched
+            return web.Response(headers=h | {"Content-Type": ctype, "Content-Length": str(e["size"]), "Accept-Ranges": "bytes"})
+        return await self.kodi_play(segs, e, h)
+
+    async def kodi_play(self, segs: list[str], e: dict, h: dict) -> web.Response:
+        for attempt in (0, 1):
+            hit = self.resolved.get(e["jwt"])
+            link = hit[1] if hit and hit[0] > time.time() else None
+            if link is None and e["jwt"]:
+                try:
+                    link, status = await self.resolve(e["jwt"])
+                except Exception as x:  # noqa: BLE001
+                    log.warning("backend webtor resolve: %s", type(x).__name__)
+                    break
+                if link is None:
+                    log.warning("backend webtor resolve: HTTP %d, no file link", status)
+            if link:
+                up = f"{link[0]}/{link[1]}" + (f"?{link[2]}" if link[2] else "")
+                return web.Response(headers=h | {"X-Accel-Redirect": "/.nuvio-kodi", "X-Nuvio-Upstream": up})
+            if attempt == 0:
+                # its token ran out (72 h): a new list has a new one
+                await self.kodi_fresh(0, 30)
+                node = self.kodi.find(segs)
+                if not isinstance(node, dict) or "entry" not in node:
+                    break
+                e = node["entry"]
+        return web.Response(status=502, text="not playable now\n", headers=h)
+
+    async def kodi_fresh(self, age: float, wait: float = 10) -> None:
+        """The list read again when older than `age`; an answer that takes
+        longer than `wait` is for the next request."""
+        if self.kodi_task is None and time.monotonic() - self.kodi_at >= age:
+            self.kodi_task = asyncio.ensure_future(self.kodi_read())
+        if self.kodi_task is not None:
+            await asyncio.wait({self.kodi_task}, timeout=wait)
+
+    async def kodi_read(self) -> None:
+        try:
+            self.kodi_at = time.monotonic()
+            rw = core.Rewriter("", self.tok_webtor, self.tok_subs, self.tok_dub)
+
+            def jwt_of(url):
+                m = rw.play.fullmatch(url)
+                return m.group(1) if m else None
+
+            answer = await self.fetch("webtor", self.webtor_url("vault/files.json"), self.t["files"])
+            bad = self.kodi.merge(answer, jwt_of, time.time())
+            if bad is None:
+                return
+            if bad:
+                log.warning("kodi: %d entries of the vault's list could not be read", bad)
+            gate = asyncio.Semaphore(4)
+
+            async def details(type_: str, id_: str) -> None:
+                async with gate:
+                    d = await self.fetch("cinemeta", f"{self.cfg['cinemetaUrl']}/meta/{type_}/{id_}.json", self.t["internet"], internet=True)
+                if isinstance(d, dict) and isinstance(d.get("meta"), dict) and not rw.tainted(d["meta"]):
+                    self.kodi.put_details(id_, d["meta"], time.time())
+
+            await asyncio.gather(*(details(t, i) for t, i in self.kodi.wanted(time.time())))
+            self.kodi.build(time.time())
+            self.kodi.save()
+        except Exception as e:  # noqa: BLE001
+            log.error("kodi: the vault's list could not be taken (%s)", type(e).__name__)
+        finally:
+            self.kodi_task = None
 
     async def auth(self, request: web.Request) -> web.Response:
         """nginx's subrequest for f/ and d/<job>/<track>/ paths: 200 with
@@ -832,11 +944,26 @@ async def serve(app_state: App) -> None:
             await r.cleanup()
 
 
+def print_code(args) -> None:
+    """Reads only: the running service owns the state file."""
+    with open(args.config) as f:
+        path = os.path.join(json.load(f)["stateDir"], "state.json")
+    with open(path) as f:
+        v = json.load(f)["accounts"].get(args.code)
+    if not v or v.get("revoked"):
+        raise SystemExit("nuvio-addon: no active address for this account")
+    key = bytes.fromhex(read_secret(os.path.join(args.credentials, "key")))
+    print(core.make_code(core.derive(key, "code"), args.code, v["nonce"]))
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="One Stremio/Nuvio add-on per person")
     p.add_argument("--config", required=True)
     p.add_argument("--credentials", default=os.environ.get("CREDENTIALS_DIRECTORY", ""))
+    p.add_argument("--code", metavar="ACCOUNT", help="print an account's code and end (root; tools/tv-kodi)")
     args = p.parse_args()
+    if args.code:
+        return print_code(args)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     with open(args.config) as f:
         cfg = json.load(f)

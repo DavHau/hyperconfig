@@ -140,6 +140,9 @@ each playback. At 30 days the daily run (05:30 +07) removes it.
 - Opening Nuvio's player on a title counts for the vault's films of that
   title, whatever the player streams from. How long it was watched is not
   known, so a short look counts too.
+- Kodi (docs/nuvio-tv.md, "Kodi") counts like every other player: its films
+  come through torrent-http-proxy. Its library scans do not: nuvio-addon
+  answers them without asking for the film.
 - A season pack is one torrent with one pledge, so any episode played keeps
   the whole pack: Webtor cannot give back part of a pledge.
 - A film is left alone for 12 h after any viewer's request or large read,
