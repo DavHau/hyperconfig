@@ -151,7 +151,7 @@ def event(kind, **fields):
 
 def run(cmd, timeout=60, check=False, env=None):
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         if check:
             raise
@@ -1095,10 +1095,50 @@ def boot_report():
     except OSError as e:
         log(f"cannot read the last kernel's log from RAM: {e}")
     panicked = boot_after_panic(ram)
+    hung = False
     try:
-        boot_after_power_loss(panicked, ram, booted)
+        hung = boot_after_watchdog(booted)
+    except Exception as e:  # noqa: BLE001 -- metrics never break an action
+        log(f"cannot write the watchdog reset metric: {e}")
+    try:
+        boot_after_power_loss(panicked or hung, ram, booted)
     except Exception as e:  # noqa: BLE001 -- metrics never break an action
         log(f"cannot write the power loss metric: {e}")
+
+
+WATCHDOG_GLOB = "/sys/class/watchdog/watchdog*/bootstatus"
+WDIOF_CARDRESET = 0x20
+# AMD: the chipset's register, printed (and cleared) by every kernel start
+RESET_REASON = re.compile(r"x86/amd: Previous system reset reason \[(0x[0-9a-f]+)\]: hardware watchdog timer expired")
+
+
+def watchdog_reset():
+    """Who says that the hardware watchdog started this boot, or None."""
+    m = RESET_REASON.search(run(["journalctl", "-b", "-k", "-o", "cat", "--no-pager"]).stdout)
+    if m:
+        return f"chipset {m.group(1)}"
+    for f in sorted(glob.glob(WATCHDOG_GLOB)):
+        try:
+            with open(f) as fd:
+                if int(fd.read(), 0) & WDIOF_CARDRESET:
+                    return os.path.basename(os.path.dirname(f))
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def boot_after_watchdog(booted):
+    """selfheal_boot_after_watchdog_timestamp_seconds{source}: the hardware
+    watchdog ended a hang. The only sign of one after an orderly shutdown,
+    which otherwise reads as a planned restart."""
+    source = watchdog_reset()
+    text = "# TYPE selfheal_boot_after_watchdog_timestamp_seconds gauge\n"
+    if source:
+        event("boot-after-watchdog", source=source)
+        text += f'selfheal_boot_after_watchdog_timestamp_seconds{{source="{source}"}} {int(booted)}\n'
+    os.makedirs(CFG["metricsDir"], exist_ok=True)
+    write_atomic(os.path.join(CFG["metricsDir"], "watchdog-reset.prom"), text)
+    return bool(source)
 
 
 def boot_after_panic(ram=""):
@@ -1154,7 +1194,7 @@ def cmd_boot_stamp(args):
         if time.clock_gettime(time.CLOCK_BOOTTIME) > 86400:
             return 0
         time.sleep(1)
-    for name in ("panic.prom", "power-loss.prom"):
+    for name in ("panic.prom", "watchdog-reset.prom", "power-loss.prom"):
         f = os.path.join(CFG["metricsDir"], name)
         try:
             with open(f) as fd:

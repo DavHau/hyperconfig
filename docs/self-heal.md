@@ -204,7 +204,8 @@ Where no device exists systemd logs it and carries on.
 
 `RebootWatchdogSec` guards the end of a restart, after the units have
 stopped. A poweroff has no watchdog, and the drivers used here stop it when
-the kernel begins its own restart, so a hang in there isn't covered. In the
+the kernel begins its own restart, so a hang in there isn't covered without
+`restartDriver` (below). In the
 sync and the killing of leftover processes (up to 2 x 90 s) nobody pings, so
 the value must be well above 3 min plus a slow sync. A device that refuses
 the value is switched off by systemd. cm-pi did that until 2026-12-29 (10 min
@@ -216,7 +217,7 @@ next restart. A machine without a device passes.
 
 | Machine | Device | Setting |
 |---|---|---|
-| bam | SP5100 TCO (live, 2026-11-20) | on |
+| bam | SP5100 TCO (live, 2026-11-20) | on, also through a restart (`restartDriver`) |
 | som | SP5100 TCO (live) | on, **2 min** (re-exec/reload took up to 25 s) |
 | edi | iTCO_wdt (live) | on |
 | cm-pi | StarFive (live, max 357 s) | on, **350 s** for a restart |
@@ -225,6 +226,55 @@ next restart. A machine without a device passes.
 | nas | two devices (live, 2026-12-05): `intel_oc_wdt` (watchdog0, 60 s, max 1024 s) and `iTCO_wdt` (Lynx Point TCO, watchdog1, NO_REBOOT cleared at probe) | on, **iTCO_wdt**: `machines/nas/self-heal.nix` blacklists `intel_oc_wdt` (systemd only drives `/dev/watchdog0`; iTCO is the driver edi and vit run, the overclocking watchdog was never proven to reset this board), so iTCO becomes watchdog0. Live before this: RuntimeWatchdogUSec=0 (nas ran a system older than part 2) |
 | sgp | none (Proxmox VM without i6300esb) | on, inert; would need the provider to add a virtual watchdog |
 | amy | AMD FCH (`i2c_piix4` in facter.json): SP5100 TCO | **off**: sp5100_tco has no suspend hooks, so in s2idle nobody pings it and it could reset amy mid-sleep. Enable after a suspend test on amy. |
+
+**`restartDriver`** (bam: `sp5100_tco`). On 2026-12-31 bam did not come back
+from the nightly restart; someone had to switch it off and on 9 h later. Its
+shutdown was orderly, root file system included, and the disks kept running,
+so it stood still in the kernel's own restart, the firmware or the first
+seconds of the next start. There the watchdog is off: `sp5100_tco`, like
+the other drivers here, stops it as the kernel's restart begins. With the
+option it keeps running (`watchdog.stop_on_reboot=0`), and the initrd loads
+the driver, which stops a timer that outlived the reset.
+
+**Not yet proven: that this watchdog can reset bam at all.** It counts and is
+pinged, but no reset by it was ever seen on bam or som. If it can't, the hang
+may also have been at the end of systemd-shutdown, and the table's "reset"
+doesn't hold. Only a provoked hang shows it, with someone at the machine.
+
+| Hang in | Without | With |
+|---|---|---|
+| the end of systemd-shutdown | reset after `RebootWatchdogSec` | same |
+| the kernel's restart (devices, the reset itself) | stands still | reset after `RebootWatchdogSec` |
+| firmware, boot loader, kernel until the initrd | stands still | reset only if the board's timer outlives the reset: **not known**, AMD's guide for an older chip suggests that it doesn't |
+| initrd, until the real system's PID 1 opens the device | stands still | same |
+
+It works from the second restart on: the one that brings the kernel
+parameter still runs without it. What follows if the timer outlives the reset:
+
+- **Before a firmware update, and before a longer stay in the firmware setup,
+  the GRUB menu or another boot medium, power the machine off** (`systemctl
+  poweroff`, which stops the timer) instead of restarting it: 10 min after the
+  restart it could reset the machine.
+- Force a restart with `systemctl reboot --force`, not with `reboot -f` or
+  `systemctl reboot -ff`: these skip systemd-shutdown and leave at most 30 s,
+  less than bam's firmware needs. `halt -f` ends in a reset in any case; what
+  the timer does after `poweroff -f` is not known.
+
+Set it on another machine only with the driver that machine really uses (a
+timer that outlives the reset must be stopped in the initrd, which may wait for
+an unlock), and only where PID 1 loads its units well within
+`RuntimeWatchdogSec`: it is watched from its first moment then. som needed 25 s
+for that once.
+
+After a reset by the watchdog `selfheal boot` says so where the hardware does
+(`selfheal_boot_after_watchdog_timestamp_seconds{source}`, alert "Hardware
+watchdog ended a hang", digest): from the kernel's line "Previous system reset
+reason [0x...]" on AMD, or the driver's `bootstatus` (`sp5100_tco`). iTCO_wdt
+and cm-pi's driver don't tell, so edi, vit, joy, nas and cm-pi report a power
+cut or an unknown end (part 10), or nothing after an orderly shutdown. Bit 25 of the AMD register is the
+watchdog. Bit 19 beside it, a reset through port 0xCF9 such as the kernel's
+own, suggests that the hang came after that reset: in the firmware, the boot
+loader or the kernel before it clears the register.
 
 On first deploy check: `systemctl show -P RuntimeWatchdogUSec` = 30s and
 `cat /sys/class/watchdog/watchdog0/state` = active (nas: and
@@ -1099,7 +1149,8 @@ failing); no restart comes then.
 |---|---|---|
 | planned (deploy, `systemctl reboot`, self-heal's own restart), or `reboot -f` where the log is in RAM | `/var/lib/selfheal/running.json`, closed by the shutdown; or the kernel's last log ends with its restart | none |
 | kernel panic, or the root file system stopped (part 9) | the kernel's last log | page, part 8's |
-| power cut, hard reset, hardware watchdog | neither; a log would have survived | digest, "Power cut or hard reset" |
+| hardware watchdog, where the hardware tells (AMD; part 2), also after an orderly shutdown | the reset register or the driver's `bootstatus` | digest, "Hardware watchdog ended a hang" |
+| power cut, hard reset, hardware watchdog elsewhere | neither; a log would have survived | digest, "Power cut or hard reset" |
 | unclean, and no log is known to survive here | neither | page, "Machine went down without a shutdown" |
 
 The kernel's last log is in the EFI variables where there are any. sgp,
@@ -1181,8 +1232,9 @@ the switch.
 (`modules/nixos/self-heal/hardware-watchdog-test.nix`): a VM with a
 virtual i6300esb; systemd arms it with 30 s, and a PID 1 frozen with
 ptrace gets the VM reset 15-50 s later (25 s measured; earlier would be a
-panic, not the watchdog). Mutation check (module off, reset subtest only,
-90 s wait): the reset never comes and the subtest fails.
+panic, not the watchdog). A kernel that stands still in its own restart is
+reset with `restartDriver`, and the next boot reports it. Mutation check
+(module off, reset subtest only, 90 s wait): the reset never comes and the subtest fails.
 
 `checks.x86_64-linux.self-heal-net-watchdog`
 (`modules/nixos/self-heal/watchdog-test.nix`): router + upstream nodes,

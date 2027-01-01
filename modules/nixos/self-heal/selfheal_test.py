@@ -923,6 +923,7 @@ class BootReport(unittest.TestCase):
              mock.patch.object(sh, "boot_id", lambda: boot), \
              mock.patch.object(sh, "PSTORE_DIR", f"{t}/pstore"), \
              mock.patch.object(sh, "RAMOOPS_GLOB", f"{t}/ram/*"), \
+             mock.patch.object(sh, "WATCHDOG_GLOB", sh.WATCHDOG_GLOB if sh.WATCHDOG_GLOB.startswith(t) else f"{t}/none"), \
              mock.patch.object(os.path, "isdir", lambda p: efi if str(p).startswith("/sys/firmware") else real(p)), \
              mock.patch.object(sh, "write_atomic", write_atomic), \
              mock.patch.object(sh, "now", (lambda: at) if at else sh.now):
@@ -931,6 +932,30 @@ class BootReport(unittest.TestCase):
                 sh.cmd_down(None)
         self.assertEqual(os.listdir(f"{t}/ram"), [])
         return tuple("".join(ln for ln in open(f"{t}/{n}.prom") if not ln.startswith("#")) for n in ("panic", "power-loss"))
+
+    def test_watchdog_reset_after_an_orderly_shutdown(self):
+        d = f"{self.tmp.name}/watchdog0"
+        os.makedirs(d)
+        prom = f"{self.tmp.name}/watchdog-reset.prom"
+        line = "x86/amd: Previous system reset reason [0x02000800]: hardware watchdog timer expired\n"
+        other = "x86/amd: Previous system reset reason [0x00080800]: software wrote 0x6 to reset control register 0xCF9\n"
+        for status, kernel, source in (("0", other, None), ("32", "", "watchdog0"), ("0", line, "chipset 0x02000800")):
+            for end in ("down", None):  # hung after the shutdown, or while running
+                self.boot("a", end=end)
+                with open(f"{d}/bootstatus", "w") as f:
+                    f.write(status + "\n")
+                with mock.patch.object(sh, "WATCHDOG_GLOB", f"{self.tmp.name}/watchdog*/bootstatus"), \
+                     mock.patch.object(sh, "run", lambda *a, **k: mock.Mock(stdout=kernel)):
+                    panic, loss = self.boot("b", efi=True)
+                with open(prom) as f:
+                    text = f.read()
+                self.assertEqual(panic, "")
+                if source:
+                    self.assertIn(f'{{source="{source}"}}', text)
+                    self.assertEqual(loss, "")
+                else:
+                    self.assertNotIn("{", text)
+                    self.assertEqual(loss == "", end == "down")
 
     def test_planned_restarts_are_silent(self):
         self.assertEqual(self.boot("a", end="down"), ("", ""))

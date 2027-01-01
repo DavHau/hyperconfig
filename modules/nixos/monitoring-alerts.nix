@@ -506,9 +506,19 @@ in
                 severity = "critical";
                 summary = "{{ .Labels.instance }} rebooted itself after a kernel panic ({{ .Labels.reason }}); what ran then was cut off. Trace: /var/lib/systemd/pstore on {{ .Labels.instance }} (docs/self-heal.md, part 8)";
               })
+              # A hang the hardware watchdog ended, also one after an orderly
+              # shutdown (./self-heal/hardware-watchdog.nix).
+              (rule {
+                uid = "selfheal-boot-after-watchdog";
+                title = "Hardware watchdog ended a hang";
+                expr = "max by (instance, source) (time() - selfheal_boot_after_watchdog_timestamp_seconds < 7200)";
+                for = "0s";
+                severity = "warning";
+                summary = "{{ .Labels.instance }} hung and its hardware watchdog reset it ({{ .Labels.source }}). `journalctl -b -1` on {{ .Labels.instance }} shows whether it was shutting down (docs/self-heal.md, part 2)";
+              })
               # Down without a shutdown and without a panic's record. Where a
               # record normally survives that is most likely a power cut or a
-              # reset (the hardware watchdog's, too): digest. Elsewhere it may have been a failure: page.
+              # reset (the hardware watchdog's too, where it leaves no sign): digest. Elsewhere it may have been a failure: page.
               (rule {
                 uid = "selfheal-boot-after-power-loss";
                 title = "Power cut or hard reset";

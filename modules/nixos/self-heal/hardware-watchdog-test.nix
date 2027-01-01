@@ -6,7 +6,9 @@
 # that the device refuses leaves a hanging restart without a watchdog, and
 # is reported: `limit` from the device's own limit
 # (i6300esb: 2046 s), `silent` (qemu's iTCO, whose driver doesn't tell its
-# limit) from the known one and from the log of the last restart.
+# limit) from the known one and from the log of the last restart. (d) The
+# kernel hangs in its own restart, after an orderly shutdown: with
+# restartDriver the watchdog ends it, and the next boot reports that.
 { pkgs }:
 pkgs.testers.runNixOSTest {
   name = "self-heal-hardware-watchdog";
@@ -42,6 +44,56 @@ pkgs.testers.runNixOSTest {
     };
   };
 
+  nodes.restart =
+    { config, pkgs, ... }:
+    {
+      imports = [ ./default.nix ];
+      hyper.selfHeal = {
+        enable = true;
+        deployGuard.enable = false;
+        hardwareWatchdog = {
+          reboot = "2min";
+          restartDriver = "i6300esb";
+        };
+      };
+      virtualisation.qemu.options = [ "-device i6300esb" ];
+      boot.blacklistedKernelModules = [ "iTCO_wdt" ];
+      # Loaded by the test: the next restart stands still in the kernel, after
+      # every other notifier (the watchdog driver's, too).
+      environment.etc."hang_on_restart.ko".source =
+        (config.boot.kernelPackages.callPackage (
+          { stdenv, kernel }:
+          stdenv.mkDerivation {
+            name = "hang-on-restart";
+            src = pkgs.writeTextDir "hang_on_restart.c" ''
+              #include <linux/delay.h>
+              #include <linux/limits.h>
+              #include <linux/module.h>
+              #include <linux/reboot.h>
+              static int hang(struct notifier_block *nb, unsigned long code, void *data)
+              {
+                      pr_emerg("hang_on_restart: standing still\n");
+                      for (;;)
+                              msleep(1000);
+                      return NOTIFY_DONE;
+              }
+              static struct notifier_block nb = { .notifier_call = hang, .priority = INT_MIN };
+              static int __init hang_init(void) { return register_reboot_notifier(&nb); }
+              module_init(hang_init);
+              MODULE_DESCRIPTION("test: hang in the kernel's restart");
+              MODULE_LICENSE("GPL");
+            '';
+            nativeBuildInputs = kernel.moduleBuildDependencies;
+            buildPhase = ''
+              echo 'obj-m := hang_on_restart.o' > Makefile
+              make -C ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build M=$PWD modules
+            '';
+            installPhase = "install -D hang_on_restart.ko -t $out";
+          }
+        ) { })
+        + "/hang_on_restart.ko";
+    };
+
   nodes.silent = {
     imports = [ ./default.nix ];
     hyper.selfHeal = {
@@ -68,11 +120,12 @@ pkgs.testers.runNixOSTest {
         assert got == result, f"{got}: {out}"
         return out
 
-    def restart(m):
+    def restart_of(m):
         """Seconds from the request until the next boot answers."""
         old = m.succeed("cat /proc/sys/kernel/random/boot_id").strip()
         began = time.monotonic()
-        m.succeed("systemctl reboot --no-block")
+        # a moment later: the restart kills the shell that has to answer
+        m.succeed("systemd-run --on-active=2 --timer-property=AccuracySec=100ms systemctl reboot --no-block")
         m.connected = False
         m.wait_until_succeeds(f"test $(cat /proc/sys/kernel/random/boot_id) != {old}", timeout=datetime.timedelta(seconds=240))
         return time.monotonic() - began
@@ -84,7 +137,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a hanging restart: no reset with the refused timeout, one with an accepted timeout"):
         # the hook hangs for 85 s. Not even the old 30 s are left:
-        took = restart(limit)
+        took = restart_of(limit)
         assert took >= 85, f"back after {took:.0f} s"
         limit.wait_for_unit("multi-user.target")
         limit.succeed("busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager RebootWatchdogUSec t 30000000")
@@ -92,9 +145,32 @@ pkgs.testers.runNixOSTest {
         limit.succeed(f"systemctl reset-failed {unit}; systemctl start {unit}")
         limit.wait_until_succeeds(f"systemctl show -P ActiveState {unit} | grep -qx 'inactive\\|failed'", timeout=datetime.timedelta(seconds=150))
         checked(limit, "success")
-        took = restart(limit)
-        assert 30 <= took < 85, f"back after {took:.0f} s"
+        took = restart_of(limit)
+        # (without a reset: 2 s, the hook's 85 s and a boot)
+        assert 30 <= took < 87, f"back after {took:.0f} s"
         limit.shutdown()
+
+    with subtest("a hang in the kernel's restart ends by the watchdog and is reported"):
+        restart.start(allow_reboot=True)
+        restart.wait_for_unit("selfheal-boot.service")
+        # the initrd loads the driver (no timer outlives the reset here, so
+        # that it stops one is not tested)
+        started = restart.succeed("journalctl -b -o cat")
+        assert "Switching root" in started
+        assert "i6300ESB timer 0000:" in started.split("Switching root")[0], started
+        prom = "cat /run/selfheal/watchdog-reset.prom /run/selfheal/power-loss.prom | grep -v '^#' || true"
+        assert restart.succeed(prom) == ""
+        took = restart_of(restart)
+        assert took < 115, f"a restart without a hang took {took:.0f} s"
+        restart.wait_for_unit("selfheal-boot.service")
+        assert restart.succeed(prom) == ""
+        restart.succeed("insmod /etc/hang_on_restart.ko")
+        took = restart_of(restart)
+        assert took >= 115, f"back after {took:.0f} s: no hang"
+        restart.wait_for_unit("selfheal-boot.service")
+        out = restart.succeed(prom)
+        assert 'boot_after_watchdog_timestamp_seconds{source="watchdog0"}' in out and "power_loss" not in out, out
+        restart.shutdown()
 
     machine.start()
     machine.wait_for_unit("multi-user.target")

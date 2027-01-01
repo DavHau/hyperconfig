@@ -31,6 +31,10 @@
   # som's Webtor vault lives here (docs/webtor-vault-storage.md)
   hyper.webtorVaultServer.enable = true;
 
+  # It hung after an orderly shutdown (2026-12-31, 9 h, until someone switched
+  # it off and on).
+  hyper.selfHeal.hardwareWatchdog.restartDriver = "sp5100_tco";
+
   nixpkgs.hostPlatform = "x86_64-linux";
 
   boot.binfmt.emulatedSystems = ["aarch64-linux"];

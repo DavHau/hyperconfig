@@ -20,10 +20,10 @@
 #
 # RebootWatchdogSec=10min is systemd's default (already live); pinned here
 # so it is explicit. It covers a restart from the end of the units' stop to
-# the kernel's own restart (the drivers here stop the watchdog there), not a
-# poweroff. systemd-shutdown pings it at most once per umount/detach round,
-# and not during the sync and the up to 2 x 90 s of killing before the first
-# round, nor after the last one.
+# the kernel's own restart (the drivers here stop the watchdog there, unless
+# `restartDriver` is set), not a poweroff. systemd-shutdown pings it at most
+# once per umount/detach round, and not during the sync and the up to 2 x 90 s
+# of killing before the first round, nor after the last one.
 #
 # A device that refuses a timeout is switched off by systemd, not left at
 # the old one: until 2026-12-29 cm-pi (max 357 s) restarted without any
@@ -31,6 +31,21 @@
 # device's limit (iTCO's driver doesn't tell it: 613 s), or from the log of
 # the last restart, for other drivers that don't tell it. That second way
 # misses it after a boot that ended without a restart (crash, power cut).
+#
+# restartDriver: on 2026-12-31 bam stood still for 9 h after an orderly
+# shutdown, somewhere between the kernel's restart and the next start, where
+# nothing watched it. With it the watchdog core leaves the timer running
+# (watchdog.stop_on_reboot=0), so a hang while the kernel shuts its devices
+# down ends after RebootWatchdogSec. Whether the timer also outlives the reset
+# and covers the firmware depends on the board and is not known. If it does,
+# it must not run out while the initrd waits for an unlock: hence the driver
+# in the initrd, which stops the timer when it loads. The initrd itself isn't
+# watched (its PID 1 finds a device that appears after it only 5 to 15 s
+# later). The real PID 1 is, from its first moment: where it needs longer than
+# RuntimeWatchdogSec to load its units, the machine would restart for ever.
+# An orderly poweroff or halt still stops the timer (systemd does that). A
+# forced one that skips systemd (`reboot -f`, `systemctl reboot -ff`) no longer
+# does: up to RuntimeWatchdogSec are left, as after a panic (docs/self-heal.md).
 #
 # Suspend: PID 1 is frozen, so nobody pings while asleep. iTCO stops its
 # timer for s2idle (iTCO_wdt_suspend_noirq) and the firmware stops it for
@@ -68,12 +83,23 @@ in
       default = "10min";
       description = "RebootWatchdogSec (systemd's default): a restart whose final stage hangs longer than this is forced. The device has to accept it, or that stage has no watchdog at all.";
     };
+    restartDriver = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "sp5100_tco";
+      description = "The watchdog's kernel module. Set, the watchdog keeps running through the kernel's own restart, and the initrd loads the driver, which stops a timer that outlived the reset; null: the driver stops it when the kernel begins its restart.";
+    };
   };
 
   config = lib.mkIf (cfg.enable && wcfg.enable) {
     systemd.settings.Manager = {
       RuntimeWatchdogSec = lib.mkDefault wcfg.runtime;
       RebootWatchdogSec = lib.mkDefault wcfg.reboot;
+    };
+
+    boot = lib.mkIf (wcfg.restartDriver != null) {
+      kernelParams = [ "watchdog.stop_on_reboot=0" ];
+      initrd.kernelModules = [ wcfg.restartDriver ];
     };
 
     # Runs at boot and at every switch (it doesn't remain active).

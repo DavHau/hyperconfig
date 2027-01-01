@@ -51,7 +51,8 @@ pkgs.testers.runNixOSTest {
 
     def planned():
         old = boot_id()
-        machine.succeed("systemctl reboot --no-block")
+        # a moment later: the restart kills the shell that has to answer
+        machine.succeed("systemd-run --on-active=2 --timer-property=AccuracySec=100ms systemctl reboot --no-block")
         return back(old)
 
     def root_fails(setup="true"):
