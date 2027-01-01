@@ -20,8 +20,9 @@
 #   - control socket (status, approve and revoke a phone) and adb socket (the
 #     bytes to port 5555 of the phone, where adbd still wants a key it knows):
 #     0700 directories of the service's user. They go to one agent: the infra
-#     agent (hyper.infraSpace.agentTools.sockets) or, with `space`, that space's
-#     (hyper.spaces.<name>.hostSockets), and to root here.
+#     agent (hyper.infraSpace.agentTools.sockets) or, with `space`, one account
+#     of that space (hyper.spaces.<name>.hostSockets), and to root here. Its adb
+#     server is that account's alone, too, and its agents get ./skill.
 #   - the daemon has no network and can ask the app for one thing only: a
 #     connection to 127.0.0.1:5555 on the phone.
 #
@@ -44,6 +45,15 @@ let
   phoneadb = pkgs.writeShellScriptBin "phoneadb" ''
     export PATH="$PATH:${pkgs.android-tools}/bin"
     exec ${pkgs.python3}/bin/python3 -P ${./server/phoneadb.py} "$@"
+  '';
+
+  # In a space: the usual adb server listens on a port there and would serve the phone to every account. In the home,
+  # the one place where an Agave's sandbox may write and no other account looks.
+  phoneadbInSpace = pkgs.writeShellScriptBin "phoneadb" ''
+    dir=$HOME/.android/phoneadb
+    ${pkgs.coreutils}/bin/mkdir -p "$dir" && ${pkgs.coreutils}/bin/chmod 0700 "$dir" || exit 1
+    export ADB_SERVER_SOCKET=localfilesystem:$dir/server.sock
+    exec ${lib.getExe phoneadb} "$@"
   '';
 
   instance =
@@ -244,7 +254,14 @@ let
               guestUser = cfg.space.user;
             };
           };
-          guestModules = [ { environment.systemPackages = [ phoneadb ]; } ];
+          guestModules = [
+            { environment.systemPackages = [ phoneadbInSpace ]; }
+            (import ../spaces/linked-skill.nix {
+              unit = "phone-adb";
+              name = "phone-adb";
+              source = ./skill;
+            })
+          ];
         };
       };
     };
@@ -322,6 +339,12 @@ in
         {
           assertion = lib.count (i: i.space == null) (lib.attrValues instances) <= 1;
           message = "hyper.phoneAdb: the infra agent's phoneadb means one phone; the others need `space`";
+        }
+        {
+          assertion = lib.allUnique (
+            map (i: i.space.name) (lib.filter (i: i.space != null) (lib.attrValues instances))
+          );
+          message = "hyper.phoneAdb: a space's phoneadb means one phone";
         }
         {
           assertion = lib.allUnique (

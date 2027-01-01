@@ -204,6 +204,17 @@ repository; a directory of that name there is his and stays.
 (`docs/headwind-mdm.md`, "Who can manage papa-pixel10a"); skill
 `phone-management`, linked as `pebble-watch` is.
 
+## adb on his phone
+
+`phoneadb` reaches adb on his phone through the app "Phone adb"
+(`modules/nixos/phone-adb`, `machines/som/phone-adb.nix`), once he has paired
+it: for `t-infra` only, no other space and not the infra agent's `phoneadb`.
+Root on som can use it, too (`phoneadb-roman`), as the README there says. Every
+member of his Agave talks to the same agent: that only he decides about his phone
+is a rule of the skill, not a technical limit.
+Skill `phone-adb`, linked as `pebble-watch` is. His agent installs the app with
+`mdmctl`, so only once that uses the server the phone reports to (stage 3).
+
 ## Accepted limits
 
 - Both instances and Dave's other services share the site `davhau.com`. A

@@ -202,6 +202,9 @@ pkgs.testers.runNixOSTest {
         pkgs.age
       ];
       users.users.tenant.isNormalUser = true;
+      # It asks GitHub, which is not here, and fails. Ten minutes after the boot that can be in the middle of a switch
+      # below, which then reports a failed unit. Its own test: ./agave-fleet-sync-test.nix.
+      systemd.timers.agave-fleet-sync-metrics.wantedBy = lib.mkForce [ ];
       # som's nginx, the published windows' front (./publish.nix, there on
       # hyperhermes' login): here only its uid, for the output gate
       services.nginx.enable = true;

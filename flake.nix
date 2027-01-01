@@ -701,6 +701,12 @@
             pkgs = checkPkgs;
             unstamped = self.packages.x86_64-linux.phone-adb-apk;
           };
+          # The same handed to Roman's Agave in its container: his agent uses
+          # it, nobody else there, in another space or on the host.
+          phone-adb-space = import ./modules/nixos/phone-adb/space-test.nix {
+            pkgs = checkPkgs;
+            inherit inputs;
+          };
           # Its app's unit tests: the port search, adb's messages, the pairing.
           phone-adb-app-units = import ./modules/nixos/phone-adb/android/jvm-test.nix {
             pkgs = checkPkgs;

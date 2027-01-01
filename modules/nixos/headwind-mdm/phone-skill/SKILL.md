@@ -40,8 +40,8 @@ that you brought. The report is from the phone and can be old: `sync`, then wait
 - `start` and `screen` take over the screen: use them while the person is looking at the phone and expects it.
 - They decide about permissions: the app asks on the phone at first use. You can't grant one, and don't ask them to allow
   more than the app needs.
-- Nobody can lock, reset or locate the phone from here, or see its number, contacts or messages. Say so when asked;
-  don't look for a way around.
+- Nobody can lock, reset or locate the phone with `mdmctl`, or see its number, contacts or messages. Say so when asked;
+  don't look for a way around. If they paired the app "Phone adb", more is possible: skill `phone-adb`, with its own rules.
 
 ## Install an app
 

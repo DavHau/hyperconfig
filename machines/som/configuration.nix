@@ -59,9 +59,10 @@
     ../../modules/nixos/tv-kodi-web.nix
     ../../modules/nixos/bitmagnet
     ../../modules/nixos/tribler
-    ./webtor.nix ./headwind-mdm.nix ./jackett.nix ./hycanvas.nix ./pebble-link.nix ./pebble-link-roman.nix ./phone-adb.nix ./headwind-mdm-access-roman.nix ./headwind-mdm-roman.nix
+    ./webtor.nix ./headwind-mdm.nix ./jackett.nix ./hycanvas.nix ./pebble-link.nix ./pebble-link-roman.nix ./headwind-mdm-access-roman.nix ./headwind-mdm-roman.nix
     ../../modules/nixos/linger-normal-users.nix
     ../../modules/nixos/user-manager-restart
+    ./phone-adb.nix
     ../../modules/nixos/rgb-off.nix
     ../../modules/nixos/cooler-lcd
     ../../modules/nixos/ipv4-forward.nix

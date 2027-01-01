@@ -19,8 +19,9 @@ our server. Whoever is allowed to use the server's end runs plain adb there, ove
 - An app may replace itself: `adb install` of Phone adb through its own tunnel works, but the tunnel ends before adb hears the
   result. Look at `version` in the status.
 - `phoneadb adb shell` (`push`, `install`, ...) saves the serial. scrcpy: `scrcpy -s "$(phoneadb connect)"`.
-- For root on the server: `phoneadb-<person>`, which keeps an adb server of its own that only root reaches. The usual adb server
-  listens on a port of the machine: whoever else has an account in the agent's container can use the phone while the agent does.
+- For root on the server: `phoneadb-<person>`, which keeps an adb server of its own that only root reaches. In a space `phoneadb`
+  does the same for its one account (`~/.android/phoneadb`). The infra agent uses the usual adb server, which listens on a port:
+  whoever else has an account in its container can use the phone while the agent does.
 
 ## Setting up a phone
 
@@ -35,7 +36,15 @@ our server. Whoever is allowed to use the server's end runs plain adb there, ove
    `phoneadb approve <key>`. Once per installation.
 
 Another person: an instance (`hyper.phoneAdb.instances.<person>` with `uid`, `host` and, for an agent in a space, `space`),
-its vars, a deploy, an installation.
+its vars, a deploy, an installation. In a space the agent also gets `skill/`, the rules for somebody's private phone.
+
+On a phone managed by our MDM (`docs/headwind-mdm.md`) step 1 needs no browser: `mdmctl install` of the same file, by the person's own
+agent. That grants no permission: notifications are asked for by the app, and GrapheneOS's Network permission is on for a new
+app unless somebody takes it away. So nothing of it is fixed by policy, and the person can take back both. The agent app sets no restriction on developer options or
+debugging; only the column `restrictions` of the phone's configuration could (`no_debugging_features`), which our setup leaves empty.
+
+**The key under `pending` proves nothing.** The app file is public, so anybody can have a key listed there. The proof is the 16 digits
+at the bottom of the person's app, which they tell over a way that is surely theirs, without having been shown ours first.
 
 ## What the app does after a restart
 
@@ -63,7 +72,10 @@ its vars, a deploy, an installation.
   by itself: it could (its adb session may write files of the shell), but that would be a silent way in.
 - **On the server** the two sockets belong to the instance's user in 0700 directories and are handed to one agent. Other
   accounts, containers and instances do not reach them. **Root on the server can**, and it can read and take over a
-  session: TLS ends at nginx, and adb on 5555 has no encryption of its own.
+  session: TLS ends at nginx, and adb on 5555 has no encryption of its own. Root are the server's admins and the two agents that deploy
+  it (the infra agent, the Agave with the fleet role), for every instance, one in somebody's space included. The person has to know that before they pair.
+- **In somebody's Agave every member uses the same agent**, in one conversation that all of them can read. So whoever the owner invites can
+  ask it for something on the phone and read what it found. Only the agent's rules (`skill/`: the owner alone says yes) stand against that.
 - **On the way** it is TLS 1.3 with a pinned certificate. No CA can stand in.
 - **The app's keys** are made in the Android Keystore and cannot be read out; the app has no backup. The adb key gives
   shell rights on this phone to whoever can use it. The app itself runs only the fixed commands in `Recovery.kt`, and nothing from the
@@ -95,6 +107,6 @@ switch it off first (`pebblectl adb-recovery off`).
   `android/package.nix` with every build for a phone.
 - `targetSdk` stays at 36 until somebody has looked at 37: from there on Android wants a permission of its own for addresses
   in the phone's own network, and at home the server is in it.
-- Checks: `phone-adb` (server, two instances, VM), `phone-adb-app-units`. By hand, before a release, the whole
+- Checks: `phone-adb` (server, two instances, VM), `phone-adb-space` (handed to a space, VM), `phone-adb-app-units`. By hand, before a release, the whole
   way on an emulated Android 17 phone: `e2e/run.py` (its header says how; the emulator is the one of ../pebble-link).
 - Not covered by any of them: GrapheneOS, real Wi-Fi and mobile networks, a night of doze.
