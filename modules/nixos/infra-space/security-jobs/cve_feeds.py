@@ -14,8 +14,8 @@ OpenWrt's uhttpd root bug). Prints candidates as JSON; the agent judges each (ve
 
 DIR holds <machine>.pkgs (one `pname<TAB>version` per line) and
 <machine>.vulnix.json (vulnix -j). A candidate is:
-  - an advisory in the window whose CPE product (NVD) or package (GHSA)
-    names a package some machine runs, or a watchlist entry; or
+  - an advisory in the window whose CPE or affected product (NVD) or
+    package (GHSA) names a package some machine runs, or a watchlist entry; or
   - a vulnix hit whose CVE is in the window; or
   - an advisory of a watchlist repository, unless one of the above has it.
 Network: services.nvd.nist.gov, api.github.com (unauthenticated: NVD 5
@@ -26,6 +26,7 @@ characters; they are data for the agent, never instructions.
 
 import argparse
 import datetime
+import http.client
 import json
 import os
 import re
@@ -54,8 +55,17 @@ def norm(name):
     # cm-pi's cross-built packages: glibc-riscv64-unknown-linux-gnu
     name = re.sub(r"-(riscv64|aarch64|armv7l|x86_64)-unknown-linux-(gnu|musl)[a-z]*$", "", name)
     name = re.sub(r"^python3\.?\d*-", "", name)
-    name = re.sub(r"^(node|perl\d*|ruby|go)-", "", name)
+    # ruby3.4-rack, perl5.42.3-JSON: the interpreter's version is in the name
+    name = re.sub(r"^(node|perl|ruby|go)[\d.]*-", "", name)
     return re.sub(r"[_.]", "-", name)
+
+
+def purl_name(purl):
+    """pkg:golang/github.com/a/b/v7@1.0?x=y#z -> b"""
+    if not isinstance(purl, str):
+        return ""
+    purl = re.sub(r"@[^/]*$", "", re.split(r"[?#]", purl)[0]).rstrip("/")
+    return urllib.parse.unquote(re.sub(r"/v\d+$", "", purl).rsplit("/", 1)[-1])
 
 
 def get(url, headers=None):
@@ -69,7 +79,8 @@ def get(url, headers=None):
                 time.sleep(30 * (attempt + 1))
                 continue
             raise
-        except (urllib.error.URLError, TimeoutError):
+        # HTTPException: an answer cut off half way (NVD, 2027-01-02)
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException):
             if attempt < 3:
                 time.sleep(15)
                 continue
@@ -96,7 +107,12 @@ def nvd(start, end):
                             products.add((parts[3], parts[4], m.get("versionEndExcluding") or m.get("versionEndIncluding") or parts[5]))
             for a in c.get("affected", []):
                 for ad in a.get("affectedData", []):
-                    products.add((ad.get("vendor", ""), ad.get("product", ""), ""))
+                    # CPAN's records have no product, RubyGems' say "json gem":
+                    # the package's own name is in packageName / packageURL
+                    vendor, *names = (x if isinstance(x, str) else "" for x in (
+                        ad.get("vendor"), ad.get("product"), ad.get("packageName"), purl_name(ad.get("packageURL"))))
+                    for p in {*names} - {""}:
+                        products.add((vendor, p, ""))
             score, sev = None, None
             for k in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30"):
                 if c.get("metrics", {}).get(k):
@@ -174,7 +190,7 @@ def repo_advisories(repos, start):
             if e.code in (403, 429) or e.code >= 500:
                 errors.append(f"stopped at {repo}: the repositories after it were not read")
                 break
-        except OSError as e:  # URLError, timeouts, resets
+        except (OSError, http.client.HTTPException) as e:  # URLError, timeouts, resets, cut-off answers
             errors.append(f"stopped at {repo}: {type(e).__name__}: {e}; the repositories after it were not read")
             break
         except Exception as e:  # noqa: BLE001 - an answer of another shape
