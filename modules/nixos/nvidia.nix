@@ -1,13 +1,11 @@
 # NVIDIA driver with fine-grained power management and dynamic boost.
-# Uses CUDA ollama outside VMs; ./nvidia-patchelf-split.nix is imported alongside.
+# Uses CUDA ollama outside VMs.
 {lib, config, pkgs, ...}:
 
 let
   isVM = config.services.qemuGuest.enable;
 in
 {
-  imports = [ ./nvidia-patchelf-split.nix ];
-
   # Override desktop.nix's modesetting-only default; NVIDIA prime offload
   # needs the nvidia driver registered.
   services.xserver.videoDrivers = lib.mkForce [ "nvidia" ];

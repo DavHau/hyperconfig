@@ -9,15 +9,13 @@
 { inputs, ... }:
 {
   perSystem =
-    { pkgs, system, ... }:
+    {
+      pkgs,
+      system,
+      androidPkgs,
+      ...
+    }:
     let
-      androidPkgs = import inputs.hyperhermes.inputs.nixpkgs-android-apps {
-        inherit system;
-        config = {
-          android_sdk.accept_license = true;
-          allowUnfree = true;
-        };
-      };
       pebble-apps = pkgs.callPackage ../nixos/pebble-link/apps { };
       pebble-emulator = pkgs.callPackage ../nixos/pebble-link/emulator { };
     in

@@ -9,7 +9,7 @@
 # times niri asked logind to suspend 0.1-0.2 s later. The screen came on
 # and went straight off again, and the second back-to-back suspend (1.3 s
 # after a resume, mid Bluetooth reload) is the one the AX210 did not
-# survive (./iwlwifi-ax210-firmware.nix).
+# survive.
 #
 # So niri leaves the key alone (`disable-power-key-handling`) and logind
 # handles it: a short press locks the session (nothing happens while

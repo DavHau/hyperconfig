@@ -6,16 +6,12 @@
 { inputs, ... }:
 {
   perSystem =
-    { pkgs, system, ... }:
-    let
-      androidPkgs = import inputs.hyperhermes.inputs.nixpkgs-android-apps {
-        inherit system;
-        config = {
-          android_sdk.accept_license = true;
-          allowUnfree = true;
-        };
-      };
-    in
+    {
+      pkgs,
+      system,
+      androidPkgs,
+      ...
+    }:
     {
       packages = pkgs.lib.optionalAttrs (system == "x86_64-linux") {
         voice-unlock-apk = androidPkgs.callPackage ../nixos/voice-gateway/android/package.nix {

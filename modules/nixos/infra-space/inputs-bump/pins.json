@@ -353,12 +353,6 @@
       "recipe": "the dashboard's player (pkgs/dubbing): move the URL's version and the hash; checks.dubbing covers the playlists, not hls.js: play a job on https://webtor.davhau.com/dub/ after the deploy."
     },
     {
-      "id": "iwlwifi-ax210-firmware",
-      "file": "modules/nixos/iwlwifi-ax210-firmware.nix",
-      "follow": false,
-      "reason": "amy's AX210 ucode+PNVM at the linux-firmware commit that replaced Intel's withdrawn build (header): retires itself once nixpkgs' linux-firmware is from 2026-12-14 or later, never followed"
-    },
-    {
       "id": "firefox-translations-models",
       "file": "modules/nixos/firefox-translations/check.nix",
       "follow": false,

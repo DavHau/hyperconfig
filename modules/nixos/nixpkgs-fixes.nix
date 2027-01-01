@@ -42,22 +42,6 @@
                 else
                   pyPrev.webargs;
             }
-            // {
-              # mupdf 1.28.5's bindings generator reads clang's Python
-              # bindings as they were before clang 22; nixpkgs has 23. Only
-              # the mupdf pymupdf builds for itself has bindings.
-              pymupdf =
-                if prev.mupdf.version == "1.28.5" then
-                  pyPrev.pymupdf.override {
-                    mupdf = final.mupdf.overrideAttrs (old: {
-                      postPatch = old.postPatch + ''
-                        cat ${./nixpkgs-fixes/mupdf-clang-cindex.py} >> scripts/wrap/state.py
-                      '';
-                    });
-                  }
-                else
-                  pyPrev.pymupdf;
-            }
             # The CUDA wheels' own version is `2.15.0+cu132`, which nixpkgs'
             # new metadata check does not take for its 2.15.0.
             //
@@ -78,25 +62,12 @@
 
         # nixpkgs' new pythonMetadataCheckPhase wants pname to be the Python
         # project's name.
-        # https://github.com/NixOS/nixpkgs/pull/607276
-        deluge =
-          if prev.deluge.pname == "deluge-gtk" then
-            prev.deluge.overridePythonAttrs { pname = "deluge"; }
-          else
-            prev.deluge;
         # https://github.com/NixOS/nixpkgs/pull/607165
         ranger =
           if prev.ranger.pname == "ranger" then
             prev.ranger.overridePythonAttrs { pname = "ranger-fm"; }
           else
             prev.ranger;
-        # The project is proton-vpn-gtk-app:
-        # https://github.com/NixOS/nixpkgs/pull/607213
-        proton-vpn =
-          if prev.proton-vpn.version == "4.22.0" then
-            prev.proton-vpn.overrideAttrs { dontCheckPythonMetadata = true; }
-          else
-            prev.proton-vpn;
         # python3Packages.uefi-firmware (checked under that name) renamed
         # for the application; binwalk's dependency.
         uefi-firmware-parser =

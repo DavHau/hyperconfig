@@ -34,7 +34,6 @@ dangling modules/nixos/teamclaude-gateway/default.nix ../geninf/project-zero  # 
 dangling * ./target                                          # cargo's ./target dir, prose
 dangling * ./target/*                                        # cargo's ./target dir, prose
 dangling machines/*/disko.nix ./secret.key                   # an installer CLI argument, prose
-dangling modules/nixos/nvidia-patchelf-split.nix ./builder.sh  # nixpkgs mkDerivation idiom, prose
 dangling modules/nixos/afk.nix ./forge-prs-skill             # literalExpression example
 dangling modules/flake-parts/nixvim/default.nix ./dev        # nixvim's own flake partition
 dangling modules/home-manager/firefox.nix ./blank.html       # commented-out setting

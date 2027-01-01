@@ -185,7 +185,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - infraSpace.voiceApi: modules/nixos/infra-space/voice-api.nix
 - instances: modules/nixos/spaces/agave/default.nix
 - mail: hyperhermes/modules/mail/default.nix
-- mountpoint: machines/amy/disko.nix, machines/bam/disko-zfs-defaults.nix, machines/bam/disko-zfs-enc-lz4.nix, machines/bam/disko-zfs-enc-zstd.nix, machines/bam/disko-zfs-enc.nix, machines/edi/disko.nix, machines/som/disko.nix
+- mountpoint: machines/amy/disko.nix, machines/edi/disko.nix, machines/som/disko.nix
 - name: modules/nixos/headwind-mdm/phone-service.nix
 - networking.publicIPv6: modules/nixos/public-ipv6-token.nix
 - niri.outputExtras: modules/nixos/niri-output-extras.nix

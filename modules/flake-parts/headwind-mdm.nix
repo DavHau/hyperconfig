@@ -6,15 +6,13 @@
 { inputs, ... }:
 {
   perSystem =
-    { pkgs, system, ... }:
+    {
+      pkgs,
+      system,
+      androidPkgs,
+      ...
+    }:
     let
-      androidPkgs = import inputs.hyperhermes.inputs.nixpkgs-android-apps {
-        inherit system;
-        config = {
-          android_sdk.accept_license = true;
-          allowUnfree = true;
-        };
-      };
       builder = androidPkgs.callPackage "${inputs.hyperhermes}/pkgs/android-apps/builder.nix" {
         gradle_9 = androidPkgs.gradle_8;
       };

@@ -73,7 +73,6 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/initrd-wifi.nix — Wifi in the initrd, so a machine without a cable can reach its Tang servers (./tang-client.nix). <- vit, m/self-heal/watchdog.nix
 - modules/nixos/iodine-password.nix — Password of the iodine IP-over-DNS tunnel (ns.bruch-bu.de). <- m/role-iodine/default.nix
 - modules/nixos/ipv4-forward.nix — Lend sgp's public IPv4 to som. <- sgp, som, m/agave-tunnel.nix, m/ipv4-forward-slots-test/default.nix
-- modules/nixos/iwlwifi-ax210-firmware.nix — Intel AX210 firmware: the corrected upstream build for amy's card. <- amy
 - modules/nixos/jujutsu.nix — jj (jujutsu) on Dave's desktops, with its config. <- m/dave.nix
 - modules/nixos/kernel-latest-zfs.nix — Use the newest kernel series that the configured ZFS package supports. <- amy
 - modules/nixos/lan-printer.nix — lan-printer: one driverless (IPP Everywhere / AirPrint) CUPS queue, created by our own oneshot instead of hardware.prin… <- m/home-printer-host.nix, m/home-printer.nix
@@ -117,7 +116,6 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/nixpkgs-fixes.nix — Fixes for packages the current nixpkgs-unstable ships broken (most don't build, zerotierone stops late or with an abort… <- flake.nix, m/common.nix, m/spaces/host.nix
 - modules/nixos/no-ca-derivations.nix — Keeps nix's experimental `ca-derivations` feature off on every machine (imported by ./common.nix), see docs/security/ni… <- m/common.nix
 - modules/nixos/ntop.nix — ntop: nix-native htop from the local ../ntop checkout (input in flake.nix). One TUI for live builds, substituter transf… <- m/dave.nix
-- modules/nixos/nvidia-patchelf-split.nix — nvidia-smi, nvidia-powerd and nvidia-cuda-mps-* segfault in ld.so before main: <- m/nvidia.nix
 - modules/nixos/nvidia.nix — NVIDIA driver with fine-grained power management and dynamic boost. <- vit
 - modules/nixos/ollama-test.nix — ./ollama.nix's loopback gate (`hyper.ollama.allowedUsers`) and som's Alloy gate (./monitoring-client.nix `uiUsers`, its… <- flake.nix
 - modules/nixos/ollama.nix — Ollama LLM server using the Vulkan build. <- m/dave.nix, m/ollama-test.nix
@@ -490,7 +488,6 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/nix-daemon-reaper/default.nix — Safety net for nix-daemon (every machine, ../common.nix): <- m/common.nix, m/fast-nix-gc/default.nix, m/nix-build-scratch/default.nix, m/nix-build-scratch/test.nix, m/nix-daemon-reaper/test.nix
 - modules/nixos/nix-daemon-reaper/reaper.py — Reaps nix-daemon workers whose client is gone and writes worker/gc.lock metrics (./default.nix). <- m/nix-daemon-reaper/default.nix
 - modules/nixos/nix-daemon-reaper/test.nix — VM test of ./default.nix (check nix-daemon-reaper) and of the free-space GC in ../fast-nix-gc, on one machine with its… <- flake.nix
-- modules/nixos/nixpkgs-fixes/mupdf-clang-cindex.py — clang >= 22 (the bindings these scripts expect are older): <- m/nixpkgs-fixes.nix
 - modules/nixos/noctalia/default.nix — Noctalia v5 (native C++ shell, pkgs.noctalia) as a per-user systemd service. <- m/niri-spaces/desktop-profile.nix, m/restart-needed/default.nix
 - modules/nixos/noctalia/layout.nix — The bar layout and theme, ported from the v4 settings.json on amy (spaces' managed center section + the user's left/rig… <- m/dave-desktop/idle.nix, m/niri-spaces/desktop-profile.nix
 - modules/nixos/noctalia-anthropic-usage/default.nix — Usage mini-bars in the noctalia bar, one per Claude account pooled in our TeamClaude gateway: <- amy, m/noctalia-anthropic-usage/test.nix
@@ -927,6 +924,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 ### modules/flake-parts
 - modules/flake-parts/_template.nix — -
 - modules/flake-parts/all-modules.nix — - <- flake.nix
+- modules/flake-parts/android-pkgs.nix — `androidPkgs`, a perSystem argument:
 - modules/flake-parts/apps.home-assistant-apply.nix — `nix run .#home-assistant-apply -- [--dry-run] [--skip-token] [playa/casa ...]`:
 - modules/flake-parts/apps.playa-isp-apply.nix — `nix run .#playa-isp-apply -- [--dry-run] [--allow-pool-change]`:
 - modules/flake-parts/apps.site-routers-apply.nix — `nix run .#site-routers-apply -- [--dry-run] [home/playa/casa/<router> ...]`:
