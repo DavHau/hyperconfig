@@ -47,12 +47,17 @@ let
     exec ${pkgs.python3}/bin/python3 -P ${./server/phoneadb.py} "$@"
   '';
 
+  # For an adb server that serves the tunnel only. Otherwise it takes every USB device with adb on this machine, and
+  # emulators on local ports, away from who works with them. adb starts its server by itself, which inherits this.
+  tunnelOnly = "export ADB_USB=0 ADB_EMU=0 ADB_MDNS=0";
+
   # In a space: the usual adb server listens on a port there and would serve the phone to every account. In the home,
   # the one place where an Agave's sandbox may write and no other account looks.
   phoneadbInSpace = pkgs.writeShellScriptBin "phoneadb" ''
     dir=$HOME/.android/phoneadb
     ${pkgs.coreutils}/bin/mkdir -p "$dir" && ${pkgs.coreutils}/bin/chmod 0700 "$dir" || exit 1
     export ADB_SERVER_SOCKET=localfilesystem:$dir/server.sock
+    ${tunnelOnly}
     exec ${lib.getExe phoneadb} "$@"
   '';
 
@@ -61,6 +66,7 @@ let
     let
       user = cfg.id;
       run = "/run/${cfg.id}";
+      rootServer = "localfilesystem:${run}/root/adb-server.sock";
       zone = lib.replaceStrings [ "-" ] [ "_" ] cfg.id;
       tls = config.clan.core.vars.generators."${cfg.id}-tls".files;
       proxyConf = pkgs.writeText "${cfg.id}-proxy.conf" (
@@ -70,7 +76,8 @@ let
       # listens on a port of this host and would serve this phone to every
       # account, once root's key is allowed on it.
       onHost = pkgs.writeShellScriptBin "phoneadb-${name}" ''
-        export ADB_SERVER_SOCKET=localfilesystem:${run}/root/adb-server.sock
+        export ADB_SERVER_SOCKET=${rootServer}
+        ${tunnelOnly}
         export PHONE_ADB_CONTROL=${run}/control/control.sock PHONE_ADB_SOCKET=${run}/adb/adb.sock
         exec ${lib.getExe phoneadb} "$@"
       '';
@@ -143,6 +150,9 @@ let
         serviceConfig = {
           # started = all sockets listen
           Type = "notify";
+          # Root's adb server (`onHost`) goes with its connections, which end here anyway: one that an earlier version
+          # started would keep that version's settings for as long as it runs. Starts none.
+          ExecStartPre = "-+${pkgs.coreutils}/bin/timeout 10 ${pkgs.android-tools}/bin/adb -L ${rootServer} kill-server";
           ExecStart = "${pkgs.python3}/bin/python3 -P ${./server/phone_adbd.py} --state /var/lib/${cfg.id} --phone ${run}/phone/phone.sock --control ${sockets.control} --adb ${sockets.adb}";
           User = user;
           Group = user;

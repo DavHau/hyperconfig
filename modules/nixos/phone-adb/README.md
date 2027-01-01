@@ -20,7 +20,8 @@ our server. Whoever is allowed to use the server's end runs plain adb there, ove
   result. Look at `version` in the status.
 - `phoneadb adb shell` (`push`, `install`, ...) saves the serial. scrcpy: `scrcpy -s "$(phoneadb connect)"`.
 - For root on the server: `phoneadb-<person>`, which keeps an adb server of its own that only root reaches. In a space `phoneadb`
-  does the same for its one account (`~/.android/phoneadb`). The infra agent uses the usual adb server, which listens on a port:
+  does the same for its one account (`~/.android/phoneadb`). Both servers leave USB devices and emulators to others
+  (`ADB_USB=0`, `ADB_EMU=0`); root's ends with each restart of the instance's service. The infra agent uses the usual adb server, which listens on a port:
   whoever else has an account in its container can use the phone while the agent does.
 
 ## Setting up a phone

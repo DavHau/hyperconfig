@@ -6,7 +6,7 @@
 # user, opens a socket or reads the state; many connections at once, each with
 # its own bytes; a phone that vanishes is noticed and its adb connections end;
 # one that has 5555 closed is left alone; revoking cuts; the daemon and nginx restart; the APK
-# carries this host's certificate; the infra agent is handed only its own phone. How a
+# carries this host's certificate; root's adb server leaves a USB device alone; the infra agent is handed only its own phone. How a
 # space gets the sockets: ./space-test.nix.
 # unstamped: packages.phone-adb-apk.
 { pkgs, unstamped }:
@@ -83,8 +83,15 @@ pkgs.testers.runNixOSTest {
         environment.systemPackages = [
           pkgs.python3
           pkgs.unzip
+          pkgs.android-tools
+          pkgs.strace
         ];
         users.users.other.isNormalUser = true;
+        # a USB device inside the VM
+        boot.kernelModules = [
+          "dummy_hcd"
+          "g_ffs"
+        ];
         virtualisation.memorySize = 2048;
       };
     };
@@ -171,8 +178,55 @@ pkgs.testers.runNixOSTest {
           # Root's adb server: running, and not on a port.
           som.execute("timeout 60 phoneadb-dave connect")  # to an echo: adb may even believe it
           som.succeed("test -S /run/phone-adb-dave/root/adb-server.sock")
-          som.fail("ss -ltn | grep -q :5037")
+          listening = som.succeed("ss -Hltn")
+          assert ":443 " in listening and ":5037 " not in listening, listening
           som.succeed("phoneadb-dave adb kill-server")
+
+      with subtest("root's adb server serves the tunnel and never looks at USB"):
+          SERVER = "/run/phone-adb-dave/root/adb-server.sock"
+          sh = "/run/current-system/sw/bin"
+
+          def traced(unit, cmd):
+              """Every file that the command and the adb server it starts open, from the first moment."""
+              som.succeed(f"systemd-run --collect --unit={unit} -E HOME=/root -p StandardOutput=file:/tmp/{unit}.out {sh}/strace -f -e trace=open,openat -o /tmp/{unit} {sh}/{cmd}")
+
+          def claimed():
+              return som.execute("readlink /sys/bus/usb/devices/*:1.0/driver | grep -q usbfs")[0] == 0
+
+          def server_files():
+              pid = som.succeed("pgrep -fx 'adb -L localfilesystem:/run/phone-adb-dave/root/adb-server.sock fork-server server --reply-fd [0-9]+'").strip()
+              return som.succeed(f"ls -l /proc/{pid}/fd")
+
+          som.succeed("mkdir /run/ffs && mount -t functionfs adb /run/ffs")
+          som.succeed(f"systemd-run --collect --unit=gadget {sh}/python3 ${./test-usb-gadget.py} /run/ffs")
+          som.wait_until_succeeds("grep -qx 42 /sys/bus/usb/devices/*/bInterfaceSubClass", timeout=30)
+
+          # the control: a server as earlier versions started it takes the device
+          traced("old", f"adb -L localfilesystem:{SERVER} server nodaemon")
+          som.wait_until_succeeds("readlink /sys/bus/usb/devices/*:1.0/driver | grep -q usbfs", timeout=30)
+          som.succeed("grep -q /dev/bus/usb /tmp/old")
+
+          # a deploy restarts the service, and that server is gone
+          som.succeed("systemctl restart phone-adb-dave")
+          som.wait_until_fails("systemctl is-active old", timeout=15)
+          assert not claimed()
+
+          u = start("dave", "phone", "adbd")
+          said(u, "up")
+          traced("new", "phoneadb-dave connect")
+          som.wait_until_succeeds("grep -qx localfilesystem:/run/phone-adb-dave/adb/adb.sock /tmp/new.out", timeout=60)
+          for _ in range(2):
+              assert "ran shell:echo hi" in som.succeed("phoneadb-dave adb shell echo hi")
+              assert "usb" not in server_files()
+              assert som.succeed("phoneadb-dave adb devices").split()[4:] == ["localfilesystem:/run/phone-adb-dave/adb/adb.sock", "device"]
+              # the next client starts one by itself
+              som.succeed("phoneadb-dave adb kill-server", "phoneadb-dave connect")
+          som.succeed("grep -q adbkey /tmp/new")  # the trace saw the server
+          som.fail("grep /dev/bus/usb /tmp/new")
+          assert not claimed()
+          som.succeed("phoneadb-dave adb kill-server", "systemctl stop gadget")
+          u = start("dave")
+          said(u, "up")
 
       with subtest("a phone that vanishes"):
           som.succeed("systemd-run --collect --unit=user -- /run/current-system/sw/bin/python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"/run/phone-adb-dave/adb/adb.sock\"); s.send(b\"x\"); s.recv(1); s.recv(1)'")

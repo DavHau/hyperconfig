@@ -572,6 +572,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/phone-adb/stamp-apk.sh — !/usr/bin/env bash stamp-apk IN OUT <config.json: <- m/phone-adb/default.nix
 - modules/nixos/phone-adb/test-echo.py — - <- m/phone-adb/space-test.nix, m/phone-adb/test.nix
 - modules/nixos/phone-adb/test-phone.py — - <- m/phone-adb/space-test.nix, m/phone-adb/test.nix
+- modules/nixos/phone-adb/test-usb-gadget.py — - <- m/phone-adb/test.nix
 - modules/nixos/phone-adb/test.nix — ./default.nix with two instances on one host (dave for the infra agent, roman for a space) and a stand-in for the app t… <- flake.nix
 - modules/nixos/phone-adb/android/jvm-test.nix — The phone app's unit tests that need no phone (check phone-adb-app-units): <- flake.nix
 - modules/nixos/phone-adb/android/package.nix — The phone app of ../README.md, unsigned and zip-aligned, built by hyperhermes' Android builder (hyperhermes/pkgs/androi… <- modules/flake-parts/phone-adb.nix
