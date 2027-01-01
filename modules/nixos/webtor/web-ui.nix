@@ -111,6 +111,12 @@
 #     links that name their file take the same path.
 #     Warm-ups: at most 10 fetches at once over all lists, one per torrent,
 #     .torrent files only, and never every store slot.
+#   - ./web-ui-vault-partial.patch (2027-01-01, with
+#     ../../../pkgs/webtor/vault-partial.patch): a torrent the vault holds
+#     only some files of says so ("41 of 52 files stored", how many wait for
+#     pieces nobody offers, that the others play) instead of "Transfer
+#     failed"; the reaper's transfer timeout (7 days funded, not vaulted)
+#     deletes nothing while the vault holds files of it or does not answer.
 # `templates` (passthru): upstream's templates with ./web-ui-dub.patch, the
 # "Dub (AI)" form on a video's file card (../dubbing, docs/ai-dubbing.md),
 # and ./web-ui-landing.patch, Discover's link to the old front page
@@ -150,6 +156,7 @@ buildGoModule (finalAttrs: {
     ./web-ui-vault-labels.patch
     ./web-ui-packs.patch
     ./web-ui-cold.patch
+    ./web-ui-vault-partial.patch
   ];
 
   vendorHash = "sha256-60tbZF2DukYZd2FN8OwuFWY3VwMhPyWqR0luNT+tdWQ=";
@@ -237,6 +244,11 @@ buildGoModule (finalAttrs: {
       github.com/webtor-io/web-ui/jobs \
       github.com/webtor-io/web-ui/jobs/scripts \
       github.com/webtor-io/web-ui/models
+    go test -ldflags=-X=google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=ignore \
+      -run 'TestReaper|TestStatus_PartlyStored|TestResolveStatus|TestEveryLocale|TestNoLocale' \
+      github.com/webtor-io/web-ui \
+      github.com/webtor-io/web-ui/handlers/resource \
+      github.com/webtor-io/web-ui/services/i18n
     runHook postCheck
   '';
 

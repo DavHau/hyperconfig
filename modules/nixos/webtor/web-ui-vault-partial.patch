@@ -1,0 +1,557 @@
+diff --git a/handlers/resource/status.go b/handlers/resource/status.go
+index 8da3cec0..dfbf47a9 100644
+--- a/handlers/resource/status.go
++++ b/handlers/resource/status.go
+@@ -51,10 +51,12 @@ type TorrentStatus struct {
+ 	// connected has and we do not have either -- the bar hatches them
+ 	// (pieceMap.holes). Only once the seeder knows (availability_known), and
+ 	// only while the bar is drawn.
+-	Missing     string `json:"missing,omitempty"`
+-	PiecesDone  int    `json:"-"`
+-	PiecesTotal int    `json:"-"`
+-	PiecesLabel string `json:"pieces_label,omitempty"`
++	Missing string `json:"missing,omitempty"`
++	// VaultFiles is how far Vault is with the torrent's files one by one.
++	VaultFiles  vault.Partial `json:"-"`
++	PiecesDone  int           `json:"-"`
++	PiecesTotal int           `json:"-"`
++	PiecesLabel string        `json:"pieces_label,omitempty"`
+ 	// Rate is the swarm's useful download throughput in bytes per second,
+ 	// smoothed (services/ratemeter) from the seeder's Completed counter.
+ 	// Zero when unknown or when nothing is moving.
+@@ -496,6 +498,14 @@ func resolveVaultState(dbResource *vaultModels.Resource, apiResource *vault.Reso
+ 	if apiResource == nil {
+ 		return &TorrentStatus{State: "vaulting", Progress: 0}
+ 	}
++	st := resolveVaultTransfer(apiResource)
++	if apiResource.Partial != nil {
++		st.VaultFiles = *apiResource.Partial
++	}
++	return st
++}
++
++func resolveVaultTransfer(apiResource *vault.Resource) *TorrentStatus {
+ 	switch apiResource.Status {
+ 	case vault.StatusProcessing:
+ 		return &TorrentStatus{State: "vaulting", Progress: apiResource.GetProgress()}
+@@ -844,6 +854,10 @@ func (t *TorrentStatus) viewTorrent(pending bool) statusview.Torrent {
+ 		ReaderMissing:     t.readerMissing,
+ 		Settling:          t.settling,
+ 		CacheProgress:     t.cachePct,
++		VaultFiles:        t.VaultFiles.FilesTotal,
++		VaultStored:       t.VaultFiles.FilesStored,
++		VaultMissing:      t.VaultFiles.FilesMissing,
++		VaultFailed:       t.VaultFiles.FilesFailed,
+ 	}
+ }
+ 
+diff --git a/handlers/resource/vault_partial_test.go b/handlers/resource/vault_partial_test.go
+new file mode 100644
+index 00000000..2cee7803
+--- /dev/null
++++ b/handlers/resource/vault_partial_test.go
+@@ -0,0 +1,59 @@
++package resource
++
++import (
++	"strings"
++	"testing"
++	"time"
++
++	vaultModels "github.com/webtor-io/web-ui/models/vault"
++	"github.com/webtor-io/web-ui/services/statusview"
++	"github.com/webtor-io/web-ui/services/vault"
++)
++
++// A partly stored torrent: the page counts files and says the rest plays, in
++// place of "Transfer failed" or "waiting for the missing pieces" for all of it.
++func TestStatus_PartlyStored(t *testing.T) {
++	db := &vaultModels.Resource{Funded: true}
++	for _, tc := range []struct {
++		name         string
++		status       int
++		p            *vault.Partial
++		badge        string
++		hint, hinted []string // in it, not in it
++	}{
++		{"between runs", vault.StatusFailed, &vault.Partial{FilesTotal: 52, FilesStored: 41, FilesMissing: 11}, "41 of 52 files stored",
++			[]string{"41 of 52 files are stored in Vault.", "11 wait because nobody offers their missing pieces", "The others can be played"}, []string{"returns your points", "did not go through"}},
++		{"during a run", vault.StatusProcessing, &vault.Partial{FilesTotal: 52, FilesStored: 3, FilesMissing: 11}, "3 of 52 files stored",
++			[]string{"3 of 52", "11 wait"}, nil},
++		{"failed for another reason", vault.StatusFailed, &vault.Partial{FilesTotal: 52, FilesStored: 41}, "41 of 52 files stored",
++			[]string{"41 of 52"}, []string{"nobody offers", "can be played"}},
++		{"nobody there", vault.StatusFailed, &vault.Partial{FilesTotal: 3, FilesMissing: 3}, "0 of 3 files stored",
++			[]string{"3 wait"}, []string{"can be played"}},
++		{"some failed too", vault.StatusFailed, &vault.Partial{FilesTotal: 52, FilesStored: 41, FilesMissing: 3, FilesFailed: 8}, "41 of 52 files stored",
++			[]string{"3 wait"}, []string{"can be played"}},
++		{"one file", vault.StatusFailed, &vault.Partial{FilesTotal: 1, FilesMissing: 1}, "Transfer failed, retrying 40%", []string{"did not go through"}, nil},
++		{"not known", vault.StatusFailed, nil, "Transfer failed, retrying 40%", []string{"did not go through"}, []string{"files"}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			st := resolveStatus(db, &vault.Resource{Status: tc.status, StoredSize: 40, TotalSize: 100, Partial: tc.p}, nil)
++			if st.State == "vaulted" {
++				t.Fatal("a partial torrent reads as stored")
++			}
++			env := &viewEnv{lang: "en", loc: ruLoc().Localizer("en"), tier: "free", withView: true}
++			env.present(st, statusview.Viewer{}, statusview.Viewer{}, 0, 0, time.Now())
++			if st.View.Badge.Label != tc.badge {
++				t.Errorf("badge %q, want %q", st.View.Badge.Label, tc.badge)
++			}
++			for _, s := range tc.hint {
++				if !strings.Contains(st.View.Hint, s) {
++					t.Errorf("hint %q lacks %q", st.View.Hint, s)
++				}
++			}
++			for _, s := range tc.hinted {
++				if strings.Contains(st.View.Hint, s) {
++					t.Errorf("hint %q must not say %q", st.View.Hint, s)
++				}
++			}
++		})
++	}
++}
+diff --git a/locales/cs.json b/locales/cs.json
+index b2aab02c..37385cfc 100644
+--- a/locales/cs.json
++++ b/locales/cs.json
+@@ -601,6 +601,10 @@
+     "resource.status.noSeeders": "Žádní seedeři",
+     "resource.status.noSeedersHint": "Tento torrent teď nikdo nesdílí; cache bude pokračovat, jakmile se objeví seeder.",
+     "resource.status.checking": "Kontrolujeme aktivitu…",
++    "resource.status.vault_partial": "Uložené soubory: {{.Stored}} z {{.Total}}",
++    "resource.status.hint.vaultPartial": "Soubory uložené ve Vault: {{.Stored}} z {{.Total}}.",
++    "resource.status.hint.vaultPartialMissing": "Čekající: {{.Missing}}, protože chybějící části nikdo nenabízí; Vault to zkouší dál.",
++    "resource.status.hint.vaultPartialPlay": "Ostatní lze přehrát.",
+     "resource.status.vault_failed": "Přenos selhal, zkoušíme znovu",
+     "resource.status.vault_failedHint": "Poslední pokus uložit tento torrent do Vaultu neprošel. Vault to zkouší dál; nic se neztratilo.",
+     "resource.status.vault_waiting": "Čekáme na seedery",
+diff --git a/locales/de.json b/locales/de.json
+index b65a66e6..1f763d43 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -581,6 +581,10 @@
+     "resource.status.noSeeders": "Keine Seeder",
+     "resource.status.noSeedersHint": "Gerade teilt niemand diesen Torrent; das Caching geht weiter, sobald ein Seeder auftaucht.",
+     "resource.status.checking": "Aktivität wird geprüft…",
++    "resource.status.vault_partial": "{{.Stored}} von {{.Total}} Dateien gespeichert",
++    "resource.status.hint.vaultPartial": "{{.Stored}} von {{.Total}} Dateien sind in Vault gespeichert.",
++    "resource.status.hint.vaultPartialMissing": "{{.Missing}} warten, weil niemand ihre fehlenden Teile anbietet; Vault versucht es weiter.",
++    "resource.status.hint.vaultPartialPlay": "Die übrigen lassen sich abspielen.",
+     "resource.status.vault_failed": "Übertragung fehlgeschlagen, neuer Versuch",
+     "resource.status.vault_failedHint": "Der letzte Versuch, diesen Torrent im Vault zu speichern, ist nicht durchgegangen. Vault versucht es weiter; nichts ist verloren.",
+     "resource.status.vault_waiting": "Warte auf Seeder",
+diff --git a/locales/en.json b/locales/en.json
+index 2ca2694d..1f3cff08 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -678,6 +678,10 @@
+     "resource.status.noSeeders": "No seeders",
+     "resource.status.noSeedersHint": "Nobody is sharing this torrent right now; caching continues as soon as a seeder appears.",
+     "resource.status.checking": "Checking activity…",
++    "resource.status.vault_partial": "{{.Stored}} of {{.Total}} files stored",
++    "resource.status.hint.vaultPartial": "{{.Stored}} of {{.Total}} files are stored in Vault.",
++    "resource.status.hint.vaultPartialMissing": "{{.Missing}} wait because nobody offers their missing pieces; Vault keeps trying.",
++    "resource.status.hint.vaultPartialPlay": "The others can be played.",
+     "resource.status.vault_failed": "Transfer failed, retrying",
+     "resource.status.vault_failedHint": "The last attempt to store this torrent in Vault did not go through. Vault keeps retrying; nothing is lost.",
+     "resource.status.vault_waiting": "Waiting for seeders",
+diff --git a/locales/es.json b/locales/es.json
+index 8230f79e..e824e0ca 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -581,6 +581,10 @@
+     "resource.status.noSeeders": "Sin seeders",
+     "resource.status.noSeedersHint": "Nadie está compartiendo este torrent ahora; la caché continúa en cuanto aparezca un seeder.",
+     "resource.status.checking": "Comprobando actividad…",
++    "resource.status.vault_partial": "{{.Stored}} de {{.Total}} archivos guardados",
++    "resource.status.hint.vaultPartial": "{{.Stored}} de {{.Total}} archivos están guardados en Vault.",
++    "resource.status.hint.vaultPartialMissing": "En espera: {{.Missing}}, porque nadie ofrece las partes que faltan; Vault sigue intentándolo.",
++    "resource.status.hint.vaultPartialPlay": "Los demás se pueden reproducir.",
+     "resource.status.vault_failed": "Transferencia fallida, reintentando",
+     "resource.status.vault_failedHint": "El último intento de guardar este torrent en Vault no salió bien. Vault sigue intentándolo; no se ha perdido nada.",
+     "resource.status.vault_waiting": "Esperando seeders",
+diff --git a/locales/fr.json b/locales/fr.json
+index 0c3a37c7..fedb25b6 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -583,6 +583,10 @@
+     "resource.status.noSeeders": "Aucun seeder",
+     "resource.status.noSeedersHint": "Personne ne partage ce torrent pour le moment ; la mise en cache reprend dès qu’un seeder apparaît.",
+     "resource.status.checking": "Vérification de l’activité…",
++    "resource.status.vault_partial": "{{.Stored}} fichiers sur {{.Total}} enregistrés",
++    "resource.status.hint.vaultPartial": "{{.Stored}} fichiers sur {{.Total}} sont enregistrés dans Vault.",
++    "resource.status.hint.vaultPartialMissing": "En attente : {{.Missing}}, car personne ne propose les morceaux manquants ; Vault continue d’essayer.",
++    "resource.status.hint.vaultPartialPlay": "Les autres peuvent être lus.",
+     "resource.status.vault_failed": "Transfert échoué, nouvel essai",
+     "resource.status.vault_failedHint": "La dernière tentative d’enregistrer ce torrent dans Vault n’a pas abouti. Vault réessaie ; rien n’est perdu.",
+     "resource.status.vault_waiting": "En attente de seeders",
+diff --git a/locales/it.json b/locales/it.json
+index ab57a2ca..9ffa33e1 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -583,6 +583,10 @@
+     "resource.status.noSeeders": "Nessun seeder",
+     "resource.status.noSeedersHint": "Nessuno sta condividendo questo torrent ora; il caching riprende appena compare un seeder.",
+     "resource.status.checking": "Verifica attività…",
++    "resource.status.vault_partial": "{{.Stored}} file su {{.Total}} salvati",
++    "resource.status.hint.vaultPartial": "{{.Stored}} file su {{.Total}} sono salvati in Vault.",
++    "resource.status.hint.vaultPartialMissing": "In attesa: {{.Missing}}, perché nessuno offre le parti mancanti; Vault continua a provare.",
++    "resource.status.hint.vaultPartialPlay": "Gli altri si possono riprodurre.",
+     "resource.status.vault_failed": "Trasferimento fallito, nuovo tentativo",
+     "resource.status.vault_failedHint": "L’ultimo tentativo di salvare questo torrent nel Vault non è andato a buon fine. Il Vault continua a riprovare; nulla è perduto.",
+     "resource.status.vault_waiting": "In attesa di seeder",
+diff --git a/locales/nl.json b/locales/nl.json
+index 9de5810a..8dac758a 100644
+--- a/locales/nl.json
++++ b/locales/nl.json
+@@ -583,6 +583,10 @@
+     "resource.status.noSeeders": "Geen seeders",
+     "resource.status.noSeedersHint": "Niemand deelt deze torrent nu; het cachen gaat verder zodra er een seeder is.",
+     "resource.status.checking": "Activiteit controleren…",
++    "resource.status.vault_partial": "{{.Stored}} van {{.Total}} bestanden opgeslagen",
++    "resource.status.hint.vaultPartial": "{{.Stored}} van {{.Total}} bestanden zijn opgeslagen in Vault.",
++    "resource.status.hint.vaultPartialMissing": "{{.Missing}} wachten omdat niemand de ontbrekende delen aanbiedt; Vault blijft het proberen.",
++    "resource.status.hint.vaultPartialPlay": "De andere kun je afspelen.",
+     "resource.status.vault_failed": "Overdracht mislukt, opnieuw proberen",
+     "resource.status.vault_failedHint": "De laatste poging om deze torrent in Vault op te slaan is niet gelukt. Vault blijft het proberen; er is niets verloren.",
+     "resource.status.vault_waiting": "Wachten op seeders",
+diff --git a/locales/pl.json b/locales/pl.json
+index 59503816..308d81cd 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -601,6 +601,10 @@
+     "resource.status.noSeeders": "Brak seedów",
+     "resource.status.noSeedersHint": "Nikt teraz nie udostępnia tego torrenta; buforowanie ruszy, gdy pojawi się seed.",
+     "resource.status.checking": "Sprawdzamy aktywność…",
++    "resource.status.vault_partial": "Zapisane pliki: {{.Stored}} z {{.Total}}",
++    "resource.status.hint.vaultPartial": "Pliki zapisane w Vault: {{.Stored}} z {{.Total}}.",
++    "resource.status.hint.vaultPartialMissing": "Oczekujące: {{.Missing}}, bo nikt nie udostępnia brakujących części; Vault próbuje dalej.",
++    "resource.status.hint.vaultPartialPlay": "Pozostałe można odtwarzać.",
+     "resource.status.vault_failed": "Transfer nie powiódł się, próbujemy ponownie",
+     "resource.status.vault_failedHint": "Ostatnia próba zapisania tego torrenta w Vault nie przeszła. Vault próbuje dalej; nic nie przepadło.",
+     "resource.status.vault_waiting": "Czekamy na seedów",
+diff --git a/locales/pt.json b/locales/pt.json
+index 83cf4f39..9a2eca40 100644
+--- a/locales/pt.json
++++ b/locales/pt.json
+@@ -583,6 +583,10 @@
+     "resource.status.noSeeders": "Sem seeders",
+     "resource.status.noSeedersHint": "Ninguém está compartilhando este torrent agora; o cache continua assim que um seeder aparecer.",
+     "resource.status.checking": "Verificando atividade…",
++    "resource.status.vault_partial": "{{.Stored}} de {{.Total}} arquivos salvos",
++    "resource.status.hint.vaultPartial": "{{.Stored}} de {{.Total}} arquivos estão salvos no Vault.",
++    "resource.status.hint.vaultPartialMissing": "Aguardando: {{.Missing}}, porque ninguém oferece as partes que faltam; o Vault continua tentando.",
++    "resource.status.hint.vaultPartialPlay": "Os outros podem ser reproduzidos.",
+     "resource.status.vault_failed": "Transferência falhou, tentando de novo",
+     "resource.status.vault_failedHint": "A última tentativa de guardar este torrent no Vault não deu certo. O Vault continua tentando; nada foi perdido.",
+     "resource.status.vault_waiting": "Aguardando seeders",
+diff --git a/locales/ru.json b/locales/ru.json
+index 749766ae..67ce01bf 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -599,6 +599,10 @@
+     "resource.status.noSeeders": "Нет сидов",
+     "resource.status.noSeedersHint": "Сейчас этот торрент никто не раздаёт; кэширование продолжится, как только появится сид.",
+     "resource.status.checking": "Проверяем активность…",
++    "resource.status.vault_partial": "Сохранено файлов: {{.Stored}} из {{.Total}}",
++    "resource.status.hint.vaultPartial": "Сохранено в Vault файлов: {{.Stored}} из {{.Total}}.",
++    "resource.status.hint.vaultPartialMissing": "Ждут: {{.Missing}} — недостающих частей ни у кого нет; Vault продолжает попытки.",
++    "resource.status.hint.vaultPartialPlay": "Остальные можно смотреть.",
+     "resource.status.vault_failed": "Перенос не удался, повторяем",
+     "resource.status.vault_failedHint": "Последняя попытка сохранить раздачу в Vault не прошла. Vault продолжает пробовать; ничего не потеряно.",
+     "resource.status.vault_waiting": "Ждём сидов",
+diff --git a/locales/tr.json b/locales/tr.json
+index 252fedf7..ef95830a 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -583,6 +583,10 @@
+     "resource.status.noSeeders": "Seeder yok",
+     "resource.status.noSeedersHint": "Şu anda bu torrenti kimse paylaşmıyor; bir seeder çıkar çıkmaz önbellekleme devam eder.",
+     "resource.status.checking": "Etkinlik kontrol ediliyor…",
++    "resource.status.vault_partial": "{{.Total}} dosyadan {{.Stored}} tanesi kaydedildi",
++    "resource.status.hint.vaultPartial": "{{.Total}} dosyadan {{.Stored}} tanesi Vault'ta kayıtlı.",
++    "resource.status.hint.vaultPartialMissing": "{{.Missing}} dosya bekliyor, çünkü eksik parçaları kimse sunmuyor; Vault denemeye devam ediyor.",
++    "resource.status.hint.vaultPartialPlay": "Diğerleri oynatılabilir.",
+     "resource.status.vault_failed": "Aktarım başarısız, yeniden deneniyor",
+     "resource.status.vault_failedHint": "Bu torrenti Vault'a kaydetme denemesi son kez başarısız oldu. Vault denemeye devam ediyor; hiçbir şey kaybolmadı.",
+     "resource.status.vault_waiting": "Seeder bekleniyor",
+diff --git a/locales/zh.json b/locales/zh.json
+index 8c301dd8..c325520b 100644
+--- a/locales/zh.json
++++ b/locales/zh.json
+@@ -574,6 +574,10 @@
+     "resource.status.noSeeders": "无做种者",
+     "resource.status.noSeedersHint": "目前无人分享此种子，出现做种者后会继续缓存。",
+     "resource.status.checking": "正在检查活跃状态…",
++    "resource.status.vault_partial": "已保存 {{.Stored}}/{{.Total}} 个文件",
++    "resource.status.hint.vaultPartial": "Vault 已保存 {{.Stored}}/{{.Total}} 个文件。",
++    "resource.status.hint.vaultPartialMissing": "{{.Missing}} 个文件在等待，因为没有人提供缺失的分块；Vault 会继续尝试。",
++    "resource.status.hint.vaultPartialPlay": "其他文件可以播放。",
+     "resource.status.vault_failed": "传输失败，正在重试",
+     "resource.status.vault_failedHint": "上次将此种子保存到 Vault 未成功。Vault 会继续重试，不会丢失任何内容。",
+     "resource.status.vault_waiting": "等待做种者",
+diff --git a/services/statusview/view.go b/services/statusview/view.go
+index c15ba621..5ccf2416 100644
+--- a/services/statusview/view.go
++++ b/services/statusview/view.go
+@@ -358,6 +358,17 @@ type Torrent struct {
+ 	// 0..100, for the states whose own Progress is Vault's (vault_waiting,
+ 	// vault_failed); 0 when not known.
+ 	CacheProgress float64
++	// Vault's transfer file by file: how many the torrent has (0 not
++	// known), how many are stored, how many wait for pieces nobody offers,
++	// how many failed for another reason.
++	VaultFiles, VaultStored, VaultMissing, VaultFailed int
++}
++
++// partial: Vault's transfer is told by its files, not as a whole -- some wait
++// for pieces nobody has, or a run ended with some stored. Not for a torrent of
++// one file.
++func (t Torrent) partial() bool {
++	return t.VaultFiles > 1 && (t.VaultMissing > 0 || (t.State == "vault_failed" && t.VaultStored > 0))
+ }
+ 
+ // Offers is what is on sale (*offer.Service; nil-safe there).
+@@ -916,6 +927,8 @@ func (b *builder) badge() Badge {
+ 		return Badge{Tone: "ok", Icon: "check", Label: b.t("resource.status.cached")}
+ 	case b.key == KeyUnknown:
+ 		return Badge{Tone: "muted", Icon: "unknown", Label: b.t("resource.status.unknown")}
++	case t.partial() && (b.key == KeyVaultMissing || b.key == KeyVaultFailed || b.key == KeyVaultingIdle):
++		return Badge{Tone: "vault", Icon: "clock", Pulse: true, Label: b.td("resource.status.vault_partial", b.files())}
+ 	case b.key == KeyVaultMissing:
+ 		return Badge{Tone: "vault", Icon: "clock", Pulse: true, Label: b.t("resource.status.vault_missing") + " · " + ps}
+ 	case isVaultTransfer(b.key):
+@@ -939,6 +952,11 @@ func (b *builder) badge() Badge {
+ 	return Badge{Tone: "cyan", Icon: "down", Pulse: true, Label: b.t("resource.status.caching") + " " + ps, Extra: swarm}
+ }
+ 
++func (b *builder) files() map[string]any {
++	t := b.in.Torrent
++	return map[string]any{"Stored": t.VaultStored, "Total": t.VaultFiles, "Missing": t.VaultMissing}
++}
++
+ // swarmSuffix is the badge's swarm in brackets: the seeders ("(14
+ // seeders)", as approved -- no "· 9 leechers" tail, owner 2026-09-25), the
+ // peers without one, nothing when nothing is known.
+@@ -1004,6 +1022,16 @@ func (b *builder) hint() string {
+ 		return b.t("resource.status.noSeedersHint")
+ 	case b.key == KeyUnknown:
+ 		return b.t("resource.status.unknownHint")
++	case t.partial() && (isVaultTransfer(b.key) || b.key == KeyVaultFailed):
++		s := b.td("resource.status.hint.vaultPartial", b.files())
++		if t.VaultMissing > 0 {
++			s += " " + b.td("resource.status.hint.vaultPartialMissing", b.files())
++			// the others: stored, or offered by somebody
++			if t.VaultFailed == 0 && t.VaultMissing < t.VaultFiles {
++				s += " " + b.t("resource.status.hint.vaultPartialPlay")
++			}
++		}
++		return s
+ 	case b.key == KeyVaultMissing:
+ 		return i18n.TranslateWithLocalizerPlural(b.in.Loc, "resource.status.hint.vaultMissing", t.Peers, missing)
+ 	case isVaultTransfer(b.key):
+@@ -1252,6 +1280,8 @@ func (b *builder) details(v *View) Details {
+ 	}
+ 	switch {
+ 	case v.Nodes[1].Kind != "vault":
++	case b.key == KeyVaultFailed && t.VaultStored > 0:
++		source.Sub = b.t("resource.status.details.vaultSavingSub")
+ 	case b.key == KeyVaultWait || b.key == KeyVaultFailed:
+ 		// Nothing is stored yet: "a stored copy, no seeders needed" would
+ 		// contradict the hint right under it.
+diff --git a/services/vault/api.go b/services/vault/api.go
+index c6750081..3baa8067 100644
+--- a/services/vault/api.go
++++ b/services/vault/api.go
+@@ -56,6 +56,17 @@ type Resource struct {
+ 	Error      string    `json:"error"`
+ 	CreatedAt  time.Time `json:"created_at"`
+ 	UpdatedAt  time.Time `json:"updated_at"`
++	// Partial is how far Vault is with the files one by one, while the
++	// resource is not wholly stored. Nil: not known (a Vault without it).
++	Partial *Partial `json:"partial,omitempty"`
++}
++
++// Partial: Vault stores the files it can get and keeps trying the others.
++type Partial struct {
++	FilesTotal   int `json:"files_total"`
++	FilesStored  int `json:"files_stored"`
++	FilesMissing int `json:"files_missing"` // nobody offers some of their pieces
++	FilesFailed  int `json:"files_failed"`  // not stored for another reason
+ }
+ 
+ // Status constants for Resource
+diff --git a/vault.go b/vault.go
+index 3fee5f2e..715e5833 100644
+--- a/vault.go
++++ b/vault.go
+@@ -25,6 +25,7 @@ type reaperVault interface {
+ 	RemovePledge(ctx context.Context, pledge *vaultModels.Pledge) error
+ 	RemoveResource(ctx context.Context, resourceID string) error
+ 	UpdateUserVP(ctx context.Context, user *auth.User) (*vaultModels.UserVP, error)
++	GetVaultAPIResource(ctx context.Context, resourceID string) (*vault.Resource, error)
+ }
+ 
+ // reaperClaims answers what Vault balance a user's claims grant right now.
+@@ -54,6 +55,7 @@ type reaperStore interface {
+ 	GetResourcePledgesWithUsers(ctx context.Context, resourceID string) ([]vaultModels.Pledge, error)
+ 	GetGhostResources(ctx context.Context) ([]vaultModels.Resource, error)
+ 	GetUserVPsWithFundedPledges(ctx context.Context) ([]vaultModels.UserVP, error)
++	MarkResourceVaulted(ctx context.Context, resourceID string) error
+ }
+ 
+ // pgReaperStore wraps *pg.DB to implement reaperStore
+@@ -61,6 +63,10 @@ type pgReaperStore struct {
+ 	db *pg.DB
+ }
+ 
++func (s *pgReaperStore) MarkResourceVaulted(ctx context.Context, resourceID string) error {
++	return vaultModels.MarkResourceVaulted(ctx, s.db, resourceID)
++}
++
+ func (s *pgReaperStore) GetExpiredResources(ctx context.Context, expirePeriod time.Duration, abandonedExpirePeriod time.Duration, transferTimeoutPeriod time.Duration) ([]vaultModels.Resource, error) {
+ 	return vaultModels.GetExpiredResources(ctx, s.db, expirePeriod, abandonedExpirePeriod, transferTimeoutPeriod)
+ }
+@@ -230,6 +236,9 @@ func (r *reaper) run(ctx context.Context) {
+ 	log.WithField("count", len(resources)).Info("found expired resources")
+ 
+ 	for _, resource := range resources {
++		if resource.ExpiredAt == nil && r.holdsFiles(ctx, resource.ResourceID) {
++			continue
++		}
+ 		r.processResource(ctx, resource)
+ 	}
+ 
+@@ -359,6 +368,40 @@ func (r *reaper) reapGhostResources(ctx context.Context) {
+ 	}
+ }
+ 
++// holdsFiles: a funded torrent past the transfer timeout is kept while Vault
++// holds files of it. Vault stores the files it can get and goes on trying the
++// others; the timeout returns the points of a transfer that brought nothing.
++// Without an answer from Vault nothing is deleted either: the next run asks
++// again. One that is wholly stored while the row does not say so (the event
++// was lost) gets its mark.
++func (r *reaper) holdsFiles(ctx context.Context, resourceID string) bool {
++	l := log.WithField("resource_id", resourceID)
++	res, err := r.vault.GetVaultAPIResource(ctx, resourceID)
++	if err != nil {
++		l.WithError(err).Warn("transfer timeout: Vault does not say what it holds, kept for now")
++		return true
++	}
++	if res == nil {
++		return false
++	}
++	if res.Status == vault.StatusCompleted {
++		if err := r.store.MarkResourceVaulted(ctx, resourceID); err != nil {
++			l.WithError(err).Warn("failed to mark a stored resource as vaulted")
++		}
++		return true
++	}
++	if res.Partial == nil {
++		l.Warn("transfer timeout: Vault does not say how many files it holds (an older one), kept")
++		return true
++	}
++	if res.Partial.FilesStored > 0 {
++		l.WithField("stored", res.Partial.FilesStored).WithField("total", res.Partial.FilesTotal).
++			Info("transfer timeout: partly stored, kept")
++		return true
++	}
++	return false
++}
++
+ func (r *reaper) processResource(ctx context.Context, resource vaultModels.Resource) {
+ 	r.reapResource(ctx, resource, resource.ExpiredAt == nil)
+ }
+diff --git a/vault_partial_test.go b/vault_partial_test.go
+new file mode 100644
+index 00000000..96cc13d5
+--- /dev/null
++++ b/vault_partial_test.go
+@@ -0,0 +1,44 @@
++package main
++
++import (
++	"context"
++	"errors"
++	"slices"
++	"testing"
++	"time"
++
++	vaultModels "github.com/webtor-io/web-ui/models/vault"
++	"github.com/webtor-io/web-ui/services/vault"
++)
++
++// Past the transfer timeout a torrent goes only if Vault holds nothing of it;
++// one that lost its pledge goes whatever Vault holds.
++func TestReaper_KeepsWhatVaultHolds(t *testing.T) {
++	old := time.Now().Add(-10 * 24 * time.Hour)
++	partial := func(stored int) *vault.Resource {
++		return &vault.Resource{Status: vault.StatusFailed, Partial: &vault.Partial{FilesTotal: 52, FilesStored: stored, FilesMissing: 52 - stored}}
++	}
++	store := &mockReaperStore{expiredResources: []vaultModels.Resource{
++		makeResource("partial", nil), makeResource("nothing", nil), makeResource("gone", nil), makeResource("old-vault", nil),
++		makeResource("whole", nil), makeResource("given-back", &old),
++	}}
++	v := &mockReaperVault{apiResources: map[string]*vault.Resource{
++		"partial": partial(40), "nothing": partial(0), "old-vault": {Status: vault.StatusFailed}, "whole": {Status: vault.StatusCompleted}, "given-back": partial(40),
++	}}
++	newTestReaper(store, v, &mockReaperNotification{}).run(context.Background())
++	if want := []string{"nothing", "gone", "given-back"}; !slices.Equal(v.removeResourceIDs, want) {
++		t.Fatalf("removed %v, want %v", v.removeResourceIDs, want)
++	}
++	if !slices.Equal(store.markedVaulted, []string{"whole"}) {
++		t.Fatalf("marked %v", store.markedVaulted)
++	}
++}
++
++func TestReaper_VaultAwayDeletesNothing(t *testing.T) {
++	store := &mockReaperStore{expiredResources: []vaultModels.Resource{makeResource("x", nil)}}
++	v := &mockReaperVault{apiErr: errors.New("connection refused")}
++	newTestReaper(store, v, &mockReaperNotification{}).run(context.Background())
++	if len(v.removeResourceIDs) != 0 {
++		t.Fatalf("removed %v", v.removeResourceIDs)
++	}
++}
+diff --git a/vault_test.go b/vault_test.go
+index 64f6296c..9f61a059 100644
+--- a/vault_test.go
++++ b/vault_test.go
+@@ -8,9 +8,10 @@ import (
+ 
+ 	uuid "github.com/satori/go.uuid"
+ 	"github.com/webtor-io/web-ui/models"
+-	"github.com/webtor-io/web-ui/services/auth"
+ 	vaultModels "github.com/webtor-io/web-ui/models/vault"
++	"github.com/webtor-io/web-ui/services/auth"
+ 	"github.com/webtor-io/web-ui/services/notification"
++	"github.com/webtor-io/web-ui/services/vault"
+ )
+ 
+ // --- Mock implementations ---
+@@ -24,6 +25,12 @@ type mockReaperStore struct {
+ 	ghostResourcesErr   error
+ 	userVPs             []vaultModels.UserVP
+ 	userVPsErr          error
++	markedVaulted       []string
++}
++
++func (m *mockReaperStore) MarkResourceVaulted(_ context.Context, id string) error {
++	m.markedVaulted = append(m.markedVaulted, id)
++	return nil
+ }
+ 
+ func (m *mockReaperStore) GetUserVPsWithFundedPledges(_ context.Context) ([]vaultModels.UserVP, error) {
+@@ -63,6 +70,12 @@ type mockReaperVault struct {
+ 	removePledgeErrMap map[uuid.UUID]error
+ 	updateUserVPIDs    []uuid.UUID
+ 	updateUserVPErr    error
++	apiResources       map[string]*vault.Resource
++	apiErr             error
++}
++
++func (m *mockReaperVault) GetVaultAPIResource(_ context.Context, id string) (*vault.Resource, error) {
++	return m.apiResources[id], m.apiErr
+ }
+ 
+ func (m *mockReaperVault) UpdateUserVP(_ context.Context, user *auth.User) (*vaultModels.UserVP, error) {

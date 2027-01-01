@@ -59,6 +59,10 @@
 # a journal that lost lines, a blind record, a broken state file and a
 # stopped Webtor remove nothing; the units see no /vault.
 # content-transcoder gets MAX_TRANSCODE_HEIGHT (./transcode-env.nix).
+# A pack whose first file has pieces nobody offers (pkgs/webtor/
+# vault-partial.patch): the other files are stored and served without the
+# seed, the reaper's transfer timeout spares it, and it completes once the
+# pieces are there.
 # Not covered (live only): the Mullvad tunnel, real torrents, playback,
 # the VAAPI encode (no GPU in a VM; pkgs/webtor's tests skip it too).
 { pkgs }:
@@ -186,6 +190,107 @@ let
         open(f"/srv/{name}.torrent", "wb").write(b({"info": info, "url-list": ["http://127.0.0.1:3334/"]}))
         print(name, hashlib.sha1(b(info)).hexdigest(), hashlib.sha256(data).hexdigest())
   '';
+  # a pack of three files that share pieces, without a web seed
+  mkPack = pkgs.writeText "mk-pack.py" ''
+    import hashlib, os, sys
+    exec(open(sys.argv[1]).read().split("os.makedirs")[0])
+    ROOT = sys.argv[2] if len(sys.argv) > 2 else "/srv"
+    P = 2 ** 20
+    datas = [os.urandom(9 * P + 77), os.urandom(7 * P + 5), os.urandom(6 * P + 123)]
+    data = b"".join(datas)
+    open(f"{ROOT}/pack.data", "wb").write(data)
+    info = {"files": [{"length": len(d), "path": [f"e{n}.mkv"]} for n, d in enumerate(datas, 1)],
+            "name": "pack", "piece length": P,
+            "pieces": b"".join(hashlib.sha1(data[i:i + P]).digest() for i in range(0, len(data), P))}
+    open(f"{ROOT}/pack.torrent", "wb").write(b({"announce": "http://127.0.0.1:3335/announce", "info": info}))
+    print(hashlib.sha1(b(info)).hexdigest(), *(hashlib.sha256(d).hexdigest() for d in datas))
+  '';
+  # its tracker and only peer: lacks a piece in the middle of the first file
+  packPeer = pkgs.writeText "pack-peer.py" ''
+    import hashlib, os, socket, struct, sys, threading, time
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    # A tracker (3335) and the one peer it names (3336): offers /srv/pack.data but
+    # for piece 3, until /srv/pack.whole exists.
+    P = 2 ** 20
+    IH = bytes.fromhex(sys.argv[1])
+    ROOT = sys.argv[2] if len(sys.argv) > 2 else "/srv"
+    DATA = open(f"{ROOT}/pack.data", "rb").read()
+    N = (len(DATA) + P - 1) // P
+    HOLE = 3
+
+    def whole():
+        return os.path.exists(f"{ROOT}/pack.whole")
+
+    class Tracker(BaseHTTPRequestHandler):
+        def do_GET(self):
+            peers = socket.inet_aton("127.0.0.1") + struct.pack(">H", 3336)
+            body = b"d8:completei0e10:incompletei1e8:intervali60e12:min intervali10e5:peers6:" + peers + b"e"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def exact(c, n):
+        b = b""
+        while len(b) < n:
+            x = c.recv(n - len(b))
+            if not x:
+                raise EOFError
+            b += x
+        return b
+
+    def serve(c):
+        try:
+            h = exact(c, 68)
+            if h[:20] != b"\x13BitTorrent protocol" or h[28:48] != IH:
+                return  # an encrypted handshake: the client comes again in plain
+            lock = threading.Lock()
+            def send(i, p=b""):
+                with lock:
+                    c.sendall(struct.pack(">IB", 1 + len(p), i) + p)
+            had = whole()
+            bits = bytearray((N + 7) // 8)
+            for i in range(N):
+                if had or i != HOLE:
+                    bits[i // 8] |= 128 >> i % 8
+            c.sendall(h[:20] + bytes(8) + IH + b"-XX0001-" + os.urandom(12))
+            send(5, bytes(bits))
+            send(1)
+            def tend():
+                n = 0
+                try:
+                    while True:
+                        time.sleep(1)
+                        n += 1
+                        if not had and whole():
+                            send(4, struct.pack(">I", HOLE))
+                            return
+                        if n % 50 == 0:
+                            with lock:
+                                c.sendall(bytes(4))
+                except OSError:
+                    pass
+            threading.Thread(target=tend, daemon=True).start()
+            while True:
+                n = struct.unpack(">I", exact(c, 4))[0]
+                m = exact(c, n)
+                if n and m[0] == 6:
+                    i, off, size = struct.unpack(">III", m[1:13])
+                    if i != HOLE or whole():
+                        send(7, m[1:9] + DATA[i * P + off:i * P + off + size])
+        except (EOFError, OSError):
+            pass
+        finally:
+            c.close()
+
+    threading.Thread(target=HTTPServer(("127.0.0.1", 3335), Tracker).serve_forever, daemon=True).start()
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 3336))
+    s.listen(50)
+    while True:
+        threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
+  '';
 in
 assert webtor.web-ui.unwrapped.drvPath == webUiBin.drvPath;
 assert lib.elem ./web-ui-resolve.patch webUiBin.patches;
@@ -267,7 +372,12 @@ pkgs.testers.runNixOSTest {
           };
           timeout = "8s";
           wait = "3s";
-          loopbackPorts = [ 3333 3334 ]; # 3334: the films' web seed
+          loopbackPorts = [
+            3333
+            3334 # the films' web seed
+            3335 # the pack's tracker and peer
+            3336
+          ];
         };
         vaultGc.front = "http://127.0.0.1:${toString publicPort}";
         # the stubs above (no internet in the VM)
@@ -1039,6 +1149,63 @@ pkgs.testers.runNixOSTest {
         run("webtor-vault-gc-track.service")
         assert metric("record_restarts_total") > gaps and unplayed("played") < 60, state()
         som.succeed("rm /run/systemd/journald.conf.d/x.conf; systemctl restart systemd-journald")
+
+    with subtest("vault: a pack whose first file is not to be had"):
+        ph_, *sums = som.succeed("${pkgs.python3}/bin/python3 ${mkPack} ${mkFilms}").split()
+        def peer(n):
+            som.succeed(f"systemd-run --unit=pack-peer{n} ${pkgs.python3}/bin/python3 ${packPeer} {ph_}")
+            som.wait_for_open_port(3336)
+        peer(1)
+        som.succeed(f"curl -sf -m 120 {api} -H 'Content-Type: application/x-bittorrent' --data-binary @/srv/pack.torrent {lan}/api/v1/resource")
+        som.succeed(f"curl -sf -m 120 {api} -H 'Content-Type: application/json' -d '{{\"resource_id\":\"{ph_}\"}}' {lan}/api/v1/vault/pledges")
+        def pack():
+            """{file: sha256 of its object} of the pack."""
+            rows = dbq("webtor_vault", f"SELECT path, file_hash FROM resource_file WHERE resource_id = '{ph_}'")
+            return {p.rsplit("/", 1)[1]: som.succeed(f"sha256sum {bucket}/{k}").split()[0] for p, k in (r.split("|") for r in rows.splitlines())}
+        def pstatus():
+            return dbq("webtor_vault", f"SELECT status FROM resource WHERE resource_id = '{ph_}'")
+        # (the browser subtest's pledge is in this log, too)
+        som.wait_until_succeeds(f"journalctl -u webtor-vault --no-pager | grep 'store incomplete, the rest is tried again later' | grep -q 'id={ph_}'", timeout=900)
+        print(som.succeed("journalctl -u webtor-vault --no-pager -o cat | grep -E 'set aside|incomplete' | tail -20"))
+        som.succeed(f"journalctl -u webtor-vault --no-pager -o cat | grep 'set aside: nobody offers some of its pieces' | grep 'id={ph_}' | grep -q 'e1.mkv'")
+        assert pack() == {"e2.mkv": sums[1], "e3.mkv": sums[2]}, pack()
+        assert pstatus() == "3", pstatus()
+        assert dbq("webtor_vault", f"SELECT files_total, files_missing, files_failed, retry_at > now() FROM resource_partial WHERE resource_id = '{ph_}'") == "3|1|0|t"
+        pl = json.loads(som.succeed(f"curl -sf {api} {lan}/api/v1/vault/pledges/{ph_}"))
+        assert pl["vaulted"] is False and pl["status"] == "failed" and 0 < pl["progress"] < 100, pl
+
+        # a stored file comes from the vault's copy: the peer is gone, and
+        # so is the seeder's cache
+        cache = next(l.split("=", 1)[1] for l in env("webtor-torrent-web-seeder").splitlines() if l.startswith("DATA_DIR="))
+        som.succeed("systemctl stop pack-peer1 webtor-torrent-web-seeder")
+        gone = som.succeed(f"find {cache} -type d -name {ph_} -not -path '*/vault/*' -print -prune").split()
+        assert gone, "the seeder's cache was not found"
+        som.succeed("rm -rf " + " ".join(gone) + "; systemctl start webtor-torrent-web-seeder")
+        items = json.loads(som.succeed(f"curl -sf {api} '{lan}/api/v1/resource/{ph_}/list?limit=100'"))["items"]
+        e2 = next(i for i in items if i["path"].endswith("e2.mkv"))["id"]
+        url = json.loads(som.succeed(f"curl -sf {api} '{lan}/api/v1/resource/{ph_}/export/{e2}?output=download'"))["exports"]["download"]["url"]
+        path = "/torrent-http-proxy/" + url.split("/torrent-http-proxy/", 1)[1]
+        assert som.succeed(f"curl -sfL -m 60 {ph} '{pub}{path}' | sha256sum").split()[0] == sums[1]
+
+        # past the transfer timeout the reaper leaves it alone
+        dbq("webtor", f"UPDATE vault.resource SET funded_at = now() - interval '30 days' WHERE resource_id = '{ph_}'")
+        assert "partly stored, kept" in run("webtor-job-vault-reap.service")
+        assert dbq("webtor", f"SELECT count(*) FROM vault.pledge WHERE resource_id = '{ph_}'") == "1"
+        # and the cleaner does not count it among the stored films
+        run("webtor-vault-gc-track.service")
+        assert ph_ not in state()["films"]
+
+        # the missing pieces appear: the next run completes it, without
+        # touching what is stored
+        before = som.succeed(f"cd {bucket} && stat -c '%n %i %Y' *")
+        som.succeed("touch /srv/pack.whole")
+        peer(2)
+        dbq("webtor_vault", f"ALTER TABLE resource DISABLE TRIGGER USER; UPDATE resource SET updated_at = now() - interval '1 hour' WHERE resource_id = '{ph_}'; "
+            f"ALTER TABLE resource ENABLE TRIGGER USER; UPDATE resource_partial SET retry_at = now() WHERE resource_id = '{ph_}'")
+        som.wait_until_succeeds(f"curl -sf {api} {lan}/api/v1/vault/pledges/{ph_} | jq -e .vaulted", timeout=900)
+        assert pack() == {f"e{n}.mkv": s for n, s in enumerate(sums, 1)}, pack()
+        assert all(l in som.succeed(f"cd {bucket} && stat -c '%n %i %Y' *") for l in before.splitlines())
+        som.succeed("systemctl stop pack-peer2")
 
     with subtest("answer gate: another uid's listener on a gated port gets no handshake"):
         som.succeed("systemctl stop webtor-redis.service")

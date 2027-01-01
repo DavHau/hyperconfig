@@ -77,6 +77,52 @@ directories older than a day and upload directories with no write for
 the upload visible; the vault aborting the old upload id before it creates
 a new one): see "Upstream" below.
 
+## Torrents with pieces nobody has
+
+2027-01-01: a pack of 52 files stored nothing, because the vault copies the
+files in order and its first file lacked 7 pieces. Since then
+(pkgs/webtor/vault-partial.patch, web-ui-vault-partial.patch) the vault
+
+- sets a file aside when the seeder reports one of its pieces as on no peer
+  for 5 min and its download stands still as long, or when it receives nothing
+  for 20 min, and stores every
+  other file; what the seeder already has whole goes first;
+- tries the rest again after 30 min, then 1 h, then every 2 h; 30 min again
+  after a run that stored something. Stored files are not read again;
+- hashes a piece that two files share before it stores either of them. If that
+  piece is missing, both wait;
+- keeps what is stored when its storage is away: a file is uploaded anew only
+  if the storage takes writes and twice does not have it.
+
+Until the last file is there the torrent is not "vaulted": its status stays
+`store_error` (3), and `GET /resource/<id>` of the vault has the counts in
+`partial` (table `resource_partial`). Stored files are served from the vault,
+the others from the swarm. The page says "41 of 52 files stored" and how many
+wait because nobody offers their pieces.
+
+- Webtor's reaper gives up transfers after 7 days. It now leaves a torrent
+  alone that has at least one stored file, or while the vault does not answer
+  or does not say how many it holds.
+  A rollback to a version before 2027-01-01 brings the old reaper back: within
+  the hour it removes every partial torrent pledged more than 7 days ago, its
+  stored files too.
+  One with nothing stored after 7 days still goes, pledge included.
+- The cleaner below looks only at wholly stored torrents: a partial one is
+  never removed for being unwatched, only by removing its pledge.
+- `vault verify-existing` (run by hand) also checks wholly stored ones only.
+- A pledge counts the whole torrent's size, also while it is partial.
+- The library API says `failed` with a `progress` for it between two runs.
+
+Known limits, each costs time and no stored file:
+
+- while one slow file downloads, the others wait (as before);
+- a pack whose only source is still uploading it gains about a file per run;
+- below about 14 KB/s with large pieces a file looks as if it stood still;
+- a restart of rest-api in the middle of a run can end that run;
+- with more than 512 separate gaps the page may count too many files as waiting;
+- a stored file removed from a torrent that was queued again, but not started,
+  leaves its object until the vault's next clean-up.
+
 ## Films nobody watches
 
 Dave, 2026-12-27: "anything that hasn't been watched for 30 days should be

@@ -1,0 +1,2055 @@
+diff --git a/serve.go b/serve.go
+index 5f18d01..e3d08d6 100644
+--- a/serve.go
++++ b/serve.go
+@@ -1,6 +1,7 @@
+ package main
+ 
+ import (
++	"context"
+ 	"net/http"
+ 	"time"
+ 
+@@ -49,6 +50,12 @@ func serve(c *cli.Context) (err error) {
+ 		return err
+ 	}
+ 
++	if db := pg.Get(); db != nil {
++		if err := services.EnsurePartialTable(context.Background(), db); err != nil {
++			return err
++		}
++	}
++
+ 	var svcs []cs.Servable
+ 
+ 	// Setting Probe
+diff --git a/services/api.go b/services/api.go
+index 308d5c6..79ce8ca 100644
+--- a/services/api.go
++++ b/services/api.go
+@@ -244,7 +244,8 @@ func (s *Api) doRequest(ctx context.Context, c *Claims, url string, method strin
+ 		}
+ 		return nil
+ 	} else if res.StatusCode == http.StatusNotFound {
+-		return nil
++		// not an empty answer: a listing that ends there would drop files
++		return redactError(errors.Errorf("not found url=%v", url))
+ 	} else if res.StatusCode == http.StatusForbidden {
+ 		// The pinned rest-api module's ErrorResponse has no code or reason.
+ 		var e struct {
+diff --git a/services/models.go b/services/models.go
+index 366e14a..173c623 100644
+--- a/services/models.go
++++ b/services/models.go
+@@ -88,6 +88,10 @@ type Resource struct {
+ 	// NULL: no pledgers.
+ 	UIDs []string `json:"uids,omitempty" pg:"uids,array"`
+ 
++	// Partial is set by GET /resource/{id} while the resource is not wholly
++	// stored (partial.go).
++	Partial *ResourcePartial `json:"partial,omitempty" pg:"-"`
++
+ 	// Relations
+ 	// All resource<->file links for this resource. Use with Relation("ResourceFiles") or
+ 	// Relation("ResourceFiles.File") to also load referenced files.
+diff --git a/services/partial.go b/services/partial.go
+new file mode 100644
+index 0000000..9a11eed
+--- /dev/null
++++ b/services/partial.go
+@@ -0,0 +1,617 @@
++package services
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/anacrolix/torrent/metainfo"
++	pg "github.com/go-pg/pg/v10"
++	"github.com/pkg/errors"
++	log "github.com/sirupsen/logrus"
++	ra "github.com/webtor-io/rest-api/services"
++)
++
++// Partial stores. A torrent can hold files nobody can complete right now: some
++// of their pieces are on no reachable peer. Such a file is set aside, every
++// other file is stored, and the resource is tried again later, at growing
++// intervals. Its status stays store_error ("not wholly stored, retried"), which
++// every reader already knows; how far it is stands in resource_partial.
++
++const (
++	// missingGrace is how long the seeder has to report a piece as held by
++	// nobody, summed over reports that say so with none between that says
++	// otherwise, before its file is set aside. Peers that are gone for a
++	// minute or two must not count.
++	missingGrace = 5 * time.Minute
++	// stallGrace is how long a file may receive no byte at all, whatever the
++	// seeder reports (a dead web seed claims every piece).
++	stallGrace = 20 * time.Minute
++	statsPoll  = 15 * time.Second
++	// aloneGrace: no peer for this long is no longer "still connecting".
++	aloneGrace = time.Minute
++
++	// The longest wait is short enough to meet a peer that is there for an
++	// hour or two a day.
++	partialBackoffMin = storeErrorBackoff
++	partialBackoffMax = 2 * time.Hour
++
++	// maxFileTries per run: a file whose pieces come and go.
++	maxFileTries = 2
++	// maxSourceFailures in a row end a run: the source is at fault then, not
++	// the files.
++	maxSourceFailures = 3
++	// maxOutages of the seeder that a run waits out.
++	maxOutages = 3
++
++	// maxMissingRanges is the seeder's cap on reported ranges. At the cap they
++	// may be merged and cover pieces that peers do have.
++	maxMissingRanges = 512
++	maxStatsFrame    = 32 << 20
++)
++
++// patience are the waits above, per worker: the tests shorten them.
++type patience struct {
++	poll, missing, stall, alone time.Duration
++}
++
++func (p patience) orDefault() patience {
++	d := patience{statsPoll, missingGrace, stallGrace, aloneGrace}
++	if p.poll > 0 {
++		d = p
++	} else if p.stall > 0 {
++		d.stall = p.stall
++	}
++	return d
++}
++
++var (
++	// errPiecesUnavailable: nobody reachable has some piece of the file.
++	errPiecesUnavailable = errors.New("nobody offers some of the file's pieces")
++	// errStalled: the file's download received nothing for stallGrace.
++	errStalled = errors.New("the download received nothing for too long")
++)
++
++// sourceError is a file that could not be read from the torrent, or not with
++// the right bytes: that file's problem, the others may be fine.
++type sourceError struct{ err error }
++
++func (e *sourceError) Error() string { return e.err.Error() }
++func (e *sourceError) Unwrap() error { return e.err }
++
++// incompleteError ends a run that stored what it could.
++type incompleteError struct {
++	stored, total, missing int
++	next                   int   // where the next run begins: after the last file tried
++	progress               bool  // some file got further in this run
++	last                   error // of a file that failed for another reason
++}
++
++func (e *incompleteError) Error() string {
++	s := fmt.Sprintf("%d of %d files stored, %d wait for pieces nobody offers", e.stored, e.total, e.missing)
++	if e.last != nil {
++		s += "; last error: " + e.last.Error()
++	}
++	return s
++}
++func (e *incompleteError) Unwrap() error { return e.last }
++
++// ResourcePartial is how far a resource is that is not wholly stored.
++type ResourcePartial struct {
++	tableName struct{} `pg:"resource_partial,discard_unknown_columns"`
++
++	ResourceID   string     `json:"-" pg:"resource_id,pk"`
++	FilesTotal   int        `json:"files_total" pg:"files_total,use_zero"`
++	FilesStored  int        `json:"files_stored" pg:"-"`
++	FilesMissing int        `json:"files_missing" pg:"files_missing,use_zero"`
++	FilesFailed  int        `json:"files_failed" pg:"files_failed,use_zero"` // for another reason, in this run
++	NextStart    int        `json:"-" pg:"next_start,use_zero"`
++	Fails        int        `json:"-" pg:"fails,use_zero"`
++	RetryAt      *time.Time `json:"retry_at,omitempty" pg:"retry_at"`
++}
++
++// EnsurePartialTable creates the table. Not a numbered migration: those are
++// upstream's, and a number taken here would make a later one of theirs be
++// skipped. A binary without this code ignores the table.
++func EnsurePartialTable(ctx context.Context, db *pg.DB) error {
++	_, err := db.ExecContext(ctx, `
++		CREATE TABLE IF NOT EXISTS resource_partial (
++			resource_id   TEXT PRIMARY KEY REFERENCES resource(resource_id) ON DELETE CASCADE,
++			files_total   INT NOT NULL DEFAULT 0,
++			files_missing INT NOT NULL DEFAULT 0,
++			files_failed  INT NOT NULL DEFAULT 0,
++			next_start    INT NOT NULL DEFAULT 0,
++			fails         INT NOT NULL DEFAULT 0,
++			retry_at      TIMESTAMPTZ
++		)`)
++	return errors.Wrap(err, "failed to create resource_partial")
++}
++
++// partialReport is what GET /resource says. files_stored is counted from the
++// links to stored files, never from a run's progress: web-ui's reaper deletes
++// a torrent of which nothing is stored. An error is not "nothing".
++func partialReport(ctx context.Context, db *pg.DB, id string) (*ResourcePartial, error) {
++	p, err := partialGet(ctx, db, id)
++	if err != nil {
++		return nil, err
++	}
++	if p == nil {
++		p = &ResourcePartial{ResourceID: id} // no run has looked at it yet
++	}
++	_, err = db.QueryOneContext(ctx, pg.Scan(&p.FilesStored), `
++		SELECT count(DISTINCT rf.path) FROM resource_file rf JOIN file f ON f.hash = rf.file_hash
++		WHERE rf.resource_id = ? AND f.status = ?`, id, StatusStored)
++	if err != nil {
++		return nil, errors.Wrap(err, "failed to count stored files")
++	}
++	return p, nil
++}
++
++func partialGet(ctx context.Context, db *pg.DB, id string) (*ResourcePartial, error) {
++	p := &ResourcePartial{ResourceID: id}
++	err := db.Model(p).Context(ctx).WherePK().Select()
++	if errors.Is(err, pg.ErrNoRows) {
++		return nil, nil
++	}
++	if err != nil {
++		return nil, errors.Wrap(err, "failed to load resource_partial")
++	}
++	return p, nil
++}
++
++// partialCounts records the counts; the retry columns are partialRetry's.
++func partialCounts(ctx context.Context, db *pg.DB, id string, total, missing, failed int) error {
++	_, err := db.ExecContext(ctx, `
++		INSERT INTO resource_partial (resource_id, files_total, files_missing, files_failed)
++		VALUES (?, ?, ?, ?)
++		ON CONFLICT (resource_id) DO UPDATE SET files_total = excluded.files_total,
++			files_missing = excluded.files_missing, files_failed = excluded.files_failed`,
++		id, total, missing, failed)
++	return errors.Wrap(err, "failed to record partial store")
++}
++
++// partialBackoff is the wait after `fails` runs in a row that stored nothing.
++func partialBackoff(fails int) time.Duration {
++	d := partialBackoffMin
++	for ; fails > 0 && d < partialBackoffMax; fails-- {
++		d *= 2
++	}
++	return min(d, partialBackoffMax)
++}
++
++// partialRetry plans the next run.
++func partialRetry(ctx context.Context, db *pg.DB, id string, inc *incompleteError) error {
++	p, err := partialGet(ctx, db, id)
++	if err != nil || p == nil {
++		return err
++	}
++	if inc.progress {
++		p.Fails = 0
++	} else {
++		p.Fails++
++	}
++	_, err = db.ExecContext(ctx, `
++		UPDATE resource_partial
++		SET next_start = ?, fails = ?, retry_at = now() + make_interval(secs => ?)
++		WHERE resource_id = ?`, inc.next, p.Fails, partialBackoff(p.Fails).Seconds(), id)
++	return errors.Wrap(err, "failed to plan the next run")
++}
++
++// ---- what the swarm offers ----
++
++// swarmStat is the part of the seeder's ?stats reply used here.
++type swarmStat struct {
++	Peers  int  `json:"peers"`
++	Live   bool `json:"live"`
++	Pieces []struct {
++		Position int  `json:"position"`
++		Complete bool `json:"complete"`
++	} `json:"pieces"`
++	AvailabilityKnown bool `json:"availability_known"`
++	Missing           []struct {
++		Start int `json:"start"`
++		End   int `json:"end"`
++	} `json:"missing"`
++}
++
++// SwarmStat asks the seeder about the whole torrent: the first frame of its
++// stats stream, which is complete. nil: it has nothing to say (404: the torrent
++// is whole in its cache). Asking does not load the torrent; a read does.
++func (s *Api) SwarmStat(ctx context.Context, exportURL, infohash string) (*swarmStat, error) {
++	u, err := url.Parse(exportURL)
++	if err != nil {
++		return nil, errors.Wrap(redactError(err), "failed to parse export URL")
++	}
++	q := u.Query()
++	q.Set("stats", "true")
++	u.Path, u.RawPath, u.RawQuery = "/"+infohash+"/", "", q.Encode()
++	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++	defer cancel()
++	req, err := s.makeTorrentHTTPProxyRequest(ctx, u.String())
++	if err != nil {
++		return nil, err
++	}
++	res, err := s.cl.Do(req)
++	if err != nil {
++		return nil, redactError(err)
++	}
++	defer res.Body.Close()
++	if res.StatusCode == http.StatusNotFound {
++		return nil, nil
++	}
++	if res.StatusCode != http.StatusOK {
++		return nil, errors.Errorf("unexpected status %d for stats", res.StatusCode)
++	}
++	r := bufio.NewReader(io.LimitReader(res.Body, maxStatsFrame))
++	event := ""
++	for {
++		line, err := r.ReadBytes('\n')
++		if err != nil {
++			return nil, errors.Wrap(err, "stats stream ended without a frame")
++		}
++		if e, ok := bytes.CutPrefix(line, []byte("event: ")); ok {
++			event = string(bytes.TrimSpace(e))
++			continue
++		}
++		data, ok := bytes.CutPrefix(line, []byte("data: "))
++		if !ok || event != "statupdate" {
++			continue
++		}
++		st := &swarmStat{}
++		if err := json.Unmarshal(data, st); err != nil {
++			return nil, errors.Wrap(err, "failed to parse stats")
++		}
++		return st, nil
++	}
++}
++
++// swarmWatch keeps what the seeder reported during one run. Nothing is known
++// before the first report, and nothing unknown ever counts as missing.
++type swarmWatch struct {
++	wait patience
++
++	mu       sync.Mutex
++	last     time.Time // of the last report, zero after a failed one
++	complete map[int]bool
++	missing  map[int]bool          // in the last report that knew
++	lastKnew bool                  // the last report knew
++	heard    bool                  // some report knew
++	since    map[int]time.Duration // how long reported missing, summed between reports that both say so
++	capped   bool
++	alone    time.Duration // how long loaded without any peer
++}
++
++func newSwarmWatch(w patience) *swarmWatch {
++	return &swarmWatch{wait: w, complete: map[int]bool{}, missing: map[int]bool{}, since: map[int]time.Duration{}}
++}
++
++func (w *swarmWatch) observe(st *swarmStat, now time.Time) {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	var dt time.Duration
++	// after a gap the time in between is unknown, not "missing all along"
++	if !w.last.IsZero() && now.Sub(w.last) < 4*w.wait.poll+30*time.Second {
++		dt = now.Sub(w.last)
++	}
++	w.last = now
++	if st == nil {
++		w.heard = true
++		w.complete, w.missing, w.since = map[int]bool{}, map[int]bool{}, map[int]time.Duration{}
++		w.lastKnew, w.capped, w.alone = false, false, 0
++		return
++	}
++	w.complete = make(map[int]bool, len(st.Pieces))
++	for _, p := range st.Pieces {
++		if p.Complete {
++			w.complete[p.Position] = true
++			delete(w.since, p.Position)
++			delete(w.missing, p.Position)
++		}
++	}
++	if st.Live && st.Peers == 0 && !st.AvailabilityKnown {
++		w.alone += dt
++		if w.alone == 0 {
++			w.alone = 1
++		}
++	} else {
++		w.alone = 0
++	}
++	if !st.Live || !st.AvailabilityKnown {
++		w.lastKnew = false
++		return
++	}
++	missing := map[int]bool{}
++	for _, r := range st.Missing {
++		for i := r.Start; i < r.End; i++ {
++			if w.complete[i] {
++				continue
++			}
++			missing[i] = true
++			if w.lastKnew && w.missing[i] {
++				w.since[i] += dt
++			}
++		}
++	}
++	for i := range w.since {
++		if !missing[i] {
++			delete(w.since, i)
++		}
++	}
++	w.heard = true
++	w.missing, w.lastKnew, w.capped = missing, true, len(st.Missing) >= maxMissingRanges
++}
++
++func (w *swarmWatch) failed() {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	w.last, w.lastKnew = time.Time{}, false
++}
++
++// pieceSpan are the pieces [from, to) of a file; empty when not known.
++type pieceSpan struct{ from, to int }
++
++func (w *swarmWatch) cached(s pieceSpan) bool {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	for i := s.from; i < s.to; i++ {
++		if !w.complete[i] {
++			return false
++		}
++	}
++	return s.to > s.from
++}
++
++// short: some piece of the span is on nobody reachable, as far as known now.
++func (w *swarmWatch) short(s pieceSpan) bool {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	for i := s.from; i < s.to; i++ {
++		if w.missing[i] || (w.alone >= w.wait.alone && !w.complete[i]) {
++			return true
++		}
++	}
++	return false
++}
++
++// lacking: short for so long that waiting is pointless. sure is false where
++// the report may be too coarse to skip a file without trying it.
++func (w *swarmWatch) lacking(s pieceSpan) (lacking, sure bool) {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	for i := s.from; i < s.to; i++ {
++		if w.since[i] >= w.wait.missing {
++			return true, !w.capped
++		}
++	}
++	return false, !w.capped
++}
++
++// knows: a report said what the swarm offers, or that nobody is there.
++func (w *swarmWatch) knows() bool {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	return w.heard || w.alone >= w.wait.alone
++}
++
++func (w *swarmWatch) isAlone() bool {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	return w.alone >= w.wait.alone
++}
++
++// run polls until ctx ends; tick is called after each report.
++func (w *swarmWatch) run(ctx context.Context, fetch func(context.Context) (*swarmStat, error), tick func()) {
++	t := time.NewTicker(w.wait.poll)
++	defer t.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-t.C:
++		}
++		w.poll(ctx, fetch)
++		tick()
++	}
++}
++
++func (w *swarmWatch) poll(ctx context.Context, fetch func(context.Context) (*swarmStat, error)) {
++	st, err := fetch(ctx)
++	if err != nil {
++		if ctx.Err() == nil {
++			log.WithError(err).Debug("no swarm stats")
++		}
++		w.failed()
++		return
++	}
++	w.observe(st, time.Now())
++}
++
++// ---- one file's download under watch ----
++
++// fileGuard ends the download of a file that cannot be completed. nil guards
++// nothing.
++type fileGuard struct {
++	fetching atomic.Bool  // off while a stored file is only looked up
++	had      atomic.Int64 // what an earlier run had uploaded already
++	off      atomic.Int64 // the file is read up to here
++	lastByte atomic.Int64 // unix ns
++
++	mu     sync.Mutex
++	over   bool
++	cancel context.CancelCauseFunc
++}
++
++// giveUp cancels the download, unless it is over already.
++func (g *fileGuard) giveUp(why error) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if !g.over {
++		g.over = true
++		g.cancel(why)
++	}
++}
++
++// done: every byte is read and verified. From here on the swarm no longer
++// matters, and completing the upload must not be cut short.
++func (g *fileGuard) done() {
++	if g == nil {
++		return
++	}
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	g.over = true
++}
++
++// fetch: from here on the file is read from the torrent.
++func (g *fileGuard) fetch() {
++	if g != nil {
++		g.at(0)
++		g.fetching.Store(true)
++	}
++}
++
++func (g *fileGuard) resumeAfter(had int64) {
++	if g != nil {
++		g.had.Store(had)
++	}
++}
++
++// grew: more of the file is uploaded than before this run.
++func (g *fileGuard) grew() bool { return g.off.Load() > g.had.Load() }
++
++func (g *fileGuard) at(off int64) {
++	if g != nil {
++		g.off.Store(off)
++		g.lastByte.Store(time.Now().UnixNano())
++	}
++}
++
++func (g *fileGuard) reader(r io.Reader) io.Reader {
++	if g == nil {
++		return r
++	}
++	return guardedReader{r, g}
++}
++
++type guardedReader struct {
++	r io.Reader
++	g *fileGuard
++}
++
++func (r guardedReader) Read(p []byte) (int, error) {
++	n, err := r.r.Read(p)
++	if n > 0 {
++		r.g.lastByte.Store(time.Now().UnixNano())
++	}
++	return n, err
++}
++
++// check decides about the file being read, whose first byte is at fileOff.
++func (g *fileGuard) check(w *swarmWatch, s pieceSpan, fileOff, pieceLen int64) {
++	if !g.fetching.Load() {
++		return
++	}
++	idle := time.Since(time.Unix(0, g.lastByte.Load()))
++	if pieceLen > 0 && s.to > s.from {
++		// what was read already is no longer needed from anybody
++		s.from = max(s.from, int((fileOff+g.off.Load())/pieceLen))
++	}
++	// Only a download that stands still: pieces nobody announces may come one
++	// by one (a super-seeder, a swarm still being seeded).
++	if lacking, _ := w.lacking(s); lacking && idle >= w.wait.missing {
++		g.giveUp(errPiecesUnavailable)
++	} else if idle >= w.wait.stall {
++		g.giveUp(errStalled)
++	}
++}
++
++// ---- the run ----
++
++// storeItem is one file of the run.
++type storeItem struct {
++	ra.ListItem
++	n      int   // its place in the listing
++	off    int64 // in the torrent, -1 unknown
++	span   pieceSpan
++	linked bool // stored by an earlier run
++	tries  int
++	stored bool
++	gaveUp bool // for pieces nobody offered
++	failed bool // for another reason; not again in this run
++}
++
++func newStoreItems(items []ra.ListItem, mi *metainfo.Info, linked map[string]int64) []*storeItem {
++	out := make([]*storeItem, len(items))
++	for i, it := range items {
++		x := &storeItem{ListItem: it, n: i, off: -1}
++		if size, ok := linked[it.PathStr]; ok && size == it.Size {
++			x.linked = true
++		}
++		if mi != nil {
++			x.off = fileOffsetInTorrent(mi, it.PathStr, it.Size)
++			if x.off >= 0 && it.Size > 0 {
++				// boundary pieces included: without them the file's ends
++				// cannot be verified
++				x.span = pieceSpan{int(x.off / mi.PieceLength), int((x.off+it.Size-1)/mi.PieceLength) + 1}
++			}
++		}
++		out[i] = x
++	}
++	return out
++}
++
++// nextItem is the file to store next, nil when none can be: what is stored
++// already (to check it), then what the seeder has whole, then what the swarm
++// offers, then what nothing is known about or what is short since a moment.
++// `start` moves the beginning from run to run, so that files that fail for a
++// reason of their own do not keep the same others waiting.
++func nextItem(items []*storeItem, w *swarmWatch, start int, onlyCached bool) *storeItem {
++	var best *storeItem
++	rank := 4
++	for n := range items {
++		it := items[(start+n)%len(items)]
++		if it.stored || it.failed || it.tries >= maxFileTries {
++			continue
++		}
++		r := 2
++		switch lacking, sure := w.lacking(it.span); {
++		case it.linked && it.tries == 0:
++			r = 0
++		case w.cached(it.span) || it.Size == 0:
++			r = 1
++		case lacking && sure:
++			continue
++		case w.short(it.span):
++			r = 3
++		}
++		if r < rank {
++			best, rank = it, r
++		}
++	}
++	if onlyCached && rank > 1 {
++		return nil
++	}
++	return best
++}
++
++func countItems(items []*storeItem, w *swarmWatch) (stored, missing, failed int) {
++	for _, it := range items {
++		switch {
++		case it.stored || (it.linked && !it.gaveUp && !it.failed):
++			stored++
++		case it.gaveUp || w.short(it.span):
++			missing++
++		case it.failed:
++			failed++
++		}
++	}
++	return stored, missing, failed
++}
+diff --git a/services/partial_test.go b/services/partial_test.go
+new file mode 100644
+index 0000000..c0545a1
+--- /dev/null
++++ b/services/partial_test.go
+@@ -0,0 +1,625 @@
++package services
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"slices"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/anacrolix/torrent/metainfo"
++	"github.com/go-pg/pg/v10"
++)
++
++// swarm is the fake torrent's seeder: it blocks reads of pieces nobody has and
++// reports them in ?stats, as torrent-web-seeder does.
++type swarm struct {
++	mu      sync.Mutex
++	e       *storeEnv
++	gone    map[int]bool // pieces on no peer
++	away    bool         // no peer connected at all
++	down    bool         // not reachable
++	noStats bool
++	// restartOn: this file's first own read (the head its name is hashed from,
++	// which is not retried by itself) finds the seeder gone for 400 ms
++	restartOn string
++	mute      bool   // claims every piece although it sends none (a dead web seed)
++	onBlock   func() // once, when a read first blocks
++}
++
++const testPiece = mib
++
++func (s *swarm) isDown() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.down }
++
++func (s *swarm) set(f func()) { s.mu.Lock(); defer s.mu.Unlock(); f() }
++
++func (s *swarm) blocked(from, to int64) bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.away {
++		return true
++	}
++	for i := from / testPiece; i*testPiece < to; i++ {
++		if s.gone[int(i)] {
++			return true
++		}
++	}
++	return false
++}
++
++func (s *swarm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
++	s.mu.Lock()
++	if s.restartOn != "" && len(parts) > 1 && s.restartOn == parts[1] && r.Header.Get("Range") == "bytes=0-512000" {
++		s.restartOn, s.down = "", true
++		time.AfterFunc(400*time.Millisecond, func() { s.set(func() { s.down = false }) })
++	}
++	down := s.down
++	s.mu.Unlock()
++	if down && parts[0] == "ih" {
++		w.WriteHeader(http.StatusBadGateway)
++		return
++	}
++	if r.URL.Query().Has("stats") {
++		if s.noStats {
++			w.WriteHeader(http.StatusInternalServerError)
++			return
++		}
++		s.mu.Lock()
++		missing := []map[string]int{}
++		if !s.mute {
++			for i := range s.gone {
++				missing = append(missing, map[string]int{"start": i, "end": i + 1})
++			}
++		}
++		st := map[string]any{"live": true, "peers": 2, "pieces": []any{}, "availability_known": true, "missing": missing}
++		if s.away {
++			st["peers"], st["availability_known"], st["missing"] = 0, false, nil
++		}
++		s.mu.Unlock()
++		b, _ := json.Marshal(st)
++		fmt.Fprintf(w, "id: 0\nevent: statupdate\ndata: %s\n\n", b)
++		return
++	}
++	if parts[0] != "ih" || parts[1] == "source.torrent" {
++		s.e.src.ServeHTTP(w, r)
++		return
++	}
++	// a file: record the whole answer, then send it piece by piece
++	rec := httptest.NewRecorder()
++	s.e.src.ServeHTTP(rec, r)
++	var off, start int64
++	for _, f := range s.e.src.files {
++		if f.name == parts[1] {
++			break
++		}
++		off += int64(len(f.bytes))
++	}
++	_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-", &start)
++	w.WriteHeader(rec.Code)
++	body := rec.Body.Bytes()
++	for pos := off + start; len(body) > 0; {
++		n := min(int64(len(body)), (pos/testPiece+1)*testPiece-pos)
++		for s.blocked(pos, pos+n) || s.isDown() {
++			if s.isDown() {
++				panic(http.ErrAbortHandler)
++			}
++			w.(http.Flusher).Flush()
++			s.mu.Lock()
++			f := s.onBlock
++			s.onBlock = nil
++			s.mu.Unlock()
++			if f != nil {
++				f()
++			}
++			select {
++			case <-r.Context().Done():
++				return
++			case <-time.After(5 * time.Millisecond):
++			}
++		}
++		if _, err := w.Write(body[:n]); err != nil {
++			return
++		}
++		body, pos = body[n:], pos+n
++	}
++}
++
++func infoOf(t *testing.T, files []testFile) *metainfo.Info {
++	info, _, _ := buildTestTorrent(t, testPiece, files)
++	return info
++}
++
++// newPartialEnv: three files whose ends share pieces with their neighbours.
++func newPartialEnv(t *testing.T) (*storeEnv, *swarm, []testFile) {
++	files := []testFile{
++		{"a", pattern(1, 6*mib+345)}, // pieces 0..6
++		{"b", pattern(2, 7*mib+11)},  // 6..13
++		{"c", pattern(3, 3*mib+100)}, // 13..16
++	}
++	e := newStoreEnv(t, infoOf(t, files), files)
++	s := &swarm{e: e, gone: map[int]bool{}}
++	hs := httptest.NewServer(s)
++	t.Cleanup(hs.Close)
++	e.w.api.url = hs.URL
++	e.w.wait = patience{poll: 20 * time.Millisecond, missing: 400 * time.Millisecond, stall: 5 * time.Second, alone: 200 * time.Millisecond}
++	return e, s, files
++}
++
++func (e *storeEnv) storedPaths() []string {
++	e.t.Helper()
++	out := []string{}
++	if _, err := e.db.Query(&out, `SELECT rf.path FROM resource_file rf JOIN file f ON f.hash = rf.file_hash WHERE f.status = 2 ORDER BY path`); err != nil {
++		e.t.Fatal(err)
++	}
++	return out
++}
++
++func (e *storeEnv) partial() ResourcePartial {
++	e.t.Helper()
++	p, err := partialReport(context.Background(), e.db, "ih")
++	if err != nil {
++		e.t.Fatalf("resource_partial: %v %v", p, err)
++	}
++	return *p
++}
++
++func (e *storeEnv) wantIncomplete(err error, stored, missing int) *incompleteError {
++	e.t.Helper()
++	var inc *incompleteError
++	if !errors.As(err, &inc) || inc.stored != stored || inc.missing != missing {
++		e.t.Fatalf("got %v, want %d stored and %d missing", err, stored, missing)
++	}
++	if p := e.partial(); p.FilesTotal != 3 || p.FilesStored != stored || p.FilesMissing != missing {
++		e.t.Fatalf("resource_partial %+v, want %d stored and %d missing of 3", p, stored, missing)
++	}
++	res, err := ResourceGetByID(context.Background(), e.db, "ih")
++	if err != nil || res.Status == StatusStored {
++		e.t.Fatalf("a partial resource must not be stored: %+v %v", res, err)
++	}
++	return inc
++}
++
++func (e *storeEnv) opened(name string) int {
++	e.src.mu.Lock()
++	defer e.src.mu.Unlock()
++	n := 0
++	for _, o := range e.src.opens {
++		if strings.HasPrefix(o, name+"@") {
++			n++
++		}
++	}
++	return n
++}
++
++func TestPartial_FirstFileIncomplete(t *testing.T) {
++	e, s, files := newPartialEnv(t)
++	s.gone[2] = true
++	e.wantIncomplete(e.store(), 2, 1)
++	e.assertStored(files[1:])
++	if got := e.storedPaths(); !slices.Equal(got, []string{"/t/b", "/t/c"}) {
++		t.Fatalf("stored %v", got)
++	}
++	if e.s3.object(contentKey(files[0].bytes)) != nil {
++		t.Fatal("the incomplete file has an object")
++	}
++	var size int64
++	_, _ = e.db.QueryOne(pg.Scan(&size), `SELECT stored_size FROM resource`)
++	if want := int64(len(files[1].bytes) + len(files[2].bytes)); size != want {
++		t.Fatalf("stored_size %d, want %d", size, want)
++	}
++}
++
++func TestPartial_MiddleFileIncomplete(t *testing.T) {
++	e, s, files := newPartialEnv(t)
++	s.gone[9] = true
++	e.wantIncomplete(e.store(), 2, 1)
++	e.assertStored([]testFile{files[0], files[2]})
++}
++
++func TestPartial_AllComplete(t *testing.T) {
++	e, _, files := newPartialEnv(t)
++	if err := e.store(); err != nil {
++		t.Fatal(err)
++	}
++	e.assertStored(files)
++	res, _ := ResourceGetByID(context.Background(), e.db, "ih")
++	if p, _ := partialGet(context.Background(), e.db, "ih"); p != nil || res.Status != StatusStored {
++		t.Fatalf("partial %+v, resource %+v", p, res)
++	}
++}
++
++// The piece two files share is missing: neither end can be verified, so
++// neither file is stored.
++func TestPartial_SharedPieceMissing(t *testing.T) {
++	e, s, files := newPartialEnv(t)
++	s.gone[6] = true
++	e.wantIncomplete(e.store(), 1, 2)
++	e.assertStored(files[2:])
++	if got := e.storedPaths(); !slices.Equal(got, []string{"/t/c"}) {
++		t.Fatalf("stored %v", got)
++	}
++}
++
++// b's first piece begins in a, which is not stored: its bytes come from the
++// torrent, and wrong ones are still caught.
++func TestPartial_BoundaryWithUnstoredNeighbourIsVerified(t *testing.T) {
++	e, s, files := newPartialEnv(t)
++	s.gone[2] = true
++	e.src.mutate = func(name string, start, end int64, data []byte) {
++		if name == "b" && start == 0 && end < 0 {
++			data[5] ^= 0xff // in the shared piece
++		}
++	}
++	e.wantIncomplete(e.store(), 1, 1)
++	if got := e.storedPaths(); !slices.Equal(got, []string{"/t/c"}) {
++		t.Fatalf("stored %v: b holds a bad byte in the shared piece", got)
++	}
++	e.src.mutate = nil
++	e.wantIncomplete(e.store(), 2, 1)
++	e.assertStored(files[1:])
++}
++
++// Everybody leaves for a while and comes back: no file is given up.
++func TestPartial_PeersVanishAndReturn(t *testing.T) {
++	e, s, files := newPartialEnv(t)
++	e.w.wait.missing = 3 * time.Second
++	s.away = true
++	s.onBlock = func() {
++		go func() {
++			time.Sleep(500 * time.Millisecond)
++			// first a peer with holes, then the rest
++			s.set(func() { s.away = false; s.gone = map[int]bool{1: true, 8: true, 14: true} })
++			time.Sleep(700 * time.Millisecond)
++			s.set(func() { s.gone = map[int]bool{} })
++		}()
++	}
++	if err := e.store(); err != nil {
++		t.Fatal(err)
++	}
++	e.assertStored(files)
++	for _, f := range files {
++		// once for the tail its name is hashed from, once for the content
++		if n := e.opened(f.name); n != 2 {
++			t.Errorf("%s was opened %d times", f.name, n)
++		}
++	}
++}
++
++// Nobody is there at all: the run ends after one file's patience.
++func TestPartial_NobodyThere(t *testing.T) {
++	e, s, _ := newPartialEnv(t)
++	e.w.wait.stall = time.Second
++	s.away = true
++	began := time.Now()
++	e.wantIncomplete(e.store(), 0, 3)
++	if d := time.Since(began); d > 3*time.Second {
++		t.Fatalf("took %v", d)
++	}
++}
++
++// A source that claims every piece but sends nothing for one file.
++func TestPartial_SilentSource(t *testing.T) {
++	e, s, files := newPartialEnv(t)
++	e.w.wait.stall = time.Second
++	s.mute, s.gone[2] = true, true
++	e.wantIncomplete(e.store(), 2, 0)
++	e.assertStored(files[1:])
++}
++
++func TestPartial_PiecesArriveLater(t *testing.T) {
++	e, s, files := newPartialEnv(t)
++	s.gone[2] = true
++	e.wantIncomplete(e.store(), 2, 1)
++	e.src.mu.Lock()
++	e.src.opens = nil
++	e.src.mu.Unlock()
++	uploads := e.s3.n
++	s.set(func() { s.gone = map[int]bool{} })
++	if err := e.store(); err != nil {
++		t.Fatal(err)
++	}
++	e.assertStored(files)
++	if e.opened("b")+e.opened("c") != 0 {
++		t.Fatalf("stored files were read again: %v", e.src.opens)
++	}
++	if got := e.s3.n - uploads; got > 1 {
++		t.Fatalf("%d new uploads, want at most a's", got)
++	}
++	res, _ := ResourceGetByID(context.Background(), e.db, "ih")
++	if res.Status != StatusStored {
++		t.Fatalf("status %v", res.Status)
++	}
++}
++
++// The process stops in the middle: what was stored stays and is served while
++// the next run works, and nothing is uploaded twice.
++func TestPartial_RestartInTheMiddle(t *testing.T) {
++	e, s, files := newPartialEnv(t)
++	e.w.wait.missing = time.Hour
++	s.gone[9] = true // b is tried last, and blocks
++	ctx, cancel := context.WithCancel(context.Background())
++	s.onBlock = func() { go cancel() }
++	if _, err := e.db.Exec(`UPDATE resource SET status = 1`); err != nil {
++		t.Fatal(err)
++	}
++	err := e.w.handleStore(ctx, e.db, "ih")
++	var inc *incompleteError
++	if err == nil || errors.As(err, &inc) {
++		t.Fatalf("a stopped run is neither done nor incomplete: %v", err)
++	}
++	if got := e.storedPaths(); !slices.Equal(got, []string{"/t/a", "/t/c"}) {
++		t.Fatalf("stored %v", got)
++	}
++	e.w.wait.missing = 400 * time.Millisecond
++	e.src.opens = nil
++	e.wantIncomplete(e.store(), 2, 1)
++	if e.opened("a")+e.opened("c") != 0 {
++		t.Fatal("a stored file was read again")
++	}
++	s.set(func() { s.gone = map[int]bool{} })
++	if err := e.store(); err != nil {
++		t.Fatal(err)
++	}
++	e.assertStored(files)
++	if len(e.s3.objects) != 3 || len(e.s3.uploads) != 0 || e.s3.n != 3 {
++		t.Fatalf("%d objects, %d open uploads, %d uploads in all; want 3, 0, 3", len(e.s3.objects), len(e.s3.uploads), e.s3.n)
++	}
++}
++
++// The store is away during a retry, or its disk is not mounted (everything is
++// "not found", nothing can be written): no stored file is forgotten.
++func TestPartial_StoreOutageKeepsStoredFiles(t *testing.T) {
++	for _, mode := range []string{"error", "unmounted"} {
++		t.Run(mode, func(t *testing.T) {
++			e, s, files := newPartialEnv(t)
++			s.gone[2] = true
++			e.wantIncomplete(e.store(), 2, 1)
++			e.s3.mu.Lock()
++			kept := e.s3.objects
++			if mode == "error" {
++				e.s3.failHead = map[string]bool{contentKey(files[1].bytes): true, contentKey(files[2].bytes): true}
++			} else {
++				e.s3.objects, e.s3.readOnly = map[string][]byte{}, true
++			}
++			e.s3.mu.Unlock()
++			for range 3 {
++				if err := e.store(); err == nil {
++					t.Fatal("no error")
++				}
++				// the reaper's question: 0 would delete them
++				if p := e.partial(); p.FilesStored != 2 {
++					t.Fatalf("%d files stored during the outage", p.FilesStored)
++				}
++			}
++			if got := e.storedPaths(); !slices.Equal(got, []string{"/t/b", "/t/c"}) {
++				t.Fatalf("after the outage only %v are stored", got)
++			}
++			e.s3.mu.Lock()
++			e.s3.objects, e.s3.readOnly, e.s3.failHead = kept, false, nil
++			e.s3.mu.Unlock()
++			e.wantIncomplete(e.store(), 2, 1)
++		})
++	}
++}
++
++func TestPartial_RetriesGrowAndHoldTheClaim(t *testing.T) {
++	for i, want := range []time.Duration{30 * time.Minute, time.Hour, 2 * time.Hour, 2 * time.Hour, 2 * time.Hour} {
++		if got := partialBackoff(i); got != want {
++			t.Errorf("after %d empty runs: %v, want %v", i, got, want)
++		}
++	}
++	e, s, _ := newPartialEnv(t)
++	ctx := context.Background()
++	s.gone[2] = true
++	claim := func() *Resource {
++		t.Helper()
++		r, err := e.w.tryClaim(ctx, e.db, "w#0", false)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return r
++	}
++	if _, err := e.db.Exec(`UPDATE resource SET status = 0`); err != nil {
++		t.Fatal(err)
++	}
++	e.w.processClaimed(ctx, e.db, claim(), "w#0") // stores b and c
++	e.partialRun(0)
++	// updated_at is set by a trigger
++	age := func(d string) {
++		t.Helper()
++		if _, err := e.db.Exec(`ALTER TABLE resource DISABLE TRIGGER USER; UPDATE resource SET updated_at = now() - interval '` + d + `';
++			ALTER TABLE resource ENABLE TRIGGER USER`); err != nil {
++			t.Fatal(err)
++		}
++	}
++	due := func() {
++		t.Helper()
++		if _, err := e.db.Exec(`UPDATE resource_partial SET retry_at = now() - interval '1 second'`); err != nil {
++			t.Fatal(err)
++		}
++	}
++	age("40 minutes")
++	if claim() != nil {
++		t.Fatal("claimed before retry_at")
++	}
++	due()
++	e.w.processClaimed(ctx, e.db, claim(), "w#0") // nothing new
++	e.partialRun(1)
++	age("40 minutes")
++	due()
++	s.set(func() { s.gone = map[int]bool{} })
++	e.w.processClaimed(ctx, e.db, claim(), "w#0")
++	if res, _ := ResourceGetByID(ctx, e.db, "ih"); res.Status != StatusStored {
++		t.Fatalf("status %v", res.Status)
++	}
++}
++
++// partialRun checks the plan for the next run.
++func (e *storeEnv) partialRun(fails int) {
++	e.t.Helper()
++	p := e.partial()
++	if p.RetryAt == nil || p.Fails != fails {
++		e.t.Fatalf("plan %+v, want %d fails", p, fails)
++	}
++	if d := time.Until(*p.RetryAt) - partialBackoff(fails); d > time.Minute || d < -time.Minute {
++		e.t.Fatalf("next run in %v, want %v", time.Until(*p.RetryAt), partialBackoff(fails))
++	}
++}
++
++// The reply web-ui reads, and deleting a partial resource leaves nothing.
++func TestPartial_ApiAndDelete(t *testing.T) {
++	e, s, _ := newPartialEnv(t)
++	s.gone[2] = true
++	e.wantIncomplete(e.store(), 2, 1)
++	web := &Web{pg: e.w.pg}
++	rec := httptest.NewRecorder()
++	web.router().ServeHTTP(rec, httptest.NewRequest("GET", "/resource/ih", nil))
++	if !bytes.Contains(rec.Body.Bytes(), []byte(`"partial":{"files_total":3,"files_stored":2,"files_missing":1`)) {
++		t.Fatalf("%s", rec.Body)
++	}
++	if _, err := e.db.Exec(`UPDATE resource SET status = ?`, StatusDeleting); err != nil {
++		t.Fatal(err)
++	}
++	if err := e.w.handleDelete(context.Background(), e.db, "ih"); err != nil {
++		t.Fatal(err)
++	}
++	var left int
++	_, _ = e.db.QueryOne(pg.Scan(&left), `SELECT (SELECT count(*) FROM resource) + (SELECT count(*) FROM resource_partial) + (SELECT count(*) FROM resource_file)`)
++	if left != 0 || len(e.s3.objects) != 0 {
++		t.Fatalf("%d rows, %d objects left", left, len(e.s3.objects))
++	}
++}
++
++// The seeder restarts as b is about to be read: b waits for it.
++func TestPartial_SeederRestarts(t *testing.T) {
++	e, s, files := newPartialEnv(t)
++	e.w.wait.missing = 5 * time.Second
++	s.restartOn = "b"
++	if err := e.store(); err != nil {
++		t.Fatal(err)
++	}
++	e.assertStored(files)
++}
++
++// Pieces are announced one by one shortly before they come: the download
++// moves, so it is not given up although the last one is missing for long.
++func TestPartial_MovingDownloadIsNotGivenUp(t *testing.T) {
++	e, s, files := newPartialEnv(t)
++	e.w.wait.missing = time.Second
++	for i := 1; i <= 4; i++ {
++		s.gone[i] = true
++	}
++	s.onBlock = func() {
++		go func() {
++			for i := 1; i <= 4; i++ {
++				time.Sleep(450 * time.Millisecond)
++				s.set(func() { delete(s.gone, i) })
++			}
++		}()
++	}
++	if err := e.store(); err != nil {
++		t.Fatal(err)
++	}
++	e.assertStored(files)
++}
++
++// rest-api not knowing the torrent for a moment must not drop what is stored.
++func TestPartial_EmptyListingDropsNothing(t *testing.T) {
++	for _, mode := range []string{"404", "empty", "short"} {
++		t.Run(mode, func(t *testing.T) {
++			e, s, files := newPartialEnv(t)
++			s.gone[2] = true
++			e.wantIncomplete(e.store(), 2, 1)
++			switch mode {
++			case "404":
++				e.src.gate = func(string) (int, string) { return http.StatusNotFound, `{"error":"not found"}` }
++			case "empty":
++				e.src.gate = func(string) (int, string) { return http.StatusOK, `{"items":[]}` }
++			case "short":
++				s.set(func() { s.gone = map[int]bool{} })
++				e.src.files = files[:1]
++			}
++			err := e.store()
++			if mode != "short" && err == nil {
++				t.Fatal("no error")
++			}
++			for _, p := range []string{"/t/b", "/t/c"} {
++				if !slices.Contains(e.storedPaths(), p) {
++					t.Fatalf("%s is gone: %v", p, e.storedPaths())
++				}
++			}
++			if e.s3.object(contentKey(files[1].bytes)) == nil || e.s3.object(contentKey(files[2].bytes)) == nil {
++				t.Fatal("an object is gone")
++			}
++		})
++	}
++}
++
++// Before any run, and with files of a former one: GET /resource counts them.
++func TestPartial_ReportWithoutARun(t *testing.T) {
++	e, _, files := newPartialEnv(t)
++	e.seedStored(files[1:], nil)
++	if _, err := e.db.Exec(`UPDATE resource SET status = ?`, StatusStoreError); err != nil {
++		t.Fatal(err)
++	}
++	if p := e.partial(); p.FilesStored != 2 || p.FilesTotal != 0 {
++		t.Fatalf("%+v", p)
++	}
++}
++
++// Without any stats (and a file that fails) a run waits for the seeder once.
++func TestPartial_NoStatsWaitsOnce(t *testing.T) {
++	e, s, files := newPartialEnv(t)
++	s.noStats = true
++	e.w.wait.missing = time.Second
++	e.src.fail = func(name string, _, _ int64) bool { return name != "c" }
++	began := time.Now()
++	// c's first piece is b's last: it needs b too, so nothing can be stored
++	e.wantIncomplete(e.store(), 0, 0)
++	if d := time.Since(began); d > 15*time.Second {
++		t.Fatalf("took %v", d)
++	}
++	e.src.fail = nil
++	if err := e.store(); err != nil {
++		t.Fatal(err)
++	}
++	e.assertStored(files)
++}
++
++// Three files that fail end a run; the next one begins behind them, and until
++// it has tried them again they still count as failed.
++func TestPartial_NextRunBeginsBehindTheFailed(t *testing.T) {
++	files := []testFile{}
++	for i := range 6 {
++		files = append(files, testFile{string(rune('a' + i)), pattern(byte(i), 2*mib)}) // no shared pieces
++	}
++	e := newStoreEnv(t, infoOf(t, files), files)
++	e.w.wait = patience{poll: 20 * time.Millisecond, missing: 400 * time.Millisecond, stall: 5 * time.Second, alone: time.Second}
++	e.src.fail = func(name string, _, _ int64) bool { return name < "f" }
++	run := func() {
++		t.Helper()
++		var inc *incompleteError
++		if err := e.store(); !errors.As(err, &inc) {
++			t.Fatal(err)
++		}
++		if err := partialRetry(context.Background(), e.db, "ih", inc); err != nil {
++			t.Fatal(err)
++		}
++	}
++	run() // a, b, c
++	if p := e.partial(); p.NextStart != 3 || p.FilesFailed != 3 || p.FilesStored != 0 {
++		t.Fatalf("%+v", p)
++	}
++	run() // d, e, f (stored), a, b, c
++	if got := e.storedPaths(); !slices.Equal(got, []string{"/t/f"}) {
++		t.Fatalf("stored %v", got)
++	}
++}
+diff --git a/services/piece_verifier.go b/services/piece_verifier.go
+index 7d20925..b624f15 100644
+--- a/services/piece_verifier.go
++++ b/services/piece_verifier.go
+@@ -248,6 +248,31 @@ func (v *pieceVerifier) fetchPrefixInto(ctx context.Context, w io.Writer, start,
+ 	pos := start
+ 	for pos < end {
+ 		pf := v.prevFileAt(pos)
++		if pf == nil && v.source != nil {
++			// That file is not stored (yet): its bytes come from the torrent.
++			to := end
++			for _, f := range v.prev {
++				if f.torrentOff > pos && f.length > 0 {
++					to = min(to, f.torrentOff)
++				}
++			}
++			data, err := v.source(ctx, pos, to)
++			if err != nil {
++				if errors.Is(err, errSourceUnavailable) {
++					// unlike a right boundary, never skipped: see above
++					return &sourceError{errors.Wrapf(err, "torrent bytes [%d, %d)", pos, to)}
++				}
++				return errors.Wrapf(err, "torrent bytes [%d, %d)", pos, to)
++			}
++			if int64(len(data)) != to-pos {
++				return errors.Errorf("torrent bytes [%d, %d): got %d", pos, to, len(data))
++			}
++			if _, err := w.Write(data); err != nil {
++				return err
++			}
++			pos = to
++			continue
++		}
+ 		if pf == nil {
+ 			return errors.Errorf("no prev file covers torrent offset %d", pos)
+ 		}
+diff --git a/services/resource.go b/services/resource.go
+index 49e2fa3..0b96e3a 100644
+--- a/services/resource.go
++++ b/services/resource.go
+@@ -147,6 +147,12 @@ func (s *Web) getResource(c *gin.Context) {
+ 		c.Status(http.StatusNotFound)
+ 		return
+ 	}
++	if res.Status != StatusStored {
++		if res.Partial, err = partialReport(c.Request.Context(), db, id); err != nil {
++			_ = c.Error(err)
++			return
++		}
++	}
+ 	c.JSON(http.StatusOK, res)
+ }
+ 
+diff --git a/services/store_integration_test.go b/services/store_integration_test.go
+index d43bedc..5445cad 100644
+--- a/services/store_integration_test.go
++++ b/services/store_integration_test.go
+@@ -47,6 +47,7 @@ type fakeS3 struct {
+ 	dropLastPart bool
+ 	// noHeadLength answers HEADs without a Content-Length.
+ 	noHeadLength bool
++	readOnly     bool            // every write answers 403
+ 	failHead     map[string]bool // HEADs of these keys answer 500
+ 	objects      map[string][]byte
+ 	uploads      map[string]map[int64][]byte
+@@ -67,6 +68,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	defer f.mu.Unlock()
+ 	id := q.Get("uploadId")
+ 	switch {
++	case f.readOnly && r.Method != http.MethodGet && r.Method != http.MethodHead:
++		w.WriteHeader(http.StatusForbidden)
++		fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>read only</Message></Error>`)
+ 	case r.Method == http.MethodPost && q.Has("uploads"):
+ 		f.n++
+ 		id = "u" + strconv.Itoa(f.n)
+@@ -218,6 +222,8 @@ func setUIDs(e *storeEnv, uids ...string) {
+ func (ft *fakeTorrent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	p := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
+ 	switch {
++	case r.URL.Query().Has("stats"):
++		w.WriteHeader(http.StatusNotFound) // whole in the seeder's cache
+ 	case p[0] == "resource" && len(p) == 3 && p[2] == "list":
+ 		if ft.gated(w, r, "list") {
+ 			return
+diff --git a/services/worker.go b/services/worker.go
+index c821c95..0a92f35 100644
+--- a/services/worker.go
++++ b/services/worker.go
+@@ -8,6 +8,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"mime"
++	"net/http"
+ 	"os"
+ 	"path/filepath"
+ 	"sort"
+@@ -78,6 +79,7 @@ type Worker struct {
+ 	resourceID      string
+ 	workerBase      string // hostname-derived prefix, suffixed with goroutine index
+ 	verifyIntegrity bool
++	wait            patience
+ 	wg              sync.WaitGroup
+ }
+ 
+@@ -89,6 +91,7 @@ const (
+ 	awsUploadPartSizeFlag    = "aws-upload-part-size"
+ 	resourceIDFlag           = "resource-id"
+ 	verifyIntegrityFlag      = "verify-integrity"
++	partialStallGraceFlag    = "partial-stall-grace"
+ )
+ 
+ // RegisterWorkerFlags registers CLI flags for the worker service.
+@@ -132,6 +135,12 @@ func RegisterWorkerFlags(f []cli.Flag) []cli.Flag {
+ 			Usage:  "verify each stored file against torrent piece SHA-1 hashes (default true)",
+ 			EnvVar: "VAULT_VERIFY_INTEGRITY",
+ 		},
++		cli.DurationFlag{
++			Name:   partialStallGraceFlag,
++			Usage:  "a file whose download receives nothing for this long is set aside, the others are stored",
++			Value:  stallGrace,
++			EnvVar: "PARTIAL_STALL_GRACE",
++		},
+ 	)
+ }
+ 
+@@ -161,6 +170,7 @@ func NewWorker(c *cli.Context, pgc *cs.PG, s3 *cs.S3Client, api *Api, nt *cs.NAT
+ 		resourceID:      c.String(resourceIDFlag),
+ 		workerBase:      host,
+ 		verifyIntegrity: c.BoolT(verifyIntegrityFlag),
++		wait:            patience{stall: c.Duration(partialStallGraceFlag)},
+ 	}
+ 	return w
+ }
+@@ -266,7 +276,8 @@ func (s *Worker) claimLoop(workerID string, freshOnly bool) {
+ //   - queued_for_storing / queued_for_deletion: always eligible.
+ //   - storing / deleting with expired (or null) lease: reclaim after crash.
+ //   - store_error / delete_error: eligible after storeErrorBackoff has
+-//     elapsed since the last status change (updated_at).
++//     elapsed since the last status change (updated_at); a partly stored
++//     resource waits for its own resource_partial.retry_at too.
+ //
+ // The status is flipped to the corresponding processing status in the
+ // same UPDATE, so there is no intermediate "just claimed, not yet started"
+@@ -286,7 +297,9 @@ func (s *Worker) tryClaim(ctx context.Context, db *pg.DB, workerID string, fresh
+ 	var res Resource
+ 	eligible := fmt.Sprintf(`status IN (%d, %d)
+ 		    OR (status IN (%d, %d))
+-		    OR (status IN (%d, %d) AND now() - updated_at > interval '%d seconds')`,
++		    OR (status IN (%d, %d) AND now() - updated_at > interval '%d seconds'
++		        AND NOT EXISTS (SELECT 1 FROM resource_partial p
++		                        WHERE p.resource_id = resource.resource_id AND p.retry_at > now()))`,
+ 		StatusQueuedForStoring, StatusQueuedForDeletion,
+ 		StatusStoring, StatusDeleting,
+ 		StatusStoreError, StatusDeleteError, int(storeErrorBackoff.Seconds()),
+@@ -404,7 +417,16 @@ func (s *Worker) processClaimed(parentCtx context.Context, db *pg.DB, res *Resou
+ 		if handlerErr != nil && interrupted() {
+ 			log.WithError(handlerErr).WithField("id", res.ID).Info("store interrupted by shutdown")
+ 		} else if handlerErr != nil {
+-			log.WithError(handlerErr).WithField("id", res.ID).Error("store failed")
++			var inc *incompleteError
++			if errors.As(handlerErr, &inc) {
++				log.WithError(handlerErr).WithField("id", res.ID).Warn("store incomplete, the rest is tried again later")
++				if err := partialRetry(ctx, db, res.ID, inc); err != nil {
++					// storeErrorBackoff still holds
++					log.WithError(err).WithField("id", res.ID).Warn("failed to plan the next run")
++				}
++			} else {
++				log.WithError(handlerErr).WithField("id", res.ID).Error("store failed")
++			}
+ 			s.handleError(db, res.ID, handlerErr, StatusStoreError, workerID)
+ 		} else {
+ 			log.WithField("id", res.ID).Info("stored successfully")
+@@ -606,20 +628,44 @@ func (s *Worker) handleStore(ctx context.Context, db *pg.DB, id string) (err err
+ 	if err != nil {
+ 		return errors.Wrap(err, "failed to list resource content")
+ 	}
++	if len(fileItems) == 0 {
++		// Every torrent has a file. Taken at its word, an empty answer would
++		// drop all that is stored and call the resource stored.
++		return errors.New("the resource lists no files")
++	}
+ 	var totalSize int64
+ 	for _, item := range fileItems {
+ 		totalSize += item.Size
+ 	}
+ 
++	// What an earlier run stored stays stored and is not read again.
++	linked := map[string]int64{}
++	var links []ResourceFile
++	if err := db.Model(&links).Context(ctx).Relation("File").
++		Where("resource_file.resource_id = ?", id).Select(); err != nil {
++		return errors.Wrap(err, "failed to list stored files")
++	}
++	for _, rf := range links {
++		if rf.File != nil && rf.File.Status == StatusStored {
++			linked[rf.Path] = rf.File.TotalSize
++		}
++	}
++	var linkedSize int64
++	for _, item := range fileItems {
++		if size, ok := linked[item.PathStr]; ok && size == item.Size {
++			linkedSize += size
++		}
++	}
++
+ 	// Reset resource counters before (re)storing. total_size is now known
+-	// and pinned for the whole run; stored_size is rebuilt from zero so the
+-	// progress ratio is consistent with what we are about to upload.
++	// and pinned for the whole run; stored_size starts at what
++	// earlier runs stored, so a partly stored resource does not fall back to 0%.
+ 	// `resource_file` rows are preserved so that a partial re-store cannot
+ 	// drop links to files that are still in S3.
+ 	if _, err := db.Model(&Resource{ID: id}).
+ 		Context(ctx).
+ 		Set("total_size = ?", totalSize).
+-		Set("stored_size = 0").
++		Set("stored_size = ?", linkedSize).
+ 		Set("updated_at = now()").
+ 		Set("error = null").
+ 		Where("resource_id = ?", id).
+@@ -632,12 +678,14 @@ func (s *Worker) handleStore(ctx context.Context, db *pg.DB, id string) (err err
+ 	// /{infohash}/source.torrent — we reuse the auth tokens already
+ 	// embedded in the first file's export URL to avoid resigning JWTs.
+ 	var mi *metainfo.Info
++	var statsURL string
+ 	if s.verifyIntegrity && len(fileItems) > 0 {
+ 		ei, err := s.api.ExportResourceContent(ctx, cla, id, fileItems[0].ID)
+ 		if err != nil {
+ 			return errors.Wrap(err, "failed to export resource content for torrent fetch")
+ 		}
+-		raw, err := s.api.FetchTorrent(ctx, ei.ExportItems["download"].URL, id)
++		statsURL = ei.ExportItems["download"].URL
++		raw, err := s.api.FetchTorrent(ctx, statsURL, id)
+ 		if err != nil {
+ 			return errors.Wrap(err, "failed to fetch torrent for verification")
+ 		}
+@@ -664,30 +712,189 @@ func (s *Worker) handleStore(ctx context.Context, db *pg.DB, id string) (err err
+ 	type rfKey struct{ Hash, Path string }
+ 	expected := make(map[rfKey]struct{})
+ 
+-	var totalStored int64
+-	// prevFiles accumulates already-stored files in torrent global-offset
+-	// order so that the next file's pieceVerifier can pull left-boundary
+-	// prefix bytes from S3.
++	// prevFiles are the files stored so far, in any order, so that the next
++	// file's pieceVerifier can pull left-boundary prefix bytes from S3.
+ 	var prevFiles []prevFileInfo
+ 	// The verifier completes boundary pieces with bytes read from the torrent.
+ 	var src sourceFetcher
+ 	if mi != nil {
+-		src = newSourceFetcher(s.api, cla, id, mi, fileItems)
++		fetch := newSourceFetcher(s.api, cla, id, mi, fileItems)
++		src = func(ctx context.Context, start, end int64) ([]byte, error) {
++			data, err := fetch(ctx, start, end)
++			if err != nil && !errors.Is(err, errSourceUnavailable) {
++				err = &sourceError{err}
++			}
++			return data, err
++		}
+ 	}
+-	// Phase 2: store files sequentially using the fixed listing.
+-	for _, item := range fileItems {
+-		var fileOff int64 = -1
+-		if mi != nil {
+-			fileOff = fileOffsetInTorrent(mi, item.PathStr, item.Size)
++
++	// Phase 2: store every file that can be had, one after the other
++	// (partial.go). mu guards items and guard, which the watcher reads.
++	prev, err := partialGet(ctx, db, id)
++	if err != nil {
++		return err
++	}
++	start := 0
++	if prev != nil {
++		start = prev.NextStart
++	}
++	watch := newSwarmWatch(s.wait.orDefault())
++	items := newStoreItems(fileItems, mi, linked)
++	var mu sync.Mutex
++	var guard *fileGuard
++	var guarded *storeItem
++	over := false // the run; set once the watcher is gone
++	record := func(ctx context.Context) error {
++		mu.Lock()
++		stored, missing, failed := countItems(items, watch)
++		mu.Unlock()
++		if prev != nil && !watch.knows() {
++			// nothing heard yet: what the last run found still stands
++			missing = max(missing, min(prev.FilesMissing, len(items)-stored))
++		}
++		if prev != nil && !over {
++			// until this run has tried them, too
++			failed = max(failed, min(prev.FilesFailed, len(items)-stored-missing))
++		}
++		return partialCounts(ctx, db, id, len(items), missing, failed)
++	}
++	stopWatching := func() {}
++	if err := record(ctx); err != nil {
++		return err
++	}
++	if mi != nil {
++		fetch := func(ctx context.Context) (*swarmStat, error) { return s.api.SwarmStat(ctx, statsURL, id) }
++		watch.poll(ctx, fetch)
++		wctx, stopWatch := context.WithCancel(ctx)
++		var wg sync.WaitGroup
++		stopWatching = func() { stopWatch(); wg.Wait() }
++		defer stopWatching()
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			watch.run(wctx, fetch, func() {
++				mu.Lock()
++				g, it := guard, guarded
++				mu.Unlock()
++				if g != nil {
++					g.check(watch, it.span, it.off, mi.PieceLength)
++				}
++				if err := record(wctx); err != nil && wctx.Err() == nil {
++					log.WithError(err).WithField("id", id).Warn("failed to record the progress")
++				}
++			})
++		}()
++	}
++
++	// seederBack waits for a seeder that is restarting. false: it answers (the
++	// file is at fault), or it stays away.
++	outages := 0
++	seederBack := func() bool { return false }
++	if mi != nil {
++		seederBack = func() bool {
++			end := time.Now().Add(watch.wait.missing)
++			for waited := false; ; waited = true {
++				if _, err := s.api.SwarmStat(ctx, statsURL, id); err == nil {
++					return waited
++				}
++				if time.Now().After(end) {
++					outages = maxOutages // no second wait for it in this run
++					return false
++				}
++				select {
++				case <-ctx.Done():
++					return false
++				case <-time.After(watch.wait.poll):
++				}
++			}
++		}
++	}
++
++	var lastErr error
++	failures, next, progress := 0, start, false
++	for {
++		// With the source itself at fault (or no peer at all) only what the
++		// seeder has on its disk is still worth a try.
++		item := nextItem(items, watch, start, failures >= maxSourceFailures)
++		if item == nil {
++			break
++		}
++		var before int64 // stored without this file
++		for _, it := range items {
++			if it != item && (it.stored || (it.linked && it.tries == 0)) {
++				before += it.Size
++			}
++		}
++		fctx, cancel := context.WithCancelCause(ctx)
++		g := &fileGuard{cancel: cancel}
++		mu.Lock()
++		wasLinked := item.linked && item.tries == 0
++		item.tries++
++		guard, guarded = g, item
++		mu.Unlock()
++		f, err := s.storeFile(fctx, cla, id, item.ListItem, before, mi, prevFiles, src, g)
++		mu.Lock()
++		guard, guarded = nil, nil
++		mu.Unlock()
++		why := context.Cause(fctx)
++		cancel(nil)
++		if g.fetching.Load() {
++			next = (item.n + 1) % len(items)
++			progress = progress || g.grew()
+ 		}
+-		f, err := s.storeFile(ctx, cla, id, item, totalStored, mi, prevFiles, src)
+ 		if err != nil {
+-			return errors.Wrap(err, "failed to store file")
++			if ctx.Err() != nil {
++				return errors.Wrap(err, "failed to store file")
++			}
++			l := log.WithFields(log.Fields{"id": id, "path": item.PathStr})
++			var se *sourceError
++			switch {
++			case errors.Is(why, errPiecesUnavailable):
++				l.Info("set aside: nobody offers some of its pieces")
++				mu.Lock()
++				item.gaveUp = true
++				mu.Unlock()
++			case errors.Is(why, errStalled):
++				l.Warn("set aside: its download received nothing for too long")
++				lastErr = why
++				failures++
++				if watch.isAlone() {
++					failures = maxSourceFailures
++				}
++				mu.Lock()
++				item.failed = true
++				mu.Unlock()
++			case errors.As(err, &se) && outages < maxOutages && seederBack():
++				l.Info("the seeder was away, trying again")
++				outages++
++				mu.Lock()
++				item.tries--
++				mu.Unlock()
++			case errors.As(err, &se):
++				l.WithError(redactError(err)).Warn("set aside: could not be read from the torrent")
++				lastErr = err
++				failures++
++				if watch.isAlone() {
++					failures = maxSourceFailures
++				}
++				mu.Lock()
++				item.failed = true
++				mu.Unlock()
++			default:
++				// the store or the database: every file would fail
++				return errors.Wrap(err, "failed to store file")
++			}
++			if err := record(ctx); err != nil {
++				return err
++			}
++			continue
+ 		}
+-		totalStored += item.Size
+-		if mi != nil && fileOff >= 0 {
++		if !wasLinked {
++			failures, progress = 0, true
++		}
++		if mi != nil && item.off >= 0 {
+ 			prevFiles = append(prevFiles, prevFileInfo{
+-				torrentOff: fileOff,
++				torrentOff: item.off,
+ 				length:     item.Size,
+ 				hash:       f.Hash,
+ 			})
+@@ -722,10 +929,16 @@ func (s *Worker) handleStore(ctx context.Context, db *pg.DB, id string) (err err
+ 			return err
+ 		}
+ 		expected[rfKey{Hash: f.Hash, Path: item.PathStr}] = struct{}{}
++		mu.Lock()
++		item.stored = true
++		mu.Unlock()
++		if err := record(ctx); err != nil {
++			return err
++		}
+ 
+ 		if _, err := db.Model(&Resource{ID: id}).
+ 			Context(ctx).
+-			Set("stored_size = ?", totalStored).
++			Set("stored_size = ?", before+item.Size).
+ 			Set("error = null").
+ 			Where("resource_id = ?", id).
+ 			Update(); err != nil {
+@@ -733,6 +946,24 @@ func (s *Worker) handleStore(ctx context.Context, db *pg.DB, id string) (err err
+ 		}
+ 	}
+ 
++	stopWatching()
++	over = true
++	if stored, missing, _ := countItems(items, watch); stored < len(items) {
++		if err := record(ctx); err != nil {
++			return err
++		}
++		var size int64 // without the parts of files set aside
++		for _, it := range items {
++			if it.stored {
++				size += it.Size
++			}
++		}
++		if _, err := db.ExecContext(ctx, `UPDATE resource SET stored_size = ? WHERE resource_id = ?`, size, id); err != nil {
++			return errors.Wrap(err, "failed to update resource stored_size")
++		}
++		return &incompleteError{stored: stored, total: len(items), missing: missing, next: next, progress: progress, last: lastErr}
++	}
++
+ 	// All new files are stored and linked. Now diff-prune: drop any
+ 	// resource_file rows not in `expected`, and GC orphan file rows/S3
+ 	// objects whose last reference we just removed. Done only on the
+@@ -742,6 +973,15 @@ func (s *Worker) handleStore(ctx context.Context, db *pg.DB, id string) (err err
+ 	if err := db.Model(&existing).Context(ctx).Where("resource_id = ?", id).Select(); err != nil {
+ 		return errors.Wrap(err, "failed to list existing resource_file for pruning")
+ 	}
++	if mi != nil {
++		for _, sp := range torrentSpans(mi, fileItems) {
++			if !sp.pad && sp.item == nil {
++				log.WithField("id", id).Warn("the listing lacks files of the torrent, no stored file is dropped")
++				existing = nil
++				break
++			}
++		}
++	}
+ 	for _, rf := range existing {
+ 		if _, ok := expected[rfKey{Hash: rf.FileHash, Path: rf.Path}]; ok {
+ 			continue
+@@ -785,6 +1025,10 @@ func (s *Worker) handleStore(ctx context.Context, db *pg.DB, id string) (err err
+ 		}
+ 		return errors.Errorf("resource left storing during the store (now %s), not marking it stored", state)
+ 	}
++	if _, err := db.ExecContext(ctx, `DELETE FROM resource_partial WHERE resource_id = ?`, id); err != nil {
++		// harmless: readers ignore it on a stored resource
++		log.WithError(err).WithField("id", id).Warn("failed to drop resource_partial")
++	}
+ 	return nil
+ }
+ 
+@@ -1109,7 +1353,7 @@ func runPeriodicFlush(ctx context.Context, fn func()) context.CancelFunc {
+ 	return cancel
+ }
+ 
+-func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.ListItem, totalStored int64, mi *metainfo.Info, prevFiles []prevFileInfo, src sourceFetcher) (*File, error) {
++func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.ListItem, totalStored int64, mi *metainfo.Info, prevFiles []prevFileInfo, src sourceFetcher, g *fileGuard) (*File, error) {
+ 
+ 	if s.bucket == "" {
+ 		return nil, errors.New("s3 bucket is not configured")
+@@ -1169,7 +1413,10 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
+ 		if headErr == nil {
+ 			return &existing, nil
+ 		}
+-		log.WithError(headErr).WithFields(log.Fields{
++		if headErr = s.confirmGone(ctx, existing.Hash, existing.TotalSize, headErr); headErr != nil {
++			return nil, headErr
++		}
++		log.WithFields(log.Fields{
+ 			"hash": existing.Hash,
+ 			"path": item.PathStr,
+ 		}).Warn("dedup candidate missing in S3 or of the wrong size, forcing re-upload")
+@@ -1185,9 +1432,10 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
+ 		}
+ 	}
+ 	// No existing stored file found by path+size, proceed with exporting and storing by content hash
++	g.fetch()
+ 	ei, err := s.api.ExportResourceContent(ctx, cla, id, item.ID)
+ 	if err != nil {
+-		return nil, errors.Wrap(err, "failed to export resource content")
++		return nil, &sourceError{errors.Wrap(err, "failed to export resource content")}
+ 	}
+ 	u := ei.ExportItems["download"].URL
+ 
+@@ -1240,9 +1488,9 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
+ 		log.WithError(err).Error("initial flush progress failed")
+ 	}
+ 	log.WithField("url", redactURL(u)).Debug("export url")
+-	hash, err = s.generateFileHash(ctx, item, ei)
++	hash, err = s.generateFileHash(ctx, item, ei, g)
+ 	if err != nil {
+-		return nil, errors.Wrap(err, "failed to generate file hash")
++		return nil, &sourceError{errors.Wrap(err, "failed to generate file hash")}
+ 	}
+ 	log.WithField("hash", hash).Debug("generated hash")
+ 	// Prepare file model
+@@ -1269,6 +1517,9 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
+ 		if headErr == nil {
+ 			return f, nil
+ 		}
++		if err := s.confirmGone(ctx, hash, f.TotalSize, headErr); err != nil {
++			return nil, err
++		}
+ 		log.WithError(headErr).WithField("hash", hash).
+ 			Warn("file marked stored but missing in S3 or of the wrong size, re-uploading")
+ 		// Fall through into the re-upload path below. Reset the row so the
+@@ -1403,7 +1654,7 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
+ 	if mi != nil {
+ 		fileOff = fileOffsetInTorrent(mi, item.PathStr, item.Size)
+ 		if fileOff < 0 {
+-			return nil, errors.Errorf("verify: file %q (size %d) not found in torrent metainfo", item.PathStr, item.Size)
++			return nil, &sourceError{errors.Errorf("verify: file %q (size %d) not found in torrent metainfo", item.PathStr, item.Size)}
+ 		}
+ 	}
+ 	// Resume after the parts stored without a gap; with verification, from
+@@ -1411,6 +1662,7 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
+ 	// streamed and verified whole (see resumeOffset).
+ 	mu.Lock()
+ 	stored := contiguousStored(partSizes, partSize, f.TotalSize)
++	g.resumeAfter(stored)
+ 	if stored < f.TotalSize {
+ 		if mi != nil {
+ 			stored = resumeOffset(stored, fileOff, mi.PieceLength, partSize, f.TotalSize)
+@@ -1472,7 +1724,7 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
+ 		r, err := s.api.DownloadWithRange(dctx, u, int(stored), -1)
+ 		if err != nil {
+ 			dcancel()
+-			return nil, nil, errors.Wrapf(err, "failed to download file content with range, url=%s, start=%d", redactURL(u), stored)
++			return nil, nil, &sourceError{errors.Wrapf(err, "failed to download file content with range, url=%s, start=%d", redactURL(u), stored)}
+ 		}
+ 		return r, dcancel, nil
+ 	}
+@@ -1586,7 +1838,7 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
+ 				}).Info("reading part")
+ 
+ 				buf := make([]byte, currentPartSize)
+-				_, readErr := io.ReadFull(r, buf)
++				_, readErr := io.ReadFull(g.reader(r), buf)
+ 				if readErr != nil {
+ 					// Connection dropped or timeout — retry download from current offset.
+ 					retried := false
+@@ -1618,14 +1870,14 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
+ 							readErr = err
+ 							continue
+ 						}
+-						_, readErr = io.ReadFull(r, buf)
++						_, readErr = io.ReadFull(g.reader(r), buf)
+ 						if readErr == nil {
+ 							retried = true
+ 							break
+ 						}
+ 					}
+ 					if !retried {
+-						return errors.Wrap(readErr, "failed to read part data from download stream")
++						return &sourceError{errors.Wrap(readErr, "failed to read part data from download stream")}
+ 					}
+ 				}
+ 
+@@ -1643,6 +1895,7 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
+ 
+ 				stored += currentPartSize
+ 				partNumber++
++				g.at(stored)
+ 			}
+ 			return nil
+ 		}()
+@@ -1661,10 +1914,12 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
+ 			UploadId: aws.String(f.UploadID),
+ 		})
+ 	}
++	g.at(stored)
+ 	lastBad, badRepeats := -1, 0
+ 	for rewinds := 0; ; rewinds++ {
+ 		err := streamParts()
+ 		if err == nil {
++			g.done()
+ 			break
+ 		}
+ 		if ctx.Err() != nil {
+@@ -1709,7 +1964,7 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
+ 			lastBad, badRepeats = m.Piece, 0
+ 		}
+ 		if badRepeats >= maxRewinds || rewinds >= maxRewindsTotal {
+-			return nil, err
++			return nil, &sourceError{err}
+ 		}
+ 		badRepeats++
+ 		rewound := partStart(max(0, m.Start-fileOff), partSize, f.TotalSize)
+@@ -1721,6 +1976,7 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
+ 			"attempt":     badRepeats,
+ 		}).Warn("piece mismatch, re-reading from the part holding it")
+ 		stored, partNumber = rewound, rewound/partSize+1
++		g.at(stored)
+ 		mu.Lock()
+ 		for n := range completedPartsMap {
+ 			if n >= partNumber {
+@@ -1804,8 +2060,9 @@ func contentTypeForPath(path string) string {
+ 	return "application/octet-stream"
+ }
+ 
+-func (s *Worker) generateFileHash(ctx context.Context, item ra.ListItem, ei *ra.ExportResponse) (string, error) {
+-	dctx, dcancel := context.WithTimeout(ctx, 20*time.Minute)
++func (s *Worker) generateFileHash(ctx context.Context, item ra.ListItem, ei *ra.ExportResponse, g *fileGuard) (string, error) {
++	// longer than stallGrace: the guard knows better why nothing comes
++	dctx, dcancel := context.WithTimeout(ctx, 30*time.Minute)
+ 	defer dcancel()
+ 	u := ei.ExportItems["download"].URL
+ 	size := item.Size
+@@ -1821,7 +2078,7 @@ func (s *Worker) generateFileHash(ctx context.Context, item ra.ListItem, ei *ra.
+ 		defer func(r io.ReadCloser) {
+ 			_ = r.Close()
+ 		}(r)
+-		_, err = io.Copy(h, r)
++		_, err = io.Copy(h, g.reader(r))
+ 		if err != nil {
+ 			return "", errors.Wrap(err, "failed to copy downloaded data to hash")
+ 		}
+@@ -1833,7 +2090,7 @@ func (s *Worker) generateFileHash(ctx context.Context, item ra.ListItem, ei *ra.
+ 		defer func(r io.ReadCloser) {
+ 			_ = r.Close()
+ 		}(r)
+-		_, err = io.Copy(h, r)
++		_, err = io.Copy(h, g.reader(r))
+ 		if err != nil {
+ 			return "", errors.Wrap(err, "failed to copy file start data to hash")
+ 		}
+@@ -1844,7 +2101,7 @@ func (s *Worker) generateFileHash(ctx context.Context, item ra.ListItem, ei *ra.
+ 		defer func(r io.ReadCloser) {
+ 			_ = r.Close()
+ 		}(r)
+-		_, err = io.Copy(h, r)
++		_, err = io.Copy(h, g.reader(r))
+ 		if err != nil {
+ 			return "", errors.Wrap(err, "failed to copy file end data to hash")
+ 		}
+@@ -1852,6 +2109,37 @@ func (s *Worker) generateFileHash(ctx context.Context, item ra.ListItem, ei *ra.
+ 	return fmt.Sprintf("%x", h.Sum(nil)), nil
+ }
+ 
++// confirmGone is asked before a stored file's row is reset, after objectHasSize
++// failed with headErr. nil: the object is certainly gone or of the wrong size.
++// An unreachable store is neither, and one whose disk is not mounted answers
++// "not found" for everything: so a write must work, and a second look must
++// still not find the object. Partly stored resources are looked at for as long
++// as they are incomplete; each outage would cost them a good file, perhaps one
++// the swarm no longer has.
++func (s *Worker) confirmGone(ctx context.Context, key string, size int64, headErr error) error {
++	definite := func(err error) bool {
++		if _, ok := err.(awserr.Error); !ok {
++			return true // the size
++		}
++		rf, ok := err.(awserr.RequestFailure)
++		return ok && rf.StatusCode() == http.StatusNotFound
++	}
++	if !definite(headErr) {
++		return errors.Wrapf(headErr, "cannot tell whether %s is still stored", key)
++	}
++	s3Cl, probe := s.s3.Get(), aws.String("write-probe-"+key)
++	if _, err := s3Cl.PutObjectWithContext(ctx, &awss3.PutObjectInput{Bucket: aws.String(s.bucket), Key: probe, Body: bytes.NewReader([]byte("x"))}); err != nil {
++		return errors.Wrapf(err, "%s was not found, but the store takes no writes either", key)
++	}
++	if _, err := s3Cl.DeleteObjectWithContext(ctx, &awss3.DeleteObjectInput{Bucket: aws.String(s.bucket), Key: probe}); err != nil {
++		log.WithError(err).Warn("failed to delete the write probe")
++	}
++	if err := objectHasSize(ctx, s3Cl, s.bucket, key, size); err == nil || !definite(err) {
++		return errors.Errorf("%s was not found, then it was: the store is not steady", key)
++	}
++	return nil
++}
++
+ // objectHasSize reports whether the object at key exists and holds size bytes.
+ func objectHasSize(ctx context.Context, s3Cl *awss3.S3, bucket, key string, size int64) error {
+ 	head, err := s3Cl.HeadObjectWithContext(ctx, &awss3.HeadObjectInput{
+diff --git a/services/worker_claim_test.go b/services/worker_claim_test.go
+index 94807b6..1252b0c 100644
+--- a/services/worker_claim_test.go
++++ b/services/worker_claim_test.go
+@@ -46,6 +46,9 @@ func testDB(t *testing.T) *pg.DB {
+ 			t.Fatalf("%s: %v", f, err)
+ 		}
+ 	}
++	if err := EnsurePartialTable(context.Background(), db); err != nil {
++		t.Fatal(err)
++	}
+ 	return db
+ }
+ 

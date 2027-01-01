@@ -152,6 +152,8 @@ let
   tunnelAddr4 = lib.head (map (a: lib.head (lib.splitString "/" a)) (lib.filter (a: !lib.hasInfix ":" a) tunnel.addresses));
   # torrent-web-seeder with TORRENT_CLIENT_LISTEN_PORT, static for the image
   seederStatic = (pkgs.callPackage ../../../pkgs/webtor { }).torrent-web-seeder-static;
+  # the vault that stores what it can (pkgs/webtor/vault-partial.patch)
+  vaultBin = (pkgs.callPackage ../../../pkgs/webtor { }).vault;
   webAssets = (pkgs.callPackage ../../../pkgs/webtor { }).web-ui.assets;
   # content-transcoder from source with nixpkgs' FFmpeg on its PATH, mounted
   # over the image's: the image's /usr/bin/ffprobe is 6.1, and the source
@@ -816,6 +818,9 @@ in
         # store its wrapper, FFmpeg and mesa's VAAPI driver are in
         "/nix/store:/nix/store:ro"
         "${transcoder}/bin/content-transcoder:/app/content-transcoder:ro"
+        # the same commit's vault plus ../../../pkgs/webtor/vault-partial.patch
+        # (it runs in /app/vault, whose migrations are the image's)
+        "${vaultBin}/bin/vault:/app/vault/vault:ro"
       ]
       # the vault's bucket on the NFS share (./vault-remote.nix), over the
       # state dataset's storage/vault

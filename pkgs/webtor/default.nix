@@ -23,6 +23,7 @@
   nginxModules,
   openssl,
   callPackage,
+  postgresql,
   runCommand,
   makeWrapper,
   ffmpeg-headless,
@@ -187,11 +188,51 @@ lib.recurseIntoAttrs rec {
     };
   };
   # reads its migrations directory relative to its working directory: share/vault
+  # ./vault-partial.patch (services/partial.go): upstream stores a torrent's
+  # files in order and fails the whole run at the first one it cannot read, so
+  # one file with pieces nobody has kept all others out (a 52-file pack
+  # stored nothing, 2027-01-01). Now a file whose pieces the seeder reports as
+  # on no peer for 5 min, while its download stands still (or that receives
+  # nothing for 20) is set aside, every
+  # other file is stored, and the run is repeated after 30 min, growing to 2 h
+  # while nothing new comes. Until all files are there the resource stays
+  # `store_error`, upstream's own "not whole, retried": stored files are served
+  # one by one, nothing takes it for complete. The counts are in a table of
+  # their own, resource_partial (no numbered migration: upstream's next one
+  # would be skipped), and in GET /resource/<id> as `partial`. A piece shared
+  # with a file that is not stored is checked with that file's bytes from the
+  # torrent. A stored file is uploaded anew only when the store takes writes
+  # and still does not have it. Static (CGO off): ./../../modules/nixos/webtor
+  # mounts it over the image's. Its Go tests: checks.webtor-vault-go.
   vault = component "vault" {
-    extra.postFixup = ''
-      mkdir -p $out/share/vault
-      cp -r $src/migrations $out/share/vault/migrations
-    '';
+    extra = {
+      patches = [ ./vault-partial.patch ];
+      postFixup = ''
+        mkdir -p $out/share/vault
+        cp -r $src/migrations $out/share/vault/migrations
+      '';
+      passthru = {
+        inherit (sources.vault) rev;
+        # upstream's tests and ours, with a fake torrent and S3 and a real
+        # postgres; not this build's check, som deploys this derivation
+        tests.go = vault.overrideAttrs (old: {
+          pname = "webtor-vault-tests";
+          nativeBuildInputs = old.nativeBuildInputs ++ [ postgresql ];
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            initdb -D $TMPDIR/db -U postgres --auth=trust -E UTF8 --locale=C >/dev/null
+            pg_ctl -D $TMPDIR/db -w -o "-p 55432 -k $TMPDIR -c listen_addresses=127.0.0.1 -c fsync=off" -l $TMPDIR/db.log start
+            VAULT_TEST_PG_DSN='postgres://postgres:x@127.0.0.1:55432/postgres?sslmode=disable' \
+              go test -ldflags=-X=google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=ignore github.com/webtor-io/vault/services -count=1 -v | tee $TMPDIR/out
+            pg_ctl -D $TMPDIR/db -m immediate stop
+            # without the database they would only be skipped
+            grep -q -- '--- PASS: TestPartial_FirstFileIncomplete' $TMPDIR/out
+            runHook postCheck
+          '';
+        });
+      };
+    };
   };
 
   # web-ui's working directory: the binary and what it reads relative to it

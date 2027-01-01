@@ -288,6 +288,9 @@
           # Discover's JS (modules/nixos/webtor/web-ui-discover.patch) and
           # upstream's own JS tests, on the patched web-ui tree
           webtor-web-ui-js = (checkPkgs.callPackage ./pkgs/webtor { }).web-ui.tests.npm;
+          # Webtor's vault (pkgs/webtor/vault-partial.patch): files with
+          # missing pieces do not keep the others out
+          webtor-vault-go = (checkPkgs.callPackage ./pkgs/webtor { }).vault.tests.go;
           # The podman Webtor in a VM: the database in its own dataset, a
           # restart stops postgres cleanly and answers 200 within 60 s.
           webtor-restart = import ./modules/nixos/webtor/restart-test.nix {
