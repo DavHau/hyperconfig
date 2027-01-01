@@ -107,6 +107,13 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/tui_gateway/test_subagent_snapshot.py"
     "tests/agent/test_subagent_progress.py"
     "tests/gateway/test_fanout_roster_delivery.py"
+    # hermes-cell-command-handover.patch, and upstream's tests of the replay notices it extends
+    "tests/tools/test_cell_command_handover.py"
+    "tests/agent/test_replay_cleanup.py"
+    # hermes-job-stop-confirmed.patch, and upstream's tests of the two clients' side
+    "tests/tui_gateway/test_job_stop_confirmed.py"
+    "tests/hermes_cli/test_gateway_tools.py"
+    "tests/gateway/test_desktop_process_verbs.py"
     # hermes-dispatch-evidence-test-deadline.patch
     "tests/agent/test_tool_dispatch_evidence.py"
     # hermes-scope-probe-test-isolation.patch, and upstream's test that the leftover broke

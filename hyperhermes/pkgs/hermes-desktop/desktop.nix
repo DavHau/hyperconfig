@@ -42,6 +42,8 @@
 #     window of the app (./patches/desktop-queue-pause-all-windows.patch), and
 #     no window sends a message again that another one is steering
 #     (./patches/desktop-queue-steer-all-windows.patch);
+#   - editing, restoring or regenerating a message ends no background job
+#     (./patches/desktop-rewind-keeps-jobs.patch);
 #   - the wrapper symlinks the renderer instead of copying it (below);
 #   - no extraEnv/extraRun: nothing here sets them.
 #
@@ -149,6 +151,11 @@ let
         store/live-work-roster.test.ts store/session-subagent-summary.test.ts; do
         install -m644 ${hermesSrc}/apps/desktop/src/$t apps/desktop/src/$t
       done
+      # ./patches/desktop-rewind-keeps-jobs.patch: upstream's expected the kill.
+      for t in app/session/hooks/use-prompt-actions/index.background-interrupt.test.tsx \
+        store/composer-status.test.ts store/composer-status-durable.test.ts; do
+        install -m644 ${hermesSrc}/apps/desktop/src/$t apps/desktop/src/$t
+      done
       # ./patches/desktop-queue-unpark-on-send.patch updates the paused label
       # in one of upstream's queue tests; the others guard what it builds on.
       for t in store/composer-queue.test.ts app/chat/composer/queue-slot.test.tsx \
@@ -196,6 +203,9 @@ let
       # Each subagent row names the model it runs on. Server half:
       # ../../modules/core/patches/hermes-subagent-live-model.patch.
       ./patches/desktop-subagent-model.patch
+      # An edit, restore or regenerate leaves running jobs alone. Gateway half:
+      # ../../modules/core/patches/hermes-job-stop-confirmed.patch.
+      ./patches/desktop-rewind-keeps-jobs.patch
     ];
 
     buildPhase = ''
@@ -297,6 +307,13 @@ let
           src/store/composer-queue-windows.test.ts \
           src/app/session/hooks/use-background-queue-drain.test.tsx \
           src/components/assistant-ui/clarify/clarify-set-form.test.tsx
+        # ./patches/desktop-rewind-keeps-jobs.patch: no rewind sends a kill,
+        # Stop does.
+        node node_modules/vitest/vitest.mjs run --project ui \
+          src/store/rewind-keeps-background.test.ts \
+          src/store/composer-status.test.ts \
+          src/store/composer-status-durable.test.ts \
+          src/app/session/hooks/use-prompt-actions/index.background-interrupt.test.tsx
         # ./patches/desktop-links-external.patch's guest-click rule. Setting
         # HERMES_PYTHON skips the project's interpreter lookup (unused here).
         HERMES_PYTHON=false node node_modules/vitest/vitest.mjs run --project electron \

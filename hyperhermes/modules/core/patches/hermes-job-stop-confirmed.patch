@@ -1,0 +1,221 @@
+What upstream lacks (hermes-agent, gateway and dashboard): a `process.kill`
+request for a running job does not end it at once. Desktop versions without
+desktop-rewind-keeps-jobs.patch send one for every listed job of a chat,
+those of its running subagents included, when a message is edited, restored
+or regenerated: the same frame as their Stop button (1 January 2027: four
+jobs of three subagents ended that way). Such a cleanup asks once and drops
+the row, a person whose job goes on presses Stop again. So the first request
+is refused (`stop_again_to_confirm`), the same one within 20 s ends the job.
+The patched Desktop and the classic CLI's dock repeat it by themselves; an
+older Desktop shows "Press Stop again to end it". `/stop` and the agent's
+own process_manage are as before.
+Limits, older Desktop only: two of its windows that edit the same chat within
+20 s still end its jobs, and after an edit its window no longer lists the
+surviving jobs (`/stop` reaches them).
+Test: tests/tui_gateway/test_job_stop_confirmed.py.
+
+diff --git a/gateway/session_ancillary.py b/gateway/session_ancillary.py
+index d40d5c66..7f5eb9a5 100644
+--- a/gateway/session_ancillary.py
++++ b/gateway/session_ancillary.py
+@@ -436,6 +436,11 @@ async def kill_process(connection, ref, params):
+     if not ids:
+         # Never ``not_found``: Desktop reads that reason as "this chat is gone" (dokterdok N64).
+         raise AuthorityRefusal('process_not_found')
++    from terminal_backends.job_stop_confirmed import MESSAGE, REASON, confirmed  # hyperhermes
++    if (process := registry.get(ids[0])) is not None and not confirmed(process):
++        refusal = AuthorityRefusal(REASON)
++        refusal.wire_message = MESSAGE  # what an app that does not repeat it shows
++        raise refusal
+     return await asyncio.to_thread(registry.kill_process, ids[0])
+ 
+ 
+diff --git a/hermes_cli/gateway_tools.py b/hermes_cli/gateway_tools.py
+index a5e30853..63961e1a 100644
+--- a/hermes_cli/gateway_tools.py
++++ b/hermes_cli/gateway_tools.py
+@@ -102,8 +102,15 @@ class GatewayProcessView:
+         return sum(1 for p in self.rows if not p.exited)
+ 
+     def kill_process(self, process_id, **_kw):
++        def stop():
++            return self.connection.call("process.kill", session_id=self.session_id, process_id=process_id)
+         try:
+-            result = self.connection.call("process.kill", session_id=self.session_id, process_id=process_id)
++            try:
++                result = stop()
++            except GatewayClientError as exc:
++                if str(exc) != "stop_again_to_confirm":
++                    raise
++                result = stop()  # hyperhermes: terminal_backends/job_stop_confirmed.py
+         except GatewayClientError as exc:
+             return {"status": "error", "error": str(exc)}
+         self.refresh(force=True)
+diff --git a/terminal_backends/job_stop_confirmed.py b/terminal_backends/job_stop_confirmed.py
+new file mode 100644
+index 00000000..2e473023
+--- /dev/null
++++ b/terminal_backends/job_stop_confirmed.py
+@@ -0,0 +1,29 @@
++"""hyperhermes: one ``process.kill`` request does not end a running job, the same request again does.
++
++Desktop versions before hyperhermes' desktop-rewind-keeps-jobs.patch sent ``process.kill`` for every listed job of a
++chat, those of its running subagents included, whenever a message was edited, restored or regenerated: the same frame
++as their Stop button, so the gateway cannot tell the two apart. But such a cleanup asks once and drops the row, while a
++person whose job goes on presses Stop again. So the first request for a running job is refused and the same one within
++``CONFIRM_S`` ends it. (Two such windows that edit the same chat within that time still end its jobs. The sender is not
++compared: a Desktop may send the repetition over another connection.) Current clients (Desktop, the classic CLI's dock)
++repeat it by themselves. ``/stop`` and the agent's own ``process_manage`` don't come through here.
++"""
++
++from __future__ import annotations
++
++import time
++from typing import Any
++
++CONFIRM_S = 20.0
++REASON = "stop_again_to_confirm"
++MESSAGE = "This job is still running. Press Stop again to end it."
++
++
++def confirmed(process: Any) -> bool:
++    """Whether this request may end *process*: it has exited already, or was asked to stop a moment ago."""
++    with process._lock:
++        if process.exited:
++            return True
++        now, asked = time.monotonic(), getattr(process, "_stop_asked_at", None)
++        process._stop_asked_at = now
++        return asked is not None and now - asked <= CONFIRM_S
+diff --git a/tests/gateway/fixtures/desktop_process_verbs_peer.py b/tests/gateway/fixtures/desktop_process_verbs_peer.py
+index 6a332805..39384f23 100644
+--- a/tests/gateway/fixtures/desktop_process_verbs_peer.py
++++ b/tests/gateway/fixtures/desktop_process_verbs_peer.py
+@@ -51,6 +51,9 @@ async def probe():
+             receipt['skills_reload'] = [a.get('name') for a in reloaded.get('result', {}).get('result', {}).get('added', [])] \
+                 if 'result' in reloaded else reloaded.get('error')
+             # composer-status.ts: per-process Stop.
++            # hyperhermes: the first request for a running job is refused, the same again ends it.
++            first = await rpc(ws, 'process.kill', process_id=own.id, session_id=sid)
++            receipt['first_kill'] = [first.get('error', {}).get('data', {}).get('reason'), first.get('error', {}).get('message'), own.exited]
+             kill = await rpc(ws, 'process.kill', process_id=own.id, session_id=sid)
+             await asyncio.to_thread(own._completion_event.wait, 10)
+             receipt['kill'] = kill.get('result', {}).get('status', kill.get('error'))
+diff --git a/tests/gateway/test_desktop_process_verbs.py b/tests/gateway/test_desktop_process_verbs.py
+index c346aa56..91e3aefb 100644
+--- a/tests/gateway/test_desktop_process_verbs.py
++++ b/tests/gateway/test_desktop_process_verbs.py
+@@ -1,5 +1,6 @@
+ """Desktop's /stop, per-process Stop, MCP reload and file attach are served by the shared owner (dokterdok N27)."""
+ import json
++import os
+ from pathlib import Path
+ import subprocess
+ import sys
+@@ -17,11 +18,12 @@ def test_desktop_process_kill_stop_and_mcp_reload_reach_only_this_session(tmp_pa
+     user.mkdir()
+     env = child_env()
+     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
+-               PYTHONPATH=str(root), PYTHONUNBUFFERED='1')
++               PYTHONPATH=os.pathsep.join([str(root), *filter(None, sys.path)]), PYTHONUNBUFFERED='1')
+     result = subprocess.run([sys.executable, str(root / 'tests/gateway/fixtures/desktop_process_verbs_peer.py')],
+                             cwd=root, env=env, capture_output=True, text=True, timeout=90, check=False)
+     assert result.returncode == 0, result.stdout + result.stderr
+     receipt = json.loads((home / 'receipt.json').read_text())
++    assert receipt['first_kill'] == ['stop_again_to_confirm', 'This job is still running. Press Stop again to end it.', False], receipt
+     assert receipt['kill'] == 'killed', receipt
+     # Not ``not_found``, which Desktop's session-gone latch reads as a dead chat (dokterdok N64).
+     assert receipt['foreign_kill'] == 'process_not_found', receipt
+diff --git a/tests/hermes_cli/test_gateway_tools.py b/tests/hermes_cli/test_gateway_tools.py
+index 6073368a..c3156ce1 100644
+--- a/tests/hermes_cli/test_gateway_tools.py
++++ b/tests/hermes_cli/test_gateway_tools.py
+@@ -48,6 +48,10 @@ class FakeClient:
+             return {"output": "", "result": {"added": [{"name": "zeta-skill", "description": "Zeta."}],
+                                              "removed": [], "total": 3}}
+         if method == "process.kill":
++            if sum(call == (method, params) for call in self.calls) < 2:  # hyperhermes: asks for it twice
++                from hermes_cli.gateway_client import rpc_error
++                raise rpc_error({"code": 4045, "message": "This job is still running.",
++                                 "data": {"reason": "stop_again_to_confirm"}})
+             return {"status": "killed", "session_id": params["process_id"]}
+         return {}
+ 
+diff --git a/tests/tui_gateway/test_job_stop_confirmed.py b/tests/tui_gateway/test_job_stop_confirmed.py
+new file mode 100644
+index 00000000..d5ce11c5
+--- /dev/null
++++ b/tests/tui_gateway/test_job_stop_confirmed.py
+@@ -0,0 +1,59 @@
++"""hyperhermes: editing a message in an app that has not been updated ends no job; a person's Stop does.
++
++1 Jan 2027: an edit ended four jobs of three running subagents. The app sent one ``process.kill`` for every listed
++job of the chat, which the gateway could not tell from its Stop button. Real processes and the real RPC.
++"""
++import time
++
++import pytest
++
++from terminal_backends import job_stop_confirmed
++from terminal_backends.process_registry import process_registry
++from tests.tui_gateway.test_tui_gateway_server_deep_truncate import _session
++from tui_gateway import server
++
++pytestmark = pytest.mark.platforms("linux")
++SID, KEY = "stop-sid", "stop-key"
++
++
++@pytest.fixture
++def jobs(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    server._sessions[SID] = _session(session_key=KEY)
++    started = [process_registry.spawn_local("sleep 60", cwd=str(tmp_path), task_id=owner, owner_task_id=owner,
++                                            session_key=KEY) for owner in (KEY, "sa-0-abcd1234")]
++    yield started
++    for job in started:
++        process_registry.kill_process(job.id)
++    server._sessions.pop(SID, None)
++
++
++def _rpc(method, **params):
++    return server.handle_request({"id": "1", "method": method, "params": {"session_id": SID, **params}})
++
++
++def _kill(job):
++    return _rpc("process.kill", process_id=job.id)
++
++
++def test_the_cleanup_an_older_app_sends_on_an_edit_ends_nothing(jobs):
++    listed = {row["session_id"] for row in _rpc("process.list")["result"]["processes"]}
++    assert {job.id for job in jobs} <= listed  # the chat's own job and its subagent's
++    for job in jobs:
++        answer = _kill(job)
++        assert answer.get("error", {}).get("data") == {"reason": "stop_again_to_confirm"}, answer
++    assert [job.exited for job in jobs] == [False, False]
++
++
++def test_stop_pressed_again_ends_that_job_only(jobs):
++    _kill(jobs[1])
++    assert _kill(jobs[1])["result"]["status"] == "killed"
++    assert [job.exited for job in jobs] == [False, True]
++    assert _kill(jobs[1])["result"]["status"] == "already_exited"
++
++
++def test_a_request_long_after_the_first_counts_as_a_first_one(jobs, monkeypatch):
++    _kill(jobs[0])
++    later = time.monotonic() + job_stop_confirmed.CONFIRM_S + 1
++    monkeypatch.setattr(job_stop_confirmed.time, "monotonic", lambda: later)
++    assert "error" in _kill(jobs[0]) and not jobs[0].exited
+diff --git a/tui_gateway/methods_tools.py b/tui_gateway/methods_tools.py
+index f6f42bab..f3805ef2 100644
+--- a/tui_gateway/methods_tools.py
++++ b/tui_gateway/methods_tools.py
+@@ -295,6 +295,9 @@ def _(rid, params: dict, session) -> dict:
+     proc = registry.get(proc_id)
+     if proc is None or str(getattr(proc, "session_key", "") or "") not in _session_process_keys(session):
+         return _err(rid, 4044, f"no such process: {proc_id}")
++    stop = _tools_mod("terminal_backends.job_stop_confirmed")  # hyperhermes
++    if not stop.confirmed(proc):
++        return _err(rid, 4045, stop.MESSAGE, {"reason": stop.REASON})
+     return _ok(rid, registry.kill_process(proc_id))
+ 
+ 

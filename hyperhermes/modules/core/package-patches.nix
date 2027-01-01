@@ -285,11 +285,19 @@
     # session_api_turn.py (check_api_settings).
     ./patches/hermes-room-link-off.patch
     # A scheduled run that a restart ended before the model's first answer gets
-    # hermes' own re-runs after 5, 15 and 30 minutes. Last: made on top of all
+    # hermes' own re-runs after 5, 15 and 30 minutes. Made on top of all
     # the patches above; store-contention edits turn_tool_round.py, too.
     ./patches/hermes-cron-lost-before-model.patch
     # After the resume patches (registry.py, spawn.py): the subagent lists and
     # events name the model a child runs on now, a fallback included.
     ./patches/hermes-subagent-live-model.patch
+    # One process.kill request does not end a running job, the same again does:
+    # a Desktop without desktop-rewind-keeps-jobs.patch sends one for every job
+    # of a chat when a message is edited. Order-free.
+    ./patches/hermes-job-stop-confirmed.patch
+    # After restart-durability-v2, late-tee (process_registry_restart.py) and
+    # interrupted-call-names (effect_describe.py): the terminal command an
+    # execute_code cell waited for is handed over and named after a restart.
+    ./patches/hermes-cell-command-handover.patch
   ];
 }

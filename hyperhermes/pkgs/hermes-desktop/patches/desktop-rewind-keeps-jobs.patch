@@ -1,0 +1,372 @@
+What upstream lacks (hermes-agent, apps/desktop): editing, restoring or
+regenerating a message ends no work. Upstream's rewinds call
+resetSessionBackground, which sends process.kill for every running row; the
+list also holds the jobs of the chat's running subagents, so an edit killed
+those too (1 January 2027: four jobs of three subagents).
+
+This patch (Nix): a rewind only drops finished rows; running ones stay
+listed with their Stop. Stop, and deleting a chat, end a job as before; they
+repeat the request the gateway refuses once
+(hermes-job-stop-confirmed.patch in the wheel; older gateways take the
+first).
+Tests: src/store/rewind-keeps-background.test.ts and upstream's
+src/app/session/hooks/use-prompt-actions/index.background-interrupt.test.tsx,
+whose rewind cases expected the kill.
+
+diff --git a/apps/desktop/src/app/chat/session-tile-actions.ts b/apps/desktop/src/app/chat/session-tile-actions.ts
+index b956c13b..2ab6a8df 100644
+--- a/apps/desktop/src/app/chat/session-tile-actions.ts
++++ b/apps/desktop/src/app/chat/session-tile-actions.ts
+@@ -23,7 +23,7 @@ import { isGatewayStagedKind } from '@/lib/media-attachments'
+ import type { VoiceAside } from '@/lib/voice-aside'
+ import type { ComposerAttachment, ComposerAttachmentPatch } from '@/store/composer'
+ import { parkReleaser } from '@/store/composer-queue'
+-import { resetSessionBackground } from '@/store/composer-status'
++import { rewindSessionBackground } from '@/store/composer-status'
+ import { confirm } from '@/store/confirm'
+ import { notify, notifyError } from '@/store/notifications'
+ import { clearPreviewArtifacts } from '@/store/preview-status'
+@@ -753,7 +753,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+       const plan = planRestore(messages, messageId, target)
+ 
+       clearSessionTodos(sessionId)
+-      resetSessionBackground(sessionId)
++      rewindSessionBackground(sessionId)
+       clearPreviewArtifacts(sessionId)
+ 
+       const interruptFirst = shouldInterruptBeforeRewind({
+@@ -873,7 +873,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+       const releaseQueue = parkReleaser(composerQueueKeyFor(storedIdRef.current, sessionId))
+ 
+       clearSessionTodos(sessionId)
+-      resetSessionBackground(sessionId)
++      rewindSessionBackground(sessionId)
+       clearPreviewArtifacts(sessionId)
+ 
+       const interruptFirst = shouldInterruptBeforeRewind({
+diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.background-interrupt.test.tsx b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.background-interrupt.test.tsx
+index 02bc091e..87b82da0 100644
+--- a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.background-interrupt.test.tsx
++++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.background-interrupt.test.tsx
+@@ -33,11 +33,11 @@ vi.mock('@/store/gateway', async importOriginal => ({
+   requestGatewayForAgent: vi.fn()
+ }))
+ 
+-// Plain interrupts must not kill background work; rewinds must. cancelRun is
++// Neither an interrupt nor a rewind ends background work (hyperhermes). cancelRun is
+ // Stop and "send now" on a queued message while busy — the timeline survives,
+ // and the gateway's session.interrupt leaves terminal(background=true) running.
+-// reload / restore / edit truncate history, so processes from the discarded
+-// turns get reaped.
++// reload / restore / edit truncate history, not the work: the list also holds the jobs
++// of running subagents, and only the row's own Stop ends a job.
+ describe('usePromptActions background processes: interrupt vs rewind', () => {
+   const seed = [
+     { id: 'u1', parts: [textPart('first')], role: 'user' as const, timestamp: 0 },
+@@ -152,7 +152,7 @@ describe('usePromptActions background processes: interrupt vs rewind', () => {
+     expect(killed()).toBe(false)
+   })
+ 
+-  it('reloadFromMessage (regenerate) kills processes from the truncated turns', async () => {
++  it('reloadFromMessage (regenerate) leaves running processes alone and listed', async () => {
+     const requestGateway = vi.fn(async () => ({}) as never)
+     const handle = await mount(requestGateway)
+ 
+@@ -163,17 +163,41 @@ describe('usePromptActions background processes: interrupt vs rewind', () => {
+       expect.objectContaining({ confirm_truncate: true, truncate_before_message_id: 'u1' }),
+       expect.anything()
+     )
+-    expect(killed()).toBe(true)
+-    expect($backgroundStatusBySession.get()[RUNTIME_SESSION_ID] ?? []).toEqual([])
++    expect(killed()).toBe(false)
++    expect(($backgroundStatusBySession.get()[RUNTIME_SESSION_ID] ?? []).map(row => row.id)).toEqual([procId])
+   })
+ 
+-  it('restoreToMessage still kills processes from the discarded turns', async () => {
++  it('restoreToMessage leaves running processes alone and listed', async () => {
+     const requestGateway = vi.fn(async () => ({}) as never)
+     const handle = await mount(requestGateway)
+ 
+     await handle.restoreToMessage('u1')
+ 
+-    expect(killed()).toBe(true)
+-    expect($backgroundStatusBySession.get()[RUNTIME_SESSION_ID] ?? []).toEqual([])
++    expect(killed()).toBe(false)
++    expect(($backgroundStatusBySession.get()[RUNTIME_SESSION_ID] ?? []).map(row => row.id)).toEqual([procId])
++  })
++
++  it('editMessage leaves running processes alone and listed, and drops the finished rows', async () => {
++    const requestGateway = vi.fn(async () => ({}) as never)
++    const handle = await mount(requestGateway)
++    reconcileBackgroundProcesses(RUNTIME_SESSION_ID, [
++      { command: 'npm run dev', session_id: procId, status: 'running' },
++      { command: 'true', exit_code: 0, session_id: `${procId}-done`, status: 'exited' }
++    ] as never)
++
++    await handle.editMessage({
++      content: [{ text: 'first, edited', type: 'text' }],
++      parentId: null,
++      role: 'user',
++      sourceId: 'u1'
++    } as never)
++
++    expect(requestGateway).toHaveBeenCalledWith(
++      'prompt.submit',
++      expect.objectContaining({ confirm_truncate: true, text: 'first, edited' }),
++      expect.anything()
++    )
++    expect(killed()).toBe(false)
++    expect(($backgroundStatusBySession.get()[RUNTIME_SESSION_ID] ?? []).map(row => row.id)).toEqual([procId])
+   })
+ })
+diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
+index 00e93286..d92961ae 100644
+--- a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
++++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
+@@ -27,7 +27,7 @@ import {
+   updateComposerAttachment
+ } from '@/store/composer'
+ import { parkReleaser, serverOwnsComposerQueue } from '@/store/composer-queue'
+-import { resetSessionBackground } from '@/store/composer-status'
++import { rewindSessionBackground } from '@/store/composer-status'
+ import { confirm } from '@/store/confirm'
+ import { holdPrompt } from '@/store/held-prompt'
+ import { noteDesktopChatSession } from '@/store/native-notifications'
+@@ -892,7 +892,7 @@ export function usePromptActions({
+       flushStreamDeltas(sessionId)
+ 
+       // Shared with the tiles (stop-turn.ts): Stop ends the turn, never its background processes or
+-      // subagents (no resetSessionBackground() here; only the rewinds reap them).
++      // subagents (nor does a rewind: rewindSessionBackground).
+       const attempt = beginStop(sessionId, updater => updateSessionState(sessionId, updater))
+ 
+       try {
+@@ -1330,10 +1330,10 @@ export function usePromptActions({
+       }
+ 
+       // Regenerate truncates history (prompt.submit truncate_before_*) just like
+-      // restore/edit, so the discarded turns' todos and background processes
+-      // belong to an abandoned timeline — drop them before the re-run.
++      // restore/edit, so the discarded turns' todos and finished background rows
++      // go before the re-run. Running jobs stay (rewindSessionBackground).
+       clearSessionTodos(sessionId)
+-      resetSessionBackground(sessionId)
++      rewindSessionBackground(sessionId)
+       clearPreviewArtifacts(sessionId)
+ 
+       clearNotifications()
+@@ -1419,11 +1419,11 @@ export function usePromptActions({
+ 
+       const plan = planRestore(messages, messageId, target)
+ 
+-      // The turns we're discarding may have spawned todos and background
+-      // processes; they belong to the abandoned timeline, so wipe their status
+-      // rows (and kill the live processes) before the fresh run repopulates.
++      // The turns we're discarding may have left todos and finished background
++      // rows; wipe them before the fresh run repopulates. Running jobs stay
++      // (rewindSessionBackground).
+       clearSessionTodos(sessionId)
+-      resetSessionBackground(sessionId)
++      rewindSessionBackground(sessionId)
+       clearPreviewArtifacts(sessionId)
+ 
+       // Capture before optimistic busy=true — otherwise interruptFirst is always
+@@ -1709,10 +1709,10 @@ export function usePromptActions({
+ 
+       // Sending an edit is a revert: rewind to this prompt and re-run with the
+       // new text (submitRewindPrompt interrupts a live turn first). Same as
+-      // restore, so drop the abandoned timeline's todos/background rows before
++      // restore, so drop the abandoned timeline's todos/finished rows before
+       // the re-run repopulates them.
+       clearSessionTodos(sessionId)
+-      resetSessionBackground(sessionId)
++      rewindSessionBackground(sessionId)
+       clearPreviewArtifacts(sessionId)
+ 
+       // Before optimistic busy=true — see restoreToMessage (#83855).
+diff --git a/apps/desktop/src/store/composer-status.ts b/apps/desktop/src/store/composer-status.ts
+index 7e2d7897..16f0311b 100644
+--- a/apps/desktop/src/store/composer-status.ts
++++ b/apps/desktop/src/store/composer-status.ts
+@@ -704,7 +704,7 @@ export function reconcileBackgroundProcesses(sid: string, procs: GatewayProcessE
+ 
+ // Per-session `process.list` ordering: each call takes the next issued number,
+ // and a response applies only if it is newer than the last one applied (or the
+-// floor a rewind reset raised). A slow earlier read (e.g. from mount before a
++// floor a deleted chat's reset raised). A slow earlier read (e.g. from mount before a
+ // background spawn) never overwrites a newer snapshot, while overlapping reads
+ // that each outlive the 5s poll still land, and a newer read that fails doesn't
+ // discard an older success.
+@@ -832,7 +832,7 @@ export async function refreshBackgroundProcesses(sid: string): Promise<void> {
+ 
+     // A gone session never comes back under this runtime id: stop polling it,
+     // or the 5s timer hammers the gateway with 4001s for the window's lifetime.
+-    // Unless the verdict is stale: a newer read already landed (or a rewind
++    // Unless the verdict is stale: a newer read already landed (or a deletion
+     // raised the floor), or the session rebound since this read went out. An
+     // accepted verdict raises the floor so an older success can't paint rows
+     // that nothing will poll again.
+@@ -867,6 +867,26 @@ export function dismissBackgroundProcess(sid: string, id: string) {
+   noteBackgroundSettled(sid, remaining, list)
+ }
+ 
++/** hyperhermes: end a job because a person asked. The gateway refuses the first request for a running job and
++ *  takes its repetition: app versions before this one sent a single kill for every row, subagents' jobs
++ *  included, when a message was edited (hermes-job-stop-confirmed.patch). Older gateways take the first. */
++async function requestProcessStop(sid: string, gateway: NonNullable<ReturnType<typeof $gateway.get>>, id: string) {
++  const send = () =>
++    requestForOwnedSession(sid, ambientRequestFor(gateway), 'process.kill', { process_id: id, session_id: sid })
++
++  try {
++    await send()
++  } catch (error) {
++    const data = error && typeof error === 'object' ? (error as { data?: { reason?: unknown } | null }).data : undefined
++
++    if (data?.reason !== 'stop_again_to_confirm') {
++      throw error
++    }
++
++    await send()
++  }
++}
++
+ /** X on a running row: kill the process for real, THEN drop the row. Only drop
+  *  on a confirmed kill — dismissing unconditionally (the old behavior) hid the
+  *  row while the process lived on, stranding rogue tasks. On failure the row
+@@ -890,7 +910,7 @@ export async function stopBackgroundProcess(sid: string, id: string): Promise<vo
+   }
+ 
+   try {
+-    await requestForOwnedSession(sid, ambientRequestFor(gateway), 'process.kill', { process_id: id, session_id: sid })
++    await requestProcessStop(sid, gateway, id)
+     dismissBackgroundProcess(sid, id)
+   } catch (err) {
+     if (isSessionGoneForBackgroundPolling(err)) {
+@@ -905,8 +925,20 @@ export async function stopBackgroundProcess(sid: string, id: string): Promise<vo
+ }
+ 
+ /**
+- * Rewind cleanup: a restore/edit discards the turns that spawned these
+- * processes, so they belong to an abandoned timeline. Kill the live ones and
++ * hyperhermes: rewind cleanup. A restore/edit/regenerate cuts the conversation, never the work: the list also
++ * holds the jobs of running subagents, and a job the cut turns started is still wanted until somebody stops it.
++ * Only finished rows go; running ones stay listed, with their Stop.
++ */
++export function rewindSessionBackground(sid: string) {
++  for (const item of $backgroundStatusBySession.get()[sid] ?? []) {
++    if (item.state !== 'running') {
++      dismissBackgroundProcess(sid, item.id)
++    }
++  }
++}
++
++/**
++ * Cleanup of a DELETED chat (a rewind uses rewindSessionBackground). Kill the live processes and
+  * drop every row. Ids are marked dismissed so an in-flight `process.list` poll
+  * (kill is async) can't resurrect them; reconcile garbage-collects those once
+  * the registry stops reporting them.
+@@ -916,7 +948,7 @@ export function resetSessionBackground(sid: string) {
+     return
+   }
+ 
+-  // Every read already in flight belongs to the abandoned timeline.
++  // Every read already in flight belongs to the deleted chat.
+   refreshAppliedBySession.set(sid, refreshSequence)
+   const prefix = `${sid}\0`
+ 
+@@ -937,10 +969,7 @@ export function resetSessionBackground(sid: string) {
+ 
+     if (item.state === 'running') {
+       if (gateway && !isSessionGone(sid)) {
+-        void requestForOwnedSession(sid, ambientRequestFor(gateway), 'process.kill', {
+-          process_id: item.id,
+-          session_id: sid
+-        }).catch(error => {
++        void requestProcessStop(sid, gateway, item.id).catch(error => {
+           if (isSessionGoneForBackgroundPolling(error)) {
+             markSessionGone(sid)
+           }
+diff --git a/apps/desktop/src/store/rewind-keeps-background.test.ts b/apps/desktop/src/store/rewind-keeps-background.test.ts
+new file mode 100644
+index 00000000..69b6df76
+--- /dev/null
++++ b/apps/desktop/src/store/rewind-keeps-background.test.ts
+@@ -0,0 +1,78 @@
++// @vitest-environment jsdom
++// hyperhermes: a rewind never ends a job; Stop does (the gateway wants it twice, so an app that kills on a rewind ends nothing).
++import { JsonRpcGatewayError } from '@hermes/shared'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++
++import {
++  $backgroundStatusBySession,
++  reconcileBackgroundProcesses,
++  resetBackgroundPollingGuard,
++  rewindSessionBackground,
++  stopBackgroundProcess
++} from './composer-status'
++import { $gateway } from './gateway'
++
++vi.mock('./notifications', () => ({ notifyError: vi.fn() }))
++import { notifyError } from './notifications'
++
++vi.mock('./native-notifications', () => ({ dispatchNativeNotification: vi.fn() }))
++
++const SID = 'sess-rewind'
++const running = (id: string) => ({ command: `cmd ${id}`, session_id: id, status: 'running' })
++const exited = (id: string) => ({ command: `cmd ${id}`, exit_code: 0, session_id: id, status: 'exited' })
++const ids = () => ($backgroundStatusBySession.get()[SID] ?? []).map(item => item.id)
++const refusal = (reason: string) => new JsonRpcGatewayError('refused', { code: 4044, data: { reason } })
++
++describe('background jobs and a rewind', () => {
++  beforeEach(() => {
++    vi.useFakeTimers()
++    resetBackgroundPollingGuard()
++    $backgroundStatusBySession.set({})
++    vi.clearAllMocks()
++  })
++
++  afterEach(() => {
++    vi.clearAllTimers()
++    vi.useRealTimers()
++    $gateway.set(null)
++  })
++
++  it('sends nothing, keeps running rows and drops finished ones for good', () => {
++    const request = vi.fn(async () => ({}))
++    $gateway.set({ request } as never)
++    const snapshot = [running('own'), running('child-of-sa-1'), exited('old')]
++    reconcileBackgroundProcesses(SID, snapshot)
++
++    rewindSessionBackground(SID)
++
++    expect(request).not.toHaveBeenCalled()
++    expect(ids()).toEqual(['own', 'child-of-sa-1'])
++
++    reconcileBackgroundProcesses(SID, snapshot)
++    expect(ids()).toEqual(['own', 'child-of-sa-1'])
++  })
++
++  it('Stop repeats the request the gateway refused once', async () => {
++    const request = vi.fn().mockRejectedValueOnce(refusal('stop_again_to_confirm')).mockResolvedValue({ status: 'killed' })
++    $gateway.set({ request } as never)
++    reconcileBackgroundProcesses(SID, [running('child-stop')])
++
++    await stopBackgroundProcess(SID, 'child-stop')
++
++    expect(request.mock.calls.map(call => call[0])).toEqual(['process.kill', 'process.kill'])
++    expect(ids()).toEqual([])
++    expect(notifyError).not.toHaveBeenCalled()
++  })
++
++  it('Stop does not repeat any other refusal', async () => {
++    const request = vi.fn().mockRejectedValue(refusal('process_not_found'))
++    $gateway.set({ request } as never)
++    reconcileBackgroundProcesses(SID, [running('foreign')])
++
++    await stopBackgroundProcess(SID, 'foreign')
++
++    expect(request).toHaveBeenCalledTimes(1)
++    expect(ids()).toEqual(['foreign'])
++    expect(notifyError).toHaveBeenCalledTimes(1)
++  })
++})

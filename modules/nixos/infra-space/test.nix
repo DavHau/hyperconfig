@@ -938,11 +938,11 @@ pkgs.testers.runNixOSTest {
               out = guest(memberA, call("vision_analyze", image_url=url, question="what is it"))
               assert "unsafe or private URL" in out, out
 
-      with subtest("a restart during an execute_code cell: it ends, is reported, and does not run twice"):
+      with subtest("a restart during an execute_code cell: it ends, its command is named with its output, nothing runs twice"):
           cell = (
               "from hermes_tools import terminal\n"
               "print('cell', file=open('/home/infra/cell-runs', 'a'))\n"
-              "terminal('echo command >> /home/infra/cell-runs; sleep 45; echo end >> /home/infra/cell-runs')\n"
+              "terminal('echo command >> /home/infra/cell-runs; sleep 45; echo end >> /home/infra/cell-runs; echo COMMAND-OUTPUT; exit 7')\n"
               "print('after', file=open('/home/infra/cell-runs', 'a'))\n"
           )
           guest(memberA, "printf %s " + shlex.quote(call("execute_code", code=cell)) + " > /home/infra/cell-restart")
@@ -961,6 +961,10 @@ pkgs.testers.runNixOSTest {
               "nixos-container run infra-space -- grep -q locked-pong /home/infra/cell-out", timeout=300)
           out = guest(memberA, "cat /home/infra/cell-out")
           assert "its effect is UNKNOWN" in out, out
+          # ... and names the command the cell was waiting for
+          # (hyperhermes' hermes-cell-command-handover.patch)
+          named = re.search(r"runs on, or has finished since, as background process (proc_[0-9a-f]{12})", out)
+          assert named is not None, out
           # the command the cell had started is in a scope of its own and
           # runs on; the cell's next line never comes
           memberA.wait_until_succeeds(
@@ -968,6 +972,14 @@ pkgs.testers.runNixOSTest {
           memberA.sleep(5)
           runs = guest(memberA, "cat /home/infra/cell-runs").split()
           assert runs == ["cell", "command", "end"], runs
+          # its output and exit status are there under that id
+          # (the same chat: another one may not read its processes)
+          chat = re.search(r"^session_id: (\S+)$", out, re.M) or re.search(
+              r"^session_id: (\S+)$", guest(memberA, "cat /home/infra/cell-err"), re.M)
+          assert chat is not None, out
+          out = guest(memberA, call("process_manage", action="wait", session_id=named.group(1), timeout=60)
+                      + f" --resume {chat.group(1)}")
+          assert "COMMAND-OUTPUT" in out and re.search(r'"exit_code": 7\b', out), out
 
       with subtest("the nightly bump: memberA's timer only; a run without a verdict fails"):
           memberB.fail("nixos-container run infra-space -- systemctl cat nixpkgs-bump.timer")

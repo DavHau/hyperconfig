@@ -142,8 +142,9 @@ let
     # Python that calls read_file, write_file, patch, search_files and
     # terminal: nothing the agent lacks. 300 s and 50 calls a cell. A
     # restart ends the running cell, never runs it again, and tells the
-    # agent its effect is unknown; a terminal command it had started runs on
-    # unreported. So long work belongs in terminal or agent-run.
+    # agent its effect is unknown; the terminal command it was waiting for
+    # runs on and is named with the process id to read its output by. Long
+    # work still belongs in terminal or agent-run.
     "code_execution"
   ]
   ++ cfg.extraToolsets;
