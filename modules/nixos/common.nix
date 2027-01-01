@@ -25,6 +25,8 @@
     ./postgres-collation
     # build fixes for what nixpkgs-unstable ships broken
     ./nixpkgs-fixes.nix
+    # kernel fix for AMD chipsets: a restart could hang
+    ./sp5100-tco-wake-waiters
     ./self-heal
     # no deploy rolls back a newer one, whoever deploys (docs/agave.md)
     ./fleet-deploy-guard

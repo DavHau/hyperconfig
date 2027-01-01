@@ -667,6 +667,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/slot-backup/server.nix — The borg repos of other machines' container slots, on the machine ./targets.nix names. <- bam, nas, m/slot-backup/test.nix
 - modules/nixos/slot-backup/targets.nix — Which machine keeps the backups of which machine's container slots (./default.nix sends, ./server.nix stores). <- m/slot-backup/default.nix, m/slot-backup/server.nix
 - modules/nixos/slot-backup/test.nix — checks.x86_64-linux.slot-backup: <- flake.nix
+- modules/nixos/sp5100-tco-wake-waiters/default.nix — Kernel fix: AMD's watchdog driver wakes the drivers that wait for the chipset registers it shares with the SMBus driver. <- m/common.nix
 - modules/nixos/space-gui/color-scheme.py — - <- m/space-gui/default.nix, m/space-gui/test.nix
 - modules/nixos/space-gui/default.nix — space-gui: GUI apps of a space container (infra-space, a hyper.spaces container, ...) on the host user's Wayland sessio… <- m/dave-desktop/default.nix, m/dave-desktop/hermes-one-app.nix, m/dave-desktop/isolated-apps.nix, m/space-gui/hermes-app.nix, m/space-gui/test.nix
 - modules/nixos/space-gui/helper.py — - <- m/space-gui/default.nix
