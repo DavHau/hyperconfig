@@ -36,6 +36,7 @@ Pool zroot 1.81T. 162 datasets, ~1376 snapshots.
 | Class | Count | Snapshots | Backup | Quota | Created by |
 | --- | --- | --- | --- | --- | --- |
 | `zroot/root` (/, /var/lib: hermes state, containers, **space homes**) | 1 | yes (frequent..monthly), 278-300G in snapshots | partly (hermes state, homes via borg) | none | disko |
+| in it: infra-space's agent (`/var/lib/infra-space/home`, its HERMES_HOME in the container) | - | yes | since 2027-01 per slot-backup, from one snapshot; what is left out and the restore: `modules/nixos/infra-space/backup.nix` | none | - |
 | `zroot/root/nix` | 1 | no | no | none | disko |
 | `zroot/root/home/<u>` | 27 | yes (inherited) | borg | refquota 20-40G | entity-storage |
 | `nobackup/scratch/<u>` (~/scratch) | 27 | no | no | quota 200G (subtree) | entity-storage |

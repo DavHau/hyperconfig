@@ -1,4 +1,7 @@
-# slot-backup has-data|prepare|finish <slot> <root dataset> | check [<slot> <root dataset>]...
+# slot-backup has-data|prepare|finish <slot> <source> | check [<slot> <source>]...
+#
+# <source>: the slot's root dataset, or for a tree (./backup.nix)
+# <name>=<path>[,<name>=<path>]..., directories of this host on one dataset.
 #
 # The snapshot side of ./backup.nix, as host root. At most one snapshot per
 # slot, <dataset>@slot-backup-<slot>; its full name is on disk before it is
@@ -7,7 +10,8 @@
 # has-data  before every run: exit 1 (systemd: skip it) while the slot has no
 #           root yet
 # prepare   in the job's mount namespace: snapshot, mounted read-only there
-#           (the mount ends with the job); prints the slot's root in it
+#           (the mount ends with the job); prints the slot's root in it, for a
+#           tree a directory with one bind mount per name
 # finish    after every run: notes a success, removes the snapshot
 # check     removes snapshots no running job uses, writes the metrics
 
@@ -21,12 +25,18 @@ die() {
   exit 255
 }
 
+is_tree() { case $rootDs in *=*) ;; *) return 1 ;; esac; }
+
 exists() { zfs list -H -o name "$1" >/dev/null 2>&1; }
 
 # Sets ds (the dataset that holds the slot's root) and sub (the root's path
 # in it, empty for a dataset of its own). Returns 1 when there surely is no
 # root; a pool that doesn't answer is an error.
 locate() {
+  if is_tree; then
+    locate_tree
+    return
+  fi
   local root=$containers/$slot source fstype target
   [ ! -L "$root" ] || die "$root is a symlink"
   if [ -d "$root" ] && [ -n "$(ls -A "$root")" ]; then
@@ -45,6 +55,32 @@ locate() {
   else
     die "pool ${rootDs%%/*} is not there"
   fi
+}
+
+# Sets ds and the arrays names and subs (each directory's path in ds). Never
+# returns 1: a tree that isn't there was lost, which is no reason to skip it.
+locate_tree() {
+  local entry path source fstype target inner t s entries
+  ds='' names=() subs=()
+  IFS=, read -ra entries <<<"$rootDs"
+  for entry in "${entries[@]}"; do
+    path=${entry#*=}
+    [ "$(realpath -e "$path" 2>/dev/null)" = "$path" ] || die "$slot: $path is missing or behind a symlink"
+    [ -d "$path" ] && [ -n "$(ls -A "$path")" ] || die "$slot: $path is empty"
+    read -r source fstype target <<<"$(findmnt -rn -o SOURCE,FSTYPE,TARGET -T "$path" | tail -n 1)"
+    [ "$fstype" = zfs ] || die "$path is on $fstype: no atomic snapshot, no backup"
+    # a bind mount's source is dataset[/path in it]
+    inner=
+    case $source in *"["*) inner=${source#*"["} inner=${inner%"]"} source=${source%%"["*} ;; esac
+    [ "${ds:-$source}" = "$source" ] || die "$slot: $path is on $source, the rest on $ds: not one snapshot"
+    ds=$source
+    # the snapshot would show an empty directory there
+    while read -r t s; do
+      case $t in "$path"/*) die "$slot: $s is mounted below it, at $t" ;; esac
+    done <<<"$(findmnt -rn -o TARGET,SOURCE)"
+    names+=("${entry%%=*}")
+    subs+=("$inner${path#"${target%/}"}")
+  done
 }
 
 # Surely gone: its dataset, or at least the pool, answers.
@@ -88,7 +124,7 @@ drop() {
 }
 
 prepare() {
-  local ds sub mnt=$run/mnt/$slot
+  local ds sub names subs i top mnt=$run/mnt/$slot
   exec 9>"$run/$slot.lock"
   flock 9
   locate || die "$slot has no root"
@@ -99,6 +135,16 @@ prepare() {
   zfs snapshot "$ds@slot-backup-$slot"
   mkdir -p "$mnt"
   mount -t zfs -o ro,nosuid,nodev,noexec "$ds@slot-backup-$slot" "$mnt"
+  if is_tree; then
+    top=$run/tree/$slot
+    for i in "${!names[@]}"; do
+      [ "$(realpath -e "$mnt${subs[i]}")" = "$mnt${subs[i]}" ] || die "$slot: no ${names[i]} in its snapshot"
+      mkdir -p "$top/${names[i]}"
+      mount --bind "$mnt${subs[i]}" "$top/${names[i]}"
+    done
+    echo "$top"
+    return
+  fi
   if [ ! -d "$mnt$sub" ] || [ -L "$mnt$sub" ]; then
     die "$slot: no root in its snapshot"
   fi
@@ -169,7 +215,7 @@ cmd=${1-}
 shift || true
 case $cmd in
   has-data | prepare | finish)
-    slot=${1:?slot} rootDs=${2:?root dataset}
+    slot=${1:?slot} rootDs=${2:?source}
     if [ "$cmd" = has-data ]; then
       # of a run a power cut ended: this one still has to wait for its turn
       rm -f "$state/$slot/at"
@@ -179,5 +225,5 @@ case $cmd in
     fi
     ;;
   check) check "$@" ;;
-  *) die "usage: slot-backup has-data|prepare|finish <slot> <root dataset> | check [<slot> <root dataset>]..." ;;
+  *) die "usage: slot-backup has-data|prepare|finish <slot> <source> | check [<slot> <source>]..." ;;
 esac

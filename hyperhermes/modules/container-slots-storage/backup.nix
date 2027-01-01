@@ -12,6 +12,14 @@
 # every run, failed ones too; slot-backup-check.timer (hourly) removes one a
 # power cut left. So there is at most one per slot, for at most `maxRuntime`.
 #
+# Besides slots: `storage.backup.trees.<name>`, directories of this host that
+# belong together (an agent's home and its state), all on one dataset and so
+# from one snapshot; everything below is the same for them. A SQLite database
+# and its -wal in there are of the same moment, and opening the restored pair
+# recovers it. A tree that is missing or empty fails its job: it was lost, and
+# the good copies must not be pruned away behind it. maxTiB is not for trees
+# (the host names them, and counting millions of files is load of its own).
+#
 # Left out: what ./default.nix keeps on scratch (`scratchPaths`), also for a
 # slot that has these paths in its root. A slot without a root is skipped.
 #
@@ -35,7 +43,8 @@
 #   borg-job-slot-<slot> extract --numeric-ids ::<archive>
 # then put <dir>/root's content in place of /var/lib/nixos-containers/<slot>'s.
 # Two levels, as extract gives <dir>/root the slot's own mode, and until then
-# the slot's setuid files are this host's.
+# the slot's setuid files are this host's. A tree's archive has one directory
+# per entry of `paths`.
 {
   config,
   lib,
@@ -48,10 +57,45 @@ let
   bcfg = scfg.backup;
   inherit (lib) mkOption types;
 
-  slots = lib.filterAttrs (_: s: s.storage.backup.enable) cfg.slots;
+  slots = lib.optionalAttrs cfg.enable (lib.filterAttrs (_: s: s.storage.backup.enable) cfg.slots);
   state = "/var/lib/slot-backup";
   run = "/run/slot-backup";
-  rootDataset = name: "${scfg.rootParent}/${name}";
+  inherit (bcfg) trees;
+  # Where the tool finds the data (./backup.sh): a slot's dataset, or
+  # <name>=<path>,... of a tree.
+  sources =
+    lib.mapAttrs (name: _: "${scfg.rootParent}/${name}") slots
+    // lib.mapAttrs (
+      _: t: lib.concatStringsSep "," (lib.mapAttrsToList (n: p: "${n}=${p}") t.paths)
+    ) trees;
+
+  repoOptions = {
+    repo = mkOption {
+      type = types.str;
+      example = "borg@backup.example.org:.";
+      description = "borg repository of this slot (or tree) alone.";
+    };
+    sshKeyFile = mkOption {
+      type = types.str;
+      description = "Private ssh key that opens this repo only.";
+    };
+    passphraseFile = mkOption {
+      type = types.str;
+      description = "Passphrase of this repo (repokey: the server holds the key encrypted with it, never the passphrase).";
+    };
+  };
+  jobs =
+    lib.mapAttrs (_: slot: {
+      inherit (slot.storage.backup) repo sshKeyFile passphraseFile;
+      exclude = map (p: "sh:${lib.removePrefix "/" p}/*") (
+        lib.unique (scfg.defaultScratchPaths ++ lib.attrNames slot.storage.scratchPaths)
+      );
+      patterns = [ ];
+    }) slots
+    // lib.mapAttrs (_: t: {
+      inherit (t) repo sshKeyFile passphraseFile patterns;
+      exclude = [ ];
+    }) trees;
 
   tool = pkgs.writeShellApplication {
     name = "slot-backup";
@@ -66,7 +110,7 @@ let
     runtimeEnv.SLOT_BACKUP_MAX_TIB = bcfg.maxTiB;
     text = builtins.readFile ./backup.sh;
   };
-  exec = cmd: name: "${lib.getExe tool} ${cmd} ${name} ${rootDataset name}";
+  exec = cmd: name: "${lib.getExe tool} ${cmd} ${name} ${sources.${name}}";
 in
 {
   options.services.container-slots = {
@@ -115,26 +159,36 @@ in
         };
         description = "borg prune's --keep-* per slot.";
       };
+      trees = mkOption {
+        default = { };
+        description = "Directories of this host backed up like a slot, by name (also the metrics' label `slot`; never a slot's name).";
+        type = types.attrsOf (
+          types.submodule {
+            options = repoOptions // {
+              paths = mkOption {
+                type = types.attrsOf (types.strMatching "/[a-zA-Z0-9/._-]+");
+                example = {
+                  home = "/home/alice";
+                };
+                description = "Name in the archive -> directory. All on one ZFS dataset, without another file system mounted below.";
+              };
+              patterns = mkOption {
+                type = types.listOf types.str;
+                default = [ ];
+                example = [ "! sh:home/.cache" ];
+                description = "borg patterns (`borg help patterns`) on <name>/<path>; the first match wins, what matches none is backed up.";
+              };
+            };
+          }
+        );
+      };
     };
 
     slots = mkOption {
       type = types.attrsOf (
         types.submodule {
-          options.storage.backup = {
+          options.storage.backup = repoOptions // {
             enable = lib.mkEnableOption "the daily backup of this slot's root to `repo` (with or without storage.enable; the root must be on ZFS)";
-            repo = mkOption {
-              type = types.str;
-              example = "borg@backup.example.org:.";
-              description = "borg repository of this slot alone.";
-            };
-            sshKeyFile = mkOption {
-              type = types.str;
-              description = "Private ssh key that opens this repo only.";
-            };
-            passphraseFile = mkOption {
-              type = types.str;
-              description = "Passphrase of this repo (repokey: the server holds the key encrypted with it, never the passphrase).";
-            };
           };
         }
       );
@@ -142,31 +196,38 @@ in
   };
 
   # The check also where every slot is off: a snapshot may be left.
-  config = lib.mkIf (cfg.enable && (slots != { } || scfg.enable)) {
+  config = lib.mkIf (trees != { } || cfg.enable && (slots != { } || scfg.enable)) {
+    assertions = [
+      {
+        assertion = lib.intersectAttrs trees cfg.slots == { };
+        message = "services.container-slots.storage.backup.trees: ${toString (lib.attrNames (lib.intersectAttrs trees cfg.slots))} is a slot's name.";
+      }
+    ]
+    ++ lib.mapAttrsToList (name: t: {
+      assertion = t.paths != { } && builtins.all (n: builtins.match "[a-z0-9-]+" n != null) (lib.attrNames t.paths);
+      message = "services.container-slots.storage.backup.trees.${name}.paths: at least one, names of a-z, 0-9 and -.";
+    }) trees;
     systemd.tmpfiles.rules = [
       "d ${state} 0755 root root -"
       "d ${state}/metrics 0755 root root -"
       "d ${run} 0700 root root -"
     ]
-    ++ map (name: "d ${state}/${name} 0700 root root -") (lib.attrNames slots);
+    ++ map (name: "d ${state}/${name} 0700 root root -") (lib.attrNames jobs);
 
     services.borgbackup.jobs = lib.mapAttrs' (
-      name: slot:
+      name: job:
       lib.nameValuePair "slot-${name}" {
-        inherit (slot.storage.backup) repo;
+        inherit (job) repo exclude patterns;
         # the working directory preHook sets
         paths = [ "." ];
-        exclude = map (p: "sh:${lib.removePrefix "/" p}/*") (
-          lib.unique (scfg.defaultScratchPaths ++ lib.attrNames slot.storage.scratchPaths)
-        );
         encryption = {
           mode = "repokey-blake2";
-          passCommand = "cat ${slot.storage.backup.passphraseFile}";
+          passCommand = "cat ${job.passphraseFile}";
         };
         environment = {
           # ControlPath=none: a connection root shares with another job to
           # the same server would carry that job's key, and lead to its repo.
-          BORG_RSH = "ssh -i ${slot.storage.backup.sshKeyFile} -o IdentitiesOnly=yes -o IdentityAgent=none -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o BatchMode=yes";
+          BORG_RSH = "ssh -i ${job.sshKeyFile} -o IdentitiesOnly=yes -o IdentityAgent=none -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o BatchMode=yes";
           # cache of its own: jobs run side by side
           BORG_BASE_DIR = "${state}/${name}";
         };
@@ -244,7 +305,7 @@ in
           cd "$root"
         '';
       }
-    ) slots;
+    ) jobs;
 
     systemd.slices.slot-backup.sliceConfig.CPUQuota = bcfg.cpuQuota;
     systemd.services = lib.mkMerge [
@@ -259,7 +320,7 @@ in
             ExecStopPost = [ "+${exec "finish" name}" ];
           };
         }
-      ) slots)
+      ) jobs)
       {
         slot-backup-check = {
           description = "Leftover snapshots and metrics of the container slots' backups";
@@ -267,7 +328,7 @@ in
           serviceConfig = {
             Type = "oneshot";
             ExecStart = "${lib.getExe tool} check ${
-              lib.concatMapStringsSep " " (name: "${name} ${rootDataset name}") (lib.attrNames slots)
+              lib.concatMapStringsSep " " (name: "${name} ${sources.${name}}") (lib.attrNames jobs)
             }";
           };
         };

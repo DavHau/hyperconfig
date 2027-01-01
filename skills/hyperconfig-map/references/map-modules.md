@@ -324,7 +324,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/herdr-omp-resume/omp_resume.py — - <- m/herdr-omp-resume/default.nix, m/herdr-omp-resume/package.nix
 - modules/nixos/herdr-omp-resume/package.nix — omp-resume (./omp_resume.py) with its notice hook beside it, and herdr-resume (the boot start of herdr's server, ./defa… <- m/herdr-omp-resume/default.nix, m/spaces/instance.nix
 - modules/nixos/herdr-omp-resume/test_omp_resume.py — - <- m/herdr-omp-resume/package.nix
-- modules/nixos/hermes-agents-backup/default.nix — Nightly off-host backup of som's hermes agents to nas, through the clan `dave-backup` borgbackup instance (som is a cli… <- machines/som/hermes-agents.nix
+- modules/nixos/hermes-agents-backup/default.nix — Nightly off-host backup of som's hermes agents to nas, through the clan `dave-backup` borgbackup instance (som is a cli… <- machines/som/hermes-agents.nix, m/infra-space/backup.nix
 - modules/nixos/hermes-agents-backup/state-dump.py — - <- m/hermes-agents-backup/default.nix
 - modules/nixos/hycanvas/ai-default.py — Prints the SQL that stores the instance's AI provider (./default.nix `ai`) for ./guard.sql's ai_default, and with a sec… <- m/hycanvas/default.nix
 - modules/nixos/hycanvas/ai-proxy.py — Loopback HTTP shim in front of the instance's Anthropic provider (./default.nix `ai`): <- m/hycanvas/default.nix
@@ -347,12 +347,13 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/agent-tools-toolsets.py — - <- m/infra-space/agent-tools-test.nix
 - modules/nixos/infra-space/agent-tools.nix — The infra agent's tools for web signups (som only, ./agent-tools-guest.nix in the guest): <- machines/som/hermes-agents.nix, m/infra-space/agent-tools-guest.nix, m/infra-space/agent-tools-test.nix, m/infra-space/default.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/auto-deploy.nix — The nightly deploy: the infra agent with ./auto-deploy/SKILL.md (goal: every machine runs main@origin by morning, healt… <- m/infra-space/hermes.nix, m/restart-needed/default.nix
+- modules/nixos/infra-space/backup.nix — Daily copy of the infra agent's own state on another machine: <- machines/som/infra-space.nix, m/slot-backup/test.nix
 - modules/nixos/infra-space/clan-secrets-sync.nix — clan-secrets-sync: keep a checkout of the clan vars' encrypted store (DavHau/hyperconfig-secrets) level with GitHub's m… <- m/infra-space/guest.nix, m/spaces/agave-fleet-deploy.nix
 - modules/nixos/infra-space/dashboard-account.nix — Who signs in to the infra-space dashboard (./dashboard.nix, on som), as plain data for the two evaluations that need it: <- machines/som/infra-space.nix, modules/flake-parts/nixosConfigurations.nix, m/dave-desktop/mesh-dashboards.nix, m/infra-space/dashboard.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/dashboard.nix — The infra-space agent's hermes dashboard, published by this host's nginx (som only: <- m/agent-upload/default.nix, m/infra-space/default.nix, m/infra-space/hermes.nix, m/infra-space/prompt-page/default.nix, m/infra-space/secret-prompt/default.nix
 - modules/nixos/infra-space/decisions-lost-test.nix — ./decisions.nix on a real systemd: <- flake.nix
 - modules/nixos/infra-space/decisions.nix — The fleet's decision registry: <- m/infra-space/agent-job-lost.nix, m/infra-space/agent-job.nix, m/infra-space/decisions-lost-test.nix, m/infra-space/hermes.nix, m/telegram-send/default.nix
-- modules/nixos/infra-space/default.nix — infra-space: a NixOS container on every member machine (./members.nix), identical on each, from which the fleet is mana… <- amy, som, m/infra-space/agent-tools-test.nix, m/infra-space/dashboard.nix, m/infra-space/fleet-access.nix, m/infra-space/gcroots.nix, m/infra-space/guest.nix, m/infra-space/hermes.nix, +11
+- modules/nixos/infra-space/default.nix — infra-space: a NixOS container on every member machine (./members.nix), identical on each, from which the fleet is mana… <- amy, som, m/infra-space/agent-tools-test.nix, m/infra-space/backup.nix, m/infra-space/dashboard.nix, m/infra-space/fleet-access.nix, m/infra-space/gcroots.nix, m/infra-space/guest.nix, +12
 - modules/nixos/infra-space/flake-inputs.nix — Every flake input main locks, in som's store, so that no source host has to be up for an evaluation. <- m/infra-space/hermes.nix
 - modules/nixos/infra-space/fleet-access.nix — infra-space's root access on every clan machine (wired via the `sshd` instance's server extraModules in modules/flake-p… <- modules/flake-parts/nixosConfigurations.nix, m/agave-root-access.nix, m/agave-tunnel-test.nix, m/fleet-deploy-guard/access-test.nix, m/infra-space/default.nix, m/infra-space/test.nix, m/telegram-send/default.nix
 - modules/nixos/infra-space/gcroots.nix — GC roots on this host for systems built from the infra-space guest (a host module, imported by ./default.nix; <- m/guest-gcroots/default.nix, m/infra-space/default.nix, m/infra-space/nixpkgs-bump.nix
@@ -667,11 +668,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/skills/external-scripts/SKILL.md — >
 - modules/nixos/skills/project-init/SKILL.md — >
 - modules/nixos/slot-api-clients/default.nix — Hermes agents as clients of an HTTP API served from a container slot (hyperhermes' container-slots): <- machines/som/asof-api.nix
-- modules/nixos/slot-backup/default.nix — Every container slot of this machine backed up to another machine, daily. <- machines/nas/container-slots.nix, machines/som/container-slots.nix, m/slot-backup/test.nix
+- modules/nixos/slot-backup/default.nix — Every container slot of this machine backed up to another machine, daily. <- machines/nas/container-slots.nix, machines/som/container-slots.nix, m/infra-space/backup.nix, m/slot-backup/test.nix
 - modules/nixos/slot-backup/rules.nix — Alert rules on the metrics of ./default.nix, for ../monitoring-alerts.nix (its `rule` function takes these attrsets) an… <- m/monitoring-alerts.nix, m/slot-backup/test.nix
-- modules/nixos/slot-backup/server.nix — The borg repos of other machines' container slots, on the machine ./targets.nix names. <- bam, nas, m/slot-backup/test.nix
+- modules/nixos/slot-backup/server.nix — The borg repos of other machines' container slots (and trees), on the machine ./targets.nix names. <- bam, nas, m/slot-backup/test.nix
 - modules/nixos/slot-backup/targets.nix — Which machine keeps the backups of which machine's container slots (./default.nix sends, ./server.nix stores). <- m/slot-backup/default.nix, m/slot-backup/server.nix
-- modules/nixos/slot-backup/test.nix — checks.x86_64-linux.slot-backup: <- flake.nix
+- modules/nixos/slot-backup/test.nix — checks.x86_64-linux.slot-backup: <- flake.nix, m/infra-space/backup.nix
 - modules/nixos/sp5100-tco-wake-waiters/default.nix — Kernel fix: AMD's watchdog driver wakes the drivers that wait for the chipset registers it shares with the SMBus driver. <- m/common.nix
 - modules/nixos/space-gui/color-scheme.py — - <- m/space-gui/default.nix, m/space-gui/test.nix
 - modules/nixos/space-gui/default.nix — space-gui: GUI apps of a space container (infra-space, a hyper.spaces container, ...) on the host user's Wayland sessio… <- m/dave-desktop/default.nix, m/dave-desktop/hermes-one-app.nix, m/dave-desktop/isolated-apps.nix, m/space-gui/hermes-app.nix, m/space-gui/test.nix
@@ -979,7 +980,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/claude-auth/sitecustomize.py — hermes-claude-auth managed — NixOS loader (replaces upstream's .pth shim) <- hyperhermes/modules/claude-auth/default.nix
 - hyperhermes/modules/claude-auth/update-claude-code-version.sh — !/usr/bin/env nix-shell !nix-shell -i bash -p curl jq Pin ./claude-code-version to the latest @anthropic-ai/claude-code…
 - hyperhermes/modules/container-slots-storage/backup.nix — Backup of container slots to another machine (part of ./default.nix): <- hyperhermes/modules/container-slots-storage/default.nix
-- hyperhermes/modules/container-slots-storage/backup.sh — slot-backup has-data/prepare/finish <slot> <root dataset> / check [<slot> <root dataset>]... <- hyperhermes/modules/container-slots-storage/backup.nix
+- hyperhermes/modules/container-slots-storage/backup.sh — slot-backup has-data/prepare/finish <slot> <source> / check [<slot> <source>]... <- hyperhermes/modules/container-slots-storage/backup.nix
 - hyperhermes/modules/container-slots-storage/default.nix — Slot storage (part of ../container-slots.nix): <- hyperhermes/modules/container-slots.nix
 - hyperhermes/modules/container-slots-storage/import.sh — slot-storage-import <slot>           copy (repeatable) slot-storage-import <slot> --final   stop, last copy, allow star… <- hyperhermes/modules/container-slots-storage/default.nix
 - hyperhermes/modules/container-slots-storage/migrate.sh — slot-storage-migrate <slot> [--dry-run] slot-storage-migrate --finalize <slot> <- hyperhermes/modules/container-slots-storage/default.nix

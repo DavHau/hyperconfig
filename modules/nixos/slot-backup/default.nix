@@ -8,6 +8,10 @@
 # itself: generate slot-backup-<slot>, commit, deploy the target (it reads the
 # public key from vars/), then this machine.
 #
+# Directories of the host that go the same way, with a generator of the same
+# kind: `services.container-slots.storage.backup.trees.<name>`
+# (../infra-space/backup.nix).
+#
 # Who can read a backup: this machine's root, which can read the slot
 # anyway, and whoever holds the clan's vars. Generator slot-backup-<slot>
 # (no prompt): an ssh key that opens this slot's repo and nothing else, and
@@ -34,7 +38,13 @@ let
   target = targets.clients.${machine} or null;
   server = targets.servers.${target};
   slots = config.services.container-slots.slots;
+  inherit (config.services.container-slots.storage.backup) trees;
   gen = config.clan.core.vars.generators;
+  repoOf = name: {
+    repo = "borg@${server.address}:.";
+    sshKeyFile = gen."slot-backup-${name}".files.key.path;
+    passphraseFile = gen."slot-backup-${name}".files.passphrase.path;
+  };
 in
 {
   imports = [ ../textfile-metrics.nix ];
@@ -44,14 +54,16 @@ in
       lib.types.submodule (
         { name, ... }:
         {
-          config.storage.backup = lib.mkIf (target != null) {
-            enable = lib.mkDefault true;
-            repo = "borg@${server.address}:.";
-            sshKeyFile = gen."slot-backup-${name}".files.key.path;
-            passphraseFile = gen."slot-backup-${name}".files.passphrase.path;
-          };
+          config.storage.backup = lib.mkIf (target != null) (
+            { enable = lib.mkDefault true; } // repoOf name
+          );
         }
       )
+    );
+  };
+  options.services.container-slots.storage.backup.trees = lib.mkOption {
+    type = lib.types.attrsOf (
+      lib.types.submodule ({ name, ... }: { config = lib.mkIf (target != null) (repoOf name); })
     );
   };
 
@@ -59,7 +71,7 @@ in
     {
       assertions = [
         {
-          assertion = slots == { } || targets.clients ? ${machine};
+          assertion = slots == { } && trees == { } || targets.clients ? ${machine};
           message = "modules/nixos/slot-backup/targets.nix: say where ${machine}'s container slots are backed up (null: nowhere, with the reason).";
         }
       ];
@@ -80,7 +92,7 @@ in
             openssl rand -hex 32 > "$out"/passphrase
           '';
         }
-      ) (lib.filterAttrs (_: s: s.storage.backup.enable) slots);
+      ) (lib.filterAttrs (_: s: s.storage.backup.enable) slots // trees);
 
       hyper.textfileMetrics.slot-backup = {
         directory = "/var/lib/slot-backup/metrics";

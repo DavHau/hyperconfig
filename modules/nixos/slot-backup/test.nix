@@ -12,6 +12,10 @@
 #   - a slot without a root is skipped, without a failed unit;
 #   - two big first uploads give their turns to a small slot that waits, in the
 #     same run, and go on from what they sent; turns go in the order asked for;
+#   - the infra agent's state (../infra-space/backup.nix, a tree): a database
+#     written to all the time and the notes arrive, private files, keys and
+#     caches don't; lost, its job fails and deletes nothing; restored as
+#     described there, the database is whole;
 #   - the metrics hold the time of the snapshot, and stay when a run fails.
 # The alert rules go through promtool first.
 { pkgs, hyperhermes }:
@@ -20,6 +24,7 @@ let
   common = import "${hyperhermes}/checks/slots/common.nix" { inherit pkgs; };
   keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
   containers = "/var/lib/nixos-containers";
+  agentHome = "${containers}/infra-space/var/lib/hermes/infra/home";
 
   rules = pkgs.writeText "rules.yml" (
     builtins.toJSON {
@@ -245,8 +250,35 @@ pkgs.testers.runNixOSTest {
         common.slotHost
         hyperhermes.nixosModules.container-slots
         ./default.nix
+        ../infra-space/backup.nix
         ../borgbackup-resume
       ];
+      environment.systemPackages = [ pkgs.sqlite ];
+      # the agent: a database whose rows stay in the -wal. Its home is bound in,
+      # as a container does it: the way there on the host is root's.
+      systemd.services.agent = {
+        serviceConfig = {
+          User = "infra";
+          BindPaths = "${agentHome}:/agent";
+        };
+        script = ''
+          exec ${pkgs.python3}/bin/python3 -P ${pkgs.writeText "agent.py" ''
+            import sqlite3, time
+            db = sqlite3.connect("/agent/state.db", isolation_level=None)
+            db.execute("pragma journal_mode=wal")
+            db.execute("pragma wal_autocheckpoint=0")
+            db.execute("create table if not exists messages (n integer primary key, x text)")
+            while True:
+                db.execute("insert into messages (x) values (hex(randomblob(500)))")
+                time.sleep(0.01)
+          ''}
+        '';
+      };
+      users.users.infra = {
+        uid = 1203;
+        isSystemUser = true;
+        group = "users";
+      };
       virtualisation = {
         memorySize = 2560;
         cores = 2;
@@ -283,6 +315,8 @@ pkgs.testers.runNixOSTest {
             "plain/passphrase" = "plain-secret";
             "empty/passphrase" = "empty-secret";
             "big/passphrase" = "big-secret";
+            "infra-space/passphrase" = "infra-secret";
+            "infra-space/key" = common.sshKeys.bob.priv;
             "big/key" = common.sshKeys.alice.priv;
             "web/key" = builtins.readFile keys.snakeOilEd25519PrivateKey;
             "plain/key" = builtins.readFile keys.snakeOilPrivateKey;
@@ -422,6 +456,8 @@ pkgs.testers.runNixOSTest {
         _, plain = files("plain")
         assert "etc/f" in plain and not [f for f in plain if "junk" in f or "other" in f or "nixos-containers" in f], plain
         m = metrics()
+        # not there yet: counted, with no backup
+        assert m.pop("infra-space") == 0
         assert m.keys() == {"web", "plain"} and all(t >= begin for t in m.values()), m
         sql("insert into mark values ('after')")
 
@@ -523,6 +559,121 @@ pkgs.testers.runNixOSTest {
         som.succeed("mkdir -p /var/lib/slot-backup/old && echo nopool/x@slot-backup-old > /var/lib/slot-backup/old/snapshot")
         som.fail("systemctl start slot-backup-check.service")
         som.succeed("test -s /var/lib/slot-backup/old/snapshot && rm -r /var/lib/slot-backup/old")
+
+    with subtest("the infra agent's state: lost and restored"):
+        HOME = "/var/lib/infra-space/home"
+        AGENT = "${agentHome}"
+        unit = job("infra-space")
+        forget("infra-space")
+        # never there, or lost: a failed job, not a skipped one
+        som.fail(f"systemctl start --wait {unit}")
+        som.succeed(f"systemctl is-failed {unit}")
+        # both on one dataset, the home bound to itself as ../spaces/host.nix does
+        som.succeed(
+            "zfs create -o mountpoint=/var/lib/infra-space tpool/infra",
+            f"mkdir -p {HOME} /var/lib/infra-space/a/home $(dirname {AGENT})",
+            f"mount --bind /var/lib/infra-space/a $(dirname {AGENT})",
+            f"mount --bind {HOME} {HOME}",
+        )
+        kept = {
+            f"{AGENT}/memories/m.md": "memory",
+            f"{AGENT}/skills/s/SKILL.md": "skill",
+            f"{AGENT}/cache/scratch/job-notes.md": "goes on here",
+            f"{HOME}/decisions/inbox.jsonl": "decision",
+            f"{HOME}/.local/share/promises/open/p": "promise",
+            f"{HOME}/hermes/workspace/sleep/notes.md": "note",
+            f"{HOME}/hyperconfig/.jj/repo/op": "commits",
+            f"{HOME}/hermes/workspace/pebble/PebbleOS/.git/objects/o": "commits",
+            f"{HOME}/.x-test/clone/.git/objects/o": "commits",
+        }
+        left = [
+            f"{AGENT}/.env",
+            f"{AGENT}/cache/scratch/build/big",
+            f"{AGENT}/logs/l",
+            f"{HOME}/.cache/c",
+            f"{HOME}/hermes/workspace/sleep/priv/night",
+            f"{HOME}/hermes/workspace/pebble/private/night",
+            f"{HOME}/hermes/workspace/pebble/fw-a/build-test/o",
+            f"{HOME}/hyperconfig-topic/f",
+            f"{HOME}/projects/p/node_modules/m",
+            f"{HOME}/.x-test/clone/src",
+        ]
+        for path, text in [*kept.items(), *((p, "no") for p in left)]:
+            som.succeed(f"mkdir -p $(dirname {path}) && echo '{text}' > {path}")
+        som.succeed(f"chown -R 1203:100 {AGENT} {HOME} && chmod 0700 {AGENT} {HOME}")
+        som.succeed("systemctl start agent")
+        count = f"sqlite3 'file:{AGENT}/state.db?mode=ro' 'select count(*) from messages'"
+        som.wait_until_succeeds(f"[ $({count}) -gt 200 ]", timeout=60)
+
+        rows = int(som.succeed(count))
+        som.succeed(f"systemctl start --wait {unit}")
+        clean()
+        som.succeed("systemctl is-active agent")
+        archive, listed = files("infra-space")
+        top = {AGENT: "agent", HOME: "home"}
+        def inside(path):
+            root = AGENT if path.startswith(AGENT) else HOME
+            return top[root] + path[len(root):]
+        for path in [*kept, f"{AGENT}/state.db", f"{AGENT}/state.db-wal"]:
+            assert inside(path) in listed, (path, listed)
+        for path in left:
+            assert inside(path) not in listed, path
+        assert not [f for f in listed if "/priv" in f or f.endswith(("-shm", "/.env"))], listed
+        assert metrics()["infra-space"] > 0
+
+        # another file system below it would be missing from the snapshot
+        som.succeed(f"mkdir {HOME}/m && mount -t tmpfs none {HOME}/m")
+        som.fail(f"systemctl start --wait {unit}")
+        som.succeed(f"journalctl -u {unit} | grep 'is mounted below it'", f"umount {HOME}/m")
+
+        # single files, written by the agent's user
+        som.succeed(
+            "install -d -o infra /tmp/restored",
+            f"borg-job-slot-infra-space export-tar ::{archive} - agent/skills home/decisions"
+            " | runuser -u infra -- tar -C /tmp/restored -x",
+            "grep decision /tmp/restored/home/decisions/inbox.jsonl && grep skill /tmp/restored/agent/skills/s/SKILL.md",
+        )
+
+        # lost
+        som.succeed("systemctl stop agent")
+        som.succeed(f"rm -rf {AGENT}; find {HOME} -mindepth 1 -delete")
+        ok = metrics()["infra-space"]
+        som.fail(f"systemctl start --wait {unit}")
+        # there, but empty
+        som.succeed(f"mkdir {AGENT}")
+        som.fail(f"systemctl start --wait {unit}")
+        som.succeed(f"journalctl -u {unit} | grep '{AGENT} is empty'")
+        clean()
+        assert files("infra-space")[0] == archive
+        assert metrics()["infra-space"] == ok
+
+        # the steps of ../infra-space/backup.nix
+        som.succeed(
+            "mkdir -m 0700 /var/lib/restore && mkdir /var/lib/restore/x && cd /var/lib/restore/x"
+            f" && borg-job-slot-infra-space extract --numeric-ids ::{archive}",
+            "test $(stat -c %a /var/lib/restore) = 700",
+            f"rmdir {AGENT} && mv -T /var/lib/restore/x/agent {AGENT}",
+            "cd /var/lib/infra-space && umount home && mv home home.old && mv -T /var/lib/restore/x/home home",
+            f"mount --bind {HOME} {HOME}",
+        )
+        for path, text in kept.items():
+            assert som.succeed(f"cat {path}").strip() == text, path
+        for path in [AGENT, HOME, f"{AGENT}/state.db"]:
+            assert som.succeed(f"stat -c '%u %g' {path}").split() == ["1203", "100"], path
+        assert som.succeed(f"stat -c %a {AGENT} {HOME}").split() == ["700", "700"]
+        # every row up to the snapshot, most of them only in the -wal
+        # (looked at in a copy: root would leave files of its own beside it)
+        som.succeed(f"mkdir /tmp/look && cp {AGENT}/state.db {AGENT}/state.db-wal /tmp/look/")
+        saved = int(som.succeed("sqlite3 /tmp/look/state.db 'select count(*) from messages'"))
+        assert saved >= rows, (saved, rows)
+        # and the agent goes on with it
+        som.succeed("systemctl start agent")
+        som.wait_until_succeeds(f"[ $({count}) -gt {saved} ]", timeout=60)
+        som.succeed("systemctl stop agent")
+        assert som.succeed(f"sqlite3 {AGENT}/state.db 'pragma integrity_check'").strip() == "ok"
+        n, last = som.succeed(f"sqlite3 {AGENT}/state.db 'select count(*), max(n) from messages'").strip().split("|")
+        assert n == last, (n, last)
+        som.succeed(f"systemctl start --wait {unit}")
 
     with subtest("a stopped run: nothing stays"):
         som.succeed(f"head -c 40M /dev/urandom > {WEB}/more")

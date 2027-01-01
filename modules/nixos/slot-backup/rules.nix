@@ -2,7 +2,7 @@
 # (its `rule` function takes these attrsets) and ./test.nix (promtool). One
 # failed run is fleet-unit-failed's (borgbackup-job-slot-<slot>, warning).
 let
-  slot = "{{ .Labels.instance }}, container slot {{ .Labels.slot }}";
+  slot = "{{ .Labels.instance }}, container slot (or tree) {{ .Labels.slot }}";
   hint = "journalctl -u borgbackup-job-slot-{{ .Labels.slot }}";
   # Seconds since a backup last arrived; without one, since the slot has data.
   # Its arrival, not its snapshot: a copy that took days to send is old when it

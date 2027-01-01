@@ -1,4 +1,4 @@
-# The borg repos of other machines' container slots, on the machine
+# The borg repos of other machines' container slots (and trees), on the machine
 # ./targets.nix names. One per slot, opened by the slot's own key only (the
 # public halves are in vars/: a slot is served once its generator has run),
 # with a size limit. The contents are encrypted on the other side

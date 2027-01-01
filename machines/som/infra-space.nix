@@ -3,6 +3,9 @@
 # spaces Dave reaches from his desktops.
 { config, lib, ... }:
 {
+  # the agent's own state, daily to nas
+  imports = [ ../../modules/nixos/infra-space/backup.nix ];
+
   hyper.infraSpace.enable = true;
 
   # The always-on infra agent runs here only; amy's member is the backup.
