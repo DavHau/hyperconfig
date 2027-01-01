@@ -274,6 +274,11 @@
           bitmagnet-banlist = import ./modules/nixos/bitmagnet/banlist-test.nix {
             pkgs = checkPkgs;
           };
+          # bitmagnet's strict matches of mangled names, and the slow pass over its
+          # index: real names, killed and rebooted in between, undone again.
+          bitmagnet-rematch = import ./modules/nixos/bitmagnet/rematch-test.nix {
+            pkgs = checkPkgs;
+          };
           # som's Webtor front: app behind pocket-id, ungated Stremio add-on
           # and signed file links, API-only LAN port.
           webtor = import ./modules/nixos/webtor/test.nix {

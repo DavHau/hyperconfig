@@ -26,6 +26,12 @@
 # says what), further keywords from a private file, and the commands
 # `bitmagnet banlist count|purge` that ./banlist.nix runs. Its Go tests run in
 # postCheck on the same postgres, with harmless placeholder words.
+#
+# ./strict-match.patch: films and series whose torrent name is mangled, carries
+# a site's prefix or says nothing, recognised by the names of their video files
+# as well, and only where everything agrees on one work; `bitmagnet rematch`
+# for what is already indexed (./rematch.nix). Its Go tests run in postCheck,
+# the pass on a real postgres.
 { pkgs }:
 pkgs.bitmagnet.overrideAttrs (old: {
   patches = (old.patches or [ ]) ++ [
@@ -33,6 +39,7 @@ pkgs.bitmagnet.overrideAttrs (old: {
     ./dht-short-nodeaddr.patch
     ./crawler-known-hashes.patch
     ./banned-names.patch
+    ./strict-match.patch
   ];
   nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [ pkgs.postgresql_17 ];
   postCheck = (old.postCheck or "") + ''
@@ -44,6 +51,9 @@ pkgs.bitmagnet.overrideAttrs (old: {
       go test github.com/bitmagnet-io/bitmagnet/internal/dhtcrawler -run TestKnownHashes -v
     BANLIST_TEST_DSN="host=$TMPDIR user=test dbname=postgres" \
       go test -p 1 github.com/bitmagnet-io/bitmagnet/internal/banlist/... github.com/bitmagnet-io/bitmagnet/internal/processor -v
+    go test github.com/bitmagnet-io/bitmagnet/internal/classifier/... -v -run 'TestStrict|TestJsonSchema|TestClassifier'
+    REMATCH_TEST_DSN="host=$TMPDIR user=test dbname=postgres" \
+      go test github.com/bitmagnet-io/bitmagnet/internal/processor/rematch -v
     pg_ctl -D $TMPDIR/pg -m immediate stop
   '';
 })

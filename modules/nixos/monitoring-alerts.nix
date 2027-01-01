@@ -434,6 +434,7 @@ in
                 summary = "{{ .Labels.instance }}: the users' storage limits have been off for 3 days. Boot entries that hold them back are listed there in /var/lib/entity-storage-ext4/blocked; if none is, it needs a restart";
               })
               (rule (import ./io-stalls/rule.nix))
+              (rule (import ./bitmagnet/rematch-rule.nix))
               (rule {
                 uid = "fleet-host-down";
                 title = "Host stopped reporting";

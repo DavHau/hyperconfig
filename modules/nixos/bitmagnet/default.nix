@@ -30,6 +30,13 @@
 #   - Banned names (child abuse material): kept out, counted daily and removed
 #     by ./banlist.nix; the keywords beyond bitmagnet's own are the clan var
 #     bitmagnet-banlist.
+#   - Matching: a wrong film or series is worse than none. Upstream's title
+#     search (up to five letters off, any namesake) is off; the flag
+#     `loose_search_enabled` under settings.classifier.flags brings it back.
+#     Instead ./strict-match.patch goes by the torrent's name and those of
+#     its video files, mangled ones too, and only where everything agrees
+#     (tag `strict-match`). ./rematch.nix does that for what was indexed
+#     before.
 #   - Resources: the unit runs at low priority (CPU/IO weight, nice),
 #     capped in memory and CPU, expendable under OOM; the dataset has a
 #     `quota`.
@@ -64,6 +71,7 @@ in
   imports = [
     ../lan-front
     ./banlist.nix
+    ./rematch.nix
   ];
 
   options.hyper.bitmagnet = {
@@ -180,7 +188,10 @@ in
       };
       files.terms = {
         owner = user;
-        restartUnits = [ "bitmagnet.service" ];
+        restartUnits = [
+          "bitmagnet.service"
+          "bitmagnet-rematch.service"
+        ];
       };
     };
     hyper.bitmagnetBanlist = {
@@ -333,8 +344,15 @@ in
         users = [ user ];
         restartOnExitChange = [ "bitmagnet" ];
       };
-      dns.services = [ "bitmagnet" ];
-      tunnelOnly.bitmagnet = [ backend ];
+      dns.services = [
+        "bitmagnet"
+        "bitmagnet-rematch"
+      ];
+      tunnelOnly = {
+        bitmagnet = [ backend ];
+        # It serves nothing; its uid may reach what bitmagnet's may.
+        bitmagnet-rematch = [ backend ];
+      };
     };
 
     services.nginx.appendHttpConfig = web.appendHttpConfig;

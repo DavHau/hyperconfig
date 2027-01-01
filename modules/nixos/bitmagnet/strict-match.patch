@@ -1,0 +1,3533 @@
+Match mangled torrents by the names of their video files, and only where everything agrees.
+
+The classifier reads nothing but the torrent's own name, in which sites and
+archives put prefixes and separators, and takes any title up to five letters
+away. What it leaves without a match now goes to attach_tmdb_content_strictly:
+the torrent's name and those of its main video files have to name the same full
+title, with a second signal besides it, and TMDB has to know exactly one such
+work. Anything else stays unmatched. What it matches gets the tag strict-match.
+
+`bitmagnet rematch` does the same for torrents indexed before: newest first,
+slowly, from where it stopped; `rematch undo` takes the tagged matches back.
+
+diff --git a/internal/app/appfx/module.go b/internal/app/appfx/module.go
+--- a/internal/app/appfx/module.go
++++ b/internal/app/appfx/module.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"github.com/bitmagnet-io/bitmagnet/internal/app/cmd/classifiercmd"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/app/cmd/processcmd"
++	"github.com/bitmagnet-io/bitmagnet/internal/app/cmd/rematchcmd"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/app/cmd/reprocesscmd"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/banlist/banlistfx"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/blocking/blockingfx"
+@@ -54,6 +55,7 @@
+ 		fx.Provide(
+ 			classifiercmd.New,
+ 			reprocesscmd.New,
++			rematchcmd.New,
+ 			processcmd.New,
+ 		),
+ 		fx.Provide(webui.New),
+diff --git a/internal/app/cmd/rematchcmd/command.go b/internal/app/cmd/rematchcmd/command.go
+--- a/internal/app/cmd/rematchcmd/command.go
++++ b/internal/app/cmd/rematchcmd/command.go
+@@ -0,0 +1,165 @@
++package rematchcmd
++
++import (
++	"context"
++	"database/sql"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os/signal"
++	"strings"
++	"syscall"
++	"time"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/banlist"
++	"github.com/bitmagnet-io/bitmagnet/internal/boilerplate/lazy"
++	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
++	"github.com/bitmagnet-io/bitmagnet/internal/model"
++	"github.com/bitmagnet-io/bitmagnet/internal/processor"
++	"github.com/bitmagnet-io/bitmagnet/internal/processor/rematch"
++	"github.com/bitmagnet-io/bitmagnet/internal/tmdb"
++	"github.com/urfave/cli/v2"
++	"go.uber.org/fx"
++	"go.uber.org/zap"
++)
++
++type Params struct {
++	fx.In
++	Dao        lazy.Lazy[*dao.Query]
++	SqlDB      lazy.Lazy[*sql.DB]
++	Processor  lazy.Lazy[processor.Processor]
++	TmdbClient lazy.Lazy[tmdb.Client]
++	Banlist    *banlist.Matcher
++	Logger     *zap.SugaredLogger
++}
++
++type Result struct {
++	fx.Out
++	Command *cli.Command `group:"commands"`
++}
++
++func New(p Params) (Result, error) {
++	return Result{Command: &cli.Command{
++		Name:  "rematch",
++		Usage: "Look for strict matches among the torrents already indexed without one",
++		Subcommands: []*cli.Command{
++			{
++				Name:  "run",
++				Usage: "Go on with the pass until every torrent was looked at",
++				Flags: []cli.Flag{
++					&cli.UintFlag{Name: "batch", Value: 200, Usage: "unmatched torrents read at once"},
++					&cli.DurationFlag{Name: "pause", Value: 2 * time.Second, Usage: "least pause between two batches"},
++					&cli.Float64Flag{Name: "busyShare", Value: 2, Usage: "pause at least this many times as long as the batch took"},
++					&cli.StringFlag{Name: "pressureFile", Value: "/proc/pressure/io"},
++					&cli.Float64Flag{Name: "maxPressure", Value: 25, Usage: "wait while the I/O pressure (some, avg10) is above this"},
++					&cli.StringFlag{Name: "stallsFile", Value: "/run/io-stalls/io-stalls.prom", Usage: "metrics io_stall_* of an fsync probe, if there is one"},
++					&cli.DurationFlag{Name: "stallWait", Value: 5 * time.Minute, Usage: "wait this long after an fsync hung"},
++					&cli.DurationFlag{Name: "maxQueueAge", Value: 10 * time.Minute, Usage: "wait while new torrents wait longer than this for the classifier"},
++					&cli.DurationFlag{Name: "retryWait", Value: 30 * time.Second},
++					&cli.StringFlag{Name: "metrics", Usage: "file to write Prometheus metrics to"},
++				},
++				Action: func(ctx *cli.Context) error {
++					// The dao's getter brings the database up to date.
++					if _, err := p.Dao.Get(); err != nil {
++						return err
++					}
++					db, err := p.SqlDB.Get()
++					if err != nil {
++						return err
++					}
++					pr, err := p.Processor.Get()
++					if err != nil {
++						return err
++					}
++					client, err := p.TmdbClient.Get()
++					if err != nil {
++						return err
++					}
++					stoppable, stop := signal.NotifyContext(ctx.Context, syscall.SIGTERM, syscall.SIGINT)
++					defer stop()
++					pass := rematch.Pass{
++						Config: rematch.Config{
++							BatchSize:    ctx.Uint("batch"),
++							Pause:        ctx.Duration("pause"),
++							BusyShare:    ctx.Float64("busyShare"),
++							PressureFile: ctx.String("pressureFile"),
++							MaxPressure:  ctx.Float64("maxPressure"),
++							StallsFile:   ctx.String("stallsFile"),
++							StallWait:    ctx.Duration("stallWait"),
++							MaxQueueAge:  ctx.Duration("maxQueueAge"),
++							RetryWait:    ctx.Duration("retryWait"),
++							MetricsFile:  ctx.String("metrics"),
++						},
++						DB: db, Processor: pr, Banlist: p.Banlist, Reachable: client.ValidateApiKey, Logger: p.Logger.Named("rematch"),
++					}
++					if err := pass.Run(stoppable); err != nil && !errors.Is(err, context.Canceled) {
++						return err
++					}
++					return nil
++				},
++			},
++			{
++				Name:  "status",
++				Usage: "Show how far the pass is, as JSON",
++				Action: func(ctx *cli.Context) error {
++					db, err := p.SqlDB.Get()
++					if err != nil {
++						return err
++					}
++					state, found, err := rematch.LoadState(ctx.Context, db)
++					if err != nil {
++						return err
++					}
++					if !found {
++						_, err = fmt.Fprintln(ctx.App.Writer, "{}")
++						return err
++					}
++					return json.NewEncoder(ctx.App.Writer).Encode(state)
++				},
++			},
++			{
++				Name:  "reset",
++				Usage: "Let the next run start with the newest torrent again",
++				Action: func(ctx *cli.Context) error {
++					db, err := p.SqlDB.Get()
++					if err != nil {
++						return err
++					}
++					return rematch.Reset(ctx.Context, db)
++				},
++			},
++			{
++				Name:  "undo",
++				Usage: "Take back every strict match, or those of one work",
++				Flags: []cli.Flag{
++					&cli.StringFlag{Name: "content", Usage: "only this work, e.g. tv_show:tmdb:30688"},
++				},
++				Action: func(ctx *cli.Context) error {
++					ref := model.Maybe[model.ContentRef]{}
++					if content := ctx.String("content"); content != "" {
++						parts := strings.Split(content, ":")
++						if len(parts) != 3 {
++							return cli.Exit("--content is <type>:<source>:<id>", 1)
++						}
++						contentType, err := model.ParseContentType(parts[0])
++						if err != nil {
++							return err
++						}
++						ref = model.MaybeValid(model.ContentRef{Type: contentType, Source: parts[1], ID: parts[2]})
++					}
++					db, err := p.SqlDB.Get()
++					if err != nil {
++						return err
++					}
++					pr, err := p.Processor.Get()
++					if err != nil {
++						return err
++					}
++					return rematch.Undo(ctx.Context, db, pr, ref, func(n int) {
++						_, _ = fmt.Fprintf(ctx.App.Writer, "%d undone\n", n)
++					})
++				},
++			},
++		},
++	}}, nil
++}
+diff --git a/internal/classifier/action_attach_tmdb_content_strictly.go b/internal/classifier/action_attach_tmdb_content_strictly.go
+--- a/internal/classifier/action_attach_tmdb_content_strictly.go
++++ b/internal/classifier/action_attach_tmdb_content_strictly.go
+@@ -0,0 +1,114 @@
++package classifier
++
++import (
++	"errors"
++	"github.com/bitmagnet-io/bitmagnet/internal/classifier/classification"
++	"github.com/bitmagnet-io/bitmagnet/internal/model"
++	"github.com/bitmagnet-io/bitmagnet/internal/tmdb"
++	lru "github.com/hashicorp/golang-lru/v2/expirable"
++	"sync"
++	"time"
++)
++
++const attachTmdbContentStrictlyName = "attach_tmdb_content_strictly"
++
++type attachTmdbContentStrictlyAction struct{}
++
++func (attachTmdbContentStrictlyAction) name() string {
++	return attachTmdbContentStrictlyName
++}
++
++var attachTmdbContentStrictlyPayloadSpec = payloadLiteral[string]{
++	literal: attachTmdbContentStrictlyName,
++	description: "Attach content from the TMDB API if the names of the torrent and of its video files agree on exactly one work, " +
++		"and tag the torrent with '" + StrictTag + "'",
++}
++
++// strictMatcher remembers TMDB's answers: the torrents of one series come in crowds.
++type strictMatcher struct {
++	searches *lru.LRU[strictSearchKey, strictSearchResult]
++	shows    *lru.LRU[int64, tmdb.TvDetailsResponse]
++	seasons  *lru.LRU[strictSeasonKey, tmdb.TvSeasonResponse]
++
++	mutex     sync.Mutex
++	downErr   error
++	downUntil time.Time
++}
++
++const strictDownFor = time.Minute
++
++// resolveOrDown doesn't ask again for a while after TMDB failed: every try takes long, and the crawler's jobs hold
++// many torrents.
++func (a *strictMatcher) resolveOrDown(ctx executionContext, plan StrictPlan) (model.Content, model.Episodes, error) {
++	a.mutex.Lock()
++	err, until := a.downErr, a.downUntil
++	a.mutex.Unlock()
++	if time.Now().Before(until) {
++		return model.Content{}, nil, err
++	}
++	content, episodes, err := a.resolve(ctx, plan)
++	if err != nil && ctx.Err() == nil && !errors.Is(err, classification.ErrUnmatched) && !errors.Is(err, errStrictAdult) {
++		a.mutex.Lock()
++		a.downErr, a.downUntil = err, time.Now().Add(strictDownFor)
++		a.mutex.Unlock()
++	}
++	return content, episodes, err
++}
++
++type strictSeasonKey struct {
++	series int64
++	season int
++}
++
++func (attachTmdbContentStrictlyAction) compileAction(ctx compilerContext) (action, error) {
++	if _, err := attachTmdbContentStrictlyPayloadSpec.Unmarshal(ctx); err != nil {
++		return action{}, ctx.error(err)
++	}
++	matcher := &strictMatcher{
++		searches: lru.NewLRU[strictSearchKey, strictSearchResult](20_000, nil, 24*time.Hour),
++		shows:    lru.NewLRU[int64, tmdb.TvDetailsResponse](2_000, nil, 24*time.Hour),
++		seasons:  lru.NewLRU[strictSeasonKey, tmdb.TvSeasonResponse](4_000, nil, 24*time.Hour),
++	}
++	return action{
++		run: func(ctx executionContext) (classification.Result, error) {
++			cl := ctx.result
++			plan, ok := NewStrictPlan(ctx.torrent)
++			if !ok || !ctx.torrent.Hint.IsNil() && ctx.torrent.Hint.ContentType != plan.Type {
++				return cl, classification.ErrUnmatched
++			}
++			content, episodes, err := matcher.resolveOrDown(ctx, plan)
++			if errors.Is(err, errStrictAdult) {
++				// The type is right as it would be with the film attached.
++				cl.ContentType = model.NewNullContentType(model.ContentTypeXxx)
++				return cl, nil
++			}
++			if err != nil {
++				// While TMDB is down the crawler stores the torrent unmatched; the rematch command tries again.
++				if ctx.workflow != StrictWorkflow && ctx.Err() == nil {
++					err = classification.ErrUnmatched
++				}
++				return cl, err
++			}
++			attrs := classification.ContentAttributes{
++				Languages:     model.InferLanguages(plan.Rest),
++				LanguageMulti: cl.LanguageMulti,
++			}
++			attrs.InferVideoAttributes(plan.Rest)
++			cl.Merge(attrs)
++			cl.BaseTitle = model.NewNullString(plan.Titles[0])
++			cl.Date = model.Date{Year: plan.Year}
++			cl.Episodes = episodes
++			cl.AttachContent(&content)
++			tags := map[string]struct{}{StrictTag: {}}
++			for tag := range cl.Tags {
++				tags[tag] = struct{}{}
++			}
++			cl.Tags = tags
++			return cl, nil
++		},
++	}, nil
++}
++
++func (attachTmdbContentStrictlyAction) JsonSchema() JsonSchema {
++	return attachTmdbContentStrictlyPayloadSpec.JsonSchema()
++}
+diff --git a/internal/classifier/classifier.core.yml b/internal/classifier/classifier.core.yml
+--- a/internal/classifier/classifier.core.yml
++++ b/internal/classifier/classifier.core.yml
+@@ -87,9 +87,10 @@
+             # parse video-related attributes from the torrent name;
+             # if the content type wasn't previously specified and the name format doesn't suggest a movie or TV show, a "no match" will be returned:
+             - parse_video_content
++    # off by default, because it takes titles up to five letters away and any namesake;
+     # if content isn't already attached, and a base title has been parsed, then search for the content, either from the local `content` table or an API integration:
+     - if_else:
+-        condition: "!result.hasAttachedContent && result.hasBaseTitle"
++        condition: "flags.loose_search_enabled && !result.hasAttachedContent && result.hasBaseTitle"
+         if_action:
+           find_match:
+             - if_else:
+@@ -100,6 +101,9 @@
+                 condition: "flags.apis_enabled && flags.tmdb_enabled"
+                 if_action: attach_tmdb_content_by_search
+                 else_action: unmatched
++    # if nothing is attached, look at mangled names and the names of the video files, but only accept what they agree on:
++    - run_workflow:
++        - strict
+     # delete specific content types based on the configured flags:
+     - if_else:
+         condition:
+@@ -107,6 +111,20 @@
+             - "result.contentType in flags.delete_content_types"
+             - "flags.delete_xxx && result.contentType == contentType.xxx"
+         if_action: delete
++  # matches nothing but what attach_tmdb_content_strictly accepts; also run by the rematch command, which is why it
++  # looks at the banned keywords itself (it leaves such a torrent alone, deleting is the default workflow's):
++  strict:
++    - if_else:
++        condition:
++          and:
++            - "flags.strict_match_enabled && flags.apis_enabled && flags.tmdb_enabled"
++            - "!result.hasAttachedContent && !torrent.hasHintedContentId"
++            - "result.contentType in [contentType.unknown, contentType.movie, contentType.tv_show]"
++            - "!([torrent.baseName] + torrent.files.map(f, f.basePath)).join(' ').matches(keywords.banned)"
++            - "!([torrent.baseName] + torrent.files.map(f, f.basePath)).join(' ').matches(keywords.xxx)"
++        if_action:
++          find_match:
++            - attach_tmdb_content_strictly
+ extensions:
+   audio:
+     - mp3
+@@ -270,11 +288,15 @@
+   local_search_enabled: bool
+   apis_enabled: bool
+   tmdb_enabled: bool
++  strict_match_enabled: bool
++  loose_search_enabled: bool
+   delete_content_types: content_type_list
+   delete_xxx: bool
+ flags:
+   local_search_enabled: true
+   apis_enabled: true
+   tmdb_enabled: true
++  strict_match_enabled: true
++  loose_search_enabled: false
+   delete_content_types: []
+   delete_xxx: false
+diff --git a/internal/classifier/classifier.go b/internal/classifier/classifier.go
+--- a/internal/classifier/classifier.go
++++ b/internal/classifier/classifier.go
+@@ -37,6 +37,7 @@
+ 
+ type executionContext struct {
+ 	context.Context
++	workflow string
+ 	dependencies
+ 	flags     map[string]ref.Val
+ 	workflows map[string]action
+diff --git a/internal/classifier/classifier_test.go b/internal/classifier/classifier_test.go
+--- a/internal/classifier/classifier_test.go
++++ b/internal/classifier/classifier_test.go
+@@ -208,7 +208,12 @@
+ 			if tc.prepareMocks != nil {
+ 				tc.prepareMocks(mocks)
+ 			}
+-			result, runErr := workflow.Run(context.Background(), "default", tc.flags, tc.torrent)
++			// upstream's search by similar titles, which is off by default
++			flags := Flags{"loose_search_enabled": true}
++			for k, v := range tc.flags {
++				flags[k] = v
++			}
++			result, runErr := workflow.Run(context.Background(), "default", flags, tc.torrent)
+ 			if runErr != nil {
+ 				assert.Equal(t, tc.expectedErr, runErr)
+ 				t.Log(runErr)
+diff --git a/internal/classifier/features.go b/internal/classifier/features.go
+--- a/internal/classifier/features.go
++++ b/internal/classifier/features.go
+@@ -35,6 +35,7 @@
+ 		attachLocalContentBySearchAction{},
+ 		attachTmdbContentByIdAction{},
+ 		attachTmdbContentBySearchAction{},
++		attachTmdbContentStrictlyAction{},
+ 		deleteAction{},
+ 		findMatchAction{},
+ 		ifElseAction{},
+diff --git a/internal/classifier/parsers/strict.go b/internal/classifier/parsers/strict.go
+--- a/internal/classifier/parsers/strict.go
++++ b/internal/classifier/parsers/strict.go
+@@ -0,0 +1,662 @@
++package parsers
++
++import (
++	"regexp"
++	"slices"
++	"strconv"
++	"strings"
++	"unicode"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/model"
++	"golang.org/x/text/unicode/norm"
++)
++
++// StrictClaim is what one name (of a torrent or of a video file) says about the work it holds, read so that
++// everything doubtful is left out: a title is only what stands before the first year or episode marker.
++type StrictClaim struct {
++	// Titles are the alternatives the name gives ("A aka B"), normalized by StrictTitle.
++	Titles []string
++	// Words are all words of the cleaned name, for checking whether it mentions a title.
++	Words []string
++	Year  model.Year
++	// LaterYear is a year behind an episode marker: of a season, an episode or its title.
++	LaterYear model.Year
++	// Season is valid with SeasonKnown; SeasonEnd is the last one of a range.
++	SeasonKnown bool
++	Season      int
++	SeasonEnd   int
++	// Episodes of Season; without SeasonKnown they are counted through the whole series.
++	Episodes []int
++	// Release says that the name carries the vocabulary of a release; Source that it names where the video is from.
++	Release bool
++	Source  bool
++	// Rest is what stands behind the markers.
++	Rest string
++	// Doubt is why the name must not be matched at all.
++	Doubt string
++	// mangled names have hyphens between letters and digits, so words can't be told apart reliably.
++	Mangled bool
++}
++
++// A dot behind the address would leave open where it ends: "www.site.org.Call.Me.By.Your.Name".
++const sitePattern = `www\.[\p{L}\d-]+\.(?:co\.uk|eu\.org|\p{L}{2,12})`
++
++var (
++	// "[site.tld] ", "【anything】", "[Group] ": a leading bracket is never the title.
++	leadingBracketRegex = regexp.MustCompile(`^\s*(?:\[[^\[\]]{1,60}\]|【[^【】]{1,60}】|\{[^{}]{1,60}\})[\s._@-]*`)
++	// "www.site.tld - ", "site.tld@"
++	leadingSiteRegex = regexp.MustCompile(`(?i)^\s*(?:` + sitePattern + `(?:\s+[-–—|:]*\s*|\s*[-–—|:@_]+\s*)|[\p{L}\d-]+\.(?:com|net|org|info|biz|xyz|ru)(?:\s*@\s*|\s+[-–—|]+\s+))`)
++	anySiteRegex     = regexp.MustCompile(`(?i)` + sitePattern + `([\s\])}_-]|$)`)
++
++	separatorsRegex = regexp.MustCompile(`[\s_]+`)
++	// dots separate words, except inside abbreviations, which titles rarely spell the same way anyway
++	dotsRegex = regexp.MustCompile(`-*\.+-*`)
++
++	// left and right ends of a marker
++	le = `(?:^|[^\p{L}\d])`
++	re = `(?:$|[^\p{L}\d])`
++
++	seasonEpisodeRegex = regexp.MustCompile(`(?i)` + le + `(s-?(\d{1,2})[ -]?(?:-[ ]?)?ep?-?(\d{1,3})((?:-?e-?\d{1,3}|-\d{1,3})*)(?:-?v\d)?)` + re)
++	xEpisodeRegex      = regexp.MustCompile(`(?i)` + le + `((\d{1,2})x(\d{2,3})((?:-(?:\d{1,2}x)?\d{2,3})?))` + re)
++	seasonRegex        = regexp.MustCompile(`(?i)` + le + `((?:s-?|seasons?[ -]?)(\d{1,2})(?:(?:-| to | & |-s-?| - s-?)(\d{1,2}))?)` + re)
++	episodeOnlyRegex   = regexp.MustCompile(`(?i)` + le + `((?:e|ep|episode) ?-?(\d{1,3}))` + re)
++	leadingNumberRegex = regexp.MustCompile(`^(\d{1,3})(?: ?- ?| )\p{L}`)
++	yearRegex          = regexp.MustCompile(le + `((?:19|20)\d{2})` + re)
++	numbersRegex       = regexp.MustCompile(`\d+`)
++	akaRegex           = regexp.MustCompile(`(?i) (?:aka|a k a) `)
++	mangledRegex       = regexp.MustCompile(`(?i)` + le + `(?:s-\d{1,2}-e-\d{1,3}|x-26[45]|h-26[45]|\d{3,4}-p|ac-3|dd-p|aac-2)` + re)
++
++	resolutionRegex = regexp.MustCompile(`(?i)` + le + `(?:(?:360|480|540|576|720|1080|1440|2160)-?[pi]|4k|uhd|1920x1080|1280x720|3840x2160)` + re)
++	codecRegex      = regexp.MustCompile(`(?i)` + le + `(?:[xh][ -]?26[456]|hevc|avc|xvid|divx|av1|10-?bits?|8-?bits?|hdr(?:10)?|remux|ac-?3|e-?ac-?3|ddp?a?\d?|dts|aac\d?|truehd|atmos|flac)` + re)
++	sourceRegex     = regexp.MustCompile(`(?i)` + le + `(?:blu-?ray|bd-?rip|br-?rip|bdremux|dvd-?rip|dvd-?scr|dvd[59]?|web|web-?rip|web-?dl(?:rip)?|hd-?tv(?:rip)?|hd-?rip|tv-?rip|sat-?rip|dsr(?:ip)?|pdtv|vhs-?rip|ld-?rip|hdcam|telesync|hdts|amzn|dsnp|hmax|atvp|nf web)` + re)
++
++	// what makes a torrent something else than the work its title names, or several works
++	doubtRegex = regexp.MustCompile(`(?i)` + le + `(?:trailers?|teaser|sample|deleted scenes?|gag reel|bloopers?|outtakes?|promo|preview|clips?|scenes?|inside look|first look|commentary|specials?|documentary|soundtrack|ost|making of|behind the scenes|featurettes?|bonus|extras?|interviews?|reviews?|recap|reaction|parody|xxx|porn\p{L}*|hentai|jav|uncensored|onlyfans|18\+|fan ?-?edit|fan ?-?made|fan ?-?film|gameplay|walkthrough|let'?s play|tutorial|course|karaoke|concert|live at|live in|unplugged|tour|workout|` +
++		`trilogy|trilogie|trilogia|duology|dilogy|quadrilogy|tetralogy|pentalogy|hexalogy|anthology|antologia|collection|coleccion|collezione|filmography|box ?-?set|saga|double feature|movies|films|` +
++		`vs|versus|ufc|wwe|nba|nfl|nhl|f1|formula 1|motogp|uefa|fifa|grand prix|highlights)` + re)
++	// series vocabulary of other languages, which the markers above don't read
++	foreignSeriesRegex = regexp.MustCompile(`(?i)` + le + `(?:sezon\p{L}*|serii|seri[jy]a\p{L}*|serial|serie|series|série|séries|řada|dil|díl|staffeln?|folgen?|teil|temporadas?|stagion[ei]|puntat[ae]|capitulos?|capítulos?|cap|episodi?o?s?|episodes?|epizod\p{L}*|saison|afleveringen|aflevering|sæson|säsong|kausi|évad|sezona|seasons?|ep? ?\d{1,3}|ova|oav|ona|specials?|complete|batch|mini-?series|tv|part|pt|vol|volume|chapter|disc|disk|act)` + re + `|сезон|сери[яий]|выпуск|эпизод|第.{1,6}[集季話话期]|全.{1,6}[集話话]|시즌|\d+[화회]`)
++	// "S01E01-03" is read above; any other number or marker behind a marker may be one more episode, or half of one
++	tailRegex = regexp.MustCompile(`(?i)^[^\p{L}\d]*(?:(?:to|and|bis|till?|through|y|et|und|og|och|en|i|a)[^\p{L}\d]+)?(?:(?:s-?\d{1,2}\s*)?-?(?:e|ep|episode)?\s*-?\d{1,3}|\d{1,2}x\d{2,3})` + re)
++	// what numbers another way than the marker does
++	otherCountRegex = regexp.MustCompile(`(?i)` + le + `(?:cour|ova|oav|oad|ona|sp\d*|seasons?|staffeln?|temporadas?|saisons?|stagion[ei]|sezona?|series \d+|serie \d+)` + re + `|сезон|часть|第.{1,6}[季期部]|시즌`)
++	// a part of something, the number glued on or not
++	numberedPartRegex = regexp.MustCompile(`(?i)` + le + `(?:(?:part|pt|parte|partie|vol|volume|teil|half|cour|del|deel|book|chapter|seizoen|sesong|s[aä]song|season|staffel|temporada|series|cd|disc|disk|p|t)[ -]?(?:\d{1,2}|[ivx]+|one|two|three)|\d{1,2} ?of ?\d{1,2}|(?:ova|oav|oad|ona|sp)s?\d*|making[ -]of|behind[ -]the[ -]scenes|fan[ -]?(?:cut|edit|made|film)|bts|rifftrax)` + re)
++	partRegex         = regexp.MustCompile(`(?i)` + le + `(?:part|pt|vol|volume|teil|half)` + re)
++	partFirstRegex    = regexp.MustCompile(`(?i)^[\s\-([]*(?:part|pt|vol|volume|teil|half)` + re)
++	countingRegex     = regexp.MustCompile(`^(?:\d+|episode|chapter|part|day|week|night|round|folge|teil|kapitel|capitulo|cap|episodio|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|finale|premiere|pilot|special|series|season|the|a|of)$`)
++	hashRegex         = regexp.MustCompile(`^[0-9a-f]{16,}$`)
++	discRegex         = regexp.MustCompile(`(?i)` + le + `(?:cd|disc|disk|dvd|part|pt) ?-?([1-4ab])` + re)
++	codeRegex         = regexp.MustCompile(`(?i)^(?:fc2|[a-z]{2,6})-?(?:ppv-?)?\d{3,7}(?:-?[a-z]{1,2})?$`)
++)
++
++// StrictName removes what sites and groups put in front of a name and turns its separators into single spaces.
++func StrictName(name string) string {
++	name, _ = cutPrefix(name)
++	name = anySiteRegex.ReplaceAllString(name, " $1")
++	return spaced(name)
++}
++
++// cutPrefix also returns the brackets it cut off.
++func cutPrefix(name string) (rest, brackets string) {
++	name = norm.NFC.String(name)
++	for range 3 {
++		unsited := leadingSiteRegex.ReplaceAllString(name, "")
++		stripped := leadingBracketRegex.ReplaceAllString(unsited, "")
++		if stripped == name || strings.TrimSpace(stripped) == "" {
++			break
++		}
++		brackets += " " + unsited[:len(unsited)-len(stripped)]
++		name = stripped
++	}
++	return name, brackets
++}
++
++func spaced(name string) string {
++	name = dotsRegex.ReplaceAllString(name, " ")
++	name = strings.NewReplacer("–", "-", "—", "-", "’", "'", "`", "'", "´", "'").Replace(name)
++	return strings.TrimSpace(separatorsRegex.ReplaceAllString(name, " "))
++}
++
++// writeNumbersOut turns "Ⅱ" into "II" and "²" into "2", which would be lost otherwise.
++func writeNumbersOut(title string) string {
++	var b strings.Builder
++	for _, r := range title {
++		if unicode.IsNumber(r) && !unicode.IsDigit(r) {
++			b.WriteString(norm.NFKC.String(string(r)))
++		} else {
++			b.WriteRune(r)
++		}
++	}
++	return b.String()
++}
++
++// StrictTitle normalizes a title for comparison: case, accents, apostrophes and punctuation don't count, every word
++// and number does. Scripts are not transliterated, because different titles then become the same.
++func StrictTitle(title string) string {
++	var b strings.Builder
++	space := false
++	put := func(s string) {
++		if space && b.Len() > 0 {
++			b.WriteByte(' ')
++		}
++		space = false
++		b.WriteString(s)
++	}
++	latin := false // the last letter: only Latin ones lose their accents, "й" is not "и"
++	title = writeNumbersOut(title)
++	for _, r := range norm.NFD.String(strings.ToLower(title)) {
++		if unicode.IsLetter(r) {
++			latin = unicode.Is(unicode.Latin, r)
++		}
++		switch {
++		case r == 'ß':
++			put("ss")
++		case r == 'æ':
++			put("ae")
++		case r == 'ø':
++			put("o")
++		case r == 'ł':
++			put("l")
++		case r == '&', r == '+':
++			space = true
++			put("and")
++			space = true
++		case unicode.Is(unicode.Mn, r) && r < 0x0370 && latin:
++			// an accent on a latin letter
++		case unicode.IsLetter(r), unicode.IsDigit(r), unicode.IsMark(r):
++			put(string(r))
++		case r == '\'', r == '’', r == '`', r == '´', r == 'ʼ':
++		default:
++			space = true
++		}
++	}
++	return norm.NFC.String(b.String())
++}
++
++// CompactTitle is a normalized title without its word breaks.
++func CompactTitle(title string) string {
++	return strings.ReplaceAll(title, " ", "")
++}
++
++// SameTitle says whether the name gives this (normalized) title.
++func (c StrictClaim) SameTitle(title string) bool {
++	return slices.ContainsFunc(c.Titles, func(t string) bool {
++		return t == title || c.Mangled && CompactTitle(t) == CompactTitle(title)
++	})
++}
++
++// SameLetters says whether two names differ in nothing but separators.
++func (c StrictClaim) SameLetters(other StrictClaim) bool {
++	return len(c.Words) > 0 && strings.Join(c.Words, "") == strings.Join(other.Words, "")
++}
++
++// OnlyTitle says whether the name is this (normalized) title and otherwise only describes the release.
++func (c StrictClaim) OnlyTitle(title string) bool {
++	rest, ok := strings.CutPrefix(strings.Join(c.Words, " ")+" ", title+" ")
++	if title == "" || !ok {
++		return false
++	}
++	return Plain(rest)
++}
++
++func technical(word string) bool {
++	return resolutionRegex.MatchString(word) || codecRegex.MatchString(word) || sourceRegex.MatchString(word)
++}
++
++// TellingName says whether a (normalized) episode name could hardly stand behind another series' marker by chance:
++// not "chapter 3", not "german".
++func TellingName(name string) bool {
++	return len([]rune(name)) >= 6 && slices.ContainsFunc(strings.Fields(name), func(word string) bool {
++		_, plain := plainWords[word]
++		return !plain && !technical(word) && !countingRegex.MatchString(word)
++	})
++}
++
++// HasMarker says whether the name numbers a season or an episode.
++func (c StrictClaim) HasMarker() bool {
++	return c.SeasonKnown || len(c.Episodes) > 0
++}
++
++// Anonymous says whether the name says nothing about the work: only long numbers, hashes or release vocabulary.
++func (c StrictClaim) Anonymous() bool {
++	return !slices.ContainsFunc(c.Words, func(word string) bool {
++		number := !strings.ContainsFunc(word, func(r rune) bool { return !unicode.IsDigit(r) })
++		return !(number && len(word) >= 4) && !technical(word) && !hashRegex.MatchString(word)
++	})
++}
++
++func atoi(s string) int {
++	n, _ := strconv.Atoi(s)
++	return n
++}
++
++// expandEpisodes reads "01", "01-03", "01e02e03" into the episodes meant.
++func expandEpisodes(first, more string) []int {
++	episodes := []int{atoi(first)}
++	numbers := numbersRegex.FindAllString(more, -1)
++	if len(numbers) == 0 {
++		return episodes
++	}
++	last := atoi(numbers[len(numbers)-1])
++	if len(numbers) > 1 {
++		for _, n := range numbers {
++			if atoi(n) != episodes[len(episodes)-1]+1 {
++				return nil
++			}
++			episodes = append(episodes, atoi(n))
++		}
++		return episodes
++	}
++	if last <= episodes[0] || last-episodes[0] > 60 {
++		return nil
++	}
++	for i := episodes[0] + 1; i <= last; i++ {
++		episodes = append(episodes, i)
++	}
++	return episodes
++}
++
++// ParseStrict reads the name of a torrent or, without directories and extension, of a file.
++func ParseStrict(input string) StrictClaim {
++	name := StrictName(input)
++	_, brackets := cutPrefix(input)
++	brackets = spaced(brackets)
++	c := StrictClaim{
++		Words:   strings.Fields(StrictTitle(name)),
++		Mangled: mangledRegex.MatchString(name),
++		Source:  sourceRegex.MatchString(name),
++	}
++	c.Release = c.Source || resolutionRegex.MatchString(name) || codecRegex.MatchString(name)
++	cut := len(name)
++	end := 0
++	mark := func(m []int) {
++		cut = min(cut, m[2])
++		end = max(end, m[3])
++	}
++	markerAt := len(name)
++	if m := seasonEpisodeRegex.FindStringSubmatchIndex(name); m != nil {
++		markerAt = m[2]
++		c.SeasonKnown = true
++		c.Season = atoi(name[m[4]:m[5]])
++		c.Episodes = expandEpisodes(name[m[6]:m[7]], name[m[8]:m[9]])
++		if c.Episodes == nil {
++			c.Doubt = "unreadable episode range"
++		}
++		if again := seasonEpisodeRegex.FindStringSubmatchIndex(name[m[3]:]); again != nil {
++			c.Doubt = "several episode markers"
++		}
++		mark(m)
++	} else if m := xEpisodeRegex.FindStringSubmatchIndex(name); m != nil {
++		markerAt = m[2]
++		c.SeasonKnown = true
++		c.Season = atoi(name[m[4]:m[5]])
++		more := name[m[8]:m[9]]
++		if i := strings.IndexAny(more, "xX"); i >= 0 {
++			if atoi(strings.Trim(more[:i], "-")) != c.Season {
++				c.Doubt = "episodes of several seasons"
++			}
++			more = more[i+1:]
++		}
++		c.Episodes = expandEpisodes(name[m[6]:m[7]], more)
++		if c.Episodes == nil {
++			c.Doubt = "unreadable episode range"
++		}
++		mark(m)
++	} else if m := seasonRegex.FindStringSubmatchIndex(name); m != nil {
++		markerAt = m[2]
++		c.SeasonKnown = true
++		c.Season = atoi(name[m[4]:m[5]])
++		if m[6] >= 0 {
++			c.SeasonEnd = atoi(name[m[6]:m[7]])
++			if c.SeasonEnd <= c.Season {
++				c.Doubt = "unreadable season range"
++			}
++		}
++		if e := episodeOnlyRegex.FindStringSubmatchIndex(name[m[3]:]); e != nil {
++			c.Doubt = "season and episode apart"
++		}
++		mark(m)
++	} else if m := episodeOnlyRegex.FindStringSubmatchIndex(name); m != nil {
++		markerAt = m[2]
++		c.Episodes = []int{atoi(name[m[4]:m[5]])}
++		mark(m)
++	} else if m := leadingNumberRegex.FindStringSubmatch(name); m != nil && !yearRegex.MatchString(name) {
++		// "07 The name of the episode": a number, but no title
++		c.Episodes = []int{atoi(m[1])}
++		markerAt, cut, end = 0, 0, len(m[1])
++	}
++	if c.SeasonEnd == 0 {
++		c.SeasonEnd = c.Season
++	}
++	if c.HasMarker() {
++		behind := name[end:]
++		switch {
++		case tailRegex.MatchString(behind), seasonEpisodeRegex.MatchString(behind),
++			xEpisodeRegex.MatchString(behind), episodeOnlyRegex.MatchString(behind), seasonRegex.MatchString(behind):
++			c.Doubt = "more behind the marker"
++		case otherCountRegex.MatchString(behind), partFirstRegex.MatchString(behind),
++			len(c.Episodes) == 0 && partRegex.MatchString(behind):
++			c.Doubt = "numbered in another way too"
++		}
++	} else if otherCountRegex.MatchString(name) {
++		c.Doubt = "a season in words"
++	}
++	for _, r := range []*regexp.Regexp{yearRegex, seasonEpisodeRegex, xEpisodeRegex, seasonRegex, episodeOnlyRegex, otherCountRegex} {
++		if r.MatchString(brackets) {
++			c.Doubt = "the bracket in front says more"
++		}
++	}
++	for at := 0; at < len(name); {
++		m := yearRegex.FindStringSubmatchIndex(name[at:])
++		if m == nil {
++			break
++		}
++		year, begin, stop := model.Year(atoi(name[at+m[2]:at+m[3]])), at+m[2], at+m[3]
++		at = stop
++		if begin > markerAt {
++			if !c.LaterYear.IsNil() && c.LaterYear != year {
++				c.Doubt = "several years"
++			}
++			c.LaterYear = year
++			continue
++		}
++		if !c.Year.IsNil() {
++			// "2049 2017", "1991-2005": the title may hold a year, or the torrent several works
++			c.Doubt = "several years"
++			continue
++		}
++		if strings.Trim(name[:begin], " -([{") == "" {
++			c.Doubt = "starts with a year"
++			continue
++		}
++		c.Year = year
++		cut = min(cut, begin)
++		end = max(end, stop)
++	}
++	if strings.ContainsFunc(name+brackets, func(r rune) bool { return unicode.IsNumber(r) && !unicode.IsDigit(r) }) {
++		c.Doubt = "a number that isn't read"
++	}
++	if doubtRegex.MatchString(brackets) || filmRegex.MatchString(brackets) || foreignSeriesRegex.MatchString(brackets) || numberedPartRegex.MatchString(brackets) || strictEditionRegex.MatchString(brackets) {
++		c.Doubt = "the bracket in front says more"
++	}
++	if inBrackets := strings.Fields(StrictTitle(brackets)); bareNumberRegex.MatchString(brackets) || onlyNumberRegex.MatchString(brackets) || countryInBracketRegex.MatchString(brackets) ||
++		c.Year.IsNil() && !c.HasMarker() && slices.ContainsFunc(inBrackets, func(word string) bool {
++			return len(word) >= 4 && slices.Contains(c.Words, word)
++		}) {
++		c.Doubt = "the bracket in front says more"
++	}
++	if c.HasMarker() && channelTailRegex.MatchString(name[end:]) {
++		c.Doubt = "a range that is none"
++	}
++	if c.Year.IsNil() && !c.HasMarker() {
++		if c.Doubt == "" && len(c.Words) == 0 {
++			c.Doubt = "empty"
++		}
++		return c
++	}
++	if y := yearRegex.FindStringSubmatchIndex(name[:max(markerAt, 0)]); y != nil && c.HasMarker() && StrictTitle(name[y[3]:markerAt]) != "" {
++		c.Doubt = "something between year and marker"
++	}
++	title := name[:cut]
++	c.Rest = name[end:]
++	if strings.Count(title, "(") > strings.Count(title, ")") {
++		title = strings.TrimRight(title, " -([{")
++	}
++	for _, t := range akaRegex.Split(title, -1) {
++		if t = StrictTitle(t); t != "" {
++			c.Titles = append(c.Titles, t)
++		}
++	}
++	if strings.TrimSpace(brackets) != "" && slices.ContainsFunc(c.Titles, func(t string) bool { return numbersRegex.ReplaceAllString(t, "") == "" }) {
++		c.Doubt = "the bracket in front may be the title"
++	}
++	if strings.ContainsFunc(name+brackets, func(r rune) bool { return unicode.IsNumber(r) && !unicode.IsDigit(r) }) {
++		c.Doubt = "a number that isn't read"
++	}
++	if doubtRegex.MatchString(brackets) || filmRegex.MatchString(brackets) || foreignSeriesRegex.MatchString(brackets) || numberedPartRegex.MatchString(brackets) || strictEditionRegex.MatchString(brackets) ||
++		slices.ContainsFunc(strings.Fields(StrictTitle(brackets)), func(word string) bool {
++			return len(word) >= 4 && slices.ContainsFunc(c.Titles, func(t string) bool { return strings.Contains(" "+t+" ", " "+word+" ") })
++		}) {
++		c.Doubt = "the bracket in front says more"
++	}
++	if m := doubtRegex.FindString(name[cut:]); m != "" && c.Doubt == "" {
++		c.Doubt = "says " + strings.TrimSpace(m)
++	}
++	return c
++}
++
++// SpeaksOfSeries says whether anything in the name suggests a series or a part of something.
++func SpeaksOfSeries(input string) bool {
++	return foreignSeriesRegex.MatchString(StrictName(input))
++}
++
++// SpeaksOfMany is doubtful vocabulary anywhere in the name, the title included.
++func SpeaksOfMany(input string) bool {
++	return doubtRegex.MatchString(StrictName(input))
++}
++
++// DiscNumber is the number of a film split into several files, or empty.
++func DiscNumber(input string) string {
++	if m := discRegex.FindStringSubmatch(StrictName(input)); m != nil {
++		return strings.ToLower(m[1])
++	}
++	return ""
++}
++
++// IsCode says whether the name is a product code ("abc-123").
++func IsCode(input string) bool {
++	return codeRegex.MatchString(strings.ReplaceAll(StrictName(input), " ", "-"))
++}
++
++var plainWords = func() map[string]struct{} {
++	words := make(map[string]struct{})
++	for _, w := range strings.Fields(`
++		extended unrated uncut remastered restored theatrical directors director final cut edition version imax criterion
++		proper repack rerip internal limited hybrid open matte retail real upscaled upscale colorized color
++		dual multi dubbed dublado dub subbed sub subs esub esubs msubs multisub multisubs subtitles korsub audio audios
++		original org hq hd sd fhd uhd hdr sdr dv dovi bd dvd 3d hsbs hou complete full movie film avi mkv mp4
++		eng english ita italian rus russian ukr ukrainian ger german deutsch fre fra french truefrench vff vfq vostfr spa esp
++		spanish castellano latino lat por portuguese pl pol polish lektor napisy cz cze czech sk slovak hun hungarian tur turkish
++		jap jpn japanese kor korean chi chs cht chinese mandarin cantonese hin hindi tam tamil tel telugu mal malayalam kan
++		kannada ben bengali mar marathi pun punjabi nordic swe swedish nor norwegian dan danish fin finnish dut nl dutch
++		ara arabic heb hebrew tha thai vie vietnamese gre greek ron romanian bul bulgarian
++		and with s description end v2 nf cr pcok pmtp hulu max hbo stan atv itv bbc ds4k
++	`) {
++		words[w] = struct{}{}
++	}
++	return words
++}()
++
++// qualifyingWords describe a film's release, but in the name of an episode or series they may be part of a title.
++var qualifyingWords = func() map[string]struct{} {
++	words := make(map[string]struct{})
++	for _, w := range strings.Fields(`extended unrated uncut theatrical directors director final cut edition version open matte
++		limited internal real original org movie film 3d full hsbs hou end description with s`) {
++		words[w] = struct{}{}
++	}
++	return words
++}()
++
++var (
++	sizeRegex          = regexp.MustCompile(`^\d+(?:mb|gb|mib|gib|kbps|mbps|bits?|fps|ch|hz|khz|mp)$`)
++	audioRegex         = regexp.MustCompile(`^(?:ddp?a?\d?|aac\d?|e?ac3|flac|opus|dts|hdma|ma|truehd\d?|atmos|lpcm|pcm|mp3|mvo|dvo|avo|stz|viki|untouched)$`)
++	fileSizeRegex      = regexp.MustCompile(`^\d+(?:mb|gb|mib|gib|kbps|mbps)$`)
++	codecNumberRegex   = regexp.MustCompile(`^26[456]$`)
++	gluedChannelsRegex = regexp.MustCompile(`^(?:ddp?a?|aac|e?ac3|flac|opus|dts|ma|truehd|lpcm|pcm)(?:[12] 0|[2567] 1)$`)
++	channelsRegex      = regexp.MustCompile(`^(?:[12] 0|[2567] 1)$`)
++	// the group and the site at the end
++	groupRegex   = regexp.MustCompile(`-([\p{L}\d]+)\s*$`)
++	closingRegex = regexp.MustCompile(`[\[({]\s*([^\[\](){}]*?)\s*[\])}]\s*$`)
++	siteEndRegex = regexp.MustCompile(`(?i)^(?:www )?[\p{L}\d-]+ (?:to|re|io|it|com|org|net|mx|am|lt|ag|tv|cc|me|eu|ru|info)$`)
++)
++
++// known says for each word whether it only describes a release.
++func known(words []string, series bool) []bool {
++	result := make([]bool, len(words))
++	described := false // a word before was technical: "1 0" alone may be anything
++	for i := 0; i < len(words); i++ {
++		w, next := words[i], ""
++		if i+1 < len(words) {
++			next = words[i+1]
++		}
++		_, plain := plainWords[w]
++		_, qualifying := qualifyingWords[w]
++		switch {
++		case (w == "h" || w == "x") && codecNumberRegex.MatchString(next),
++			gluedChannelsRegex.MatchString(w + " " + next),
++			described && channelsRegex.MatchString(w+" "+next),
++			described && fileSizeRegex.MatchString(next) && len(w) == 1 && atoi(w) > 0 && !strings.HasSuffix(next, "mb") && !strings.HasSuffix(next, "mib"),
++			w == "blu" && next == "ray", w == "web" && (next == "dl" || next == "rip" || next == "dlrip"):
++			result[i], result[i+1] = true, true
++			described = true
++			i++
++		case technical(w), audioRegex.MatchString(w), sizeRegex.MatchString(w):
++			result[i] = true
++			described = true
++		case plain && !(series && qualifying):
++			result[i] = true
++		}
++	}
++	return result
++}
++
++// Text is what stands behind the markers up to the last word that isn't known to describe a release, normalized and
++// without years: the name of the episode, or a sign that this is something else. Only the group and site at the very
++// end, set off by a hyphen or brackets, may be any word.
++func (c StrictClaim) Text() string {
++	words := c.restWords()
++	ok := known(words, c.HasMarker())
++	for i := len(words) - 1; i >= 0; i-- {
++		if !ok[i] {
++			return strings.Join(words[:i+1], " ")
++		}
++	}
++	return ""
++}
++
++// Behind is everything behind the markers, normalized, without years and with them: a name may have one.
++func (c StrictClaim) Behind() []string {
++	return []string{strings.Join(c.behindWords(), " "), StrictTitle(c.Rest)}
++}
++
++func (c StrictClaim) behindWords() []string {
++	return slices.DeleteFunc(strings.Fields(StrictTitle(c.Rest)), func(word string) bool { return yearRegex.MatchString(word) })
++}
++
++// Described is the first word behind the markers, if it may be a name although it is known: "Danish", "Hybrid", "Web".
++// Not what a number begins: "1080p".
++func (c StrictClaim) Described() string {
++	if words := c.behindWords(); len(words) > 0 && !unicode.IsDigit([]rune(words[0])[0]) {
++		return words[0]
++	}
++	return ""
++}
++
++func (c StrictClaim) restWords() []string {
++	rest := c.Rest
++	for {
++		m := closingRegex.FindStringSubmatchIndex(rest)
++		if m == nil {
++			break
++		}
++		inside := rest[m[2]:m[3]]
++		plain := Plain(StrictTitle(inside))
++		if !plain && (rest[m[0]] != '[' || !endsTechnical(rest[:m[0]])) ||
++			strings.Contains(inside, " ") && !siteEndRegex.MatchString(inside) || unclearEnd(inside) {
++			break
++		}
++		rest = rest[:m[0]]
++	}
++	if m := groupRegex.FindStringSubmatchIndex(rest); m != nil && m[0] > 0 && endsTechnical(rest[:m[0]]) && !unclearEnd(rest[m[2]:m[3]]) {
++		rest = rest[:m[0]]
++	}
++	return slices.DeleteFunc(strings.Fields(StrictTitle(rest)), func(word string) bool { return yearRegex.MatchString(word) })
++}
++
++// endsTechnical says whether the last word describes the video, as the one before a group does.
++func endsTechnical(rest string) bool {
++	words := strings.Fields(StrictTitle(rest))
++	if len(words) == 0 {
++		return false
++	}
++	// the word that decides must be technical by itself, not merely plain
++	ok := known(words, true)
++	return ok[len(ok)-1] && slices.ContainsFunc(words, technical)
++}
++
++var (
++	bareNumberRegex  = regexp.MustCompile(`[\[【{]\s*\d{1,3}\s*[\]】}]|特別|特典|番外`)
++	onlyNumberRegex  = regexp.MustCompile(`(?i)[\[【{]\s*(?:[ivx]{1,4}|one|two|three|four|five|six|seven|eight|nine|ten|\d{1,2}(?:st|nd|rd|th)|final|\d{1,3}\s?[-~&+]\s?\d{1,3}|\d{1,3}v\d|deleted)\s*[\]】}]|[一二三四五六七八九十]\s*[期季部]`)
++	channelTailRegex = regexp.MustCompile(`(?i)^\s?[012]\s?ch`)
++)
++
++var (
++	filmRegex = regexp.MustCompile(`(?i)` + le + `(?:movie|film|pelicula|фильм|shorts?|musical|stage|play|sequel|prequel|remake|reboot|animated|webisodes?|minisodes?)` + re)
++	// countries and languages that a closing bracket names instead of a group
++	countryRegex          = regexp.MustCompile(`(?i)^(?:india|brasil|brazil|mexico|france|germany|deutschland|italia|italy|espana|españa|spain|japan|korea|china|thailand|turkey|turkiye|russia|poland|polska|sweden|sverige|norway|norge|denmark|danmark|finland|suomi|nederland|netherlands|belgium|austria|greece|israel|argentina|chile|colombia|portugal|philippines|indonesia|malaysia|vietnam|pakistan|africa|asia|europe)$`)
++	countryInBracketRegex = regexp.MustCompile(`(?i)[\[【{]\s*(?:india|brasil|brazil|mexico|france|germany|deutschland|italia|italy|espana|españa|spain|japan|korea|china|thailand|turkey|turkiye|russia|poland|polska|sweden|sverige|norway|norge|denmark|danmark|finland|suomi|nederland|netherlands|belgium|austria|greece|israel|argentina|chile|colombia|portugal|philippines|indonesia|malaysia|vietnam|pakistan|africa|asia|europe)\s*[\]】}]`)
++)
++
++// unclearEnd: not the name of a group.
++func unclearEnd(word string) bool {
++	return numbersRegex.ReplaceAllString(word, "") == "" || numberedPartRegex.MatchString(word) ||
++		strictEditionRegex.MatchString(word) || doubtRegex.MatchString(word) || filmRegex.MatchString(word) || countryRegex.MatchString(word) || romanRegex.MatchString(word)
++}
++
++var romanRegex = regexp.MustCompile(`^(?i:i{1,3}|iv|vi{0,3}|ix|x)$`)
++
++// Plain says whether a normalized text has nothing but words known to describe the release of an episode.
++func Plain(text string) bool {
++	return !slices.Contains(known(strings.Fields(text), true), false)
++}
++
++// PlainRelease says whether nothing but known words stands behind the markers. Anything else may say that this is
++// not the work but a part of it, or something about it.
++func (c StrictClaim) PlainRelease() bool {
++	return c.Text() == ""
++}
++
++// IsNamed says whether the text is this name (of an episode, normalized), apart from Plain words behind it.
++func IsNamed(text, name string) bool {
++	words, want := strings.Fields(text), CompactTitle(name)
++	if want == "" {
++		return false
++	}
++	for i := 1; i <= len(words); i++ {
++		if strings.Join(words[:i], "") == want {
++			return Plain(strings.Join(words[i:], " "))
++		}
++	}
++	return false
++}
++
++// strictEditions are the countries that have their own version of a show, as names abbreviate them.
++var strictEditionRegex = regexp.MustCompile(`(?i)` + le + `(?:us|usa|uk|au|aus|nz|ca|australia|canada|new zealand|america|ireland|south africa)` + re)
++
++// AgreesWithFolder says whether the folder the file lies in says nothing else than the file and these titles do.
++func (c StrictClaim) AgreesWithFolder(folder string, same func(string) bool, year model.Year) bool {
++	dir := ParseStrict(folder)
++	if dir.Doubt != "" && dir.Doubt != "empty" {
++		return false
++	}
++	if !dir.Year.IsNil() && dir.Year != year || !dir.LaterYear.IsNil() && dir.LaterYear != c.LaterYear {
++		return false
++	}
++	if !dir.HasMarker() && dir.Year.IsNil() {
++		return dir.Anonymous() || slices.ContainsFunc(dir.prefixes(), func(title string) bool { return same(title) && dir.OnlyTitle(title) })
++	}
++	if len(dir.Titles) > 0 && !slices.ContainsFunc(dir.Titles, same) || !dir.PlainRelease() {
++		return false
++	}
++	return (!dir.SeasonKnown || c.SeasonKnown && c.Season >= dir.Season && c.Season <= dir.SeasonEnd) &&
++		(len(dir.Episodes) == 0 || slices.Equal(dir.Episodes, c.Episodes))
++}
++
++func (c StrictClaim) prefixes() []string {
++	result := make([]string, len(c.Words))
++	for i := range c.Words {
++		result[i] = strings.Join(c.Words[:i+1], " ")
++	}
++	return result
++}
+diff --git a/internal/classifier/runner.go b/internal/classifier/runner.go
+--- a/internal/classifier/runner.go
++++ b/internal/classifier/runner.go
+@@ -56,6 +56,7 @@
+ 		Context:      ctx,
+ 		dependencies: r.dependencies,
+ 		workflows:    r.workflows,
++		workflow:     workflow,
+ 		flags:        cfs,
+ 		torrent:      t,
+ 		torrentPb:    protobuf.NewTorrent(t),
+diff --git a/internal/classifier/strict.go b/internal/classifier/strict.go
+--- a/internal/classifier/strict.go
++++ b/internal/classifier/strict.go
+@@ -0,0 +1,761 @@
++package classifier
++
++import (
++	"errors"
++	"maps"
++	"slices"
++	"sort"
++	"strconv"
++	"strings"
++	"sync/atomic"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/classifier/classification"
++	"github.com/bitmagnet-io/bitmagnet/internal/classifier/parsers"
++	"github.com/bitmagnet-io/bitmagnet/internal/model"
++	"github.com/bitmagnet-io/bitmagnet/internal/tmdb"
++)
++
++// StrictTag marks the torrents matched by attach_tmdb_content_strictly and by nothing else.
++const StrictTag = "strict-match"
++
++// StrictWorkflow does only that.
++const StrictWorkflow = "strict"
++
++const (
++	strictMinEpisodeSize = 40_000_000
++	strictMinMovieSize   = 300_000_000
++	// Shorter films than this are not what a file of strictMinMovieSize holds.
++	strictMinMovieRuntime = 45
++	// A file this much smaller than the biggest is an extra, not one of the works.
++	strictMainFileShare = 0.15
++)
++
++// StrictPlan is the one reading of a torrent's names on which everything in them agrees, before any look at TMDB.
++type StrictPlan struct {
++	Type   model.ContentType
++	Titles []string
++	Year   model.Year
++	// LaterYears were given behind an episode marker.
++	LaterYears []model.Year
++	// Seasons has the episodes by season, as the files number them.
++	Seasons model.Episodes
++	// Absolute has episode numbers given without any season.
++	Absolute []int
++	// SeasonByName says that only the torrent's name gives the season: the files may count through the whole series.
++	SeasonByName bool
++	// Texts are what names with an episode say besides it, if they aren't parsers.Plain.
++	Texts []strictText
++	// Rest is what describes the release.
++	Rest string
++	// compact: some title comes only from a mangled name, whose word breaks may be wrong
++	compact bool
++}
++
++func (p StrictPlan) sameTitle(title string) bool {
++	title = parsers.StrictTitle(title)
++	return title != "" && slices.ContainsFunc(p.Titles, func(t string) bool {
++		return t == title
++	})
++}
++
++type strictText struct {
++	season   int
++	episodes []int
++	text     string
++	// plain: release words, which are a contradiction only if another episode is called that
++	plain bool
++	// behind is the text with the release words after it, without years and with them
++	behind []string
++}
++
++type strictFile struct {
++	name string
++	dirs []string
++	size uint
++}
++
++var strictVideoExtensions = []string{
++	"mkv", "mp4", "avi", "m4v", "mov", "wmv", "mpg", "mpeg", "ts", "m2ts", "flv", "webm", "divx",
++}
++
++// StrictVideoExtensions are the extensions of the files that are looked at.
++func StrictVideoExtensions() []string {
++	return slices.Clone(strictVideoExtensions)
++}
++
++// strictFiles returns the torrent's main video files; ok is false when its content is not mainly video.
++func strictFiles(t model.Torrent) (files []strictFile, ok bool) {
++	if t.FilesStatus == model.FilesStatusSingle {
++		if !t.Extension.Valid || !slices.Contains(strictVideoExtensions, t.Extension.String) {
++			return nil, false
++		}
++		return []strictFile{{name: t.BaseName(), size: t.Size}}, true
++	}
++	if t.FilesStatus == model.FilesStatusOverThreshold {
++		// Only the first files are stored: the others could say something else.
++		return nil, false
++	}
++	var largest, video, other uint
++	for _, f := range t.Files {
++		ext := model.FileExtensionFromPath(f.Path)
++		if !ext.Valid || !slices.Contains(strictVideoExtensions, ext.String) {
++			other += f.Size
++			continue
++		}
++		video += f.Size
++		if f.Size > largest {
++			largest = f.Size
++		}
++		parts := strings.Split(f.Path[:len(f.Path)-len(ext.String)-1], "/")
++		files = append(files, strictFile{name: parts[len(parts)-1], dirs: parts[:len(parts)-1], size: f.Size})
++	}
++	// The same video in two formats counts once.
++	sort.SliceStable(files, func(i, j int) bool { return files[i].size > files[j].size })
++	seen := make(map[string]struct{}, len(files))
++	files = slices.DeleteFunc(files, func(f strictFile) bool {
++		key := strings.Join(append(slices.Clone(f.dirs), f.name), "/")
++		_, twice := seen[key]
++		seen[key] = struct{}{}
++		return twice || float64(f.size) < strictMainFileShare*float64(largest)
++	})
++	return files, len(files) > 0 && video > other
++}
++
++// NewStrictPlan reads the torrent's name and those of its video files. ok is false when they don't name one film
++// with its year or one series with its episodes, or when anything contradicts anything.
++func NewStrictPlan(t model.Torrent) (plan StrictPlan, ok bool) {
++	files, ok := strictFiles(t)
++	if !ok {
++		return plan, false
++	}
++	torrentName := t.BaseName()
++	if t.FilesStatus != model.FilesStatusSingle {
++		torrentName = t.Name
++		// a torrent of one file is often named like it
++		if ext := model.FileExtensionFromPath(t.Name); ext.Valid && slices.Contains(strictVideoExtensions, ext.String) {
++			torrentName = t.Name[:len(t.Name)-len(ext.String)-1]
++		}
++	}
++	name := parsers.ParseStrict(torrentName)
++	if name.Doubt != "" || parsers.IsCode(torrentName) {
++		return plan, false
++	}
++	claims := make([]parsers.StrictClaim, len(files))
++	for i, f := range files {
++		claims[i] = parsers.ParseStrict(f.name)
++		if claims[i].Doubt != "" || parsers.IsCode(f.name) || !parsers.ParseDate(f.name).IsNil() {
++			return plan, false
++		}
++	}
++	if !parsers.ParseDate(torrentName).IsNil() {
++		return plan, false
++	}
++	if name.Mangled {
++		// Letter for letter a file's name, only with other separators: that one can be read, so it is read instead.
++		for _, c := range claims {
++			if !c.Mangled && c.SameLetters(name) && c.SeasonKnown == name.SeasonKnown && c.Season == name.Season &&
++				slices.Equal(c.Episodes, name.Episodes) && c.Year == name.Year {
++				name.Rest = c.Rest
++				break
++			}
++		}
++	}
++	all := append([]parsers.StrictClaim{name}, claims...)
++	// The title: whoever gives one gives the same. Where its words end only a name that isn't mangled can say.
++	titled := slices.Clone(all)
++	slices.SortStableFunc(titled, func(a, b parsers.StrictClaim) int {
++		if a.Mangled == b.Mangled {
++			return 0
++		} else if b.Mangled {
++			return -1
++		}
++		return 1
++	})
++	for _, c := range titled {
++		if len(c.Titles) == 0 {
++			continue
++		}
++		before := len(plan.Titles)
++		if len(plan.Titles) == 0 {
++			plan.compact = c.Mangled
++			plan.Titles = c.Titles
++			continue
++		}
++		if !slices.ContainsFunc(c.Titles, func(title string) bool {
++			return slices.ContainsFunc(plan.Titles, func(other string) bool {
++				return title == other
++			})
++		}) {
++			return plan, false
++		}
++		for _, title := range c.Titles {
++			if !slices.Contains(plan.Titles, title) {
++				plan.Titles = append(slices.Clone(plan.Titles), title)
++			}
++		}
++		plan.compact = plan.compact || c.Mangled && len(plan.Titles) > before
++	}
++	if len(plan.Titles) == 0 {
++		return plan, false
++	}
++	// Whoever gives none is called just like it, or says nothing at all.
++	for i, c := range all {
++		if len(c.Titles) > 0 || c.Anonymous() || slices.ContainsFunc(plan.Titles, c.OnlyTitle) {
++			continue
++		}
++		// In a pack the files may have only the episode's own title behind the number.
++		if i > 0 && len(files) > 1 && c.HasMarker() && len(name.Titles) > 0 {
++			continue
++		}
++		return plan, false
++	}
++	for _, c := range all {
++		if c.Year.IsNil() {
++			continue
++		}
++		if !plan.Year.IsNil() && plan.Year != c.Year {
++			return plan, false
++		}
++		plan.Year = c.Year
++	}
++	for i, f := range files {
++		for _, dir := range f.dirs {
++			if !claims[i].AgreesWithFolder(dir, plan.sameTitle, plan.Year) {
++				return plan, false
++			}
++		}
++	}
++	for _, c := range all {
++		if !c.LaterYear.IsNil() && !slices.Contains(plan.LaterYears, c.LaterYear) {
++			plan.LaterYears = append(plan.LaterYears, c.LaterYear)
++		}
++	}
++	plan.Rest = name.Rest
++	if plan.Rest == "" {
++		plan.Rest = claims[0].Rest
++	}
++	if slices.ContainsFunc(all, parsers.StrictClaim.HasMarker) {
++		plan.Type = model.ContentTypeTvShow
++		return plan, plan.readEpisodes(name, claims, files)
++	}
++	plan.Type = model.ContentTypeMovie
++	if plan.Year.IsNil() || len(files) != 1 || files[0].size < strictMinMovieSize ||
++		!slices.ContainsFunc(all, func(c parsers.StrictClaim) bool { return c.Release }) {
++		return plan, false
++	}
++	for _, c := range all {
++		rest := c.Rest
++		if len(c.Titles) == 0 {
++			rest = strings.Join(c.Words, " ")
++		}
++		if len(c.Titles) > 0 && !c.PlainRelease() {
++			return plan, false
++		}
++		if parsers.SpeaksOfSeries(rest) || parsers.SpeaksOfMany(rest) {
++			return plan, false
++		}
++	}
++	if slices.ContainsFunc(files[0].dirs, parsers.SpeaksOfSeries) {
++		return plan, false
++	}
++	return plan, true
++}
++
++func (p *StrictPlan) addText(season int, c parsers.StrictClaim) {
++	if text := c.Text(); !parsers.Plain(text) {
++		p.Texts = append(p.Texts, strictText{season: season, episodes: c.Episodes, text: text, behind: c.Behind()})
++	} else if words := c.Described(); words != "" && len(c.Episodes) > 0 {
++		p.Texts = append(p.Texts, strictText{season: season, episodes: c.Episodes, text: words, plain: true, behind: c.Behind()})
++	}
++}
++
++// readEpisodes takes the episodes from the files, every one of which has to number its own, and holds what the
++// torrent's name says against them.
++func (p *StrictPlan) readEpisodes(name parsers.StrictClaim, claims []parsers.StrictClaim, files []strictFile) bool {
++	p.Seasons = model.Episodes{}
++	for i, c := range claims {
++		// More in one file are rather "3 of 24" than a range.
++		if len(c.Episodes) == 0 || len(c.Episodes) > 4 || files[i].size < strictMinEpisodeSize {
++			return false
++		}
++		season := c.Season
++		if !c.SeasonKnown {
++			if !name.SeasonKnown || name.SeasonEnd != name.Season {
++				for _, e := range c.Episodes {
++					if slices.Contains(p.Absolute, e) {
++						return false
++					}
++					p.Absolute = append(p.Absolute, e)
++				}
++				p.addText(1, c)
++				continue
++			}
++			season = name.Season
++			p.SeasonByName = true
++		}
++		for _, e := range c.Episodes {
++			if _, twice := p.Seasons[season][e]; twice {
++				return false
++			}
++			p.Seasons = p.Seasons.AddEpisode(season, e)
++		}
++		p.addText(season, c)
++	}
++	if len(p.Seasons) > 0 && len(p.Absolute) > 0 {
++		return false
++	}
++	if name.SeasonKnown {
++		if len(p.Absolute) > 0 {
++			return false
++		}
++		for season := range p.Seasons {
++			if season < name.Season || season > name.SeasonEnd {
++				return false
++			}
++		}
++		for season := name.Season; season <= name.SeasonEnd; season++ {
++			if _, ok := p.Seasons[season]; !ok {
++				return false
++			}
++		}
++	}
++	if len(name.Episodes) == 0 {
++		if len(name.Titles) > 0 && !name.PlainRelease() {
++			return false
++		}
++	} else {
++		if name.SeasonKnown {
++			p.addText(name.Season, name)
++		} else {
++			p.addText(1, name)
++		}
++		// The name's episodes and those of the files are the same ones.
++		var have []int
++		if name.SeasonKnown {
++			have = slices.Collect(maps.Keys(p.Seasons[name.Season]))
++		} else {
++			have = slices.Clone(p.Absolute)
++		}
++		slices.Sort(have)
++		if !slices.Equal(have, name.Episodes) {
++			return false
++		}
++	}
++	return true
++}
++
++var strictTmdbRequests atomic.Int64
++
++// StrictTmdbRequests is the number of TMDB requests made for strict matches by this process.
++func StrictTmdbRequests() int64 {
++	return strictTmdbRequests.Load()
++}
++
++// errStrictAdult: the only such film is an adult one.
++var errStrictAdult = errors.New("adult film")
++
++type strictSearchKey struct {
++	tv    bool
++	query string
++	year  model.Year
++}
++
++// strictCandidate is a search result, film or series.
++type strictCandidate struct {
++	id     int64
++	titles []string
++	year   model.Year
++	adult  bool
++}
++
++type strictSearchResult struct {
++	candidates []strictCandidate
++	complete   bool
++}
++
++func strictYear(date string) model.Year {
++	if d, err := model.NewDateFromIsoString(date); err == nil {
++		return d.Year
++	}
++	return 0
++}
++
++func (a *strictMatcher) search(ctx executionContext, key strictSearchKey) (strictSearchResult, error) {
++	if cached, ok := a.searches.Get(key); ok {
++		return cached, nil
++	}
++	var result strictSearchResult
++	strictTmdbRequests.Add(1)
++	if key.tv {
++		response, err := ctx.tmdbClient.SearchTv(ctx.Context, tmdb.SearchTvRequest{
++			Query: key.query, FirstAirDateYear: key.year, IncludeAdult: true,
++		})
++		if err != nil {
++			return result, err
++		}
++		for _, r := range response.Results {
++			result.candidates = append(result.candidates, strictCandidate{
++				id: r.ID, titles: []string{r.Name, r.OriginalName}, year: strictYear(r.FirstAirDate), adult: r.Adult,
++			})
++		}
++		result.complete = response.TotalPages <= 1
++	} else {
++		response, err := ctx.tmdbClient.SearchMovie(ctx.Context, tmdb.SearchMovieRequest{
++			Query: key.query, PrimaryReleaseYear: key.year, IncludeAdult: true,
++		})
++		if err != nil {
++			return result, err
++		}
++		for _, r := range response.Results {
++			result.candidates = append(result.candidates, strictCandidate{
++				id: r.ID, titles: []string{r.Title, r.OriginalTitle}, year: strictYear(r.ReleaseDate), adult: r.Adult,
++			})
++		}
++		result.complete = response.TotalPages <= 1
++	}
++	a.searches.Add(key, result)
++	return result, nil
++}
++
++// foundByOtherName says whether a search found the work by a title it doesn't show: a translation or an
++// alternative title, which may be exactly the one searched for.
++func (c strictCandidate) foundByOtherName(query string) bool {
++	return !slices.ContainsFunc(c.titles, func(title string) bool {
++		words := strings.Fields(parsers.StrictTitle(title))
++		return !slices.ContainsFunc(strings.Fields(query), func(q string) bool {
++			return !slices.ContainsFunc(words, func(w string) bool { return strings.HasPrefix(w, q) || strings.HasPrefix(q, w) && len(w) > 3 })
++		})
++	})
++}
++
++var strictArticles = []string{"the", "a", "an", "der", "die", "das", "le", "la", "les", "el", "los", "las", "il", "lo"}
++
++// withoutArticle: names often leave out the one a title begins with.
++func withoutArticle(title string) string {
++	if first, rest, ok := strings.Cut(title, " "); ok && slices.Contains(strictArticles, first) {
++		return rest
++	}
++	return title
++}
++
++var strictSmallWords = append([]string{"of", "and", "in", "on", "at", "to", "for", "und", "et", "y", "de", "von"}, strictArticles...)
++
++func withoutSmallWords(title string) string {
++	return strings.Join(slices.DeleteFunc(strings.Fields(title), func(w string) bool { return slices.Contains(strictSmallWords, w) }), " ")
++}
++
++// neighbour says whether a work's title is ours but for articles and the like (twin), or begins or ends with it: a
++// sequel, another country's version, or the full form of what the name shortens.
++func (c strictCandidate) neighbour(title string) (twin, near bool) {
++	bare := withoutSmallWords(title)
++	title = withoutArticle(title)
++	for _, t := range c.titles {
++		t = withoutArticle(parsers.StrictTitle(t))
++		twin = twin || t == title || bare != "" && withoutSmallWords(t) == bare
++		near = near || strings.HasPrefix(t, title+" ") || strings.HasSuffix(t, " "+title)
++	}
++	return twin, near
++}
++
++// rivals returns the works with the plan's title, how many others could be meant by it, and how many are near it. With a year, only works
++// of that year and its neighbours count.
++func (a *strictMatcher) rivals(ctx executionContext, plan StrictPlan, tv bool) (same []strictCandidate, others, near int, err error) {
++	seen := make(map[int64]struct{})
++	titles := slices.Clone(plan.Titles)
++	for _, title := range plan.Titles {
++		if bare := withoutArticle(title); bare != title {
++			titles = append(titles, bare)
++		}
++	}
++	if plan.compact {
++		for _, title := range plan.Titles {
++			if compact := parsers.CompactTitle(title); compact != title {
++				titles = append(titles, compact)
++			}
++		}
++	}
++	for _, title := range titles {
++		found, err := a.search(ctx, strictSearchKey{tv: tv, query: title})
++		if err != nil {
++			return nil, 0, 0, err
++		}
++		if !plan.Year.IsNil() {
++			// "Death Race 2000" may be the title instead of a title and its year.
++			withYear := strictCandidate{titles: []string{title + " " + plan.Year.String()}}
++			all := found
++			if !found.complete {
++				if all, err = a.search(ctx, strictSearchKey{tv: tv, query: withYear.titles[0]}); err != nil {
++					return nil, 0, 0, err
++				}
++			}
++			for _, c := range all.candidates {
++				if slices.ContainsFunc(c.titles, func(t string) bool { return parsers.StrictTitle(t) == withYear.titles[0] }) {
++					others++
++				}
++			}
++		}
++		if !found.complete {
++			if plan.Year.IsNil() {
++				return nil, 1, 0, nil
++			}
++			found.candidates = nil
++			for year := plan.Year - 1; year <= plan.Year+1; year++ {
++				ofYear, err := a.search(ctx, strictSearchKey{tv: tv, query: title, year: year})
++				if err != nil {
++					return nil, 0, 0, err
++				}
++				if !ofYear.complete {
++					return nil, 1, 0, nil
++				}
++				found.candidates = append(found.candidates, ofYear.candidates...)
++			}
++		}
++		for _, c := range found.candidates {
++			if _, ok := seen[c.id]; ok {
++				continue
++			}
++			if !plan.Year.IsNil() && !c.year.IsNil() && (c.year < plan.Year-1 || c.year > plan.Year+1) {
++				continue
++			}
++			if slices.ContainsFunc(c.titles, plan.sameTitle) {
++				same = append(same, c)
++			} else if twin, isNear := c.neighbour(title); twin || c.foundByOtherName(title) || slices.ContainsFunc(c.titles, func(t string) bool {
++				return parsers.CompactTitle(parsers.StrictTitle(t)) == parsers.CompactTitle(title)
++			}) {
++				others++
++			} else if isNear || tv {
++				// whatever else a series' search finds may be what the name means
++				near++
++			} else {
++				continue
++			}
++			seen[c.id] = struct{}{}
++		}
++	}
++	return same, others, near, nil
++}
++
++// localTmdbContent is a work the content table already has: it costs no request and is not written again.
++func (c executionContext) localTmdbContent(contentType model.ContentType, id int64) (model.Content, error) {
++	return c.search.ContentById(c.Context, model.ContentRef{
++		Type: contentType, Source: model.SourceTmdb, ID: strconv.FormatInt(id, 10),
++	})
++}
++
++func (a *strictMatcher) resolve(ctx executionContext, plan StrictPlan) (content model.Content, episodes model.Episodes, err error) {
++	tv := plan.Type == model.ContentTypeTvShow
++	if !plan.Year.IsNil() {
++		// One request settles most names TMDB doesn't know in that year.
++		known := false
++		for _, title := range plan.Titles {
++			ofYear, err := a.search(ctx, strictSearchKey{tv: tv, query: title, year: plan.Year})
++			if err != nil {
++				return content, nil, err
++			}
++			known = known || slices.ContainsFunc(ofYear.candidates, func(c strictCandidate) bool {
++				return slices.ContainsFunc(c.titles, plan.sameTitle)
++			})
++		}
++		if !known {
++			return content, nil, classification.ErrUnmatched
++		}
++	}
++	same, others, near, err := a.rivals(ctx, plan, tv)
++	if err != nil {
++		return content, nil, err
++	}
++	if !tv && len(same) == 1 && same[0].adult && others+near == 0 && same[0].year == plan.Year {
++		return content, nil, errStrictAdult
++	}
++	if len(same) != 1 || others > 0 || !tv && near > 0 || same[0].adult || same[0].year.IsNil() ||
++		!plan.Year.IsNil() && same[0].year != plan.Year {
++		return content, nil, classification.ErrUnmatched
++	}
++	if !tv {
++		// a series or miniseries of the same name and time
++		series, otherSeries, nearSeries, err := a.rivals(ctx, plan, true)
++		if err != nil {
++			return content, nil, err
++		}
++		if len(series)+otherSeries+nearSeries > 0 {
++			return content, nil, classification.ErrUnmatched
++		}
++		content, err = ctx.localTmdbContent(model.ContentTypeMovie, same[0].id)
++		if errors.Is(err, classification.ErrUnmatched) {
++			strictTmdbRequests.Add(1)
++			content, err = ctx.tmdb_getMovieByTmbdId(same[0].id)
++		}
++		if err != nil {
++			return content, nil, err
++		}
++		if content.Type != model.ContentTypeMovie || !content.Runtime.Valid || content.Runtime.Uint16 < strictMinMovieRuntime {
++			return content, nil, classification.ErrUnmatched
++		}
++		return content, nil, nil
++	}
++	if len(plan.Absolute) > 0 {
++		// "Title Episode 1" may be a film
++		films, otherFilms, nearFilms, err := a.rivals(ctx, plan, false)
++		if err != nil {
++			return content, nil, err
++		}
++		if len(films)+otherFilms+nearFilms > 0 {
++			return content, nil, classification.ErrUnmatched
++		}
++	}
++	details, ok := a.shows.Get(same[0].id)
++	if !ok {
++		strictTmdbRequests.Add(1)
++		details, err = ctx.tmdbClient.TvDetails(ctx.Context, tmdb.TvDetailsRequest{
++			SeriesID: same[0].id, AppendToResponse: []string{"external_ids"},
++		})
++		if errors.Is(err, tmdb.ErrNotFound) {
++			err = classification.ErrUnmatched
++		}
++		if err != nil {
++			return content, nil, err
++		}
++		a.shows.Add(same[0].id, details)
++	}
++	episodes, ok = plan.confirmEpisodes(details)
++	if !ok {
++		return content, nil, classification.ErrUnmatched
++	}
++	if sure, err := a.secondSignal(ctx, plan, details, episodes, near); err != nil {
++		return content, nil, err
++	} else if !sure {
++		return content, nil, classification.ErrUnmatched
++	}
++	content, err = ctx.localTmdbContent(model.ContentTypeTvShow, details.ID)
++	if errors.Is(err, classification.ErrUnmatched) {
++		content, err = tmdb.TvShowDetailsToTvShowModel(details)
++	}
++	return content, episodes, err
++}
++
++// confirmEpisodes checks that the series has every episode, and in the years named.
++func (p StrictPlan) confirmEpisodes(details tmdb.TvDetailsResponse) (model.Episodes, bool) {
++	counts := make(map[int]int)
++	for _, s := range details.Seasons {
++		if s.SeasonNumber > 0 {
++			counts[s.SeasonNumber] = s.EpisodeCount
++		}
++	}
++	episodes := p.Seasons
++	if len(p.Absolute) > 0 {
++		if len(counts) != 1 || counts[1] == 0 {
++			return nil, false
++		}
++		episodes = model.Episodes{}
++		for _, e := range p.Absolute {
++			episodes = episodes.AddEpisode(1, e)
++		}
++	}
++	for season, numbers := range episodes {
++		before := 0
++		for s, n := range counts {
++			if s < season {
++				before += n
++			}
++		}
++		for e := range numbers {
++			if p.SeasonByName && season > 1 && e > before {
++				return nil, false
++			}
++			if e < 1 || e > counts[season] {
++				return nil, false
++			}
++		}
++	}
++	for _, year := range p.LaterYears {
++		fits := year == strictYear(details.FirstAirDate)
++		for _, season := range details.Seasons {
++			if _, ok := episodes[season.SeasonNumber]; ok {
++				aired := strictYear(season.AirDate)
++				fits = fits || !aired.IsNil() && (year == aired || year == aired+1)
++			}
++		}
++		if !fits {
++			return nil, false
++		}
++	}
++	return episodes, len(episodes) > 0
++}
++
++var strictCommonWords = []string{
++	"the", "and", "for", "from", "with", "der", "die", "das", "und", "les", "des", "une", "los", "las", "del", "che", "per", "una",
++}
++
++// specificTitle says whether the title alone is hardly ever given twice: three words that say something.
++func specificTitle(title string) bool {
++	n := 0
++	for _, word := range strings.Fields(title) {
++		if len([]rune(word)) >= 3 && !slices.Contains(strictCommonWords, word) {
++			n++
++		}
++	}
++	return n >= 3
++}
++
++// secondSignal looks for something besides the title that only fits this series: its first year, the year of the
++// season, or the name of an episode. A title of several telling words, which is the series' own, needs none. Whatever
++// a name says besides the episode's number has to be that episode's name; and where other works are near in title,
++// only such a name decides.
++func (a *strictMatcher) secondSignal(
++	ctx executionContext, plan StrictPlan, details tmdb.TvDetailsResponse, episodes model.Episodes, near int,
++) (bool, error) {
++	named := false
++	for _, t := range plan.Texts {
++		season, err := a.season(ctx, strictSeasonKey{details.ID, t.season})
++		if err != nil {
++			return false, err
++		}
++		fits := t.plain
++		for _, e := range season.Episodes {
++			if name := parsers.StrictTitle(e.Name); slices.Contains(t.episodes, e.EpisodeNumber) && parsers.IsNamed(t.text, name) {
++				fits = true
++				named = named || parsers.TellingName(name)
++			}
++		}
++		for _, e := range season.Episodes {
++			name := parsers.StrictTitle(e.Name)
++			begins := slices.ContainsFunc(t.behind, func(behind string) bool { return strings.HasPrefix(behind+" ", name+" ") })
++			if !slices.Contains(t.episodes, e.EpisodeNumber) && (begins && (t.plain || len(name) > len(t.text)) ||
++				parsers.TellingName(name) && parsers.IsNamed(t.text, name) || t.plain && name == t.text) {
++				return false, nil
++			}
++		}
++		if !fits {
++			return false, nil
++		}
++	}
++	if named || near > 0 {
++		return named, nil
++	}
++	if !plan.Year.IsNil() || slices.ContainsFunc([]string{details.Name, details.OriginalName}, func(title string) bool {
++		return plan.sameTitle(title) && specificTitle(parsers.StrictTitle(title))
++	}) {
++		return true, nil
++	}
++	for _, s := range details.Seasons {
++		if _, ok := episodes[s.SeasonNumber]; ok && len(episodes) == 1 && slices.Contains(plan.LaterYears, strictYear(s.AirDate)) {
++			return true, nil
++		}
++	}
++	return false, nil
++}
++
++func (a *strictMatcher) season(ctx executionContext, key strictSeasonKey) (tmdb.TvSeasonResponse, error) {
++	if response, ok := a.seasons.Get(key); ok {
++		return response, nil
++	}
++	strictTmdbRequests.Add(1)
++	response, err := ctx.tmdbClient.TvSeason(ctx.Context, tmdb.TvSeasonRequest{SeriesID: key.series, SeasonNumber: key.season})
++	if errors.Is(err, tmdb.ErrNotFound) {
++		err = classification.ErrUnmatched
++	}
++	if err == nil {
++		a.seasons.Add(key, response)
++	}
++	return response, err
++}
+diff --git a/internal/classifier/strict_test.go b/internal/classifier/strict_test.go
+--- a/internal/classifier/strict_test.go
++++ b/internal/classifier/strict_test.go
+@@ -0,0 +1,517 @@
++package classifier
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"testing"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/classifier/classification"
++	"github.com/bitmagnet-io/bitmagnet/internal/model"
++	"github.com/bitmagnet-io/bitmagnet/internal/tmdb"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/mock"
++	"github.com/stretchr/testify/require"
++)
++
++const gb = 1_000_000_000
++
++// strictTorrent is a torrent of one file without files, else of several files of 1 GB ("name=size in MB" for others).
++func strictTorrent(name string, files ...string) model.Torrent {
++	t := model.Torrent{Name: name, Size: gb, FilesStatus: model.FilesStatusSingle, Extension: model.FileExtensionFromPath(name)}
++	if len(files) > 0 {
++		t.FilesStatus, t.Extension = model.FilesStatusMulti, model.NullString{}
++		for i, f := range files {
++			size := uint(gb)
++			if path, mb, ok := strings.Cut(f, "="); ok {
++				f, size = path, 0
++				for _, digit := range mb {
++					size = size*10 + uint(digit-'0')
++				}
++				size *= 1_000_000
++			}
++			t.Files = append(t.Files, model.TorrentFile{Index: uint(i), Path: f, Size: size, Extension: model.FileExtensionFromPath(f)})
++		}
++	}
++	return t
++}
++
++func TestStrictPlan(t *testing.T) {
++	const mangled = "meister.-eder.und.sein.-pumuckl.-s-01-e-01.-german.-ac-3.1080p.-blu-ray.x-265-fu-n"
++	const clean = "Meister.Eder.und.sein.Pumuckl.S01E01.German.AC3.1080p.BluRay.x265-FuN"
++	for _, tc := range []struct {
++		name    string
++		torrent model.Torrent
++		want    string // "" = no plan, else "<type> <title>|<year>|<episodes>"
++	}{
++		{"mangled name, good file", strictTorrent(mangled, clean+".mkv", clean+".mp4=400", "x_meta.xml=1"), "tv_show meister eder und sein pumuckl|0|S01E01"},
++		{"short mangled name", strictTorrent("meister.-eder.und.sein.-pumuckl.-s-01-e-07", "Meister.Eder.und.sein.Pumuckl.S01E07.mp4"), "tv_show meister eder und sein pumuckl|0|S01E07"},
++		{"mangled name alone", strictTorrent("the.-quiet.-harbour.-s-02-e-13.-german.-ac-3.1080p.mkv"), "tv_show the quiet harbour|0|S02E13"},
++		{"site prefix", strictTorrent("www.UIndex.org    -    The Quiet Harbour And The Sea (2025) 1080p BluRay 5.1-WORLD", "The.Quiet.Harbour.And.The.Sea.2025.1080p.BluRay.x264.mp4"), "movie the quiet harbour and the sea|2025|"},
++		{"site prefix in brackets", strictTorrent("[site.example] The Quiet Harbour (2019) 720p WEB-DL.mkv"), "movie the quiet harbour|2019|"},
++		{"only the file names the film", strictTorrent("00871 1080p", "The.Quiet.Harbour.2019.1080p.BluRay.x264.mkv"), "movie the quiet harbour|2019|"},
++		{"pack", strictTorrent("The Quiet Harbour S01-S02 720p", "S1/The.Quiet.Harbour.S01E01.mkv", "S1/The.Quiet.Harbour.S01E02.mkv", "S2/The.Quiet.Harbour.S02E01.mkv"), "tv_show the quiet harbour|0|S01E01-02, S02E01"},
++		{"sample beside the episode", strictTorrent("The.Quiet.Harbour.S01E01.720p", "The.Quiet.Harbour.S01E01.720p.mkv", "sample.mkv=30"), "tv_show the quiet harbour|0|S01E01"},
++		{"two episodes in one", strictTorrent("The.Quiet.Harbour.S01E01E02.720p.mkv"), "tv_show the quiet harbour|0|S01E01-02"},
++
++		{"review: S01E12.5", strictTorrent("The.Quiet.Harbour.Master.S01E12.5.1080p.WEB.mkv"), ""},
++		{"review: E12.5", strictTorrent("The.Quiet.Harbour.Master.E12.5.1080p.WEB.mkv"), ""},
++		{"review: S01E01.E02", strictTorrent("The.Quiet.Harbour.Master.S01E01.E02.1080p.WEB.mkv"), ""},
++		{"review: S01E01+E02", strictTorrent("The.Quiet.Harbour.Master.S01E01+E02.1080p.WEB.mkv"), ""},
++		{"review: S01E01+02", strictTorrent("The.Quiet.Harbour.Master.S01E01+02.1080p.WEB.mkv"), ""},
++		{"review: S01E01,02", strictTorrent("The.Quiet.Harbour.Master.S01E01,02.1080p.WEB.mkv"), ""},
++		{"review: S01E01.02", strictTorrent("The.Quiet.Harbour.Master.S01E01.02.1080p.WEB.mkv"), ""},
++		{"review: S01E01~03", strictTorrent("The.Quiet.Harbour.Master.S01E01~03.1080p.WEB.mkv"), ""},
++		{"review: S01E01 - 03", strictTorrent("The.Quiet.Harbour.Master.S01E01 - 03.1080p.WEB.mkv"), ""},
++		{"review: S01E01 - E03", strictTorrent("The.Quiet.Harbour.Master.S01E01 - E03.1080p.WEB.mkv"), ""},
++		{"review: S01E01 to E03", strictTorrent("The.Quiet.Harbour.Master.S01E01 to E03.1080p.WEB.mkv"), ""},
++		{"review: 1x01.1x02", strictTorrent("The.Quiet.Harbour.Master.1x01.1x02.1080p.WEB.mkv"), ""},
++		{"review: 1x01+02", strictTorrent("The.Quiet.Harbour.Master.1x01+02.1080p.WEB.mkv"), ""},
++		{"review: E01-E12", strictTorrent("The.Quiet.Harbour.Master.E01-E12.1080p.WEB.mkv"), ""},
++		{"review: EP01-12", strictTorrent("The.Quiet.Harbour.Master.EP01-12.1080p.WEB.mkv"), ""},
++		{"review: Episode 1-3", strictTorrent("The.Quiet.Harbour.Master.Episode 1-3.1080p.WEB.mkv"), ""},
++		{"review: E05 Temporada 2", strictTorrent("The.Quiet.Harbour.Master.E05 Temporada 2.1080p.WEB.mkv"), ""},
++		{"review: E05 Staffel 2", strictTorrent("The.Quiet.Harbour.Master.E05 Staffel 2.1080p.WEB.mkv"), ""},
++		{"review: S01E05 Part 2", strictTorrent("The.Quiet.Harbour.Master.S01E05 Part 2.1080p.WEB.mkv"), ""},
++		{"review: S01E05.OVA", strictTorrent("The.Quiet.Harbour.Master.S01E05.OVA.1080p.WEB.mkv"), ""},
++		{"review: S01E05 OVA 2", strictTorrent("The.Quiet.Harbour.Master.S01E05 OVA 2.1080p.WEB.mkv"), ""},
++		{"review: S01E05 SP", strictTorrent("The.Quiet.Harbour.Master.S01E05 SP.1080p.WEB.mkv"), ""},
++		{"second half of a season", strictTorrent("The Quiet Harbour Master S03 Part 2 1080p", "The.Quiet.Harbour.Master.S03E01.mkv", "The.Quiet.Harbour.Master.S03E02.mkv"), ""},
++		{"name says more than the title", strictTorrent("The Quiet Harbour Master Australia", "The.Quiet.Harbour.Master.S01E01.720p.mkv"), ""},
++		{"name says part two", strictTorrent("The Quiet Harbour 2 1080p", "The.Quiet.Harbour.2019.1080p.mkv"), ""},
++		{"file says part two", strictTorrent("Harbour 2015 1080p BluRay", "harbour2.mkv"), ""},
++		{"folder of another season", strictTorrent("The Quiet Harbour Master", "Season 2/The Quiet Harbour Master S01E05.mkv"), ""},
++		{"folder gives the season, file none", strictTorrent("The Quiet Harbour Master", "Season 2/The Quiet Harbour Master E05.mkv"), ""},
++		{"season in the bracket", strictTorrent("[Season 2] The Quiet Harbour Master E05 1080p.mkv"), ""},
++		{"year in the bracket", strictTorrent("[1959] The Quiet Harbour Master S01E02 1080p.mkv"), ""},
++		{"bracket is the title", strictTorrent("[REC].2.2009.1080p.BluRay.mkv"), ""},
++		{"site with dots before a title", strictTorrent("www.site.org.Call.Me.By.Your.Harbour.2017.1080p.mkv"), "-"},
++		{"review 2: S03 Part2", strictTorrent("The Quiet Harbour Master S03 Part2 1080p", "The.Quiet.Harbour.Master.S03E01.mkv", "The.Quiet.Harbour.Master.S03E02.mkv"), ""},
++		{"review 2: S03 Pt2", strictTorrent("The Quiet Harbour Master S03 Pt2 1080p", "The.Quiet.Harbour.Master.S03E01.mkv", "The.Quiet.Harbour.Master.S03E02.mkv"), ""},
++		{"review 2: S03 P2", strictTorrent("The Quiet Harbour Master S03 P2 1080p", "The.Quiet.Harbour.Master.S03E01.mkv", "The.Quiet.Harbour.Master.S03E02.mkv"), ""},
++		{"review 2: S03 Vol2", strictTorrent("The Quiet Harbour Master S03 Vol2 1080p", "The.Quiet.Harbour.Master.S03E01.mkv", "The.Quiet.Harbour.Master.S03E02.mkv"), ""},
++		{"review 2: S03 Cour2", strictTorrent("The Quiet Harbour Master S03 Cour2 1080p", "The.Quiet.Harbour.Master.S03E01.mkv", "The.Quiet.Harbour.Master.S03E02.mkv"), ""},
++		{"review 2: S03 Parte 2", strictTorrent("The Quiet Harbour Master S03 Parte 2 1080p", "The.Quiet.Harbour.Master.S03E01.mkv", "The.Quiet.Harbour.Master.S03E02.mkv"), ""},
++		{"review 2: S03 Partie 2", strictTorrent("The Quiet Harbour Master S03 Partie 2 1080p", "The.Quiet.Harbour.Master.S03E01.mkv", "The.Quiet.Harbour.Master.S03E02.mkv"), ""},
++		{"review 2: S03 Book 2", strictTorrent("The Quiet Harbour Master S03 Book 2 1080p", "The.Quiet.Harbour.Master.S03E01.mkv", "The.Quiet.Harbour.Master.S03E02.mkv"), ""},
++		{"review 2: S03 Chapter 2", strictTorrent("The Quiet Harbour Master S03 Chapter 2 1080p", "The.Quiet.Harbour.Master.S03E01.mkv", "The.Quiet.Harbour.Master.S03E02.mkv"), ""},
++		{"review 2: S03 Del 2", strictTorrent("The Quiet Harbour Master S03 Del 2 1080p", "The.Quiet.Harbour.Master.S03E01.mkv", "The.Quiet.Harbour.Master.S03E02.mkv"), ""},
++		{"review 2: S03 II", strictTorrent("The Quiet Harbour Master S03 II 1080p", "The.Quiet.Harbour.Master.S03E01.mkv", "The.Quiet.Harbour.Master.S03E02.mkv"), ""},
++		{"review 2: S01E01(02)", strictTorrent("The.Quiet.Harbour.Master.S01E01(02).1080p.WEB.mkv"), ""},
++		{"review 2: S01E01[02]", strictTorrent("The.Quiet.Harbour.Master.S01E01[02].1080p.WEB.mkv"), ""},
++		{"review 2: S01E01;02", strictTorrent("The.Quiet.Harbour.Master.S01E01;02.1080p.WEB.mkv"), ""},
++		{"review 2: S01E01=02", strictTorrent("The.Quiet.Harbour.Master.S01E01=02.1080p.WEB.mkv"), ""},
++		{"review 2: S01E01•02", strictTorrent("The.Quiet.Harbour.Master.S01E01•02.1080p.WEB.mkv"), ""},
++		{"review 2: S01E01、02", strictTorrent("The.Quiet.Harbour.Master.S01E01、02.1080p.WEB.mkv"), ""},
++		{"review 2: S01E01.y.02", strictTorrent("The.Quiet.Harbour.Master.S01E01.y.02.1080p.WEB.mkv"), ""},
++		{"review 2: S01E01.et.02", strictTorrent("The.Quiet.Harbour.Master.S01E01.et.02.1080p.WEB.mkv"), ""},
++		{"review 2: S01E01.und.02", strictTorrent("The.Quiet.Harbour.Master.S01E01.und.02.1080p.WEB.mkv"), ""},
++		{"review 2: S01E01-24", strictTorrent("The.Quiet.Harbour.Master.S01E01-24.1080p.WEB.mkv"), ""},
++		{"review 2: folder Part 2", strictTorrent("The Quiet Harbour Master", "Part 2/The Quiet Harbour Master S01E05.mkv"), ""},
++		{"review 2: folder Part2", strictTorrent("The Quiet Harbour Master", "Part2/The Quiet Harbour Master S01E05.mkv"), ""},
++		{"review 2: folder 2", strictTorrent("The Quiet Harbour Master", "2/The Quiet Harbour Master S01E05.mkv"), ""},
++		{"review 2: folder II", strictTorrent("The Quiet Harbour Master", "II/The Quiet Harbour Master S01E05.mkv"), ""},
++		{"review 2: folder Vol 2", strictTorrent("The Quiet Harbour Master", "Vol 2/The Quiet Harbour Master S01E05.mkv"), ""},
++		{"review 2: folder Book 2", strictTorrent("The Quiet Harbour Master", "Book 2/The Quiet Harbour Master S01E05.mkv"), ""},
++		{"review 2: folder T2", strictTorrent("The Quiet Harbour Master", "T2/The Quiet Harbour Master S01E05.mkv"), ""},
++		{"review 2: folder Series2", strictTorrent("The Quiet Harbour Master", "Series2/The Quiet Harbour Master S01E05.mkv"), ""},
++		{"review 2: folder OVAs", strictTorrent("The Quiet Harbour Master", "OVAs/The Quiet Harbour Master S01E05.mkv"), ""},
++		{"review 2: folder Seizoen 2", strictTorrent("The Quiet Harbour Master", "Seizoen 2/The Quiet Harbour Master S01E05.mkv"), ""},
++		{"review 2: folder Other Show", strictTorrent("The Quiet Harbour Master", "Other Show/The Quiet Harbour Master S01E05.mkv"), ""},
++		{"review 2: folder The Quiet Harbour Master 2", strictTorrent("The Quiet Harbour Master", "The Quiet Harbour Master 2/The Quiet Harbour Master S01E05.mkv"), ""},
++		{"review 2: folder The Quiet Harbour Master US", strictTorrent("The Quiet Harbour Master", "The Quiet Harbour Master US/The Quiet Harbour Master S01E05.mkv"), ""},
++		{"review 2: folder The Quiet Harbour Master (1978)", strictTorrent("The Quiet Harbour Master", "The Quiet Harbour Master (1978)/The Quiet Harbour Master S01E05.mkv"), ""},
++		{"folder of a sequel", strictTorrent("Harbour 1080p", "Harbour 2/Harbour.2015.1080p.mkv"), ""},
++		{"edition in the bracket", strictTorrent("[US] The Quiet Harbour Master S01E01 1080p.mkv"), ""},
++		{"title in the bracket", strictTorrent("[Harbour.Lights].Harbour.2019.1080p.mkv"), ""},
++		{"only spelt alike without spaces", strictTorrent("Now Here 2023 1080p", "Nowhere.2023.1080p.BluRay.mkv"), ""},
++		{"part behind the technical terms", strictTorrent("Harbour.2019.1080p.Part2.mkv"), ""},
++		{"making of behind them", strictTorrent("Harbour.2019.1080p.BluRay.Making-Of.mkv"), ""},
++		{"fan cut behind them", strictTorrent("Harbour.2019.1080p.Fan.Cut.mkv"), ""},
++		{"season folder that agrees", strictTorrent("The Quiet Harbour Master", "Season 1/The Quiet Harbour Master S01E05.mkv"), "tv_show the quiet harbour master|0|S01E05"},
++		{"review 3: 2018 The.Return S01E05", strictTorrent("The.Quiet.Harbour.Master.2018.The.Return.S01E05.1080p.mkv"), ""},
++		{"review 3: 2018 US S01E05", strictTorrent("The.Quiet.Harbour.Master.2018.US.S01E05.1080p.mkv"), ""},
++		{"review 3: 2018 Australia S01E05", strictTorrent("The.Quiet.Harbour.Master.2018.Australia.S01E05.1080p.mkv"), ""},
++		{"review 3: 2018 Junior S01E05", strictTorrent("The.Quiet.Harbour.Master.2018.Junior.S01E05.1080p.mkv"), ""},
++		{"review 3: 2018 Part.2 E05", strictTorrent("The.Quiet.Harbour.Master.2018.Part.2.E05.1080p.mkv"), ""},
++		{"review 3: 2018 II E05", strictTorrent("The.Quiet.Harbour.Master.2018.II.E05.1080p.mkv"), ""},
++		{"review 3: 2018 Season.Two E05", strictTorrent("The.Quiet.Harbour.Master.2018.Season.Two.E05.1080p.mkv"), ""},
++		{"review 3: 2018 OVA E05", strictTorrent("The.Quiet.Harbour.Master.2018.OVA.E05.1080p.mkv"), ""},
++		{"review 3: film Web.of.Lies.1080p", strictTorrent("Harbour.2019.Web.of.Lies.1080p.mkv"), ""},
++		{"review 3: film BluRay.The.Return.1080p", strictTorrent("Harbour.2019.BluRay.The.Return.1080p.mkv"), ""},
++		{"review 3: film 1080p.II", strictTorrent("Harbour.2019.1080p.II.mkv"), ""},
++		{"review 3: film 1080p.BluRay.Sequel", strictTorrent("Harbour.2019.1080p.BluRay.Sequel.mkv"), ""},
++		{"review 3: film 1080p.BluRay.Stage.Play", strictTorrent("Harbour.2019.1080p.BluRay.Stage.Play.mkv"), ""},
++		{"review 3: [Specials]", strictTorrent("[Specials] The Quiet Harbour Master E05 1080p.mkv"), ""},
++		{"review 3: [Special]", strictTorrent("[Special] The Quiet Harbour Master E05 1080p.mkv"), ""},
++		{"review 3: [Movie]", strictTorrent("[Movie] The Quiet Harbour Master E05 1080p.mkv"), ""},
++		{"review 3: [Part 2]", strictTorrent("[Part 2] The Quiet Harbour Master E05 1080p.mkv"), ""},
++		{"review 3: [Trailer]", strictTorrent("[Trailer] Harbour 2019 1080p.mkv"), ""},
++		{"review 3: [Parody]", strictTorrent("[Parody] Harbour 2019 1080p.mkv"), ""},
++		{"review 3: [Recap]", strictTorrent("[Recap] Harbour 2019 1080p.mkv"), ""},
++		{"review 3: [Commentary]", strictTorrent("[Commentary] Harbour 2019 1080p.mkv"), ""},
++		{"review 3: S01E12½", strictTorrent("The.Quiet.Harbour.Master.S01E12½.1080p.WEB.mkv"), ""},
++		{"review 3: S01E05.½", strictTorrent("The.Quiet.Harbour.Master.S01E05.½.1080p.WEB.mkv"), ""},
++		{"review 3: S01E05.Ⅱ", strictTorrent("The.Quiet.Harbour.Master.S01E05.Ⅱ.1080p.WEB.mkv"), ""},
++		{"review 3: S03 1080p 13-24", strictTorrent("The Quiet Harbour Master S03 1080p 13-24", "The.Quiet.Harbour.Master.S03E01.mkv", "The.Quiet.Harbour.Master.S03E02.mkv"), ""},
++		{"review 3: name Movie", strictTorrent("The Quiet Harbour Master Movie", "The.Quiet.Harbour.Master.S01E05.mkv"), ""},
++		{"review 3: name Final", strictTorrent("The Quiet Harbour Master Final", "The.Quiet.Harbour.Master.S01E05.mkv"), ""},
++		{"review 3: folder Season 1 1080p Deleted", strictTorrent("The Quiet Harbour Master", "Season 1 1080p Deleted/The.Quiet.Harbour.Master.S01E05.mkv"), ""},
++		{"review 3: folder Season 1 DVD Shorts", strictTorrent("The Quiet Harbour Master", "Season 1 DVD Shorts/The.Quiet.Harbour.Master.S01E05.mkv"), ""},
++		{"ordinary tail of a film", strictTorrent("www.UIndex.org    -    Harbour 2019 1080p AMZN WEB-DL DDP5 1 Atmos H 264-GRP", "Harbour.2019.1080p.AMZN.WEB-DL.DDP5.1.Atmos.H.264-GRP.mkv"), "movie harbour|2019|"},
++		{"review 4: film (2019) - Reborn [1080p]", strictTorrent("Harbour (2019) - Reborn [1080p].mkv"), ""},
++		{"review 4: film (2019) (Musical) [1080p]", strictTorrent("Harbour (2019) (Musical) [1080p].mkv"), ""},
++		{"review 4: film (2019) 1080p (India)", strictTorrent("Harbour (2019) 1080p (India).mkv"), ""},
++		{"review 4: film (2019) [India] [1080p]", strictTorrent("Harbour (2019) [India] [1080p].mkv"), ""},
++		{"review 4: film 2019 1080p (Short)", strictTorrent("Harbour 2019 1080p (Short).mkv"), ""},
++		{"review 4: film 2019 1080p BluRay - Sequel", strictTorrent("Harbour 2019 1080p BluRay - Sequel.mkv"), ""},
++		{"review 4: [Specials]", strictTorrent("[Specials] The Quiet Harbour Master 1080p", "The.Quiet.Harbour.Master.S01E05.mkv"), ""},
++		{"review 4: [Special]", strictTorrent("[Special] The Quiet Harbour Master 1080p", "The.Quiet.Harbour.Master.S01E05.mkv"), ""},
++		{"review 4: [Movie]", strictTorrent("[Movie] The Quiet Harbour Master 1080p", "The.Quiet.Harbour.Master.S01E05.mkv"), ""},
++		{"review 4: [US]", strictTorrent("[US] The Quiet Harbour Master 1080p", "The.Quiet.Harbour.Master.S01E05.mkv"), ""},
++		{"review 4: [Part 2]", strictTorrent("[Part 2] The Quiet Harbour Master 1080p", "The.Quiet.Harbour.Master.S01E05.mkv"), ""},
++		{"review 4: [Parody]", strictTorrent("[Parody] The Quiet Harbour Master 1080p", "The.Quiet.Harbour.Master.S01E05.mkv"), ""},
++		{"review 4: [2]", strictTorrent("[2] The Quiet Harbour Master 1080p", "The.Quiet.Harbour.Master.S01E05.mkv"), ""},
++		{"review 4: 【特別編】", strictTorrent("【特別編】 The Quiet Harbour Master 1080p", "The.Quiet.Harbour.Master.S01E05.mkv"), ""},
++		{"review 4: [Trailer]", strictTorrent("[Trailer] Harbour 1080p", "Harbour.2019.1080p.mkv"), ""},
++		{"review 4: [Making of]", strictTorrent("[Making of] Harbour 1080p", "Harbour.2019.1080p.mkv"), ""},
++		{"review 4: [Commentary]", strictTorrent("[Commentary] Harbour 1080p", "Harbour.2019.1080p.mkv"), ""},
++		{"review 4: [Harbour Lights]", strictTorrent("[Harbour Lights] Harbour 1080p", "Harbour.2019.1080p.mkv"), ""},
++		{"review 4: Ⅱ", strictTorrent("Harbour Ⅱ 1080p", "Harbour.2019.1080p.mkv"), ""},
++		{"review 4: 2 10bit", strictTorrent("Harbour 2 10bit 1080p", "Harbour.2019.1080p.mkv"), ""},
++		{"review 4: E04-5.1ch", strictTorrent("The.Quiet.Harbour.Master.S01E04-5.1ch.mkv"), ""},
++		{"review 4: S01 - Webisodes", strictTorrent("The Quiet Harbour Master S01 - Webisodes", "The.Quiet.Harbour.Master.S01E01.mkv", "The.Quiet.Harbour.Master.S01E02.mkv"), ""},
++		{"review 4: S01 (Webisodes) [1080p]", strictTorrent("The Quiet Harbour Master S01 (Webisodes) [1080p]", "The.Quiet.Harbour.Master.S01E01.mkv", "The.Quiet.Harbour.Master.S01E02.mkv"), ""},
++		{"review 4: folder Season 1 (Shorts)", strictTorrent("The Quiet Harbour Master", "Season 1 (Shorts)/The.Quiet.Harbour.Master.S01E05.mkv"), ""},
++		{"review 4: folder Season 1 - Reboot", strictTorrent("The Quiet Harbour Master", "Season 1 - Reboot/The.Quiet.Harbour.Master.S01E05.mkv"), ""},
++		{"brackets and site at the end", strictTorrent("Harbour (2019) [1080p] [BluRay] [5.1] [YTS.MX]", "Harbour.2019.1080p.BluRay.x264.AAC5.1-[YTS.MX].mp4"), "movie harbour|2019|"},
++		{"review 4: [Short]", strictTorrent("[Short] Harbour 2019 1080p.mkv"), ""},
++		{"review 4: [Musical]", strictTorrent("[Musical] Harbour 1080p", "Harbour.2019.1080p.mkv"), ""},
++		{"review 4: 5: [II]", strictTorrent("[II] The Quiet Harbour Master S01E05 1080p.mkv"), ""},
++		{"review 4: 5: [Two]", strictTorrent("[Two] The Quiet Harbour Master S01E05 1080p.mkv"), ""},
++		{"review 4: 5: [2nd]", strictTorrent("[2nd] The Quiet Harbour Master S01E05 1080p.mkv"), ""},
++		{"review 4: 5: [Final]", strictTorrent("[Final] The Quiet Harbour Master S01E05 1080p.mkv"), ""},
++		{"review 4: 5: [India]", strictTorrent("[India] The Quiet Harbour Master S01E05 1080p.mkv"), ""},
++		{"review 4: 5: [1-12]", strictTorrent("[1-12] The Quiet Harbour Master S01E05 1080p.mkv"), ""},
++		{"review 4: 5: [02v2]", strictTorrent("[02v2] The Quiet Harbour Master S01E05 1080p.mkv"), ""},
++		{"review 4: 5: [Deleted]", strictTorrent("[Deleted] The Quiet Harbour Master S01E05 1080p.mkv"), ""},
++		{"review 4: 5: 【二期】", strictTorrent("【二期】 The Quiet Harbour Master S01E05 1080p.mkv"), ""},
++		{"review 4: 5: a part, then the size", strictTorrent("Harbour 2 700MB 1080p", "Harbour.2019.1080p.mkv"), ""},
++		{"review 6: word breaks differ", strictTorrent("Now.Here.2019.1080p.WEB.H-264-GRP", "nowhere.2019.1080p.web.h264-grp.mkv"), ""},
++		{"files contradict the name", strictTorrent("The Quiet Harbour S01E01 720p", "Another.Show.S01E01.720p.mkv"), ""},
++		{"file has another episode", strictTorrent("The Quiet Harbour S01E01 720p", "The.Quiet.Harbour.S01E02.720p.mkv"), ""},
++		{"file has another year", strictTorrent("The Quiet Harbour 2019 720p", "The.Quiet.Harbour.1959.720p.mkv"), ""},
++		{"an unnamed file in a pack", strictTorrent("The Quiet Harbour S01 720p", "The.Quiet.Harbour.S01E01.mkv", "something else.mkv"), ""},
++		{"season missing from the files", strictTorrent("The Quiet Harbour S01-S02 720p", "The.Quiet.Harbour.S01E01.mkv", "The.Quiet.Harbour.S01E02.mkv"), ""},
++		{"several films", strictTorrent("The Quiet Harbour 2019 720p", "The.Quiet.Harbour.2019.720p.mkv", "The.Quiet.Harbour.2.2021.720p.mkv"), ""},
++		{"collection", strictTorrent("The Quiet Harbour Trilogy 2019 1080p BluRay", "The.Quiet.Harbour.2019.720p.mkv"), ""},
++		{"about the film", strictTorrent("The.Quiet.Harbour.2019.Deleted.Scenes.1080p.mkv"), ""},
++		{"trailer", strictTorrent("The.Quiet.Harbour.2019.Trailer.1080p.mkv"), ""},
++		{"soundtrack beside a clip", strictTorrent("The Quiet Harbour 2019 1080p", "The.Quiet.Harbour.2019.1080p.mkv=500", "01 Theme.flac=900"), ""},
++		{"a date", strictTorrent("The Quiet Harbour 2019.05.04 720p.mkv"), ""},
++		{"two years", strictTorrent("The Quiet Harbour 1959-2019 720p BluRay.mkv"), ""},
++		{"title is a year", strictTorrent("2012 2009 1080p BluRay.mkv"), ""},
++		{"no year, no episode", strictTorrent("The Quiet Harbour 1080p BluRay.mkv"), ""},
++		{"no sign of a film", strictTorrent("The Quiet Harbour 2019.mkv"), ""},
++		{"unknown words behind the year", strictTorrent("The Quiet Harbour 2019 Week 9 Results 1080p.mkv"), ""},
++		{"product code", strictTorrent("ABC-123.mkv"), ""},
++		{"music", strictTorrent("The Quiet Harbour S01E01", "The.Quiet.Harbour.S01E01.mp3"), ""},
++		{"book", strictTorrent("The Quiet Harbour (2019).epub"), ""},
++		{"software", strictTorrent("The Quiet Harbour 2019 1080p", "setup.exe"), ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			plan, ok := NewStrictPlan(tc.torrent)
++			got := ""
++			if ok {
++				got = plan.Type.String() + " " + plan.Titles[0] + "|" + plan.Year.String() + "|" + plan.Seasons.String()
++			}
++			if tc.want == "-" {
++				assert.True(t, got == "" || strings.Contains(got, "call me by your harbour"), got)
++				return
++			}
++			assert.Equal(t, tc.want, strings.Replace(got, "||", "|0|", 1))
++		})
++	}
++	cut := strictTorrent("The Quiet Harbour S01", "The.Quiet.Harbour.S01E01.mkv")
++	cut.FilesStatus = model.FilesStatusOverThreshold
++	_, ok := NewStrictPlan(cut)
++	assert.False(t, ok, "only some of the files are known")
++}
++
++// fakeTmdb knows a few works and answers searches by words, as TMDB does.
++type fakeTmdb struct {
++	tmdb.Client
++	movies   []tmdb.SearchMovieResult
++	shows    []tmdb.SearchTvResult
++	runtime  int
++	seasons  []int // episodes of season 1, 2, ...
++	episode  string
++	requests int
++	down     error // what TvDetails and the searches answer instead
++	gone     error // what TvDetails answers
++}
++
++func fakeHit(query string, titles ...string) bool {
++	for _, title := range titles {
++		if strings.Contains(strings.ToLower(title), query) {
++			return true
++		}
++	}
++	return false
++}
++
++func (f *fakeTmdb) SearchMovie(_ context.Context, r tmdb.SearchMovieRequest) (response tmdb.SearchMovieResponse, _ error) {
++	f.requests++
++	for _, m := range f.movies {
++		if fakeHit(r.Query, m.Title, m.OriginalTitle, m.Overview) && (r.PrimaryReleaseYear.IsNil() || strictYear(m.ReleaseDate) == r.PrimaryReleaseYear) {
++			response.Results = append(response.Results, m)
++		}
++	}
++	response.TotalPages = 1
++	return response, nil
++}
++
++func (f *fakeTmdb) SearchTv(_ context.Context, r tmdb.SearchTvRequest) (response tmdb.SearchTvResponse, _ error) {
++	f.requests++
++	if f.down != nil {
++		return response, f.down
++	}
++	for _, s := range f.shows {
++		if fakeHit(r.Query, s.Name, s.OriginalName, s.Overview) && (r.FirstAirDateYear.IsNil() || strictYear(s.FirstAirDate) == r.FirstAirDateYear) {
++			response.Results = append(response.Results, s)
++		}
++	}
++	response.TotalPages = 1
++	return response, nil
++}
++
++func (f *fakeTmdb) MovieDetails(_ context.Context, r tmdb.MovieDetailsRequest) (d tmdb.MovieDetailsResponse, _ error) {
++	for _, m := range f.movies {
++		if m.ID == r.ID {
++			d.ID, d.Title, d.OriginalTitle, d.ReleaseDate, d.Adult, d.Runtime = m.ID, m.Title, m.OriginalTitle, m.ReleaseDate, m.Adult, f.runtime
++		}
++	}
++	return d, nil
++}
++
++func (f *fakeTmdb) TvDetails(_ context.Context, r tmdb.TvDetailsRequest) (d tmdb.TvDetailsResponse, _ error) {
++	if f.gone != nil {
++		return d, f.gone
++	}
++	for _, s := range f.shows {
++		if s.ID == r.SeriesID {
++			d.ID, d.Name, d.OriginalName, d.FirstAirDate, d.LastAirDate = s.ID, s.Name, s.OriginalName, s.FirstAirDate, s.FirstAirDate
++		}
++	}
++	for i, n := range f.seasons {
++		season := struct {
++			AirDate      string `json:"air_date"`
++			EpisodeCount int    `json:"episode_count"`
++			ID           int64  `json:"id"`
++			Name         string `json:"name"`
++			Overview     string `json:"overview"`
++			PosterPath   string `json:"poster_path"`
++			SeasonNumber int    `json:"season_number"`
++		}{EpisodeCount: n, SeasonNumber: i + 1, AirDate: d.FirstAirDate}
++		d.Seasons = append(d.Seasons, season)
++	}
++	return d, nil
++}
++
++func (f *fakeTmdb) TvSeason(_ context.Context, r tmdb.TvSeasonRequest) (s tmdb.TvSeasonResponse, _ error) {
++	s.Episodes = append(s.Episodes, struct {
++		AirDate       string `json:"air_date"`
++		EpisodeNumber int    `json:"episode_number"`
++		Name          string `json:"name"`
++	}{EpisodeNumber: 1, Name: f.episode})
++	return s, nil
++}
++
++func TestStrictMatch(t *testing.T) {
++	movie := func(id int64, title, date string) tmdb.SearchMovieResult {
++		return tmdb.SearchMovieResult{ID: id, Title: title, OriginalTitle: title, ReleaseDate: date}
++	}
++	show := func(id int64, title, date string) tmdb.SearchTvResult {
++		return tmdb.SearchTvResult{ID: id, Name: title, OriginalName: title, FirstAirDate: date}
++	}
++	film := strictTorrent("www.Site.org - Harbour (2019) 1080p BluRay.mkv")
++	episode := strictTorrent("Harbour.S01E01.720p.WEB.mkv")
++	for _, tc := range []struct {
++		name    string
++		torrent model.Torrent
++		tmdb    fakeTmdb
++		want    string
++	}{
++		{"film", film, fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Harbour", "2019-05-01"), movie(2, "Harbour", "1959-01-01")}}, "1"},
++		{"film of another year", film, fakeTmdb{movies: []tmdb.SearchMovieResult{movie(2, "Harbour", "1959-01-01")}}, ""},
++		{"film one year off", film, fakeTmdb{movies: []tmdb.SearchMovieResult{movie(2, "Harbour", "2018-12-30")}}, ""},
++		{"two films of that year", film, fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Harbour", "2019-05-01"), movie(2, "Harbour", "2019-07-01")}}, ""},
++		{"another one the year before", film, fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Harbour", "2019-05-01"), movie(2, "Harbour", "2018-07-01")}}, ""},
++		{"part of a longer title", film, fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Harbour Lights", "2019-05-01")}}, ""},
++		{"almost the title", film, fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Harbours", "2019-05-01")}}, ""},
++		{"a series of that name and year", film, fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Harbour", "2019-05-01")}, shows: []tmdb.SearchTvResult{show(3, "Harbour", "2019-01-01")}}, ""},
++		{"short film", film, fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Harbour", "2019-05-01")}, runtime: 12}, ""},
++		{"adult film", film, fakeTmdb{movies: []tmdb.SearchMovieResult{{ID: 1, Title: "Harbour", ReleaseDate: "2019-05-01", Adult: true}}}, ""},
++		{"found by a translated title", film, fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Harbour", "2019-05-01"), {ID: 2, Title: "Hafen", OriginalTitle: "Hafen", Overview: "harbour", ReleaseDate: "2019-02-01"}}}, ""},
++
++		{"one-word series without a second signal", episode, fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "Harbour", "2018-01-01")}, episode: "The Storm Arrives"}, ""},
++		{"episode title as second signal", strictTorrent("Harbour.S01E01.The.Storm.Arrives.720p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "Harbour", "2018-01-01")}, episode: "The Storm Arrives"}, "3"},
++		{"first year as second signal", strictTorrent("Harbour.2018.S01E01.720p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "Harbour", "2018-01-01")}}, "3"},
++		{"another first year", strictTorrent("Harbour.2018.S01E01.720p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "Harbour", "1998-01-01")}}, ""},
++		{"two series of that name", strictTorrent("Harbour.S01E01.The.Storm.Arrives.720p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "Harbour", "2018-01-01"), show(4, "Harbour", "1978-01-01")}, episode: "The Storm Arrives"}, ""},
++		{"telling title", strictTorrent("The.Quiet.Harbour.Master.S01E01.720p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}}, "3"},
++		{"episode the series doesn't have", strictTorrent("The.Quiet.Harbour.Master.S01E09.720p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}}, ""},
++		{"season the series doesn't have", strictTorrent("The.Quiet.Harbour.Master.S03E01.720p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}}, ""},
++		{"season numbers unknown for two seasons", strictTorrent("The.Quiet.Harbour.Master.E01.720p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, seasons: []int{8, 8}}, ""},
++		{"name of another episode", strictTorrent("The.Quiet.Harbour.Master.S01E02.The.Storm.Arrives.1080p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "The Storm Arrives"}, ""},
++		{"the telling title is not TMDB's", strictTorrent("Harbour.aka.The.Wonderful.Quiet.Coast.S01E01.720p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "Harbour", "2018-01-01")}}, ""},
++		{"a country has its own version", strictTorrent("Who.Wants.Quiet.Harbours.S01E05.720p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "Who Wants Quiet Harbours", "2018-01-01"), show(4, "Who Wants Quiet Harbours Australia", "2019-01-01")}}, ""},
++		{"counted through the series", strictTorrent("The Quiet Harbour Master Season 2", "The Quiet Harbour Master Ep 13.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, seasons: []int{12, 24}}, ""},
++		{"longer title of that year", film, fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Harbour", "2019-05-01"), movie(2, "Harbour or the Sea", "2019-02-01")}}, ""},
++		{"the year is the title's", film, fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Harbour", "2019-05-01"), movie(2, "Harbour 2019", "1975-02-01")}}, ""},
++		{"episode name that says nothing", strictTorrent("Harbour.S01E01.Chapter.1.720p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "Harbour", "2018-01-01")}, episode: "Chapter 1"}, ""},
++		{"review 2: behind the marker Part2", strictTorrent("The.Quiet.Harbour.Master.S01E05.Part2.1080p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "The Storm Arrives"}, ""},
++		{"review 2: behind the marker Pt2", strictTorrent("The.Quiet.Harbour.Master.S01E05.Pt2.1080p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "The Storm Arrives"}, ""},
++		{"review 2: behind the marker Teil2", strictTorrent("The.Quiet.Harbour.Master.S01E05.Teil2.1080p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "The Storm Arrives"}, ""},
++		{"review 2: behind the marker OVA2", strictTorrent("The.Quiet.Harbour.Master.S01E05.OVA2.1080p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "The Storm Arrives"}, ""},
++		{"review 2: behind the marker Parte.2", strictTorrent("The.Quiet.Harbour.Master.S01E05.Parte.2.1080p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "The Storm Arrives"}, ""},
++		{"review 2: behind the marker 1of2", strictTorrent("The.Quiet.Harbour.Master.S01E05.1of2.1080p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "The Storm Arrives"}, ""},
++		{"review 2: behind the marker AU", strictTorrent("The.Quiet.Harbour.Master.S01E05.AU.1080p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "The Storm Arrives"}, ""},
++		{"review 2: behind the marker Australia", strictTorrent("The.Quiet.Harbour.Master.S01E05.Australia.1080p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "The Storm Arrives"}, ""},
++		{"review 2: behind the marker Something.Else", strictTorrent("The.Quiet.Harbour.Master.S01E05.Something.Else.1080p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "The Storm Arrives"}, ""},
++		{"review 2: E05 Seizoen.2", strictTorrent("The.Quiet.Harbour.Master.E05.Seizoen.2.1080p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}}, ""},
++		{"review 2: E05 Sesong.2", strictTorrent("The.Quiet.Harbour.Master.E05.Sesong.2.1080p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}}, ""},
++		{"review 2: E05 Staffel2", strictTorrent("The.Quiet.Harbour.Master.E05.Staffel2.1080p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}}, ""},
++		{"review 2: E05 Temporada2", strictTorrent("The.Quiet.Harbour.Master.E05.Temporada2.1080p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}}, ""},
++		{"review 2: E05 T2", strictTorrent("The.Quiet.Harbour.Master.E05.T2.1080p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}}, ""},
++		{"review 2: E05 II", strictTorrent("The.Quiet.Harbour.Master.E05.II.1080p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}}, ""},
++		{"twin but for the article", film, fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Harbour", "2019-05-01"), movie(2, "The Harbour", "2019-02-01")}}, ""},
++		{"title that ends with ours", film, fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Harbour", "2019-05-01"), movie(2, "John Smith's Harbour", "2019-02-01")}}, ""},
++		{"version of any country", strictTorrent("The.Quiet.Harbour.Master.S01E01.720p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01"), show(4, "The Quiet Harbour Master New Zealand", "2020-01-01")}}, ""},
++		{"sequel, the episode's name decides", strictTorrent("The.Quiet.Harbour.Master.S01E01.The.Storm.Arrives.720p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01"), show(4, "The Quiet Harbour Master Returns", "2020-01-01")}, episode: "The Storm Arrives"}, "3"},
++		{"year of no season of it", strictTorrent("The.Quiet.Harbour.Master.S01E01.2021.1080p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}}, ""},
++		{"a film numbered as an episode", strictTorrent("The.Quiet.Harbour.Master.Episode.1.2018.1080p.BluRay.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, movies: []tmdb.SearchMovieResult{movie(9, "The Quiet Harbour Master: Episode 1", "2018-06-01")}}, ""},
++		{"part of the episode's name", strictTorrent("The.Quiet.Harbour.Master.S01E01.The.Storm.Arrives.Again.720p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "The Storm Arrives"}, ""},
++		{"review 3: another episode Web.of.Lies.1080p", strictTorrent("The.Quiet.Harbour.Master.S01E05.Web.of.Lies.1080p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Web of Lies"}, ""},
++		{"review 3: another episode 1080p.Web.of.Lies", strictTorrent("The.Quiet.Harbour.Master.S01E05.1080p.Web.of.Lies.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Web of Lies"}, ""},
++		{"review 3: another episode HDTV.The.Lost.Night.x264", strictTorrent("The.Quiet.Harbour.Master.S01E05.HDTV.The.Lost.Night.x264.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "The Lost Night"}, ""},
++		{"review 3: another episode Final.Cut", strictTorrent("The.Quiet.Harbour.Master.S01E05.Final.Cut.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Final Cut"}, ""},
++		{"review 3: another episode 1080p.02", strictTorrent("The.Quiet.Harbour.Master.S01E05.1080p.02.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "The Storm Arrives"}, ""},
++		{"series the words stand apart in", strictTorrent("Quiet.Harbour.Clone.Master.S01E05.1080p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "Quiet Harbour: Clone Master", "2003-01-01"), {ID: 4, Name: "Quiet Harbour: The Clone Master", OriginalName: "Quiet Harbour: The Clone Master", Overview: "quiet harbour clone master", FirstAirDate: "2008-01-01"}}}, ""},
++		{"film but for small words", strictTorrent("Lord.Harbour.2019.1080p.BluRay.mkv"), fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Lord Harbour", "2019-05-01"), {ID: 2, Title: "Lord of the Harbour", OriginalTitle: "Lord of the Harbour", Overview: "lord harbour", ReleaseDate: "2019-02-01"}}}, ""},
++		{"article in the name only", strictTorrent("The.Harbour.2019.1080p.BluRay.mkv"), fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "The Harbour", "2019-05-01"), movie(2, "Harbour", "2019-02-01")}}, ""},
++		{"mangled to the end, good file", strictTorrent("meister.-eder.und.sein.-pumuckl.-s-01-e-01.-german.-ac-3.1080p.-blu-ray.x-265-fu-n", "Meister.Eder.und.sein.Pumuckl.S01E01.German.AC3.1080p.BluRay.x265-FuN.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(30688, "Meister Eder und sein Pumuckl", "1982-09-24")}, seasons: []int{26}, episode: "Spuk in der Werkstatt"}, "30688"},
++		{"mangled name that says more than the file", strictTorrent("meister.-eder.und.sein.-pumuckl.-s-01-e-01.-the.-return.1080p", "Meister.Eder.und.sein.Pumuckl.S01E01.German.AC3.1080p.BluRay.x265-FuN.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(30688, "Meister Eder und sein Pumuckl", "1982-09-24")}, seasons: []int{26}, episode: "Spuk in der Werkstatt"}, ""},
++		{"review 4: - S01E05 - Betrayal", strictTorrent("The Quiet Harbour Master - S01E05 - Betrayal.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Betrayal"}, ""},
++		{"review 4: - 1x05 - Betrayal", strictTorrent("The Quiet Harbour Master - 1x05 - Betrayal.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Betrayal"}, ""},
++		{"review 4: - S01E05 - Betrayal [1080p]", strictTorrent("The Quiet Harbour Master - S01E05 - Betrayal [1080p].mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Betrayal"}, ""},
++		{"review 4: S01E05 (Betrayal) [1080p]", strictTorrent("The Quiet Harbour Master S01E05 (Betrayal) [1080p].mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Betrayal"}, ""},
++		{"review 4: S01E05 (Trust Me) [1080p]", strictTorrent("The Quiet Harbour Master S01E05 (Trust Me) [1080p].mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Trust Me"}, ""},
++		{"review 4: - S01E05 - India", strictTorrent("The Quiet Harbour Master - S01E05 - India.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Silent"}, ""},
++		{"review 4: S01E05 [India]", strictTorrent("The Quiet Harbour Master S01E05 [India].mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Silent"}, ""},
++		{"review 4: - S01E05 - Hybrid", strictTorrent("The Quiet Harbour Master - S01E05 - Hybrid.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Hybrid"}, ""},
++		{"review 4: S01E05 Danish 1080p", strictTorrent("The Quiet Harbour Master S01E05 Danish 1080p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Danish"}, ""},
++		{"review 4: S01E05 Tod 1080p", strictTorrent("The Quiet Harbour Master S01E05 Tod 1080p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Tod"}, ""},
++		{"own name behind a hyphen", strictTorrent("The Quiet Harbour Master - S01E01 - Betrayal [1080p].mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Betrayal"}, "3"},
++		{"TMDB's title has a number sign", film, fakeTmdb{movies: []tmdb.SearchMovieResult{movie(2, "Harbour Ⅱ", "2019-05-01")}}, ""},
++		{"review 4: country at the end", strictTorrent("Harbour.S01E01.The.Storm.1080p [Brasil].mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "Harbour", "2018-01-01")}, episode: "The Storm"}, ""},
++		{"review 4: longer name of another episode", strictTorrent("The Quiet Harbour Master S01E05 Danish Italian 1080p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Danish Italian"}, ""},
++		{"review 5: - S01E05 - Web", strictTorrent("The Quiet Harbour Master - S01E05 - Web.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Web"}, ""},
++		{"review 5: - S01E05 - Opus", strictTorrent("The Quiet Harbour Master - S01E05 - Opus.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Opus"}, ""},
++		{"review 5: S01E05 Hybrid German 1080p", strictTorrent("The Quiet Harbour Master S01E05 Hybrid German 1080p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Hybrid"}, ""},
++		{"review 5: - S01E05 (Danish)", strictTorrent("The Quiet Harbour Master - S01E05 (Danish).mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Danish"}, ""},
++		{"review 5: readable name has the word breaks", strictTorrent("duck-harbour.2019.-german.-ac-3.1080p", "DuckHarbour.2019.German.AC3.1080p.mkv"), fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Duck Harbour", "2019-05-01")}}, ""},
++		{"review 5: two works but for a word break", strictTorrent("duck-harbour.2019.-german.-ac-3.1080p.mkv"), fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Duck Harbour", "2019-05-01"), movie(2, "Duckharbour", "2019-02-01")}}, ""},
++		{"review 6: year before the name", strictTorrent("The Quiet Harbour Master S01E05 2018 Danish 1080p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Danish"}, ""},
++		{"review 6: the file's other title is a work too", strictTorrent("Harbour.2019.1080p", "Quiet.Waters.Inn.aka.Harbour.2019.1080p.mkv"), fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Harbour", "2019-05-01"), movie(2, "Quiet Waters Inn", "2019-02-01")}}, ""},
++		{"review 7: another episode's name has a year", strictTorrent("The Quiet Harbour Master S01E05 Halloween 2018 1080p.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}, episode: "Halloween 2018"}, ""},
++		{"review 7: joined spelling of a mangled aka title", strictTorrent("Duck.Tales.aka.Harbour.2019.1080p.WEB.H-264-GRP", "Harbour.2019.1080p.WEB.H264-GRP.mkv"), fakeTmdb{movies: []tmdb.SearchMovieResult{movie(1, "Duck Tales", "2019-05-01"), movie(2, "DuckTales", "2019-02-01")}}, ""},
++		{"adult words", strictTorrent("The.Quiet.Harbour.Master.XXX.S01E01.720p.WEB.mkv"), fakeTmdb{shows: []tmdb.SearchTvResult{show(3, "The Quiet Harbour Master", "2018-01-01")}}, ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			if tc.tmdb.runtime == 0 {
++				tc.tmdb.runtime = 100
++			}
++			if tc.tmdb.seasons == nil {
++				tc.tmdb.seasons = []int{8}
++			}
++			mocks := newTestClassifierMocks(t)
++			mocks.search.EXPECT().ContentById(mock.Anything, mock.Anything).Return(model.Content{}, classification.ErrUnmatched).Maybe()
++			source, err := yamlSourceProvider{rawSourceProvider: coreSourceProvider{}}.source()
++			require.NoError(t, err)
++			c := mocks.compiler.(compiler)
++			c.dependencies.tmdbClient = &tc.tmdb
++			runner, err := c.Compile(source)
++			require.NoError(t, err)
++			result, err := runner.Run(context.Background(), "strict", nil, tc.torrent)
++			require.NoError(t, err)
++			_, tagged := result.Tags[StrictTag]
++			assert.Equal(t, tc.want != "", tagged, "the tag marks matches and only them")
++			if tc.want == "" {
++				assert.Nil(t, result.Content)
++				if tc.name == "adult film" {
++					assert.Equal(t, model.ContentTypeXxx, result.ContentType.ContentType, "typed, but not attached")
++				} else {
++					assert.False(t, result.ContentType.Valid, "an unclear torrent stays as it was")
++				}
++			} else if assert.NotNil(t, result.Content) {
++				assert.Equal(t, tc.want, result.Content.ID)
++			}
++			tc.tmdb.requests = 0
++			result, err = runner.Run(context.Background(), "strict", Flags{"strict_match_enabled": false}, tc.torrent)
++			require.NoError(t, err)
++			assert.Nil(t, result.Content)
++			assert.Zero(t, tc.tmdb.requests, "switched off")
++		})
++	}
++}
++
++func TestStrictMatchTmdbFails(t *testing.T) {
++	run := func(fake *fakeTmdb, workflow string) (classification.Result, error) {
++		mocks := newTestClassifierMocks(t)
++		mocks.search.EXPECT().ContentById(mock.Anything, mock.Anything).Return(model.Content{}, classification.ErrUnmatched).Maybe()
++		source, err := yamlSourceProvider{rawSourceProvider: coreSourceProvider{}}.source()
++		require.NoError(t, err)
++		c := mocks.compiler.(compiler)
++		c.dependencies.tmdbClient = fake
++		runner, err := c.Compile(source)
++		require.NoError(t, err)
++		// the name alone gives upstream's parser no title, the file's does
++		return runner.Run(context.Background(), workflow, nil,
++			strictTorrent("00871 1080p", "The.Quiet.Harbour.Master.S01E01.720p.WEB.mkv"))
++	}
++	show := []tmdb.SearchTvResult{{ID: 3, Name: "The Quiet Harbour Master", FirstAirDate: "2018-01-01"}}
++
++	result, err := run(&fakeTmdb{shows: show, gone: tmdb.ErrNotFound}, StrictWorkflow)
++	require.NoError(t, err, "a work TMDB has deleted is no failure")
++	assert.Nil(t, result.Content)
++
++	down := errors.New("connection refused")
++	_, err = run(&fakeTmdb{down: down}, StrictWorkflow)
++	require.ErrorIs(t, err, down, "the pass has to try again")
++	fake := &fakeTmdb{down: down}
++	result, err = run(fake, "default")
++	require.NoError(t, err, "the crawler stores the torrent all the same")
++	assert.Nil(t, result.Content)
++	assert.NotZero(t, fake.requests, "it did ask")
++}
++
++func TestStrictKeepsOffBannedNames(t *testing.T) {
++	source, err := yamlSourceProvider{rawSourceProvider: coreSourceProvider{}}.source()
++	require.NoError(t, err)
++	source.Keywords["banned"] = append(source.Keywords["banned"], "forbiddenword")
++	fake := &fakeTmdb{shows: []tmdb.SearchTvResult{{ID: 3, Name: "The Quiet Harbour Master", FirstAirDate: "2018-01-01"}}, seasons: []int{8}}
++	mocks := newTestClassifierMocks(t)
++	c := mocks.compiler.(compiler)
++	c.dependencies.tmdbClient = fake
++	runner, err := c.Compile(source)
++	require.NoError(t, err)
++	torrent := strictTorrent("The Quiet Harbour Master S01E01 720p", "forbiddenword/The.Quiet.Harbour.Master.S01E01.720p.mkv")
++	torrent.Files[0].Path = "The.Quiet.Harbour.Master.S01E01.forbiddenword.720p.mkv"
++	result, err := runner.Run(context.Background(), StrictWorkflow, nil, torrent)
++	require.NoError(t, err)
++	assert.Nil(t, result.Content)
++	assert.Zero(t, fake.requests, "TMDB is not even asked")
++	_, err = runner.Run(context.Background(), "default", nil, torrent)
++	assert.ErrorIs(t, err, classification.ErrDeleteTorrent, "the filter still comes first")
++}
+diff --git a/internal/processor/keep_episodes_test.go b/internal/processor/keep_episodes_test.go
+--- a/internal/processor/keep_episodes_test.go
++++ b/internal/processor/keep_episodes_test.go
+@@ -0,0 +1,38 @@
++package processor
++
++import (
++	"testing"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/classifier"
++	"github.com/bitmagnet-io/bitmagnet/internal/model"
++	"github.com/stretchr/testify/assert"
++)
++
++func TestStrictKeepEpisodes(t *testing.T) {
++	match := func(id string, episodes model.Episodes) model.TorrentContent {
++		return model.TorrentContent{
++			ContentType:   model.NewNullContentType(model.ContentTypeTvShow),
++			ContentSource: model.NewNullString("tmdb"),
++			ContentID:     model.NewNullString(id),
++			Episodes:      episodes,
++		}
++	}
++	one := model.Episodes{}.AddEpisode(1, 7)
++	season := model.Episodes{}.AddSeason(1)
++	strict := []model.TorrentTag{{Name: classifier.StrictTag}}
++	for _, tc := range []struct {
++		name string
++		tags []model.TorrentTag
++		now  model.TorrentContent
++		want model.Episodes
++	}{
++		{"strict match, name says the season", strict, match("1", season), one},
++		{"strict match, name says nothing", strict, match("1", nil), one},
++		{"other match, name says the season", nil, match("1", season), season},
++		{"other match, name says nothing", nil, match("1", nil), one},
++		{"another work", strict, match("2", season), season},
++	} {
++		keepEpisodes(&tc.now, model.Torrent{Tags: tc.tags, Contents: []model.TorrentContent{match("1", one)}})
++		assert.Equal(t, tc.want, tc.now.Episodes, tc.name)
++	}
++}
+diff --git a/internal/processor/message.go b/internal/processor/message.go
+--- a/internal/processor/message.go
++++ b/internal/processor/message.go
+@@ -24,6 +24,9 @@
+ 	ClassifierWorkflow string
+ 	ClassifierFlags    classifier.Flags
+ 	InfoHashes         []protocol.ID
++	// OnlyTagged saves only the torrents to which the classifier gave this tag and leaves all others as they are;
++	// what fails is returned, not queued again. Banned names are removed all the same.
++	OnlyTagged string `json:",omitempty"`
+ }
+ 
+ func NewQueueJob(msg MessageParams, options ...model.QueueJobOption) (model.QueueJob, error) {
+diff --git a/internal/processor/persist.go b/internal/processor/persist.go
+--- a/internal/processor/persist.go
++++ b/internal/processor/persist.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"context"
+ 	"database/sql/driver"
++	"github.com/bitmagnet-io/bitmagnet/internal/classifier"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/model"
+ 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+@@ -16,6 +17,8 @@
+ 	deleteIds        []string
+ 	deleteInfoHashes []protocol.ID
+ 	addTags          map[protocol.ID]map[string]struct{}
++	// noLongerStrict are torrents classified anew without classifier.StrictTag, which some may have from before.
++	noLongerStrict []protocol.ID
+ }
+ 
+ func (c processor) persist(ctx context.Context, payload persistPayload) error {
+@@ -89,6 +92,18 @@
+ 				return createErr
+ 			}
+ 		}
++		if len(payload.noLongerStrict) > 0 {
++			valuers := make([]driver.Valuer, 0, len(payload.noLongerStrict))
++			for _, infoHash := range payload.noLongerStrict {
++				valuers = append(valuers, infoHash)
++			}
++			if _, deleteErr := tx.TorrentTag.WithContext(ctx).Where(
++				c.dao.TorrentTag.InfoHash.In(valuers...),
++				c.dao.TorrentTag.Name.Eq(classifier.StrictTag),
++			).Delete(); deleteErr != nil {
++				return deleteErr
++			}
++		}
+ 		if len(payload.deleteInfoHashes) > 0 {
+ 			valuers := make([]driver.Valuer, 0, len(payload.deleteInfoHashes))
+ 			for _, infoHash := range payload.deleteInfoHashes {
+diff --git a/internal/processor/processor.go b/internal/processor/processor.go
+--- a/internal/processor/processor.go
++++ b/internal/processor/processor.go
+@@ -16,6 +16,7 @@
+ 	"golang.org/x/sync/semaphore"
+ 	"gorm.io/gen/field"
+ 	"gorm.io/gorm/clause"
++	"slices"
+ )
+ 
+ type Processor interface {
+@@ -58,6 +59,7 @@
+ 				q.Torrent.Files.RelationField,
+ 				q.Torrent.Hint.RelationField,
+ 				q.Torrent.Sources.RelationField,
++				q.Torrent.Tags.RelationField,
+ 			}
+ 		}),
+ 	)
+@@ -89,6 +91,7 @@
+ 	tcs := make([]model.TorrentContent, 0, len(searchResult.Torrents))
+ 	var idsToDelete []string
+ 	var infoHashesToDelete []protocol.ID
++	var noLongerStrict []protocol.ID
+ 	tagsToAdd := make(map[protocol.ID]map[string]struct{})
+ 	for _, torrent := range searchResult.Torrents {
+ 		thisDeleteIds := make(map[string]struct{}, len(torrent.Contents))
+@@ -121,7 +124,14 @@
+ 			}
+ 			continue
+ 		}
++		if _, tagged := cl.Tags[params.OnlyTagged]; params.OnlyTagged != "" && !tagged {
++			continue
++		}
++		if _, strict := cl.Tags[classifier.StrictTag]; !strict && params.ClassifyMode == ClassifyModeRematch {
++			noLongerStrict = append(noLongerStrict, torrent.InfoHash)
++		}
+ 		torrentContent := newTorrentContent(torrent, cl)
++		keepEpisodes(&torrentContent, torrent)
+ 		tcId := torrentContent.InferID()
+ 		for id := range thisDeleteIds {
+ 			if id != tcId {
+@@ -133,7 +143,7 @@
+ 			tagsToAdd[torrent.InfoHash] = cl.Tags
+ 		}
+ 	}
+-	if len(failedHashes) > 0 {
++	if len(failedHashes) > 0 && params.OnlyTagged == "" {
+ 		if len(tcs) == 0 && len(infoHashesToDelete) == 0 {
+ 			return errors.Join(errs...)
+ 		}
+@@ -153,6 +163,9 @@
+ 		}
+ 	}
+ 	if len(tcs) == 0 && len(infoHashesToDelete) == 0 {
++		if params.OnlyTagged != "" {
++			return errors.Join(errs...)
++		}
+ 		return nil
+ 	}
+ 	if persistErr := c.persist(ctx, persistPayload{
+@@ -160,12 +173,33 @@
+ 		deleteIds:        idsToDelete,
+ 		deleteInfoHashes: infoHashesToDelete,
+ 		addTags:          tagsToAdd,
++		noLongerStrict:   noLongerStrict,
+ 	}); persistErr != nil {
+ 		return persistErr
+ 	}
++	if params.OnlyTagged != "" {
++		return errors.Join(errs...)
++	}
+ 	return nil
+ }
+ 
++// keepEpisodes keeps the episodes of an unchanged match if it is a strict one, or if the torrent's own name has none:
++// for a torrent that is already matched the default workflow reads nothing but that name.
++func keepEpisodes(tc *model.TorrentContent, torrent model.Torrent) {
++	strict := slices.ContainsFunc(torrent.Tags, func(tag model.TorrentTag) bool { return tag.Name == classifier.StrictTag })
++	if len(tc.Episodes) > 0 && !strict || !tc.ContentID.Valid {
++		return
++	}
++	for _, old := range torrent.Contents {
++		if old.ContentType == tc.ContentType && old.ContentSource == tc.ContentSource && old.ContentID == tc.ContentID {
++			if len(old.Episodes) > 0 {
++				tc.Episodes = old.Episodes
++			}
++			return
++		}
++	}
++}
++
+ // banned judges the name and the stored file names, before any other rule.
+ func (c processor) banned(t model.Torrent) bool {
+ 	if c.banlist.Match(t.Name) {
+diff --git a/internal/processor/rematch/rematch.go b/internal/processor/rematch/rematch.go
+--- a/internal/processor/rematch/rematch.go
++++ b/internal/processor/rematch/rematch.go
+@@ -0,0 +1,486 @@
++// Package rematch looks for strict matches (classifier.StrictTag) among the torrents already indexed without one,
++// newest first, slowly, and from where it stopped. It writes only the matches it finds.
++package rematch
++
++import (
++	"context"
++	"database/sql"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"regexp"
++	"slices"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/banlist"
++	"github.com/bitmagnet-io/bitmagnet/internal/classifier"
++	"github.com/bitmagnet-io/bitmagnet/internal/model"
++	"github.com/bitmagnet-io/bitmagnet/internal/processor"
++	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
++	"github.com/jackc/pgx/v5/pgtype"
++	"go.uber.org/zap"
++)
++
++const stateKey = "strict_rematch"
++
++// checkEvery is how long a batch goes on without looking whether the disk got busy.
++var checkEvery = 10 * time.Second
++
++// State is kept in the database, in the table key_values.
++type State struct {
++	// BeforeTime and BeforeID are the torrent_contents row reached; everything newer is done.
++	BeforeTime time.Time
++	BeforeID   string
++	StartedAt  time.Time
++	// ProgressAt is the end of the last batch, over restarts too.
++	ProgressAt time.Time
++	DoneAt     time.Time
++	// Scanned rows were unmatched, Planned ones name a film or series clearly enough to ask TMDB for it.
++	Scanned      int64
++	Planned      int64
++	Matched      int64
++	Failed       int64
++	TmdbRequests int64
++}
++
++type Config struct {
++	BatchSize uint
++	// Pause is the least time between two batches. After a slow batch it is BusyShare times as long as that took.
++	Pause     time.Duration
++	BusyShare float64
++	// PressureFile is the kernel's I/O pressure; above MaxPressure ("some", avg10) the pass waits.
++	PressureFile string
++	MaxPressure  float64
++	// StallsFile has the metrics of a probe that measures how long an fsync takes (io_stall_*), which the pressure
++	// doesn't show; after a stall the pass waits for StallWait. Without the file nothing is known about stalls.
++	StallsFile string
++	StallWait  time.Duration
++	// MaxQueueAge is how long the crawler's own new torrents may wait for the classifier before the pass waits.
++	MaxQueueAge time.Duration
++	MetricsFile string
++	RetryWait   time.Duration
++}
++
++type Pass struct {
++	Config    Config
++	DB        *sql.DB
++	Processor processor.Processor
++	// Banlist is asked before anything else: a banned torrent is never read by the strict rules. Removing it is the
++	// purge's part (bitmagnet banlist purge), which has its own limits.
++	Banlist *banlist.Matcher
++	// Reachable says whether TMDB answers, to tell its failure from a torrent's.
++	Reachable func(context.Context) error
++	Logger    *zap.SugaredLogger
++
++	waited     time.Duration
++	stalled    float64
++	quietFrom  time.Time
++	checkedAt  time.Time
++	tmdbBefore int64
++}
++
++func LoadState(ctx context.Context, db *sql.DB) (state State, found bool, err error) {
++	var raw string
++	err = db.QueryRowContext(ctx, `SELECT value FROM key_values WHERE key = $1`, stateKey).Scan(&raw)
++	if errors.Is(err, sql.ErrNoRows) {
++		return state, false, nil
++	}
++	if err != nil {
++		return state, false, err
++	}
++	return state, true, json.Unmarshal([]byte(raw), &state)
++}
++
++func saveState(ctx context.Context, db *sql.DB, state State) error {
++	raw, err := json.Marshal(state)
++	if err != nil {
++		return err
++	}
++	_, err = db.ExecContext(ctx, `INSERT INTO key_values (key, value, created_at, updated_at) VALUES ($1, $2, now(), now())
++		ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`, stateKey, string(raw))
++	return err
++}
++
++// Reset lets the next run start with the newest torrent again.
++func Reset(ctx context.Context, db *sql.DB) error {
++	_, err := db.ExecContext(ctx, `DELETE FROM key_values WHERE key = $1`, stateKey)
++	return err
++}
++
++// Run goes on until every torrent was looked at or ctx ends.
++func (p *Pass) Run(ctx context.Context) error {
++	state, found, err := LoadState(ctx, p.DB)
++	if err != nil {
++		return err
++	}
++	if !found {
++		state = State{StartedAt: time.Now(), BeforeTime: time.Now()}
++	}
++	if state.ProgressAt.IsZero() {
++		state.ProgressAt = time.Now()
++	}
++	p.tmdbBefore = state.TmdbRequests
++	for state.DoneAt.IsZero() {
++		if err := p.writeMetrics(state); err != nil {
++			return err
++		}
++		if err := p.waitForQuiet(ctx, state); err != nil {
++			return err
++		}
++		began := time.Now()
++		if err := p.batch(ctx, &state); err != nil {
++			return err
++		}
++		state.TmdbRequests = p.tmdbBefore + classifier.StrictTmdbRequests()
++		state.ProgressAt = time.Now()
++		if err := saveState(ctx, p.DB, state); err != nil {
++			return err
++		}
++		pause := time.Duration(float64(time.Since(began)) * p.Config.BusyShare)
++		if pause < p.Config.Pause {
++			pause = p.Config.Pause
++		}
++		if err := sleep(ctx, pause); err != nil {
++			return err
++		}
++	}
++	p.Logger.Infow("every torrent was looked at", "state", state)
++	return p.writeMetrics(state)
++}
++
++func sleep(ctx context.Context, d time.Duration) error {
++	select {
++	case <-ctx.Done():
++		return ctx.Err()
++	case <-time.After(d):
++		return nil
++	}
++}
++
++var pressureRegex = regexp.MustCompile(`(?m)^some avg10=([\d.]+)`)
++
++func (p *Pass) pressure() (float64, error) {
++	raw, err := os.ReadFile(p.Config.PressureFile)
++	if err != nil {
++		return 0, err
++	}
++	match := pressureRegex.FindSubmatch(raw)
++	if match == nil {
++		return 0, fmt.Errorf("no I/O pressure in %s", p.Config.PressureFile)
++	}
++	return strconv.ParseFloat(string(match[1]), 64)
++}
++
++var stallsRegex = regexp.MustCompile(`(?m)^io_stall(?:_running)?_seconds(?:_total)? ([\d.]+)`)
++
++// stalling says whether an fsync hangs, or hung within the last StallWait.
++func (p *Pass) stalling() bool {
++	raw, err := os.ReadFile(p.Config.StallsFile)
++	if err != nil {
++		return false
++	}
++	sum := 0.0
++	for _, match := range stallsRegex.FindAllSubmatch(raw, -1) {
++		if seconds, err := strconv.ParseFloat(string(match[1]), 64); err == nil && seconds >= 2 {
++			sum += seconds
++		}
++	}
++	if sum > p.stalled {
++		p.quietFrom = time.Now().Add(p.Config.StallWait)
++	}
++	p.stalled = sum
++	return time.Now().Before(p.quietFrom)
++}
++
++// waitForQuiet returns once the disk is not busy and the crawler's own torrents are classified in time.
++func (p *Pass) waitForQuiet(ctx context.Context, state State) error {
++	for {
++		pressure, err := p.pressure()
++		if err != nil {
++			return err
++		}
++		reason := ""
++		if pressure > p.Config.MaxPressure {
++			reason = "the disk is busy"
++		} else if p.stalling() {
++			reason = "an fsync hung"
++		} else {
++			var behind bool
++			if err := p.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM queue_jobs
++				WHERE queue = $1 AND status IN ('pending', 'retry') AND run_after < $2)`,
++				processor.MessageName, time.Now().Add(-p.Config.MaxQueueAge)).Scan(&behind); err != nil {
++				return err
++			}
++			if !behind {
++				p.checkedAt = time.Now()
++				return nil
++			}
++			reason = "new torrents wait for the classifier"
++		}
++		p.Logger.Debugw("waiting", "reason", reason, "pressure", pressure)
++		const step = 10 * time.Second
++		if err := sleep(ctx, step); err != nil {
++			return err
++		}
++		p.waited += step
++		if err := p.writeMetrics(state); err != nil {
++			return err
++		}
++	}
++}
++
++func (p *Pass) batch(ctx context.Context, state *State) error {
++	torrents, err := p.next(ctx, state)
++	if err != nil || len(torrents) == 0 {
++		return err
++	}
++	var hashes []protocol.ID
++	for _, t := range torrents {
++		if p.banned(t) {
++			continue
++		}
++		if _, ok := classifier.NewStrictPlan(t); ok {
++			hashes = append(hashes, t.InfoHash)
++		}
++	}
++	state.Planned += int64(len(hashes))
++	for _, hash := range hashes {
++		if time.Since(p.checkedAt) > checkEvery {
++			if err := p.waitForQuiet(ctx, *state); err != nil {
++				return err
++			}
++		}
++		if err := p.process(ctx, hash, state); err != nil {
++			return err
++		}
++	}
++	if len(hashes) == 0 {
++		return nil
++	}
++	var matched int64
++	if err := p.DB.QueryRowContext(ctx, `SELECT count(*) FROM torrent_tags WHERE name = $1 AND info_hash = ANY($2)`,
++		classifier.StrictTag, byteArrays(hashes)).Scan(&matched); err != nil {
++		return err
++	}
++	state.Matched += matched
++	return nil
++}
++
++// banned judges the same names as the processor does, which looks again before it classifies.
++func (p *Pass) banned(t model.Torrent) bool {
++	return p.Banlist.Match(t.Name) ||
++		slices.ContainsFunc(t.Files, func(f model.TorrentFile) bool { return p.Banlist.Match(f.Path) })
++}
++
++// process tries again as long as TMDB or the database doesn't answer, and gives up on a torrent that fails though
++// they do.
++func (p *Pass) process(ctx context.Context, hash protocol.ID, state *State) error {
++	for try := 1; ; try++ {
++		err := p.Processor.Process(ctx, processor.MessageParams{
++			ClassifierWorkflow: classifier.StrictWorkflow,
++			InfoHashes:         []protocol.ID{hash},
++			OnlyTagged:         classifier.StrictTag,
++		})
++		if err == nil || errors.As(err, &processor.MissingHashesError{}) {
++			return nil
++		}
++		if ctx.Err() != nil {
++			return ctx.Err()
++		}
++		p.Logger.Warnw("could not classify", "infoHash", hash, "try", try, "error", err)
++		if try >= 3 && p.DB.PingContext(ctx) == nil && p.Reachable(ctx) == nil {
++			state.Failed++
++			return nil
++		}
++		if try >= 10 {
++			return fmt.Errorf("TMDB or the database doesn't answer: %w", err)
++		}
++		wait := p.Config.RetryWait * time.Duration(min(try, 20))
++		if err := sleep(ctx, wait); err != nil {
++			return err
++		}
++		if err := p.writeMetrics(*state); err != nil {
++			return err
++		}
++	}
++}
++
++func byteArrays(hashes []protocol.ID) [][]byte {
++	result := make([][]byte, len(hashes))
++	for i, h := range hashes {
++		result[i] = h.Bytes()
++	}
++	return result
++}
++
++// next reads the next batch of unmatched rows and returns those torrents among them that may hold videos. The
++// conditions on size and number of files are those of classifier.NewStrictPlan, as far as this table has them.
++func (p *Pass) next(ctx context.Context, state *State) ([]model.Torrent, error) {
++	rows, err := p.DB.QueryContext(ctx, `SELECT info_hash, id, published_at, size >= 40000000 AND coalesce(files_count, 1) <= 100
++		FROM torrent_contents
++		WHERE published_at <= $1 AND (published_at, id) < ($1, $2)
++			AND content_id IS NULL AND (content_type IS NULL OR content_type IN ('movie', 'tv_show'))
++		ORDER BY published_at DESC, id DESC LIMIT $3`, state.BeforeTime, state.BeforeID, p.Config.BatchSize)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var hashes []protocol.ID
++	n := 0
++	for rows.Next() {
++		var hash protocol.ID
++		var candidate bool
++		if err := rows.Scan(&hash, &state.BeforeID, &state.BeforeTime, &candidate); err != nil {
++			return nil, err
++		}
++		n++
++		if candidate {
++			hashes = append(hashes, hash)
++		}
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	state.Scanned += int64(n)
++	if n == 0 {
++		state.DoneAt = time.Now()
++	}
++	if len(hashes) == 0 {
++		return nil, nil
++	}
++	return p.torrents(ctx, hashes)
++}
++
++func (p *Pass) torrents(ctx context.Context, hashes []protocol.ID) ([]model.Torrent, error) {
++	rows, err := p.DB.QueryContext(ctx, `SELECT info_hash, name, size, files_status::text, extension FROM torrents
++		WHERE info_hash = ANY($1) AND (files_status = 'multi' OR files_status = 'single' AND extension = ANY($2))`,
++		byteArrays(hashes), pgtype.FlatArray[string](classifier.StrictVideoExtensions()))
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	byHash := make(map[protocol.ID]*model.Torrent)
++	var multi []protocol.ID
++	for rows.Next() {
++		t := model.Torrent{}
++		var status string
++		if err := rows.Scan(&t.InfoHash, &t.Name, &t.Size, &status, &t.Extension); err != nil {
++			return nil, err
++		}
++		if t.FilesStatus, err = model.ParseFilesStatus(status); err != nil {
++			return nil, err
++		}
++		if t.FilesStatus == model.FilesStatusMulti {
++			multi = append(multi, t.InfoHash)
++		}
++		byHash[t.InfoHash] = &t
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	if len(multi) > 0 {
++		files, err := p.DB.QueryContext(ctx, `SELECT info_hash, path, size FROM torrent_files WHERE info_hash = ANY($1)`,
++			byteArrays(multi))
++		if err != nil {
++			return nil, err
++		}
++		defer files.Close()
++		for files.Next() {
++			f := model.TorrentFile{}
++			if err := files.Scan(&f.InfoHash, &f.Path, &f.Size); err != nil {
++				return nil, err
++			}
++			f.Extension = model.FileExtensionFromPath(f.Path)
++			byHash[f.InfoHash].Files = append(byHash[f.InfoHash].Files, f)
++		}
++		if err := files.Err(); err != nil {
++			return nil, err
++		}
++	}
++	var torrents []model.Torrent
++	for _, hash := range hashes {
++		if t, ok := byHash[hash]; ok {
++			torrents = append(torrents, *t)
++		}
++	}
++	return torrents, nil
++}
++
++func (p *Pass) writeMetrics(state State) error {
++	if p.Config.MetricsFile == "" {
++		return nil
++	}
++	active := 1
++	if !state.DoneAt.IsZero() {
++		active = 0
++	}
++	var b strings.Builder
++	for _, m := range []struct {
++		name, kind string
++		value      any
++	}{
++		{"active", "gauge", active},
++		{"last_progress_timestamp_seconds", "gauge", state.ProgressAt.Unix()},
++		{"position_timestamp_seconds", "gauge", state.BeforeTime.Unix()},
++		{"scanned_total", "counter", state.Scanned},
++		{"planned_total", "counter", state.Planned},
++		{"matched_total", "counter", state.Matched},
++		{"failed_total", "counter", state.Failed},
++		{"tmdb_requests_total", "counter", p.tmdbBefore + classifier.StrictTmdbRequests()},
++		{"waited_seconds_total", "counter", int64(p.waited.Seconds())},
++	} {
++		fmt.Fprintf(&b, "# TYPE bitmagnet_rematch_%s %s\nbitmagnet_rematch_%s %v\n", m.name, m.kind, m.name, m.value)
++	}
++	if err := os.WriteFile(p.Config.MetricsFile+".tmp", []byte(b.String()), 0o644); err != nil {
++		return err
++	}
++	return os.Rename(p.Config.MetricsFile+".tmp", p.Config.MetricsFile)
++}
++
++// Undo takes back the strict matches, all of them or those of one work, and leaves the torrents as the default
++// workflow types them without looking anything up.
++func Undo(ctx context.Context, db *sql.DB, pr processor.Processor, ref model.Maybe[model.ContentRef], progress func(int)) error {
++	undone := 0
++	last := []byte{}
++	for {
++		query := `SELECT t.info_hash FROM torrent_tags t WHERE t.name = $1 AND t.info_hash > $2`
++		args := []any{classifier.StrictTag, last}
++		if ref.Valid {
++			query += ` AND EXISTS (SELECT 1 FROM torrent_contents c WHERE c.info_hash = t.info_hash
++				AND c.content_type = $3 AND c.content_source = $4 AND c.content_id = $5)`
++			args = append(args, ref.Val.Type.String(), ref.Val.Source, ref.Val.ID)
++		}
++		rows, err := db.QueryContext(ctx, query+` ORDER BY t.info_hash LIMIT 50`, args...)
++		if err != nil {
++			return err
++		}
++		var hashes []protocol.ID
++		for rows.Next() {
++			var hash protocol.ID
++			if err := rows.Scan(&hash); err != nil {
++				rows.Close()
++				return err
++			}
++			hashes = append(hashes, hash)
++		}
++		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
++			return err
++		}
++		if len(hashes) == 0 {
++			return nil
++		}
++		if err := pr.Process(ctx, processor.MessageParams{
++			ClassifyMode:    processor.ClassifyModeRematch,
++			InfoHashes:      hashes,
++			ClassifierFlags: classifier.Flags{"strict_match_enabled": false, "apis_enabled": false, "local_search_enabled": false},
++		}); err != nil {
++			return err
++		}
++		last = hashes[len(hashes)-1].Bytes()
++		undone += len(hashes)
++		progress(undone)
++	}
++}
+diff --git a/internal/processor/rematch/rematch_test.go b/internal/processor/rematch/rematch_test.go
+--- a/internal/processor/rematch/rematch_test.go
++++ b/internal/processor/rematch/rematch_test.go
+@@ -0,0 +1,190 @@
++package rematch
++
++import (
++	"context"
++	"database/sql"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/banlist"
++	"github.com/bitmagnet-io/bitmagnet/internal/classifier"
++	"github.com/bitmagnet-io/bitmagnet/internal/processor"
++	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
++	_ "github.com/jackc/pgx/v5/stdlib"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"go.uber.org/zap"
++)
++
++// fakeProcessor tags what it gets and can break off.
++type fakeProcessor struct {
++	db    *sql.DB
++	seen  []protocol.ID
++	after int
++	stop  context.CancelFunc
++	then  func(int)
++}
++
++func (f *fakeProcessor) Process(ctx context.Context, m processor.MessageParams) error {
++	if m.OnlyTagged != classifier.StrictTag || m.ClassifierWorkflow != "strict" || len(m.InfoHashes) != 1 {
++		return fmt.Errorf("unexpected message %+v", m)
++	}
++	f.seen = append(f.seen, m.InfoHashes...)
++	if f.then != nil {
++		f.then(len(f.seen))
++	}
++	if len(f.seen) == f.after {
++		f.stop()
++	}
++	_, err := f.db.Exec(`INSERT INTO torrent_tags VALUES ($1, $2)`, m.InfoHashes[0].Bytes(), classifier.StrictTag)
++	return err
++}
++
++// TestRematchPostgres runs on a real server (REMATCH_TEST_DSN, set by the package's check).
++func TestRematchPostgres(t *testing.T) {
++	dsn := os.Getenv("REMATCH_TEST_DSN")
++	if dsn == "" {
++		t.Skip("no REMATCH_TEST_DSN")
++	}
++	db, err := sql.Open("pgx", dsn)
++	require.NoError(t, err)
++	defer db.Close()
++	for _, stmt := range []string{
++		`DROP SCHEMA public CASCADE`,
++		`CREATE SCHEMA public`,
++		`CREATE TABLE key_values (key text PRIMARY KEY, value text, created_at timestamptz, updated_at timestamptz)`,
++		`CREATE TABLE queue_jobs (queue text, status text, run_after timestamptz)`,
++		`CREATE TABLE torrent_contents (id text, info_hash bytea, content_type text, content_id text, published_at timestamptz, size bigint, files_count int)`,
++		`CREATE TABLE torrents (info_hash bytea, name text, size bigint, files_status text, extension text)`,
++		`CREATE TABLE torrent_files (info_hash bytea, path text, size bigint)`,
++		`CREATE TABLE torrent_tags (info_hash bytea, name text)`,
++	} {
++		_, err := db.Exec(stmt)
++		require.NoError(t, err, stmt)
++	}
++	id := func(i int) protocol.ID { return protocol.ID{byte(i)} }
++	// 1..40: episodes, several with the same time; 41: matched, 42: music, 43: small, 44: no video, 45: unclear, 46: banned
++	for i := 1; i <= 46; i++ {
++		name, size := fmt.Sprintf("The Quiet Harbour S01E%02d 720p.mkv", i), 1_000_000_000
++		var contentType, contentID any
++		switch i {
++		case 41:
++			contentType, contentID = "tv_show", "1"
++		case 42:
++			contentType = "music"
++		case 43:
++			size = 1000
++		case 44:
++			name = "The Quiet Harbour S01E01.iso"
++		case 45:
++			name = "harbour.mkv"
++		case 46:
++			name = "The Quiet Harbour Wallaby S01E01 720p.mkv"
++		}
++		at := time.Date(2026, 1, 1, i/4, 0, 0, 0, time.UTC)
++		_, err := db.Exec(`INSERT INTO torrent_contents VALUES ($1, $2, $3, $4, $5, $6, NULL)`,
++			id(i).String(), id(i).Bytes(), contentType, contentID, at, size)
++		require.NoError(t, err)
++		_, err = db.Exec(`INSERT INTO torrents VALUES ($1, $2, $3, 'single', $4)`, id(i).Bytes(), name, size, name[strings.LastIndex(name, ".")+1:])
++		require.NoError(t, err)
++	}
++	banned, err := banlist.New([]string{"unused"}, strings.NewReader("wallaby"))
++	require.NoError(t, err)
++	dir := t.TempDir()
++	pressure := filepath.Join(dir, "io")
++	setPressure := func(avg10 string) {
++		require.NoError(t, os.WriteFile(pressure, []byte("some avg10="+avg10+" avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00\n"), 0o644))
++	}
++	metrics := filepath.Join(dir, "m.prom")
++	run := func(pr *fakeProcessor, limit time.Duration) error {
++		ctx, cancel := context.WithTimeout(context.Background(), limit)
++		defer cancel()
++		pr.db, pr.stop = db, cancel
++		pass := Pass{
++			Config: Config{
++				BatchSize: 7, Pause: time.Millisecond, PressureFile: pressure, MaxPressure: 25,
++				StallsFile: filepath.Join(dir, "stalls"), StallWait: time.Hour,
++				MaxQueueAge: time.Minute, MetricsFile: metrics, RetryWait: time.Millisecond,
++			},
++			DB: db, Processor: pr, Banlist: banned, Logger: zap.NewNop().Sugar(),
++			Reachable: func(context.Context) error { return nil },
++		}
++		return pass.Run(ctx)
++	}
++
++	setPressure("80.00")
++	busy := &fakeProcessor{}
++	require.Error(t, run(busy, 300*time.Millisecond))
++	assert.Empty(t, busy.seen, "nothing is done while the disk is busy")
++
++	setPressure("3.00")
++	_, err = db.Exec(`INSERT INTO queue_jobs VALUES ('process_torrent', 'pending', now() - interval '5 minutes')`)
++	require.NoError(t, err)
++	behind := &fakeProcessor{}
++	require.Error(t, run(behind, 300*time.Millisecond))
++	assert.Empty(t, behind.seen, "nothing is done while the crawler's torrents wait")
++	_, err = db.Exec(`UPDATE queue_jobs SET run_after = now()`)
++	require.NoError(t, err)
++
++	stalls := filepath.Join(dir, "stalls")
++	require.NoError(t, os.WriteFile(stalls, []byte("io_stall_seconds_total 0.0\nio_stall_running_seconds 7.5\n"), 0o644))
++	hung := &fakeProcessor{}
++	require.Error(t, run(hung, 300*time.Millisecond))
++	assert.Empty(t, hung.seen, "nothing is done while an fsync hangs, whatever the pressure")
++	require.NoError(t, os.WriteFile(stalls, []byte("io_stall_seconds_total 0.0\nio_stall_running_seconds 0\n"), 0o644))
++
++	first := &fakeProcessor{after: 17}
++	require.ErrorIs(t, run(first, time.Minute), context.Canceled)
++	second := &fakeProcessor{}
++	require.NoError(t, run(second, time.Minute))
++	assert.Equal(t, id(40), first.seen[0], "newest first")
++	times := map[protocol.ID]int{}
++	for _, h := range append(first.seen, second.seen...) {
++		times[h]++
++	}
++	assert.Len(t, times, 40, "every clear torrent without a match and nothing else")
++	assert.LessOrEqual(t, len(first.seen)+len(second.seen), 40+7, "at most the batch that was cut off is done again")
++
++	state, found, err := LoadState(context.Background(), db)
++	require.NoError(t, err)
++	assert.True(t, found)
++	assert.False(t, state.DoneAt.IsZero())
++	assert.EqualValues(t, 44, state.Scanned)
++	assert.EqualValues(t, 40, state.Planned)
++	written, err := os.ReadFile(metrics)
++	require.NoError(t, err)
++	assert.Contains(t, string(written), "\nbitmagnet_rematch_active 0\n")
++
++	// The disk gets busy within a batch: the rest of it waits too.
++	require.NoError(t, Reset(context.Background(), db))
++	_, err = db.Exec(`DELETE FROM torrent_tags`)
++	require.NoError(t, err)
++	checkEvery = 0
++	mid := &fakeProcessor{then: func(n int) {
++		if n == 3 {
++			setPressure("80.00")
++		}
++	}}
++	require.Error(t, run(mid, 500*time.Millisecond))
++	assert.Len(t, mid.seen, 3)
++	setPressure("3.00")
++
++	// Progress is that of the last batch, not of the last start: a crash loop shows.
++	long := time.Now().Add(-20 * time.Hour)
++	require.NoError(t, saveState(context.Background(), db, State{BeforeTime: time.Now(), StartedAt: long, ProgressAt: long}))
++	setPressure("80.00")
++	require.Error(t, run(&fakeProcessor{}, 300*time.Millisecond))
++	written, err = os.ReadFile(metrics)
++	require.NoError(t, err)
++	assert.Contains(t, string(written), fmt.Sprintf("last_progress_timestamp_seconds %d\n", long.Unix()))
++	setPressure("3.00")
++	require.NoError(t, run(&fakeProcessor{}, time.Minute))
++
++	third := &fakeProcessor{}
++	require.NoError(t, run(third, time.Minute))
++	assert.Empty(t, third.seen, "done stays done")
++}
+diff --git a/internal/tmdb/client.go b/internal/tmdb/client.go
+--- a/internal/tmdb/client.go
++++ b/internal/tmdb/client.go
+@@ -91,6 +91,18 @@
+ 	return response, err
+ }
+ 
++func (c client) TvSeason(ctx context.Context, request TvSeasonRequest) (TvSeasonResponse, error) {
++	queryParams := make(map[string]string)
++	if request.Language.Valid {
++		queryParams["language"] = request.Language.String
++	}
++	var response TvSeasonResponse
++	_, err := c.requester.Request(
++		ctx, "/tv/"+strconv.FormatInt(request.SeriesID, 10)+"/season/"+strconv.Itoa(request.SeasonNumber), queryParams, &response,
++	)
++	return response, err
++}
++
+ func (c client) FindByID(ctx context.Context, request FindByIDRequest) (FindByIDResponse, error) {
+ 	queryParams := map[string]string{
+ 		"external_source": request.ExternalSource,
+diff --git a/internal/tmdb/interface.go b/internal/tmdb/interface.go
+--- a/internal/tmdb/interface.go
++++ b/internal/tmdb/interface.go
+@@ -11,6 +11,7 @@
+ 	MovieDetails(context.Context, MovieDetailsRequest) (MovieDetailsResponse, error)
+ 	SearchTv(context.Context, SearchTvRequest) (SearchTvResponse, error)
+ 	TvDetails(context.Context, TvDetailsRequest) (TvDetailsResponse, error)
++	TvSeason(context.Context, TvSeasonRequest) (TvSeasonResponse, error)
+ 	FindByID(context.Context, FindByIDRequest) (FindByIDResponse, error)
+ }
+ 
+@@ -69,6 +70,7 @@
+ 	BackdropPath     string   `json:"backdrop_path"`
+ 	Overview         string   `json:"overview"`
+ 	OriginCountry    []string `json:"origin_country"`
++	Adult            bool     `json:"adult"`
+ }
+ 
+ type SearchTvResponse struct {
+@@ -235,6 +237,21 @@
+ 	} `json:"external_ids,omitempty"`
+ }
+ 
++type TvSeasonRequest struct {
++	SeriesID     int64
++	SeasonNumber int
++	Language     model.NullString
++}
++
++type TvSeasonResponse struct {
++	SeasonNumber int `json:"season_number"`
++	Episodes     []struct {
++		AirDate       string `json:"air_date"`
++		EpisodeNumber int    `json:"episode_number"`
++		Name          string `json:"name"`
++	} `json:"episodes"`
++}
++
+ type FindByIDRequest struct {
+ 	ExternalSource string
+ 	ExternalID     string
+diff --git a/internal/tmdb/mocks/Client.go b/internal/tmdb/mocks/Client.go
+--- a/internal/tmdb/mocks/Client.go
++++ b/internal/tmdb/mocks/Client.go
+@@ -307,6 +307,63 @@
+ 	return _c
+ }
+ 
++// TvSeason provides a mock function with given fields: _a0, _a1
++func (_m *Client) TvSeason(_a0 context.Context, _a1 tmdb.TvSeasonRequest) (tmdb.TvSeasonResponse, error) {
++	ret := _m.Called(_a0, _a1)
++
++	if len(ret) == 0 {
++		panic("no return value specified for TvSeason")
++	}
++
++	var r0 tmdb.TvSeasonResponse
++	var r1 error
++	if rf, ok := ret.Get(0).(func(context.Context, tmdb.TvSeasonRequest) (tmdb.TvSeasonResponse, error)); ok {
++		return rf(_a0, _a1)
++	}
++	if rf, ok := ret.Get(0).(func(context.Context, tmdb.TvSeasonRequest) tmdb.TvSeasonResponse); ok {
++		r0 = rf(_a0, _a1)
++	} else {
++		r0 = ret.Get(0).(tmdb.TvSeasonResponse)
++	}
++
++	if rf, ok := ret.Get(1).(func(context.Context, tmdb.TvSeasonRequest) error); ok {
++		r1 = rf(_a0, _a1)
++	} else {
++		r1 = ret.Error(1)
++	}
++
++	return r0, r1
++}
++
++// Client_TvSeason_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'TvSeason'
++type Client_TvSeason_Call struct {
++	*mock.Call
++}
++
++// TvSeason is a helper method to define mock.On call
++//   - _a0 context.Context
++//   - _a1 tmdb.TvSeasonRequest
++func (_e *Client_Expecter) TvSeason(_a0 interface{}, _a1 interface{}) *Client_TvSeason_Call {
++	return &Client_TvSeason_Call{Call: _e.mock.On("TvSeason", _a0, _a1)}
++}
++
++func (_c *Client_TvSeason_Call) Run(run func(_a0 context.Context, _a1 tmdb.TvSeasonRequest)) *Client_TvSeason_Call {
++	_c.Call.Run(func(args mock.Arguments) {
++		run(args[0].(context.Context), args[1].(tmdb.TvSeasonRequest))
++	})
++	return _c
++}
++
++func (_c *Client_TvSeason_Call) Return(_a0 tmdb.TvSeasonResponse, _a1 error) *Client_TvSeason_Call {
++	_c.Call.Return(_a0, _a1)
++	return _c
++}
++
++func (_c *Client_TvSeason_Call) RunAndReturn(run func(context.Context, tmdb.TvSeasonRequest) (tmdb.TvSeasonResponse, error)) *Client_TvSeason_Call {
++	_c.Call.Return(run)
++	return _c
++}
++
+ // ValidateApiKey provides a mock function with given fields: _a0
+ func (_m *Client) ValidateApiKey(_a0 context.Context) error {
+ 	ret := _m.Called(_a0)
+diff --git a/internal/tmdb/requester.go b/internal/tmdb/requester.go
+--- a/internal/tmdb/requester.go
++++ b/internal/tmdb/requester.go
+@@ -2,7 +2,12 @@
+ 
+ import (
+ 	"context"
++	"errors"
++	"fmt"
+ 	"github.com/go-resty/resty/v2"
++	"go.uber.org/zap"
++	"net/url"
++	"regexp"
+ )
+ 
+ type Requester interface {
+@@ -30,5 +35,25 @@
+ 			}
+ 		}
+ 	}
++	// Its text has the address with the API key, and errors are logged and stored.
++	var urlErr *url.Error
++	if errors.As(err, &urlErr) {
++		err = urlErr.Err
++	}
+ 	return res, err
+ }
++
++var apiKeyRegex = regexp.MustCompile(`api_key=[^&\s"]*`)
++
++// keylessLogger takes the API key out of what resty logs.
++type keylessLogger struct {
++	logger *zap.SugaredLogger
++}
++
++func keyless(format string, v []interface{}) string {
++	return apiKeyRegex.ReplaceAllString(fmt.Sprintf(format, v...), "api_key=-")
++}
++
++func (l keylessLogger) Errorf(format string, v ...interface{}) { l.logger.Error(keyless(format, v)) }
++func (l keylessLogger) Warnf(format string, v ...interface{})  { l.logger.Warn(keyless(format, v)) }
++func (l keylessLogger) Debugf(format string, v ...interface{}) { l.logger.Debug(keyless(format, v)) }
+diff --git a/internal/tmdb/requester_lazy.go b/internal/tmdb/requester_lazy.go
+--- a/internal/tmdb/requester_lazy.go
++++ b/internal/tmdb/requester_lazy.go
+@@ -15,21 +15,32 @@
+ 
+ // requesterLazy defers instantiation of the requester (and possible failure) until the first request is made, avoiding failure when the TMDB client is not needed.
+ type requesterLazy struct {
+-	once      sync.Once
++	mutex     sync.Mutex
+ 	config    Config
+ 	logger    *zap.SugaredLogger
+-	err       error
+ 	requester Requester
+ }
+ 
+ func (r *requesterLazy) Request(ctx context.Context, path string, queryParams map[string]string, result interface{}) (*resty.Response, error) {
+-	r.once.Do(func() {
+-		r.requester, r.err = newRequester(ctx, r.config, r.logger)
+-	})
+-	if r.err != nil {
+-		return nil, r.err
++	requester, err := r.get(ctx)
++	if err != nil {
++		return nil, err
+ 	}
+-	return r.requester.Request(ctx, path, queryParams, result)
++	return requester.Request(ctx, path, queryParams, result)
++}
++
++// get doesn't keep an error: TMDB may only be out of reach for now.
++func (r *requesterLazy) get(ctx context.Context) (Requester, error) {
++	r.mutex.Lock()
++	defer r.mutex.Unlock()
++	if r.requester == nil {
++		requester, err := newRequester(ctx, r.config, r.logger)
++		if err != nil {
++			return nil, err
++		}
++		r.requester = requester
++	}
++	return r.requester, nil
+ }
+ 
+ func newRequester(ctx context.Context, config Config, logger *zap.SugaredLogger) (Requester, error) {
+@@ -54,7 +65,7 @@
+ 							SetRetryMaxWaitTime(20 * time.Second).
+ 							SetTimeout(10 * time.Second).
+ 							EnableTrace().
+-							SetLogger(logger),
++							SetLogger(keylessLogger{logger}),
+ 					},
+ 					limiter: rate.NewLimiter(rate.Every(config.RateLimit), config.RateLimitBurst),
+ 				},
+diff --git a/internal/tmdb/requester_strict_test.go b/internal/tmdb/requester_strict_test.go
+--- a/internal/tmdb/requester_strict_test.go
++++ b/internal/tmdb/requester_strict_test.go
+@@ -0,0 +1,49 @@
++package tmdb
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"go.uber.org/zap"
++	"go.uber.org/zap/zaptest/observer"
++)
++
++func TestStrictRequesterRecoversAndHidesKey(t *testing.T) {
++	down := true
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		if down {
++			panic(http.ErrAbortHandler) // the connection breaks off
++		}
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = w.Write([]byte("{}"))
++	}))
++	defer server.Close()
++	core, logs := observer.New(zap.DebugLevel)
++	r := &requesterLazy{
++		config: Config{Enabled: true, BaseUrl: server.URL, ApiKey: "geheim", RateLimit: time.Millisecond, RateLimitBurst: 5},
++		logger: zap.New(core).Sugar(),
++	}
++	short, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	_, err := r.Request(short, "/x", nil, &struct{}{})
++	require.Error(t, err)
++	assert.NotContains(t, err.Error(), "geheim")
++	for _, entry := range logs.All() {
++		assert.NotContains(t, entry.Message, "geheim")
++		for _, field := range entry.Context {
++			assert.NotContains(t, field.String, "geheim")
++			if e, ok := field.Interface.(error); ok {
++				assert.NotContains(t, e.Error(), "geheim")
++			}
++		}
++	}
++	assert.NotZero(t, logs.Len())
++	down = false
++	_, err = r.Request(context.Background(), "/x", nil, &struct{}{})
++	assert.NoError(t, err, "the first failure doesn't stay")
++}
