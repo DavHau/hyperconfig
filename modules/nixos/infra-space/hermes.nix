@@ -3,8 +3,13 @@
   appends this to the guest's modules on every member): hyperhermes core
   with `infra`, the fleet administrator from /home/infra/hyperconfig.
 
-  Minimal on purpose, its input (journals, process lists, git logs, HTTP
-  answers) being partly tenant-controlled on som:
+  Its input (journals, process lists, git logs, HTTP answers) is partly
+  tenant-controlled on som, and with a root terminal, files and writable
+  skills a prompt injection needs no further tool. So a toolset is off only
+  where it would add untrusted input, a new power or a blocked turn, each
+  with its reason at `disabledToolsets` below; one that adds neither is on,
+  being without it only makes the agent worse at its work (Dave, 2027-01-01).
+  What else is kept small:
     - core only: no browser, mail, publish, wallet, REA, teamclaude or
       claude-auth module, no desktop, local container or slot. TeamClaude is
       reached by plain environment (below), not the teamclaude module,
@@ -48,10 +53,11 @@
       chat runs `hermes --tui`, which resolves as `cli`), and
       agent.disabled_toolsets as the hard cap on every other toolset
       (hermes_cli/tools_config.py _get_platform_tools applies it last, on
-      every surface, cron included). Only toolsets whose tools none of the
-      four share: the cap works per tool (_prune_toolsets_stripped_by_
+      every surface, cron included). Only toolsets that share no tool with
+      an allowed one: the cap works per tool (_prune_toolsets_stripped_by_
       disabled), so a composite like `debugging` would take terminal and
-      file with it. Checkpoints off.
+      file with it, `safe` vision. Unattended jobs get less
+      (./agent-job.nix, its own allowlist). Checkpoints off.
     - skills: the infra skill (./hermes-skill), the nightly bump's
       (./nixpkgs-bump), the weekly inputs bump's (./inputs-bump), the
       security nights' (./security-jobs), the weekly
@@ -113,8 +119,9 @@ let
   credential = name: "/run/credentials/@system/${name}";
 
   # delegation: subagents (delegate_task). Children inherit these toolsets
-  # and the disabled_toolsets cap below (tools/delegate_tool.py
-  # _resolve_child_toolsets), so they get nothing the agent lacks.
+  # and the disabled_toolsets cap below (agent/subagents/toolsets.py
+  # _resolve_child_toolsets), so they get nothing the agent lacks, and
+  # never `memory` (DELEGATE_BLOCKED_TOOLS there).
   allowedToolsets = [
     "terminal"
     "file"
@@ -124,6 +131,20 @@ let
     # Its own past chats, which it can read in state.db anyway: context
     # summaries tell the agent to look up cut-off details with it.
     "session_search"
+    # MEMORY.md and USER.md in $HERMES_HOME/memories, in the prompt of every
+    # new session, the unattended jobs' included (./agent-job.nix withholds
+    # only the tool). Settings: `memory` below.
+    "memory"
+    # Image files and screenshots. Claude sees them itself, no describer is
+    # called. Public image URLs are fetched, private, mesh and loopback
+    # addresses refused (utils/url_safety.py).
+    "vision"
+    # Python that calls read_file, write_file, patch, search_files and
+    # terminal: nothing the agent lacks. 300 s and 50 calls a cell. A
+    # restart ends the running cell, never runs it again, and tells the
+    # agent its effect is unknown; a terminal command it had started runs on
+    # unreported. So long work belongs in terminal or agent-run.
+    "code_execution"
   ]
   ++ cfg.extraToolsets;
   # Every platform key of hermes v1.1.2's registry (hermes_cli/platforms.py),
@@ -157,41 +178,53 @@ let
     "cron"
     "acp"
   ];
-  # Every toolset that shares no tool with the four above (toolsets.py
-  # TOOLSETS; `safe` and `hermes-webhook` are composites of such), and the
-  # bundled a2a plugin's. Re-derived for v1.1.2 (tools/toolsets.py): the same set (yuanbao,
-  # feishu_doc and feishu_drive left core with their platforms; kept as a
-  # cap should their plugins come back).
+  # Off, with the reason. Every toolset of v1.1.2 (tools/toolsets.py
+  # TOOLSETS) that is not allowed and shares no tool with an allowed one,
+  # and the bundled a2a plugin's. In neither list:
+  #   - desktop_ui (desktop_preview, read_terminal, ...): hermes adds it by
+  #     itself to sessions of the desktop app and its web client only
+  #     (gateway/session_policy.py, tui_gateway/agent_factory.py); in
+  #     allowedToolsets every platform would get it. Its preview pane can
+  #     show the agent web pages, in the window in front of Dave.
+  #   - safe: web + vision + image_gen, would take vision_analyze away.
   disabledToolsets = [
+    # Foreign pages and posts straight into the fleet-root agent's context:
+    # research goes through dave-hermes, signups through the browser in a
+    # child (./agent-tools-guest.nix).
     "web"
     "search"
     "x_search"
-    "vision"
+    # A second browser next to that one, and a desktop to control: none here.
+    "browser"
+    "computer_use"
+    # Schedules belong into Nix, where they are reviewed and monitored.
+    "cronjob"
+    # Blocks the turn until Dave answers; he wants the work to go on.
+    "clarify"
+    # Connect or install foreign things; the configuration is locked.
+    "connections"
+    "catalog"
+    "onboarding"
+    # Other ways to organise work than this agent's (jj workspaces,
+    # delegate_task, ./decisions.nix).
+    "project"
+    "kanban"
+    "bot_room"
+    # Needs a model or service of its own, not part of the work here.
     "video"
     "image_gen"
     "video_gen"
-    "computer_use"
-    "browser"
-    "cronjob"
     "tts"
-    "memory"
+    # No context engine plugin installed.
     "context_engine"
-    "connections"
-    "project"
-    "bot_room"
-    "desktop_ui"
-    "onboarding"
-    "catalog"
-    "clarify"
-    "code_execution"
-    "kanban"
+    # Chat platforms and other agents: no such channel here. yuanbao and
+    # feishu_* left core with their platforms; kept should a plugin bring
+    # them back.
     "discord"
     "discord_admin"
     "yuanbao"
     "feishu_doc"
     "feishu_drive"
-    "safe"
-    "hermes-webhook"
     "a2a"
   ];
   # The skills that stay on: ours (nixSkills, no bundled one has their
@@ -478,8 +511,8 @@ in
           provider = "p0";
           model = "qwen";
         };
-        # Same describer for text-only models as on som; moot while the
-        # vision toolset is disabled and the model is Claude (native).
+        # Same describer for text-only models as on som; Claude sees
+        # images itself.
         settings.auxiliary.vision = {
           provider = "p0";
           model = "qwen";
@@ -525,6 +558,16 @@ in
             # toolset by default wherever the plugin is installed.
             agent.disabled_toolsets = lib.subtractLists cfg.extraToolsets (disabledToolsets ++ [ "camofox" ]);
             checkpoints.enabled = false;
+            # The agent writes its memory itself, in its own turns. No
+            # automatic memory review (every 10 user turns in hermes): each
+            # replays the whole chat (0.6 to 1.5M cached tokens here, Dec
+            # 2026), and would store unattended what tenant-controlled input
+            # suggests. Should one run all the same, it may only add; what
+            # it wants to change or remove waits for /memory approve.
+            memory = {
+              nudge_interval = 0;
+              background_consolidation = "stage";
+            };
             # hermes 1.0 refuses merges, releases, GitHub API writes and
             # pushes to main/master in turns nobody watches (cron, -q runs a
             # Hermes turn launched, webhook/api_server, Kanban/process/

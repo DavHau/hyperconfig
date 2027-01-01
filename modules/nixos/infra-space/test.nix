@@ -49,8 +49,11 @@
 # plugins/ are not writable by infra; every platform's toolsets, as
 # hermes' own config resolution in its venv computes them in the
 # gateway's environment, are exactly the allowlist, and the cli agent's
-# tools come from those only; `hermes chat` answers through the stub with
-# the p0 credential; the bundled `maps` (core's) stays disabled next to
+# tools are exactly theirs, with the desktop app's only in its own sessions;
+# `hermes chat` answers through the stub with the p0 credential; memory and
+# execute_code do a real call each in the hardened gateway, vision_analyze
+# loads a file and refuses internal URLs, and a cell a restart cuts off is
+# not run twice; the bundled `maps` (core's) stays disabled next to
 # the module's list, and of the package's bundled skills and the infra
 # skill only the module's allowlist stays enabled (and hermes' essential
 # hermes-agent, kept off the raw list as well), in hermes' own
@@ -820,11 +823,16 @@ pkgs.testers.runNixOSTest {
               # no personal skills: nothing links ~/.agents/skills
               guest(m, "test ! -e ~/.agents/skills")
               guest(m, "tmux -V")
-      allowlist = ["delegation", "file", "session_search", "skills", "terminal", "todo"]
-      # what these toolsets hold, and hermes' tool search over them
-      allowed_tools = {"delegate_task", "patch", "process_manage", "read_file", "search_files", "session_search", "skill_manage",
-                       "skill_view", "skills_list", "terminal", "todo_list", "write_file", "tool_call",
-                       "tool_describe", "tool_search"}
+      allowlist = ["code_execution", "delegation", "file", "memory", "session_search", "skills", "terminal", "todo", "vision"]
+      # what these toolsets hold; session_search and todo_list sit behind
+      # hermes' tool search
+      deferred = {"session_search", "todo_list"}
+      direct = {"delegate_task", "execute_code", "memory", "patch", "process_manage", "read_file", "search_files",
+                "skill_manage", "skill_view", "skills_list", "terminal", "vision_analyze", "write_file"}
+      bridge = {"tool_call", "tool_describe", "tool_search"}
+      # the desktop app's own sessions only
+      desktop_tools = {"annotate_preview", "close_terminal", "desktop_preview", "drive_preview", "focus_pane",
+                       "gui_tour", "read_terminal", "read_window_below", "set_theme", "show_tip"}
 
       with subtest("hermes runs as infra on memberA, its configuration out of infra's reach; none on memberB"):
           memberB.fail("nixos-container run infra-space -- systemctl cat hermes-agent-infra.service")
@@ -863,8 +871,10 @@ pkgs.testers.runNixOSTest {
           print(json.dumps(got))
           for platform, toolsets in got["platforms"].items():
               assert toolsets == allowlist, (platform, toolsets)
-          assert set(got["tools"]) <= allowed_tools, got["tools"]
-          assert "terminal" in got["tools"], got["tools"]
+          assert set(got["tools"]) == direct | bridge, got["tools"]
+          assert set(got["session_tools"]["tui"]) == direct | deferred, got["session_tools"]
+          assert set(got["session_tools"]["gui"]) == direct | deferred | desktop_tools, got["session_tools"]
+          assert got["memory"]["nudge_interval"] == 0 and got["memory"]["background_consolidation"] == "stage", got["memory"]
           assert got["checkpoints"] is False, got
           # core's `maps` (web fetching) next to the module's list
           assert {"maps", "apple-notes", "xurl"} <= set(got["skills_disabled"]), got["skills_disabled"]
@@ -898,6 +908,66 @@ pkgs.testers.runNixOSTest {
           out = guest(memberA, "hermes chat -Q -q ping")
           assert "locked-pong" in out, out
           assert "Bearer test-p0-token" in guest_root(memberA, "cat ${llmRecord}")
+
+      def call(tool, **args):
+          """One turn in which the stub model calls the tool; what hermes gave it back."""
+          return "hermes chat -Q -q " + shlex.quote(f"CALL {tool} " + json.dumps(args))
+
+      with subtest("memory and execute_code work in the hardened gateway"):
+          out = guest(memberA, call("memory", action="add", target="memory", content="the vault is called zebra"))
+          assert "locked-pong" in out and '"success": true' in out, out
+          assert "zebra" in guest(memberA, "cat ${lockedHome}/memories/MEMORY.md")
+          cell = (
+              "import sys\n"
+              "from hermes_tools import terminal, write_file\n"
+              "print('CELL', sys.version_info.major, terminal('id -un; grep Seccomp: /proc/self/status')['output'])\n"
+              "write_file('/home/infra/from-cell', 'written')\n"
+              "print('CGROUP', open('/proc/self/cgroup').read())\n"
+          )
+          out = guest(memberA, call("execute_code", code=cell))
+          assert "CELL 3 infra" in out and "hermes-fg-" in out, out
+          # the user manager's filter (core's hardening.nix) holds in the cell
+          assert re.search(r"Seccomp:(\\t|\s)+2", out), out
+          assert "written" in guest(memberA, "cat /home/infra/from-cell")
+
+      with subtest("vision_analyze loads an image file, and nothing from the guest's own network"):
+          guest(memberA, "echo iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC | base64 -d > /home/infra/red.png")
+          out = guest(memberA, call("vision_analyze", image_url="/home/infra/red.png", question="what is it"))
+          assert "Image loaded into your context" in out, out
+          for url in ["http://127.0.0.1:${toString llmPort}/v1/models", "http://10.235.0.1/x.png"]:
+              out = guest(memberA, call("vision_analyze", image_url=url, question="what is it"))
+              assert "unsafe or private URL" in out, out
+
+      with subtest("a restart during an execute_code cell: it ends, is reported, and does not run twice"):
+          cell = (
+              "from hermes_tools import terminal\n"
+              "print('cell', file=open('/home/infra/cell-runs', 'a'))\n"
+              "terminal('echo command >> /home/infra/cell-runs; sleep 45; echo end >> /home/infra/cell-runs')\n"
+              "print('after', file=open('/home/infra/cell-runs', 'a'))\n"
+          )
+          guest(memberA, "printf %s " + shlex.quote(call("execute_code", code=cell)) + " > /home/infra/cell-restart")
+          guest(memberA, "XDG_RUNTIME_DIR=/run/user/$(id -u) systemd-run --user --unit=cell-restart --collect "
+                "-p StandardOutput=file:/home/infra/cell-out -p StandardError=file:/home/infra/cell-err "
+                "/run/current-system/sw/bin/bash -l /home/infra/cell-restart")
+          try:
+              memberA.wait_until_succeeds(
+                  "nixos-container run infra-space -- grep -qs command /home/infra/cell-runs", timeout=90)
+          except Exception:
+              print(guest(memberA, "tail -n 50 /home/infra/cell-restart /home/infra/cell-out /home/infra/cell-err"))
+              print(guest_root(memberA, "journalctl -n 60 --no-pager"))
+              raise
+          guest_root(memberA, "systemctl restart hermes-agent-infra.service")
+          memberA.wait_until_succeeds(
+              "nixos-container run infra-space -- grep -q locked-pong /home/infra/cell-out", timeout=300)
+          out = guest(memberA, "cat /home/infra/cell-out")
+          assert "its effect is UNKNOWN" in out, out
+          # the command the cell had started is in a scope of its own and
+          # runs on; the cell's next line never comes
+          memberA.wait_until_succeeds(
+              "nixos-container run infra-space -- grep -q end /home/infra/cell-runs", timeout=90)
+          memberA.sleep(5)
+          runs = guest(memberA, "cat /home/infra/cell-runs").split()
+          assert runs == ["cell", "command", "end"], runs
 
       with subtest("the nightly bump: memberA's timer only; a run without a verdict fails"):
           memberB.fail("nixos-container run infra-space -- systemctl cat nixpkgs-bump.timer")
