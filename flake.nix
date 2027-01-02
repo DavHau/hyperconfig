@@ -452,6 +452,10 @@
           owntracks = import ./modules/nixos/owntracks/test.nix {
             pkgs = checkPkgs;
           };
+          # The dashboard page "Air quality" in HA, drawn by a real browser.
+          ha-air-quality = import ./modules/nixos/ha-air-quality/test.nix {
+            pkgs = checkPkgs;
+          };
           porkbun-records = import ./modules/nixos/porkbun-records/test.nix {
             pkgs = checkPkgs;
           };

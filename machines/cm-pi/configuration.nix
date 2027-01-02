@@ -15,6 +15,8 @@
     ../../modules/nixos/voice-gateway/cm-pi.nix
     # OwnTracks from Dave's phone, and his location for two agents.
     ../../modules/nixos/owntracks/home-assistant.nix
+    # The dashboard page "Air quality".
+    ../../modules/nixos/ha-air-quality
   ];
 
   # TODO: remove this once fixed in nixpkgs

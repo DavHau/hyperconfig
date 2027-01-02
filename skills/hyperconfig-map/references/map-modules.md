@@ -300,6 +300,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/guest-gcroots/sweep.nix — No GC root of this machine lasts for ever (imported by ./default.nix, on every machine). <- m/guest-gcroots/default.nix, m/infra-space/gcroots.nix
 - modules/nixos/guest-gcroots/sweep.py — - <- m/guest-gcroots/default.nix, m/guest-gcroots/sweep.nix
 - modules/nixos/guest-gcroots/test.nix — VM test of ./default.nix (check guest-gcroots): <- flake.nix
+- modules/nixos/ha-air-quality/default.nix — The dashboard page "Air quality" in Dave's Home Assistant (cm-pi): <- cm-pi, m/ha-air-quality/test.nix
+- modules/nixos/ha-air-quality/page_check.py — - <- m/ha-air-quality/test.nix
+- modules/nixos/ha-air-quality/test.nix — ./default.nix in a container (checks.x86_64-linux.ha-air-quality): <- flake.nix
 - modules/nixos/ha-climate/default.nix — An aircon control in the desktop's noctalia bar: <- amy
 - modules/nixos/ha-climate/ha_climate.py — - <- m/ha-climate/default.nix
 - modules/nixos/headwind-mdm/agent-sign.nix — Signs our Headwind agent (./agent, unsigned in the store) on the host, so neither the signing key nor the shared secret… <- m/headwind-mdm/default.nix, m/headwind-mdm/test.nix
