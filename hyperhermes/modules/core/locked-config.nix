@@ -105,6 +105,7 @@ let
       hlib
       cfg
       ;
+    systemd = config.systemd.package;
   };
   lockedAgents = lib.filterAttrs (_: a: a.lockedConfig) cfg.agents;
 

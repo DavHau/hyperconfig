@@ -1034,11 +1034,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/core/vault-preapprove-cli.py — - <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/vault_items.py — - <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/vault_secrets.py — - <- hyperhermes/modules/core/vault-broker.nix
-- hyperhermes/modules/core/long-jobs/SKILL.md — Run a command that takes minutes to hours (build, test, download, conversion) so that it survives your own restarts and  <- hyperhermes/modules/core/long-jobs.nix
+- hyperhermes/modules/core/long-jobs/SKILL.md — Run a command that takes minutes to hours (build, test, download, conversion), or start one at a later time, so that it  <- hyperhermes/modules/core/long-jobs.nix
 - hyperhermes/modules/core/long-jobs/agent-run.py — - <- hyperhermes/modules/core/long-jobs/package.nix
 - hyperhermes/modules/core/long-jobs/agent_run_test.py — - <- hyperhermes/modules/core/long-jobs/package.nix
 - hyperhermes/modules/core/long-jobs/package.nix — agent-run (./agent-run.py) with its unit tests. <- hyperhermes/modules/core/long-jobs/unit.nix
-- hyperhermes/modules/core/long-jobs/unit.nix — agent-run on PATH and its user unit, which looks after the jobs a restart cut off when a user's manager comes up. <- hyperhermes/modules/core/long-jobs.nix
+- hyperhermes/modules/core/long-jobs/unit.nix — agent-run on PATH and its user unit, which looks after the jobs a restart cut off, and the planned ones, when a user's… <- hyperhermes/modules/core/long-jobs.nix
 - hyperhermes/modules/core/software/SKILL.md — Get a program or library this host lacks, without root. Use whenever a command is not found, a task needs a tool, compil <- hyperhermes/modules/core/software.nix
 - hyperhermes/modules/core/software/adopt-nix-profile.py — - <- hyperhermes/modules/core/software.nix
 - hyperhermes/modules/core/software/flake-registry.nix — The global flake registry (NixOS/flake-registry) as a store file, for nix.settings.flake-registry: <- hyperhermes/modules/core/software.nix

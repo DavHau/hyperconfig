@@ -486,6 +486,7 @@ pkgs.testers.runNixOSTest {
   testScript =
     { nodes, ... }:
     ''
+      import json
       import re
       import shlex
 
@@ -1653,6 +1654,44 @@ pkgs.testers.runNixOSTest {
               "nixos-container run infra-space -- systemctl is-active hermes-agent-infra.service", timeout=300)
           # the conversation history survives either way
           assert session_ids() >= sessions, (sessions, session_ids())
+
+      with subtest("a planned job survives restarts of hermes and of the container, and runs once"):
+          def at_of(name):
+              return json.loads(guest(memberA, f"cat ~/.local/state/agent-run/{name}.json"))["at"]
+          def plan(name, when):
+              guest(memberA, f"cd ~ && agent-run --name {name} {when} -- bash -c 'date +%s >> ~/ran-{name}'")
+          plan("plan-late", "--in 45s")
+          plan("plan-off", "--in 45s")
+          plan("plan-next", "--in 6m")
+          guest(memberA, "agent-run --cancel plan-off")
+          guest(memberA, "cd ~ && PATH=/gone:/run/current-system/sw/bin agent-run --name plan-path --in 5s -- sh -c 'command -v rg'")
+          out = job_says("plan-path", "^agent-run: ended, exit 0")
+          assert re.search(r"^/nix/store/\S+/bin/rg$", out, re.M), out
+          late, next_ = at_of("plan-late"), at_of("plan-next")
+          guest_root(memberA, "systemctl restart hermes-agent-infra.service")
+          out = guest(memberA, "agent-run --list")
+          assert re.search(r"^plan-next  planned for \S+ [0-9:]+[+-]\d\d:\d\d ", out, re.M), out
+          memberA.succeed("systemctl stop container@infra-space.service")
+          memberA.succeed(f"while [ $(date +%s) -le {late + 1} ]; do sleep 1; done")
+          memberA.succeed("systemctl start container@infra-space.service")
+          up = int(memberA.succeed("date +%s"))
+          job_says("plan-late", "^agent-run: ended, exit 0")
+          out = guest(memberA, "agent-run --list")
+          assert "plan-next  planned for" in out, out
+          memberA.wait_until_succeeds(
+              f"nixos-container run infra-space -- grep -q '^agent-run: ended, exit 0' {job_log('plan-next')}", timeout=420)
+          ran = {n: [int(t) for t in guest(memberA, f"cat ~/ran-{n} 2>/dev/null || true").split()]
+                 for n in ("plan-late", "plan-off", "plan-next")}
+          assert len(ran["plan-late"]) == 1 and ran["plan-late"][0] > late, (ran, late, up)
+          assert ran["plan-off"] == [], ran
+          assert len(ran["plan-next"]) == 1 and 0 <= ran["plan-next"][0] - next_ <= 10, (ran, next_)
+          # a timer by hand: the agent's terminal names agent-run; other uses stay quiet
+          memberA.wait_until_succeeds(
+              "nixos-container run infra-space -- systemctl is-active hermes-agent-infra.service", timeout=300)
+          out = guest(memberA, call("terminal", command="systemd-run --user --collect --on-active=1h --unit=by-hand true; systemctl --user stop by-hand.timer"))
+          assert "agent-run --name NAME --at" in out and "by-hand.timer" in out, out
+          out = guest(memberA, call("terminal", command="systemd-run --user --collect --wait echo --on-error; echo rc=$?"))
+          assert "rc=0" in out and "hint:" not in out, out
 
       with subtest("GC roots on the host for the guest's builds: rooted ones survive a GC, invalid requests are refused"):
           # Last: the GCs below drop whatever earlier subtests left unrooted.

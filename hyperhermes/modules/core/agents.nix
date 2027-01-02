@@ -21,6 +21,7 @@ let
       hlib
       cfg
       ;
+    systemd = config.systemd.package;
   };
   pythonVenv = import ../../lib/python-venv.nix { inherit lib pkgs; };
 
@@ -521,6 +522,7 @@ let
     in
     {
       inherit unitEnv;
+      inherit (rt) path;
       # The parent is root's, 0711, so the owner's units can traverse it
       # and no other uid can list it.
       tmpfiles = [
@@ -916,12 +918,16 @@ in
         user: ucfg: lib.nameValuePair (ac.agentToolsEtc user) { source = ac.agentTools user ucfg; }
       ) (lib.filterAttrs (_: a: a.extraPackages != [ ]) cfg.agents)
       # HERMES_* of the units, for a hermes in a job of agent-run
-      # (./long-jobs/agent-run.py); names and paths, no secrets.
+      # (./long-jobs/agent-run.py), and the PATH of today for one planned
+      # long ago; names and paths, no secrets.
       // lib.mapAttrs' (
         user: u:
         lib.nameValuePair "hyperhermes/agent-env/${user}.json" {
           text = builtins.toJSON (
             lib.mapAttrs (_: toString) (lib.filterAttrs (n: v: v != null && lib.hasPrefix "HERMES_" n) u.unitEnv)
+            // {
+              PATH = lib.makeBinPath (lib.remove ac.hermesPackage u.path);
+            }
           );
         }
       ) users;

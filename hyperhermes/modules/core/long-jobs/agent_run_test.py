@@ -9,13 +9,19 @@ from unittest import mock
 import agent_run as ar
 
 
+ARM, UNARM = ar.arm, ar.unarm
+
+
 class Jobs(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.running, self.launched = set(), []
-        for name, value in (("STATE", f"{tmp.name}/state"), ("alive", lambda n: n in self.running),
-                            ("launch", self.launch)):
+        self.running, self.launched, self.armed, self.stopping, self.now = set(), [], [], False, None
+        real = ar.time.time
+        for name, value in (("STATE", f"{tmp.name}/state"), ("launch", self.launch),
+                            ("alive", lambda n, kind="service": (n if kind == "service" else f"{n}.{kind}") in self.running),
+                            ("arm", self.arm), ("unarm", lambda n: self.running.discard(f"agent-run-at-{n}.timer")), ("stopping", lambda: self.stopping),
+                            ("time", mock.Mock(wraps=ar.time, time=lambda: self.now or real()))):
             p = mock.patch.object(ar, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -24,6 +30,10 @@ class Jobs(unittest.TestCase):
         self.launched.append(rec["name"])
         self.running.add(rec["name"])
 
+    def arm(self, rec):
+        self.armed.append(rec["name"])
+        self.running.add(f"agent-run-at-{rec['name']}.timer")
+
     def start(self, name, *flags):
         with mock.patch("sys.argv", ["agent-run", "--name", name, *flags, "--", "true"]):
             return ar.main()
@@ -31,6 +41,7 @@ class Jobs(unittest.TestCase):
     def restart(self):
         self.running.clear()
         self.launched.clear()
+        self.armed.clear()
         ar.resume()
         return self.launched
 
@@ -179,6 +190,147 @@ class Jobs(unittest.TestCase):
                 f.write('{"HERMES_HOME": "/default", "HERMES_MANAGED_DIR": "/new", "X": "theirs"}')
             ar.run_job("a")
         self.assertEqual((seen["HERMES_HOME"], seen["HERMES_MANAGED_DIR"], seen["X"]), ("/h", "/new", "own"))
+
+    def test_planned_runs_once_at_its_time(self):
+        self.now = 1_000_000
+        self.start("a", "--in", "1h")
+        self.assertEqual((self.armed, self.launched), (["a"], []))
+        self.now += 1800
+        self.assertEqual(ar.resume("a"), 1)     # the clock was set back: again in a minute
+        self.assertEqual((self.restart(), self.armed), ([], ["a"]))
+        ar.resume()
+        self.assertEqual(self.armed, ["a"])
+        self.now += 1800
+        ar.resume("a")
+        self.assertEqual((self.launched, ar.load("a")["state"]), (["a"], "running"))
+        self.running.discard("a")   # the timer's second look says nothing of a restart
+        ar.resume("a")
+        self.assertEqual(len(self.log("a")), 2)
+        self.assertEqual(self.restart(), [])
+        self.assertIn("not marked --repeat", self.log("a")[-1])
+
+    def test_planned_time_passed_while_down(self):
+        self.now = 1_000_000
+        self.start("a", "--in", "1h")
+        self.start("b", "--in", "1h", "--no-later-than", "30m")
+        self.now += 3 * 86400
+        self.assertEqual(self.restart(), ["a"])
+        self.assertRegex(self.log("a")[-1], "start .*, late: was planned for ")
+        self.assertRegex(self.log("b")[-1], "^agent-run: ended, not started: too late ")
+        self.assertEqual(self.restart(), [])
+
+    def test_planned_repeat_counts_from_its_start(self):
+        self.now = 1_000_000
+        self.start("a", "--in", "9d", "--repeat", "--no-later-than", "1h")
+        self.now += 9 * 86400
+        self.assertEqual(self.restart(), ["a"])
+        self.assertEqual(self.restart(), ["a"])
+        self.now += 3601
+        self.assertEqual(self.restart(), [])
+        self.assertIn("not repeated: was planned for", self.log("a")[-1])
+
+    def test_planned_during_a_shutdown_waits_for_the_restart(self):
+        self.now = 1_000_000
+        self.start("a", "--in", "1m")
+        self.start("b", "--in", "1m")
+        self.now += 60
+        refused = ar.subprocess.CalledProcessError(1, "systemd-run")
+        with mock.patch.object(ar, "stopping", side_effect=[False, True]), mock.patch.object(ar, "launch", side_effect=refused):
+            ar.resume("b")
+        self.stopping = True
+        ar.resume("a")
+        self.assertEqual((self.launched, ar.load("a")["state"], ar.load("b")["state"]), ([], "planned", "planned"))
+        self.stopping = False
+        self.assertEqual(self.restart(), ["a", "b"])
+
+    def test_planned_without_an_answer_from_systemd_run(self):
+        self.now = 1_000_000
+        for name, runs in (("a", True), ("b", False)):
+            self.start(name, "--in", "1m")
+            self.now += 60
+            if runs:
+                self.running.add(name)
+            self.stopping = False
+            slow = ar.subprocess.TimeoutExpired("systemd-run", 90)
+            with mock.patch.object(ar, "stopping", side_effect=[False, True]), mock.patch.object(ar, "launch", side_effect=slow):
+                ar.resume(name)     # never planned again: it may have been started
+        self.assertEqual(ar.load("a")["state"], "running")
+        self.assertRegex(ar.load("b")["state"], "^ended, not started")
+
+    def test_the_timer(self):
+        self.now = 1_000_000
+        for at, after in ((1_000_060, 65), (999_990, 5)):   # past: only --on-active still comes
+            with mock.patch.object(ar.subprocess, "run") as run:
+                ARM({"name": "a", "at": at})
+            argv = run.call_args[0][0]
+            self.assertTrue({"--unit=agent-run-at-a", f"--on-calendar=@{at}", f"--on-active={after}"} <= set(argv), argv)
+            self.assertEqual(argv[-3:], [ar.LASTING, "_due", "a"])
+        with mock.patch.object(ar.subprocess, "run") as run:
+            UNARM("a")
+        self.assertEqual(run.call_args[0][0][-2:], ["agent-run-at-a.timer", "agent-run-at-a.service"])
+        # its service waits for another try: no second timer
+        self.start("a", "--in", "1h")
+        self.running = {"agent-run-at-a"}
+        ar.resume()
+        self.assertEqual(self.armed, ["a"])
+
+    def test_planned_finds_the_programs_of_its_start(self):
+        self.now = 1_000_000
+        with mock.patch.dict(os.environ, {"PATH": "/then"}):
+            self.start("a", "--in", "1m")
+            self.start("b")
+        seen = []
+        with mock.patch.object(ar, "agent_env", return_value={"PATH": "/now"}), mock.patch.object(ar.os, "dup2"), \
+                mock.patch.object(ar.os, "execvpe", side_effect=lambda f, a, env: seen.append(env["PATH"])):
+            ar.run_job("a")
+            ar.run_job("b")
+        self.assertEqual(seen, ["/then:/now", "/then"])
+
+    def test_planned_that_cannot_start_says_so(self):
+        self.now = 1_000_000
+        self.start("a", "--in", "1m")
+        self.now += 60
+        with mock.patch.object(ar, "launch", side_effect=ar.subprocess.CalledProcessError(1, "systemd-run")):
+            ar.resume("a")
+        self.assertRegex(self.log("a")[-1], "^agent-run: ended, not started: ")
+        self.assertEqual(self.restart(), [])
+
+    def test_cancel_and_names(self):
+        self.now = 1_000_000
+        self.start("a", "--in", "20d")
+        self.now += 15 * 86400
+        self.start("other")     # clears old records, not plans
+        self.refused("a")
+        self.refused("a", "--in", "1h")
+        self.assertEqual(ar.cancel("a"), 0)
+        self.assertEqual(self.running, {"other"})
+        self.now += 6 * 86400
+        self.assertEqual((ar.resume("a"), self.restart()), (0, []))
+        self.assertRegex(self.log("a")[-1], "^agent-run: ended, not started: cancelled ")
+        for name in ("a", "other", "none"):
+            with self.assertRaises(SystemExit):
+                ar.cancel(name)
+        self.start("a", "--in", "1h")
+
+    def test_times(self):
+        utc = 1798860600    # 2027-01-02 03:30 UTC
+        with mock.patch.dict(os.environ, {"TZ": "XXX-7"}):
+            ar.time.tzset()
+            for text in ("2027-01-02 10:30", "2027-01-02T10:30:00", "2027-01-02 03:30Z", "2027-01-02 03:30 UTC",
+                         "2027-01-02 04:30 +01:00", "2027-01-02 04:30 Europe/Berlin"):
+                self.assertEqual(ar.moment(text), utc, text)
+            self.assertEqual(ar.stamp(utc), "2027-01-02 10:30:00+07:00")
+        ar.time.tzset()
+        self.assertEqual([ar.span(t) for t in ("90s", "1h30m", "2d", "", "3", "h", "1m1h")],
+                         [90, 5400, 172800, None, None, None, None])
+        self.now = utc
+        for flags in (["--at", "2027-01-02 03:30Z"], ["--at", "2027-01-03"], ["--at", "tomorrow"], ["--in", "3"], ["--in", "0m"],
+                      ["--at", "2027-01-03 10:00 Mars/Base"], ["--at", "2027-01-03 10:00Z UTC"], ["--no-later-than", "1h"],
+                      ["--in", "1h", "--at", "2027-01-03 10:00"], ["--in", "1h", "--no-later-than", "2027-01-02 04:00Z"],
+                      ["--in", "1h", "--no-later-than", "0m"],
+                      ["--in", "99999999d"]):
+            self.refused("a", *flags)
+        self.assertEqual(self.armed, [])
 
     def test_memory_reason(self):
         manager = "/user.slice/user-1.slice/user@1.service"

@@ -9,6 +9,13 @@
 # those marked --repeat again (3 times, within 2 days) and writes "cut off by
 # a restart" into the logs of the others.
 #
+# The same record holds a planned start (--at, --in): a transient timer starts
+# the job, and the resume service sets that timer again after a restart, or
+# starts the job at once if its time passed meanwhile. (2027-01-02: a check
+# planned with `systemd-run --user --on-calendar` was gone after som's restart,
+# and nobody heard of it. An agent's own systemd-run now says so:
+# ./agent-config.nix, timerHint.)
+#
 # One job must not end the others': each has a memory limit (`memory` below),
 # beyond which it alone ends, its log and --list saying why. (2027-01-01: one
 # evaluation took 33 GiB, and the OOM killer ended another agent's test too.)

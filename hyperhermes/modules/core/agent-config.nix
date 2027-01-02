@@ -7,6 +7,7 @@
   pkgs,
   hlib,
   cfg,
+  systemd ? pkgs.systemd,
 }:
 rec {
   hermesPackage = cfg.package;
@@ -270,6 +271,31 @@ rec {
     '';
   };
 
+  # `systemd-run` for the agent: a transient timer of its user manager does
+  # not survive a restart, so that use gets a hint (stderr) at agent-run
+  # (./long-jobs.nix). All else, hermes' own scopes too, goes straight to the
+  # real one, in the same process.
+  timerHint = pkgs.writeTextFile {
+    name = "hermes-systemd-run";
+    destination = "/bin/systemd-run";
+    executable = true;
+    text = ''
+      #!${pkgs.bash}/bin/bash -p
+      user= timer=
+      for a in "$@"; do
+        case $a in
+          --) break ;;
+          --user) user=1 ;;
+          --on-calendar | --on-calendar=* | --on-active | --on-active=* | --on-boot | --on-boot=* | --on-startup | --on-startup=* | --on-unit-active | --on-unit-active=* | --on-unit-inactive | --on-unit-inactive=*) timer=1 ;;
+        esac
+      done
+      if [ -n "$user" ] && [ -n "$timer" ]; then
+        echo "hint: this timer is gone without a word after a restart of the host or container. For a job use: agent-run --name NAME --at 'YYYY-MM-DD HH:MM' (or --in 3h) -- COMMAND (skill long-jobs)" >&2
+      fi
+      exec ${systemd}/bin/systemd-run "$@"
+    '';
+  };
+
   # ./tool-sandbox.c, for agents with toolSandbox (./tool-sandbox.nix).
   toolSandboxBin = pkgs.runCommandCC "hermes-tool-sandbox" { } ''
     mkdir -p $out/bin
@@ -429,6 +455,7 @@ rec {
         # toolSandbox confined, ./tool-sandbox.nix).
         (toolBashFor user home acfg)
         pkgs.bash
+        timerHint
         pkgs.coreutils
         pkgs.git
       ]

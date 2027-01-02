@@ -319,7 +319,9 @@ Anything over a few minutes: `agent-run --name <topic> --repeat -- <cmd>`
 (skill `long-jobs`), not a bare `systemd-run --user`: a som deploy or reboot
 restarts this container and ends every process, and only agent-run starts the
 job again or says in its log that it was cut off. Without `--repeat` for
-deploys and anything else that must not run twice.
+deploys and anything else that must not run twice. At a later time:
+`agent-run --name <topic> --at '2027-01-02 10:30' -- <cmd>` (or `--in 3h`),
+never a `systemd-run --user` timer, which a restart removes.
 
 ## Telling another agent what changed (hermes-notify)
 

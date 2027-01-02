@@ -1,6 +1,6 @@
 ---
 name: long-jobs
-description: Run a command that takes minutes to hours (build, test, download, conversion) so that it survives your own restarts and never ends without a result. Use instead of a bare systemd-run --user, nohup or setsid.
+description: Run a command that takes minutes to hours (build, test, download, conversion), or start one at a later time, so that it survives restarts and never ends without a result. Use instead of a bare systemd-run --user (also --on-calendar, --on-active), at, nohup or setsid.
 ---
 
 # Long jobs
@@ -41,6 +41,34 @@ and, with `--repeat`, starts the command again from its beginning (at most
   secret: it is kept in a file), `--cwd DIR` sets the directory.
 - `agent-run --list` shows your jobs, `systemctl --user stop <topic>` ends
   one for good.
+
+## Start at a later time
+
+    agent-run --name <topic> --at '2027-01-02 10:30' -- <command> [args]
+    agent-run --name <topic> --in 3h --no-later-than 30m -- <command> [args]
+
+Never a `systemd-run --user --on-calendar`/`--on-active` for a job: such a
+timer is gone after a restart of the host or container, without a word. This
+plan is kept on disk. If everything was down at its time, the job starts as
+soon as it is up again.
+
+- It starts once. `--repeat` means the same as above: again if a restart cut
+  it off.
+- `--at` is in your shell's time zone unless one follows (`'... +07:00'`,
+  `'... Asia/Bangkok'`); the answer and `--list` show the time with its offset
+  from UTC: check it.
+- `--no-later-than` (a time, or a span after the planned start) if a late start
+  makes no sense. The log then says `ended, not started: too late ...`.
+- `agent-run --list` shows what is planned, `agent-run --cancel <topic>` drops
+  it, `systemctl --user stop <topic>` ends it once it runs.
+- The script, the directory and its programs must still be there then: nothing
+  in a scratch directory that is cleaned up, no `/nix/store/...` path and no
+  build result.
+- Your own turn at a later time (a reminder, a report) is hermes' cron, if you
+  have it. Its `--no-agent --script` runs a script without a model, but only
+  one in its scripts directory, without arguments, and it ends it after a time
+  limit (an hour by default); a single run that was missed is skipped
+  unless `--catch-up on`. So commands belong here.
 
 A service that should always run is not a job: write a unit file in
 `~/.config/systemd/user` and enable it.

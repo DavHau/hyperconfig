@@ -1,5 +1,5 @@
 # agent-run on PATH and its user unit, which looks after the jobs a restart
-# cut off when a user's manager comes up. (../long-jobs.nix; on its own in
+# cut off, and the planned ones, when a user's manager comes up. (../long-jobs.nix; on its own in
 # ../../../checks/long-jobs.)
 {
   config,
@@ -37,7 +37,7 @@ in
         '';
       });
   systemd.user.services.agent-run-resume = {
-    description = "Jobs of agent-run that a restart cut off: start again or note it";
+    description = "Jobs of agent-run after a restart: start again or note it, set the planned ones' timers";
     wantedBy = [ "default.target" ];
     restartIfChanged = false;
     unitConfig = {

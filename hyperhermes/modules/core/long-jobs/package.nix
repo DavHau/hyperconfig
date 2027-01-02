@@ -23,6 +23,7 @@ pkgs.runCommand "agent-run"
     makeWrapper ${pkgs.python3}/bin/python3 $out/bin/agent-run \
       --add-flags "-I ${./agent-run.py}" \
       --set AGENT_RUN_SELF $out/bin/agent-run \
+      --set AGENT_RUN_LASTING /run/current-system/sw/bin/agent-run \
       --set AGENT_RUN_MEMORY_MAX "${max}" \
       --set AGENT_RUN_SWAP_MAX "${swapMax}" \
       --set AGENT_RUN_MEMORY_MOST "${if most == null then "" else most}" \
