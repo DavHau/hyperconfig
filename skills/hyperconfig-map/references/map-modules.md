@@ -218,7 +218,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/bitmagnet/banlist.nix — Torrents that must not be in bitmagnet's index (names that point to child sexual abuse material): <- m/bitmagnet/banlist-test.nix, m/bitmagnet/default.nix
 - modules/nixos/bitmagnet/default.nix — bitmagnet (BitTorrent DHT crawler, torrent metadata index and search: <- som
 - modules/nixos/bitmagnet/package.nix — bitmagnet as som runs it: <- m/bitmagnet/banlist-test.nix, m/bitmagnet/default.nix, m/bitmagnet/rematch-test.nix, m/bitmagnet/test.nix
-- modules/nixos/bitmagnet/rematch-rule.nix — "The pass over bitmagnet's index stands still", for ../monitoring-alerts.nix (its `rule` takes this attrset) and ./rema… <- m/bitmagnet/rematch-test.nix, m/monitoring-alerts.nix
+- modules/nixos/bitmagnet/rematch-rule.nix — "A pass over bitmagnet's index stands still", for ../monitoring-alerts.nix (its `rule` takes this attrset) and ./rematc… <- m/bitmagnet/rematch-test.nix, m/monitoring-alerts.nix
 - modules/nixos/bitmagnet/rematch-test-tmdb.py — - <- m/bitmagnet/rematch-test.nix
 - modules/nixos/bitmagnet/rematch-test.nix — checks.x86_64-linux.bitmagnet-rematch: <- flake.nix
 - modules/nixos/bitmagnet/rematch.nix — bitmagnet's slow pass over the torrents indexed before ./strict-match.patch: <- m/bitmagnet/default.nix, m/bitmagnet/rematch-test.nix

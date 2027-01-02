@@ -9,7 +9,10 @@
 #   - it touches no row it doesn't match; unclear ones and those with a banned
 #     name stay unmatched;
 #   - it waits while the disk is busy and doesn't wait for fsyncs;
-#   - `undo` takes back its matches and only those.
+#   - `undo` takes back its matches and only those;
+#   - the pass over old matches (`old`) corrects those a fact speaks against,
+#     keeps the right ones and those that merely can't be confirmed, goes on
+#     after it was killed, and its undo gives every row back as it was.
 # ./rematch-rule.nix goes through promtool.
 { pkgs }:
 let
@@ -49,6 +52,8 @@ let
             (series "active" "going" "1x360")
             (series "last_progress_timestamp_seconds" "done" "0x360")
             (series "active" "done" "0x360")
+            (series "old_last_progress_timestamp_seconds" "oldstuck" "0x360")
+            (series "old_active" "oldstuck" "1x360")
           ];
           alert_rule_test = [
             {
@@ -59,7 +64,10 @@ let
             {
               eval_time = "13h";
               alertname = rule.uid;
-              exp_alerts = [ { exp_labels.instance = "stuck"; } ];
+              exp_alerts = [
+                { exp_labels.instance = "stuck"; }
+                { exp_labels.instance = "oldstuck"; }
+              ];
             }
           ];
         }
@@ -263,5 +271,59 @@ pkgs.testers.runNixOSTest {
         assert tags() == 0
         assert sql("select count(*) from torrent_contents where content_id is not null") == "0"
         assert sql("select count(*) from torrents") == str(n)
+
+    def matched(name, kind, work, size=5_000_000_000, day=1):
+        """A torrent matched by another rule."""
+        h = torrent(name, [], size=size, day=day)
+        sql(f"update torrent_contents set content_type='{kind}', content_source='tmdb', content_id='{work}', episodes='{{\"9\": {{}}}}', release_group='OLD', seeders=7 where info_hash='\\x{h}'")
+        return h
+
+    with subtest("old matches: what a fact speaks against is corrected, the rest stays"):
+        sql("insert into content(type,source,id,title,original_title,release_year,runtime,created_at,updated_at) values "
+            "('movie','tmdb','1','Quiet Harbour','Quiet Harbour',2024,19,now(),now()),"
+            "('movie','tmdb','3','Amber Lantern','Amber Lantern',1977,99,now(),now()),"
+            "('movie','tmdb','5','Copper Meadow','Copper Meadow',1994,104,now(),now()),"
+            "('movie','tmdb','6','Small Lighthouse','Small Lighthouse',1991,3,now(),now()),"
+            "('tv_show','tmdb','30688','Master Eder and his Pumuckl','Meister Eder und sein Pumuckl',1982,null,now(),now()) on conflict do nothing")
+        wrong = {matched(f"Quiet.Harbour.2024.1080p.WEB-DL.H264-G{i:02d}.mkv", "movie", "1", day=28): "movie|tmdb|2|" for i in range(12)}
+        wrong[matched("Amber.Lantern.2018.1080p.BluRay.x264-GRP.mkv", "movie", "3")] = "movie|tmdb|4|"
+        wrong[matched("Meister Eder und sein Pumuckl S02E04 720p.mkv", "movie", "5", size=500_000_000)] = 'tv_show|tmdb|30688|{"2": {"4": {}}}'
+        wrong[matched("Small.Lighthouse.2021.1080p.WEB-DL.H264-GRP.mkv", "movie", "6")] = "movie|||"
+        stays = [
+            matched("Amber.Lantern.1977.1080p.BluRay.x264-GRP.mkv", "movie", "3"),
+            # the year is wrong, but no other film is that one
+            matched("Copper.Meadow.2004.1080p.BluRay.x264-GRP.mkv", "movie", "5"),
+            # a size a short may have
+            matched("Quiet.Harbour.2024.1080p.WEB-DL.H264-GRP.mkv", "movie", "1", size=900_000_000),
+            # names that say nothing
+            matched("quiet harbour.mkv", "movie", "3"),
+            matched("Meister Eder und sein Pumuckl S02E05 720p.mkv", "tv_show", "30688", size=500_000_000),
+            # banned
+            matched("Amber.Lantern.2018.1080p.wallaby.mkv", "movie", "3"),
+        ]
+        every = "select string_agg(c::text, E'\\n' order by id) from torrent_contents c"
+        rest = every + " where info_hash in (" + ",".join(f"'\\x{h}'" for h in stays) + ")"
+        before, kept = sql(every), sql(rest)
+        assert som.execute("systemctl is-active bitmagnet-rematch-old.service")[1].strip() == "inactive"
+        som.succeed("echo 'some avg10=0.00 avg60=1 avg300=1 total=1' > /run/busy; chmod 644 /run/busy; mkdir -p /run/systemd/system/bitmagnet-rematch-old.service.d")
+        som.succeed("printf '[Service]\\nExecStart=\\nExecStart=${lib.getExe' package "bitmagnet"} rematch run --old --batch 4 --pause 2s --pressureFile /run/busy --metrics /run/bitmagnet-rematch-old/bitmagnet-rematch-old.prom\\n' > /run/systemd/system/bitmagnet-rematch-old.service.d/t.conf; systemctl daemon-reload")
+        som.succeed("bitmagnet-rematch old start")
+        corrected = "runuser -u postgres -- psql -d bitmagnet -qAt -c \"select count(*) from torrent_tags where name='corrected'\""
+        som.wait_until_succeeds(f"test $({corrected}) -ge 4", timeout=120)
+        som.succeed("systemctl kill -s KILL bitmagnet-rematch-old.service")
+        assert int(som.succeed(corrected)) < len(wrong)
+        som.wait_until_succeeds("bitmagnet-rematch old status | grep -v '\"DoneAt\":\"0001' | grep '\"DoneAt\"'", timeout=400)
+        som.wait_until_succeeds("test $(systemctl is-active bitmagnet-rematch-old) = inactive", timeout=60)
+        off = {h: (match(h), w) for h, w in wrong.items() if match(h) != w}
+        assert not off, off
+        assert sql(rest) == kept, "a match nothing speaks against was written"
+        assert int(som.succeed(corrected)) == len(wrong)
+        assert int(sql("select count(*) from key_values where key like 'strict_rematch_old:%'")) == len(wrong)
+
+    with subtest("its undo gives every row back"):
+        som.succeed("bitmagnet-rematch old undo")
+        assert sql(every) == before
+        assert sql("select count(*) from torrent_tags where name in ('corrected','strict-match')") == "0"
+        assert sql("select count(*) from key_values where key like 'strict_rematch_old:%'") == "0"
   '';
 }

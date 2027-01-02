@@ -30,7 +30,8 @@
 # ./strict-match.patch: films and series whose torrent name is mangled, carries
 # a site's prefix or says nothing, recognised by the names of their video files
 # as well, and only where everything agrees on one work; `bitmagnet rematch`
-# for what is already indexed (./rematch.nix). Its Go tests run in postCheck,
+# for what is already indexed, `--old` to correct wrong matches of older rules
+# (./rematch.nix). Its Go tests run in postCheck,
 # the pass on a real postgres.
 { pkgs }:
 pkgs.bitmagnet.overrideAttrs (old: {

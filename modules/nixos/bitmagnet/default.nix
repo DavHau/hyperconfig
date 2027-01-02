@@ -36,7 +36,7 @@
 #     Instead ./strict-match.patch goes by the torrent's name and those of
 #     its video files, mangled ones too, and only where everything agrees
 #     (tag `strict-match`). ./rematch.nix does that for what was indexed
-#     before.
+#     before, and corrects old matches that are provably wrong.
 #   - Resources: the unit runs at low priority (CPU/IO weight, nice),
 #     capped in memory and CPU, expendable under OOM; the dataset has a
 #     `quota`.
@@ -191,6 +191,7 @@ in
         restartUnits = [
           "bitmagnet.service"
           "bitmagnet-rematch.service"
+          "bitmagnet-rematch-old.service"
         ];
       };
     };
@@ -347,11 +348,13 @@ in
       dns.services = [
         "bitmagnet"
         "bitmagnet-rematch"
+        "bitmagnet-rematch-old"
       ];
       tunnelOnly = {
         bitmagnet = [ backend ];
-        # It serves nothing; its uid may reach what bitmagnet's may.
+        # They serve nothing; their uid may reach what bitmagnet's may.
         bitmagnet-rematch = [ backend ];
+        bitmagnet-rematch-old = [ backend ];
       };
     };
 
