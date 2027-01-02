@@ -31,6 +31,16 @@
       "backup"
       # "mobile_app"
 
+      # HA's onboarding made an entry for it ("met" and "radio_browser"
+      # above are the other two with a package of their own).
+      "google_translate"
+      # part of default_config, for its sensor
+      "file"
+      # HA finds the living-room TV on the LAN and opens this config flow for
+      # it, about hourly. ../../modules/nixos/tv-remote controls the TV.
+      "androidtv_remote"
+      # All integrations in use have their packages: ./home-assistant-test.nix
+
       "zha"
 
       # Local STT/TTS on vit (modules/nixos/wyoming-local-speech), added

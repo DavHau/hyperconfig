@@ -456,6 +456,11 @@
           ha-air-quality = import ./modules/nixos/ha-air-quality/test.nix {
             pkgs = checkPkgs;
           };
+          # cm-pi's HA has the Python packages of the integrations in use.
+          cm-pi-home-assistant = import ./machines/cm-pi/home-assistant-test.nix {
+            pkgs = checkPkgs;
+            inherit (self.nixosConfigurations.cm-pi) config;
+          };
           porkbun-records = import ./modules/nixos/porkbun-records/test.nix {
             pkgs = checkPkgs;
           };
